@@ -27,6 +27,9 @@ pub use certificate::Certificate;
 mod dns_resolver;
 pub use dns_resolver::{DnsResolver, HickoryDnsError};
 
+mod mirror;
+pub use mirror::{Mirror, MirrorError};
+
 mod proxy;
 pub use proxy::ClientBuilderExt;
 
@@ -107,7 +110,7 @@ struct Inner {
 }
 
 #[derive(Clone, Debug)]
-pub struct Client(Arc<Inner>);
+pub struct Client(Arc<Inner>, Arc<[Mirror]>);
 
 /// Returns the hickory-dns resolver to install on the [`reqwest::ClientBuilder`]
 /// for `dns`, or `None` to keep reqwest's default system resolver (`getaddrinfo`).
@@ -210,14 +213,42 @@ impl Client {
     ) -> Result<Self, Error> {
         let client = builder.build()?;
 
-        Ok(Client(Arc::new(Inner {
-            client: client.clone(),
-            service: DelayRequest::new(
-                num_request,
-                Duration::from_millis(per_millis.get() as u64),
-                client,
-            ),
-        })))
+        Ok(Client(
+            Arc::new(Inner {
+                client: client.clone(),
+                service: DelayRequest::new(
+                    num_request,
+                    Duration::from_millis(per_millis.get() as u64),
+                    client,
+                ),
+            }),
+            Arc::default(),
+        ))
+    }
+
+    /// Send the requests for urls under a [`Mirror`]'s prefix to the mirror
+    /// instead, see [`Mirror`].
+    ///
+    /// When several mirrors match a url, the one with the longest prefix is
+    /// used. Response urls under a mirror are mapped back, so callers see the
+    /// urls they asked for.
+    pub fn with_mirrors(mut self, mirrors: impl IntoIterator<Item = Mirror>) -> Self {
+        self.1 = mirrors
+            .into_iter()
+            .map(|mut mirror| {
+                mirror.extract_auth(&self.0.client);
+                mirror
+            })
+            .collect();
+        self
+    }
+
+    /// Whether requests for `url` are sent to a [`Mirror`].
+    ///
+    /// What a mirror answers for a host's own pages and APIs can't be
+    /// relied on, e.g. a 404 may only mean that it doesn't proxy them.
+    pub fn is_mirrored(&self, url: &Url) -> bool {
+        mirror::is_mirrored(&self.1, url)
     }
 
     /// Return inner reqwest client.
@@ -344,12 +375,18 @@ impl Client {
         }
     }
 
+    /// Have `request` sent to its mirror, if there is one, before it is
+    /// given to [`Client::send_request`].
+    fn mirror(&self, request: &mut Request) {
+        mirror::rewrite(&self.1, request);
+    }
+
     /// * `request` - `Request::try_clone` must always return `Some`.
     async fn send_request(
         &self,
         request: &Request,
         error_for_status: bool,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<Response, Error> {
         debug!("Downloading from: '{}'", request.url());
 
         self.send_request_inner(request)
@@ -360,6 +397,11 @@ impl Client {
                 } else {
                     Ok(response)
                 }
+            })
+            .map(|inner| Response {
+                unmirrored_url: mirror::unmirror(&self.1, inner.url()).map(Box::new),
+                inner,
+                method: request.method().clone(),
             })
             .map_err(|err| {
                 Error::Http(Box::new(HttpError {
@@ -377,8 +419,9 @@ impl Client {
         url: Url,
         error_for_status: bool,
         get_after_404: bool,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<Response, Error> {
         let mut request = Request::new(Method::HEAD, url);
+        self.mirror(&mut request);
         let res = self.send_request(&request, error_for_status).await;
 
         let is_retryable = |status| match status {
@@ -707,6 +750,64 @@ mod tests {
         assert_eq!(&body[..], b"ok");
 
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_requests_to_mirror() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Like a mirror passing on a redirect of a renamed GitHub repo.
+        let server = thread::spawn(move || {
+            let mut heads = Vec::new();
+            for response in [
+                &b"HTTP/1.1 301 Moved Permanently\r\nLocation: /m/New/Repo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap();
+                heads.push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                stream.write_all(response).unwrap();
+                stream.flush().unwrap();
+            }
+            heads
+        });
+
+        let client = test_client(true).with_mirrors([format!(
+            "https://github.com/=http://user:pass@{addr}/m/"
+        )
+        .parse()
+        .unwrap()]);
+        assert!(client.is_mirrored(&Url::parse("https://github.com/o/r").unwrap()));
+        assert!(!client.is_mirrored(&Url::parse("https://gitlab.com/o/r").unwrap()));
+        let response = client
+            .get(Url::parse("https://github.com/old/repo?x=1").unwrap())
+            .bearer_auth(&"gh-token")
+            .send(true)
+            .await
+            .unwrap();
+        assert_eq!(response.url().as_str(), "https://github.com/New/Repo");
+        assert_eq!(&response.bytes().await.unwrap()[..], b"ok");
+
+        let heads = server.join().unwrap();
+        assert!(
+            heads[0].starts_with("get /m/old/repo?x=1 http/1.1"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[1].starts_with("get /m/new/repo http/1.1"),
+            "{}",
+            heads[1]
+        );
+        // The mirror gets its own credentials, never the GitHub token.
+        assert!(
+            heads[0].contains("authorization: basic dxnlcjpwyxnz"),
+            "{}",
+            heads[0]
+        );
+        assert!(!heads.iter().any(|head| head.contains("gh-token")));
     }
 
     /// Serve each of `responses` to one connection, in order, returning how

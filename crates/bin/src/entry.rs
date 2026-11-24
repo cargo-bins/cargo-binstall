@@ -147,7 +147,8 @@ pub fn install_crates(
         rate_limit.duration,
         rate_limit.request_count,
     )
-    .map_err(BinstallError::from)?;
+    .map_err(BinstallError::from)?
+    .with_mirrors(settings.mirrors);
 
     let gh_api_client = args
         .github_token

@@ -224,6 +224,10 @@ struct RepoInfo {
     /// further: a private repository or none at all, so its release assets
     /// can't be checked or downloaded.
     is_hidden: bool,
+    /// It is sent to a mirror that answered its page with an error: the
+    /// mirror may not serve the website's pages, so their 404s don't tell
+    /// what is missing, and its candidates are checked with GET only.
+    is_behind_opaque_mirror: bool,
 }
 
 /// What to do about package signatures
@@ -421,12 +425,17 @@ impl RepoInfo {
             let mut repo = Url::parse(repo)?;
             strip_github_dot_git(&mut repo);
             let redirected = redirected_final_url(client, repo.clone()).await;
+            // The GitHub token is not sent to a mirror, and the API may not
+            // be mirrored: a repository behind one is taken as public.
+            let is_mirrored = client.remote_client().is_mirrored(&repo);
+            let is_behind_opaque_mirror = is_mirrored && redirected.is_err();
             // github.com shows a private repository only to its members
             // signed in with a browser, so one whose page loads is public:
             // no need to spend the API on it.
-            let has_public_page = redirected.is_ok();
+            let has_public_page = redirected.is_ok() || is_mirrored;
             // github.com answers HEAD like GET, see `trusts_head`.
             let is_hidden = !client.has_gh_token()
+                && !is_mirrored
                 && is_github_com(&repo)
                 && matches!(
                     &redirected,
@@ -452,6 +461,7 @@ impl RepoInfo {
                                 repo,
                                 is_private: gh_repo_info.is_private(),
                                 is_hidden: false,
+                                is_behind_opaque_mirror: false,
                             });
                         }
                     }
@@ -463,6 +473,7 @@ impl RepoInfo {
                                 repo,
                                 is_private: false,
                                 is_hidden: false,
+                                is_behind_opaque_mirror: false,
                             });
                         }
                     }
@@ -480,6 +491,7 @@ impl RepoInfo {
                 repo,
                 repository_host,
                 is_hidden,
+                is_behind_opaque_mirror,
             })
         }
 
@@ -836,6 +848,61 @@ mod test {
         assert_eq!(
             info.repo.as_str(),
             "https://github.com/cargo-bins/private-repo-for-testing"
+        );
+    }
+
+    /// A mirror that 404s a repository's page may not serve the website's
+    /// pages at all: the repository is not taken as hidden, and its
+    /// candidates are checked with GET only.
+    #[tokio::test]
+    async fn test_repo_behind_opaque_mirror() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Detached: it answers until the test ends.
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 1024]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let gh_client = GhApiClient::new(
+            Client::new(
+                "user-agent",
+                None,
+                true,
+                Default::default(),
+                NonZeroU16::new(1000).unwrap(),
+                NonZeroU64::new(1000).unwrap(),
+                [],
+            )
+            .unwrap()
+            .with_mirrors([format!("https://github.com/=http://{addr}/m/")
+                .parse()
+                .unwrap()]),
+            None,
+        );
+        let data = Data::new(
+            Default::default(),
+            "cargo-binstall".into(),
+            "1.0.0".into(),
+            Some("https://github.com/cargo-bins/cargo-binstall".into()),
+        );
+        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        assert!(info.is_behind_opaque_mirror);
+        assert!(!info.is_hidden);
+        assert!(!info.is_private);
+        assert_eq!(
+            info.repo.as_str(),
+            "https://github.com/cargo-bins/cargo-binstall"
         );
     }
 

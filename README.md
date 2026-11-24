@@ -243,6 +243,34 @@ authority, pass its certificate with `--root-certificates` (or
 To install from a private registry instead of crates.io, pass `--registry` or
 `--index`, as with `cargo install`.
 
+### Can I use it without access to GitHub?
+
+Yes, with a mirror of it, such as an Artifactory remote repository:
+`--mirror FROM=TO` sends the requests for urls under `FROM` to `TO` instead.
+
+```sh
+cargo binstall \
+  --mirror https://github.com/=https://artifactory.example.com/artifactory/github/ \
+  ripgrep
+```
+
+`BINSTALL_MIRRORS` takes space separated mirrors, and binstall.toml (in
+`$CARGO_HOME`) a `[mirrors]` table:
+
+```toml
+[mirrors]
+"https://github.com/" = "https://user:token@artifactory.example.com/artifactory/github/"
+```
+
+Tokens for GitHub are not sent to a mirror, and its API is not used for
+packages behind one: credentials in the mirror's url, percent-encoded, are sent
+to it instead. The mirror must serve the content itself rather than redirect to
+the host it mirrors. One that also serves the repository pages, not only the
+release downloads, is asked a few requests per crate; otherwise each possible
+package name is tried. Any other host works the same way, e.g.
+`https://raw.githubusercontent.com/` for QuickInstall, and crates.io itself can
+be replaced with `--registry`.
+
 ### What if a server stops answering?
 
 As with Cargo, a request is given up on when connecting, or waiting for more of

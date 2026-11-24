@@ -79,16 +79,16 @@ impl RequestBuilder {
         let Self { client, inner } = self;
         // Built here, so that the future holds the request and nothing of
         // the builder it was built from.
-        let request = inner.build();
+        let mut request = inner.build();
 
         async move {
             match request {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
-                Ok(ref request) => Ok(Response {
-                    inner: client.send_request(request, error_for_status).await?,
-                    method: request.method().clone(),
-                }),
+                Ok(ref mut request) => {
+                    client.mirror(request);
+                    client.send_request(request, error_for_status).await
+                }
                 Err(err) => Err(err.into()),
             }
         }
@@ -97,8 +97,11 @@ impl RequestBuilder {
 
 #[derive(Debug)]
 pub struct Response {
-    inner: reqwest::Response,
-    method: Method,
+    pub(super) inner: reqwest::Response,
+    pub(super) method: Method,
+    /// [`Self::url`] when the response came from a mirror: the url it
+    /// mirrors. Boxed, since it is normally `None`.
+    pub(super) unmirrored_url: Option<Box<Url>>,
 }
 
 impl Response {
@@ -136,8 +139,10 @@ impl Response {
         self.inner.status()
     }
 
+    /// The final url after redirects, mapped back from a mirror if the
+    /// request was sent to one.
     pub fn url(&self) -> &Url {
-        self.inner.url()
+        self.unmirrored_url.as_deref().unwrap_or(self.inner.url())
     }
 
     pub fn method(&self) -> &Method {
@@ -149,7 +154,7 @@ impl Response {
             Ok(_) => Ok(self),
             Err(err) => Err(Error::Http(Box::new(HttpError {
                 method: self.method().clone(),
-                url: self.url().clone(),
+                url: self.inner.url().clone(),
                 err,
             }))),
         }
