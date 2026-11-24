@@ -122,7 +122,11 @@ We provide a first-party, minimal action that installs Binstall:
 - uses: cargo-bins/cargo-binstall@main
   with:
       version: "1.2.3" # optional, or "latest"; defaults to the action's own version
+      verify-attestation: "true" # optional; defaults to "auto"
 ```
+
+Before running the downloaded Binstall, the action checks it with [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) against the provenance attested by Binstall's release workflow, so a tampered release asset is caught without trusting Binstall to check itself.
+With the default `auto`, the check is skipped with a warning when `gh` isn't installed (it is on GitHub-hosted runners) or the version predates attestations (before 1.19.0); `true` fails instead, and `false` turns the check off.
 
 For more features, we recommend the excellent
 [taiki-e/install-action](https://github.com/marketplace/actions/install-development-tools),
