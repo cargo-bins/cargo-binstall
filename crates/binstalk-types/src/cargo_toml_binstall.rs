@@ -4,9 +4,10 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use cargo_platform::{Cfg, Platform};
+use cargo_platform::{Cfg, Ident, Platform};
 use compact_str::CompactString;
 use indexmap::IndexMap;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use strum_macros::{EnumCount, VariantArray};
 
@@ -260,6 +261,25 @@ impl PkgOverrides {
     }
 }
 
+/// Returns the `cfg(binstall_version_at_least = "MAJOR.MINOR")` options
+/// that cargo-binstall `version` matches overrides against: one for each
+/// minor version of its major version, up to its own.
+///
+/// cargo-binstall versions without this cfg ignore overrides using it, so a
+/// crate can set metadata that only newer cargo-binstall versions understand
+/// there and keep the default metadata working for older ones.
+pub fn binstall_version_cfgs(version: &Version) -> impl Iterator<Item = Cfg> + '_ {
+    (0..=version.minor).map(|minor| {
+        Cfg::KeyPair(
+            Ident {
+                name: "binstall_version_at_least".to_owned(),
+                raw: false,
+            },
+            format!("{}.{minor}", version.major),
+        )
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct BinMeta {
@@ -407,6 +427,27 @@ mod tests {
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].pkg_fmt, Some(PkgFmt::Tgz)); // Unix.
         assert_eq!(matches[1].pkg_fmt, Some(PkgFmt::Tar)); // Linux.
+    }
+
+    #[test]
+    fn test_pkg_overrides_binstall_version_at_least() {
+        let overrides: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(binstall_version_at_least = "1.30")"#: { "pkg-fmt": "zip" },
+        }))
+        .unwrap();
+
+        let matches = |version| {
+            let cfgs: Vec<_> = binstall_version_cfgs(&Version::parse(version).unwrap()).collect();
+            overrides
+                .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+                .count()
+                == 1
+        };
+
+        assert!(!matches("1.29.0"));
+        assert!(matches("1.30.0"));
+        assert!(matches("1.31.2"));
+        assert!(!matches("2.31.0"));
     }
 
     #[test]
