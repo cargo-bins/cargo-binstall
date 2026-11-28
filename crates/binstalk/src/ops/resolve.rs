@@ -22,7 +22,7 @@ use crate::{
         cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
         download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
     },
-    manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides, binstall_version_cfgs},
+    manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
 };
 
@@ -81,8 +81,6 @@ async fn resolve_inner(
         return Ok(Resolution::AlreadyUpToDate);
     };
 
-    let binstall_version_cfgs: Vec<_> = binstall_version_cfgs(&opts.binstall_version).collect();
-
     let desired_targets = opts
         .desired_targets
         .get()
@@ -93,11 +91,13 @@ async fn resolve_inner(
 
             let target_related_info = TargetTriple::from_str(target)?;
 
-            let mut cfgs = target_related_info.cfgs();
-            cfgs.extend_from_slice(&binstall_version_cfgs);
+            let cfgs = target_related_info.cfgs();
             let meta = package_info.meta.merge_overrides(
-                iter::once(&opts.cli_overrides)
-                    .chain(package_info.overrides.get_matching(target, &cfgs)),
+                iter::once(&opts.cli_overrides).chain(package_info.overrides.get_matching(
+                    target,
+                    &cfgs,
+                    &opts.binstall_version,
+                )),
             );
 
             debug!("Found metadata: {meta:?}");

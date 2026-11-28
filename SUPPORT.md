@@ -116,7 +116,7 @@ pkg-fmt = "tgz"
 
 #### Using features of newer `cargo-binstall` versions
 
-`cfg(binstall_version_at_least = "MAJOR.MINOR")` matches `cargo-binstall` `MAJOR.MINOR` and newer ones of the same major version.
+`cfg(binstall_version_at_least = "MAJOR.MINOR")` (or `"MAJOR.MINOR.PATCH"`) matches `cargo-binstall` `MAJOR.MINOR` and newer.
 Older versions ignore overrides using it, so metadata that only newer versions understand can go there, while the default metadata keeps working for older versions:
 
 ```toml
@@ -129,6 +129,8 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ bin }-{ target }{ archive-s
 ```
 
 It is supported since `cargo-binstall` 1.30 and can be combined with the other predicates, for example in `cfg(all(windows, binstall_version_at_least = "1.30"))`.
+Don't use `not(binstall_version_at_least = ...)` to target older versions: 1.17 to 1.29 match it, but older ones don't, since they read the whole key as a target name.
+Keep the metadata for older versions as the default, as above.
 
 
 ### Aliases

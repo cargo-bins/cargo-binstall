@@ -4,10 +4,10 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use cargo_platform::{Cfg, Ident, Platform};
+use cargo_platform::{Cfg, CfgExpr, Platform};
 use compact_str::CompactString;
 use indexmap::IndexMap;
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use strum_macros::{EnumCount, VariantArray};
 
@@ -251,33 +251,30 @@ impl PkgOverrides {
         &'a self,
         target: &'a str,
         cfgs: &'a [Cfg],
+        binstall_version: &'a Version,
     ) -> impl Iterator<Item = &'a PkgOverride> + Clone {
         let name = self.0.get(&Platform::Name(target.to_owned()));
-        let cfgs = self.0.iter().filter_map(|(p, o)| match p {
-            Platform::Cfg(p) if p.matches(cfgs) => Some(o),
+        let cfgs = self.0.iter().filter_map(move |(p, o)| match p {
+            Platform::Cfg(p) if cfg_matches(p, cfgs, binstall_version) => Some(o),
             _ => None,
         });
         name.into_iter().chain(cfgs)
     }
 }
 
-/// Returns the `cfg(binstall_version_at_least = "MAJOR.MINOR")` options
-/// that cargo-binstall `version` matches overrides against: one for each
-/// minor version of its major version, up to its own.
-///
-/// cargo-binstall versions without this cfg ignore overrides using it, so a
-/// crate can set metadata that only newer cargo-binstall versions understand
-/// there and keep the default metadata working for older ones.
-pub fn binstall_version_cfgs(version: &Version) -> impl Iterator<Item = Cfg> + '_ {
-    (0..=version.minor).map(|minor| {
-        Cfg::KeyPair(
-            Ident {
-                name: "binstall_version_at_least".to_owned(),
-                raw: false,
-            },
-            format!("{}.{minor}", version.major),
-        )
-    })
+/// [`CfgExpr::matches`], plus `binstall_version_at_least = "X.Y[.Z]"`
+/// matching `binstall_version` >= `X.Y[.Z]`.
+fn cfg_matches(expr: &CfgExpr, cfgs: &[Cfg], binstall_version: &Version) -> bool {
+    let matches = |e: &CfgExpr| cfg_matches(e, cfgs, binstall_version);
+    match expr {
+        CfgExpr::Not(e) => !matches(e),
+        CfgExpr::All(e) => e.iter().all(matches),
+        CfgExpr::Any(e) => e.iter().any(matches),
+        CfgExpr::Value(Cfg::KeyPair(key, min)) if key.name == "binstall_version_at_least" => {
+            VersionReq::parse(&format!(">={min}")).is_ok_and(|req| req.matches(binstall_version))
+        }
+        e => e.matches(cfgs),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -320,6 +317,8 @@ mod tests {
     use strum::VariantArray;
 
     use super::*;
+
+    static V1: Version = Version::new(1, 0, 0);
 
     #[test]
     fn test_strategy_ser() {
@@ -390,7 +389,7 @@ mod tests {
         ];
 
         let matches: Vec<_> = overrides
-            .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+            .get_matching("x86_64-unknown-linux-gnu", &cfgs, &V1)
             .collect();
 
         // The exact match should come first, followed by the `cfg` match.
@@ -420,7 +419,7 @@ mod tests {
         ];
 
         let matches: Vec<_> = overrides
-            .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+            .get_matching("x86_64-unknown-linux-gnu", &cfgs, &V1)
             .collect();
 
         // `cfg` matches should be returned in declaration order.
@@ -437,9 +436,12 @@ mod tests {
         .unwrap();
 
         let matches = |version| {
-            let cfgs: Vec<_> = binstall_version_cfgs(&Version::parse(version).unwrap()).collect();
             overrides
-                .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+                .get_matching(
+                    "x86_64-unknown-linux-gnu",
+                    &[],
+                    &Version::parse(version).unwrap(),
+                )
                 .count()
                 == 1
         };
@@ -447,7 +449,7 @@ mod tests {
         assert!(!matches("1.29.0"));
         assert!(matches("1.30.0"));
         assert!(matches("1.31.2"));
-        assert!(!matches("2.31.0"));
+        assert!(matches("2.0.0"));
     }
 
     #[test]
@@ -517,7 +519,7 @@ mod tests {
         ];
 
         let matches: Vec<_> = overrides
-            .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+            .get_matching("x86_64-unknown-linux-gnu", &cfgs, &V1)
             .collect();
 
         assert!(matches.is_empty());
