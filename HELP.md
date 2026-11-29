@@ -200,6 +200,11 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Disabled by default, since `cargo install` does not honor Cargo's `min-publish-age` config for the installed crate either. It does not apply to `--manifest-path` or `--git`.
 
    It is forwarded to the `cargo install` fallback via `--config`, but cargo 1.100 ignores it there, so the dependencies built by the fallback are not filtered.
+* `--max-unpack-size <SIZE>` — The most extracting a package may write to disk, against decompression bombs. Tar archives are not capped yet.
+
+   A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB` (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.
+
+  Default value: `2GiB`
 * `--locked` — This option will be passed through to all `cargo-install` invocations.
 
    It will require `Cargo.lock` to be up to date.
