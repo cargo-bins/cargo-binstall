@@ -4,7 +4,9 @@
 
 use aws_lc_rs::{
     digest,
-    signature::{self, EcdsaVerificationAlgorithm, RsaPublicKeyComponents, UnparsedPublicKey},
+    signature::{
+        self, EcdsaVerificationAlgorithm, RsaParameters, RsaPublicKeyComponents, UnparsedPublicKey,
+    },
 };
 use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD, Engine};
 use binstalk_downloader::download::DataVerifier;
@@ -24,9 +26,8 @@ pub struct SshVerifier {
     key: PublicKey,
     /// SHA256 fingerprint of the key, as `ssh-keygen -l` prints it.
     fingerprint: String,
-    reserved: Vec<u8>,
     hash: Hash,
-    signature: Vec<u8>,
+    signature: KeySignature,
 }
 
 impl SshVerifier {
@@ -68,14 +69,23 @@ impl SshVerifier {
             FetchError::InvalidSignature
         })?;
 
+        // Check the signature itself now, so that a malformed one fails
+        // before the package is downloaded.
+        let signature = key.signature(&sig.signature).ok_or_else(|| {
+            error!(
+                "SSH signature is malformed or not in a format for a {} key",
+                key.name()
+            );
+            FetchError::InvalidSignature
+        })?;
+
         let fingerprint = BASE64_STANDARD_NO_PAD.encode(digest::digest(&digest::SHA256, &key_blob));
 
         Ok(Self {
             key,
             fingerprint,
-            reserved: sig.reserved,
             hash,
-            signature: sig.signature,
+            signature,
         })
     }
 
@@ -95,29 +105,17 @@ impl SshVerifier {
         let mut signed = Vec::with_capacity(64 + message_hash.len());
         signed.extend_from_slice(MAGIC);
         put_string(&mut signed, NAMESPACE);
-        put_string(&mut signed, &self.reserved);
+        // The reserved field is signed empty, whatever the signature holds,
+        // as OpenSSH does.
+        put_string(&mut signed, b"");
         put_string(&mut signed, self.hash.name());
         put_string(&mut signed, message_hash);
 
-        let verified = (|| {
-            let mut reader = Reader(&self.signature);
-            let format = reader.string()?;
-            let blob = reader.string()?;
-            reader.finish()?;
-            self.key.verify(format, blob, &signed)
-        })();
-
-        match verified {
-            Some(Ok(())) => true,
-            Some(Err(_)) => {
-                error!("SSH signature does not match the package");
-                false
-            }
-            None => {
-                error!("SSH signature is malformed or uses an unexpected format");
-                false
-            }
+        let verified = self.key.verify(&self.signature, &signed);
+        if !verified {
+            error!("SSH signature does not match the package");
         }
+        verified
     }
 }
 
@@ -248,26 +246,25 @@ impl PublicKey {
         }
     }
 
-    /// Verify `blob`, a signature in `format`, over `message`.
+    /// Parse `signature`, the `format` and `blob` strings of an sshsig
+    /// signature (RFC 4253 section 6.6), into what [`PublicKey::verify`]
+    /// checks.
     ///
     /// Returns `None` if the format does not fit the key or the signature is
     /// malformed.
-    fn verify(
-        &self,
-        format: &[u8],
-        blob: &[u8],
-        message: &[u8],
-    ) -> Option<Result<(), aws_lc_rs::error::Unspecified>> {
+    fn signature(&self, signature: &[u8]) -> Option<KeySignature> {
+        let mut reader = Reader(signature);
+        let format = reader.string()?;
+        let blob = reader.string()?;
+        reader.finish()?;
+
         match self {
-            Self::Ed25519(key) => {
+            Self::Ed25519(_) => {
                 (format == b"ssh-ed25519").then_some(())?;
-                Some(UnparsedPublicKey::new(&signature::ED25519, key).verify(message, blob))
+                Some(KeySignature::Ed25519(blob.to_vec()))
             }
             Self::Ecdsa {
-                name,
-                algorithm,
-                scalar_len,
-                point,
+                name, scalar_len, ..
             } => {
                 (format == name.as_bytes()).then_some(())?;
                 // RFC 5656 section 3.1.2: mpint r, mpint s.
@@ -281,19 +278,52 @@ impl PublicKey {
                 let mut fixed = vec![0; scalar_len * 2];
                 fixed[scalar_len - r.len()..*scalar_len].copy_from_slice(r);
                 fixed[scalar_len * 2 - s.len()..].copy_from_slice(s);
-                Some(UnparsedPublicKey::new(*algorithm, point).verify(message, &fixed))
+                Some(KeySignature::Ecdsa(fixed))
             }
-            Self::Rsa { e, n } => {
+            Self::Rsa { .. } => {
                 // sshsig forbids SHA-1 `ssh-rsa` signatures.
                 let params = match format {
                     b"rsa-sha2-256" => &signature::RSA_PKCS1_2048_8192_SHA256,
                     b"rsa-sha2-512" => &signature::RSA_PKCS1_2048_8192_SHA512,
                     _ => return None,
                 };
-                Some(RsaPublicKeyComponents { n, e }.verify(params, message, blob))
+                Some(KeySignature::Rsa(params, blob.to_vec()))
             }
         }
     }
+
+    /// Verify `signature`, which [`PublicKey::signature`] made for this key,
+    /// over `message`.
+    fn verify(&self, signature: &KeySignature, message: &[u8]) -> bool {
+        match (self, signature) {
+            (Self::Ed25519(key), KeySignature::Ed25519(sig)) => {
+                UnparsedPublicKey::new(&signature::ED25519, key)
+                    .verify(message, sig)
+                    .is_ok()
+            }
+            (
+                Self::Ecdsa {
+                    algorithm, point, ..
+                },
+                KeySignature::Ecdsa(sig),
+            ) => UnparsedPublicKey::new(*algorithm, point)
+                .verify(message, sig)
+                .is_ok(),
+            (Self::Rsa { e, n }, KeySignature::Rsa(params, sig)) => RsaPublicKeyComponents { n, e }
+                .verify(params, message, sig)
+                .is_ok(),
+            _ => unreachable!("the signature was parsed for this key"),
+        }
+    }
+}
+
+/// A signature in the encoding aws-lc-rs verifies.
+#[derive(Debug)]
+enum KeySignature {
+    Ed25519(Vec<u8>),
+    /// The fixed-length `r || s`.
+    Ecdsa(Vec<u8>),
+    Rsa(&'static RsaParameters, Vec<u8>),
 }
 
 /// Decode the key blob of an `authorized_keys` style line:
@@ -309,7 +339,6 @@ fn parse_public_key_line(line: &str) -> Option<Vec<u8>> {
 struct Signature {
     public_key: Vec<u8>,
     namespace: Vec<u8>,
-    reserved: Vec<u8>,
     hash_algorithm: Vec<u8>,
     signature: Vec<u8>,
 }
@@ -326,10 +355,13 @@ fn parse_armored_signature(armored: &[u8]) -> Option<Signature> {
     let mut reader = Reader(&blob);
     (reader.bytes(MAGIC.len())? == MAGIC).then_some(())?;
     (reader.u32()? == 1).then_some(())?;
+    let public_key = reader.string()?.to_vec();
+    let namespace = reader.string()?.to_vec();
+    // The reserved field, which isn't signed, see `SshVerifier::verify`.
+    reader.string()?;
     let signature = Signature {
-        public_key: reader.string()?.to_vec(),
-        namespace: reader.string()?.to_vec(),
-        reserved: reader.string()?.to_vec(),
+        public_key,
+        namespace,
         hash_algorithm: reader.string()?.to_vec(),
         signature: reader.string()?.to_vec(),
     };
@@ -473,6 +505,59 @@ mod tests {
             .is_err()
         );
         assert!(SshVerifier::new("ssh-ed25519 !!!", fixture!("ed25519").1).is_err());
+    }
+
+    /// OpenSSH ignores the reserved field of the signature, and so does
+    /// binstall: `ed25519-reserved.sig` is `ed25519.sig` with it set to `x`.
+    #[test]
+    fn reserved_is_ignored() {
+        let (key, _) = fixture!("ed25519");
+        let sig = include_bytes!("../../tests/ssh/ed25519-reserved.sig");
+        assert!(verify(key, sig, MESSAGE).unwrap());
+    }
+
+    /// A signature that can't be verified is rejected before the download.
+    #[test]
+    fn signature_format() {
+        let blob = |format: &[u8], sig: &[u8]| {
+            let mut blob = Vec::new();
+            put_string(&mut blob, format);
+            put_string(&mut blob, sig);
+            blob
+        };
+        let key = |name: &str| {
+            let (key, _) = FIXTURES
+                .iter()
+                .find(|(key, _)| key.starts_with(name))
+                .unwrap();
+            PublicKey::parse(&parse_public_key_line(key).unwrap()).unwrap()
+        };
+
+        // sshsig forbids SHA-1.
+        let rsa = key("ssh-rsa");
+        assert!(rsa.signature(&blob(b"ssh-rsa", &[0; 384])).is_none());
+        assert!(rsa.signature(&blob(b"rsa-sha2-512", &[0; 384])).is_some());
+
+        let ed25519 = key("ssh-ed25519");
+        assert!(
+            ed25519
+                .signature(&blob(b"rsa-sha2-512", &[0; 64]))
+                .is_none()
+        );
+        // Trailing data.
+        let mut trailing = blob(b"ssh-ed25519", &[0; 64]);
+        trailing.push(0);
+        assert!(ed25519.signature(&trailing).is_none());
+
+        // An ECDSA scalar longer than the curve's.
+        let mut scalars = Vec::new();
+        put_string(&mut scalars, &[1; 33]);
+        put_string(&mut scalars, &[1; 32]);
+        assert!(
+            key("ecdsa-sha2-nistp256")
+                .signature(&blob(b"ecdsa-sha2-nistp256", &scalars))
+                .is_none()
+        );
     }
 
     #[test]

@@ -36,8 +36,30 @@ sign ed25519 ed25519-git-namespace -n git
 
 ssh-keygen -l -f ed25519.pub | cut -d' ' -f2 >ed25519.fingerprint
 
+# The reserved field is not signed: OpenSSH accepts a signature whatever it
+# holds, so set it to `x`.
+python3 -I - ed25519.sig ed25519-reserved.sig <<'EOF'
+import base64, struct, sys
+
+lines = open(sys.argv[1]).read().split()
+blob = base64.b64decode("".join(lines[3:-3]))  # drop the armor
+pos = 6 + 4  # magic, version
+for _ in range(2):  # public key, namespace
+    pos += 4 + struct.unpack(">I", blob[pos : pos + 4])[0]
+assert blob[pos : pos + 4] == b"\0\0\0\0", "reserved is not empty"
+blob = blob[:pos] + struct.pack(">I", 1) + b"x" + blob[pos + 4 :]
+b64 = base64.b64encode(blob).decode()
+with open(sys.argv[2], "w") as out:
+    out.write("-----BEGIN SSH SIGNATURE-----\n")
+    out.writelines(b64[i : i + 70] + "\n" for i in range(0, len(b64), 70))
+    out.write("-----END SSH SIGNATURE-----\n")
+EOF
+
 # Cross-check against OpenSSH itself.
 for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa; do
     printf 'test %s\n' "$(cat "$key.pub")" >"$key_dir/allowed"
     ssh-keygen -Y verify -f "$key_dir/allowed" -I test -n file -s "$key.sig" <message
 done
+
+printf 'test %s\n' "$(cat ed25519.pub)" >"$key_dir/allowed"
+ssh-keygen -Y verify -f "$key_dir/allowed" -I test -n file -s ed25519-reserved.sig <message
