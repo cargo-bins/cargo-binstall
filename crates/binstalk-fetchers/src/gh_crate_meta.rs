@@ -550,6 +550,17 @@ impl GhCrateMetaFound {
                     None => return Err(FetchError::MissingSignature),
                 }
             }
+            // A Sigstore signature is checked against an identity and an
+            // issuer instead of a public key.
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => Some((
+                config.algorithm,
+                format!(
+                    "{}\n{}",
+                    config.identity.as_deref().unwrap_or_default(),
+                    config.issuer.as_deref().unwrap_or_default()
+                )
+                .into(),
+            )),
             (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
         Ok(PackageId {
@@ -590,14 +601,21 @@ impl GhCrateMetaFound {
                     FetchError::MissingSignature
                 })?
             }
+            #[cfg(not(feature = "sigstore-signing"))]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+                error!("Built without the `sigstore-signing` feature");
+                return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
+            }
             (_, Some(config)) => {
+                let is_sigstore = config.algorithm == SigningAlgorithm::Sigstore;
                 let template = match config.file.as_deref() {
                     Some(file) => Template::parse(file)?,
+                    None if is_sigstore => leon_macros::template!("{ url }.sigstore.json"),
                     None => leon_macros::template!("{ url }.sig"),
                 };
                 trace!(?template, "parsed signature file template");
 
-                let sign_url = {
+                let (sign_url, sigstore_signer) = {
                     let mut ctx = Context::from_data_with_repo(
                         &fetcher.data,
                         &fetcher.target_data.target,
@@ -608,7 +626,21 @@ impl GhCrateMetaFound {
                     );
                     ctx.target_arch = resolved.target_arch;
                     ctx.bin = resolved.bin.as_deref();
-                    ctx.with_url(&resolved.url).render_url_with(&template)?
+                    ctx.with_url(&resolved.url);
+                    let sign_url = ctx.render_url_with(&template)?;
+
+                    // Check the configuration before downloading anything.
+                    let sigstore_signer = if is_sigstore {
+                        let (Some(identity), Some(issuer)) = (&config.identity, &config.issuer)
+                        else {
+                            error!("Sigstore signing requires both `identity` and `issuer`");
+                            return Err(FetchError::InvalidSignature);
+                        };
+                        Some((Template::parse(identity)?.render(&ctx)?, issuer.clone()))
+                    } else {
+                        None
+                    };
+                    (sign_url, sigstore_signer)
                 };
 
                 debug!(?sign_url, "Downloading signature");
@@ -617,7 +649,13 @@ impl GhCrateMetaFound {
                     .await?;
                 trace!(?signature, "got signature contents");
 
-                SignatureVerifier::new(config, &signature)?
+                match sigstore_signer {
+                    #[cfg(feature = "sigstore-signing")]
+                    Some((identity, issuer)) => SignatureVerifier::Sigstore(Box::new(
+                        crate::SigstoreVerifier::new(&signature, identity, issuer)?,
+                    )),
+                    _ => SignatureVerifier::new(config, &signature)?,
+                }
             }
         };
 
@@ -753,14 +791,16 @@ fn needs_repo_info(pkg_url: Option<&Template<'_>>, meta: &PkgMeta) -> Result<boo
     if uses_repo(pkg_url) {
         return Ok(true);
     }
-    match meta
-        .signing
-        .as_ref()
-        .and_then(|signing| signing.file.as_deref())
-    {
-        Some(file) => Ok(uses_repo(&Template::parse(file)?)),
-        None => Ok(false),
+    // The signature file and a Sigstore identity are templates too.
+    let Some(signing) = &meta.signing else {
+        return Ok(false);
+    };
+    for template in [&signing.file, &signing.identity].into_iter().flatten() {
+        if uses_repo(&Template::parse(template)?) {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// The packages [`GhCrateMeta`] found when each binary is in its own
@@ -1250,6 +1290,8 @@ mod test {
                     algorithm: SigningAlgorithm::Minisign,
                     pubkey: "".into(),
                     file: Some(file.to_owned()),
+                    identity: None,
+                    issuer: None,
                 }),
                 ..Default::default()
             };
@@ -1271,6 +1313,35 @@ mod test {
             Some(QUICKINSTALL),
             Some("{ repo }/releases/download/a.sig")
         ));
+
+        // A Sigstore identity naming the repository's workflow.
+        let sigstore = |identity: &str| PkgMeta {
+            signing: Some(PkgSigning {
+                algorithm: SigningAlgorithm::Sigstore,
+                pubkey: "".into(),
+                file: None,
+                identity: Some(identity.to_owned()),
+                issuer: Some("https://token.actions.githubusercontent.com".to_owned()),
+            }),
+            ..Default::default()
+        };
+        let quickinstall = Template::parse(QUICKINSTALL).unwrap();
+        assert!(
+            needs_repo_info(
+                Some(&quickinstall),
+                &sigstore("{ repo }/.github/workflows/release.yml@refs/tags/v{ version }")
+            )
+            .unwrap()
+        );
+        assert!(
+            !needs_repo_info(
+                Some(&quickinstall),
+                &sigstore(
+                    "https://github.com/a/b/.github/workflows/release.yml@refs/tags/v{ version }"
+                )
+            )
+            .unwrap()
+        );
     }
 
     /// A crate whose packages are named after its binary, not after it, is
