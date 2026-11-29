@@ -33,7 +33,7 @@ pub enum Forge {
     SourceForge,
 }
 
-/// Where the assets of a release are listed, see [`locate`].
+/// Where the assets of a release are listed, see [`locate_url`].
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AssetListing {
     kind: Kind,
@@ -52,13 +52,14 @@ enum Kind {
     },
     Bitbucket,
     SourceForge {
-        /// `{repo}/files{folder}/`, percent-decoded: the start of the links
-        /// to the files of the folder.
+        /// `/files{folder}/`, percent-decoded, in the links to the files of
+        /// the folder: after the project, which SourceForge may spell in
+        /// other case than the repository URL, as it redirects to lower case.
         files: String,
     },
 }
 
-/// The release asset a URL downloads, see [`locate`].
+/// The release asset a URL downloads, see [`locate_url`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListedAsset {
     /// Where it is listed, the same for every asset of the release.
@@ -73,7 +74,17 @@ fn decode(s: &str) -> Option<CompactString> {
 
 /// The release asset on `forge` that `url` downloads, if it is one and the
 /// website lists the assets of its release, in the repository the URL is in:
-/// see [`locate`].
+///
+/// - GitLab: `{repo}/-/releases/{tag}/downloads/{filepath}`, a release link
+///   with a `filepath`, from `/api/v4/projects/{id}/releases/{tag}`.
+/// - Forgejo: `{repo}/releases/download/{tag}/{name}`, from
+///   `/api/v1/repos/{owner}/{repo}/releases/tags/{tag}`.
+/// - Bitbucket: `{repo}/downloads/{name}`, from the repository's downloads
+///   on `api.bitbucket.org`.
+/// - SourceForge: `{repo}/files/{folder}/{name}/download`, from the RSS feed
+///   of the folder.
+///
+/// The query and fragment of `url` are not part of the name.
 pub fn locate_url(forge: Forge, url: &Url) -> Option<ListedAsset> {
     let path = url.path();
     let repo_path = match forge {
@@ -93,20 +104,10 @@ pub fn locate_url(forge: Forge, url: &Url) -> Option<ListedAsset> {
     locate(forge, repo.as_str(), url)
 }
 
-/// The release asset of `repo` on `forge` that `url` downloads, if it is one
-/// and the website lists the assets of its release:
-///
-/// - GitLab: `{repo}/-/releases/{tag}/downloads/{filepath}`, a release link
-///   with a `filepath`, from `/api/v4/projects/{id}/releases/{tag}`.
-/// - Forgejo: `{repo}/releases/download/{tag}/{name}`, from
-///   `/api/v1/repos/{owner}/{repo}/releases/tags/{tag}`.
-/// - Bitbucket: `{repo}/downloads/{name}`, from the repository's downloads
-///   on `api.bitbucket.org`.
-/// - SourceForge: `{repo}/files/{folder}/{name}/download`, from the RSS feed
-///   of the folder.
-pub fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
+/// [`locate_url`] in `repo`.
+fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
     let repo = repo.trim_end_matches('/');
-    let rest = url.as_str().strip_prefix(repo)?;
+    let rest = url[..url::Position::AfterPath].strip_prefix(repo)?;
     let repo = Url::parse(repo).ok()?;
     let repo_path = repo.path().trim_matches('/');
     if repo.query().is_some() || repo_path.is_empty() {
@@ -183,10 +184,7 @@ pub fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
                 .strip_suffix("/download")?
                 .rsplit_once('/')?;
             let folder = decode(folder)?;
-            let files = format!(
-                "{}/files{folder}/",
-                decode(repo.as_str().trim_end_matches('/'))?
-            );
+            let files = format!("/files{folder}/");
 
             let mut url = api(&["projects", &decode(project)?, "rss"])?;
             url.query_pairs_mut().append_pair("path", &folder);
@@ -366,9 +364,8 @@ fn parse(kind: &Kind, body: &[u8]) -> Option<List> {
                     let (_, link) = item.split_once("<link>")?;
                     let (link, _) = link.split_once("</link>")?;
                     let link = decode(&unescape_xml(link))?;
-                    let name = link
-                        .strip_prefix(files.as_str())?
-                        .strip_suffix("/download")?;
+                    let (_, name) = link.split_once(files.as_str())?;
+                    let name = name.strip_suffix("/download")?;
                     // In a folder of the folder, the feed has those too.
                     (!name.contains('/')).then(|| name.into())
                 })
@@ -500,6 +497,16 @@ mod test {
         assert_eq!(
             located(
                 Forge::GitLab,
+                "https://gitlab.com/o/r/-/releases/v1/downloads/a.tgz?inline=false#f"
+            ),
+            pair(
+                "https://gitlab.com/api/v4/projects/o%2Fr/releases/v1",
+                "a.tgz"
+            )
+        );
+        assert_eq!(
+            located(
+                Forge::GitLab,
                 "https://gitlab.example.com/group/sub/project/-/releases/v1/downloads/binaries/a.tgz"
             ),
             pair(
@@ -574,7 +581,7 @@ mod test {
         assert_eq!(
             asset.listing.kind,
             Kind::SourceForge {
-                files: "https://sourceforge.net/projects/winscp/files/WinSCP/6.3.5/".into()
+                files: "/files/WinSCP/6.3.5/".into()
             }
         );
 
@@ -659,7 +666,7 @@ mod test {
     #[test]
     fn test_parse_sourceforge() {
         let kind = Kind::SourceForge {
-            files: "https://sourceforge.net/projects/p/files/binaries/1.0.0/".into(),
+            files: "/files/binaries/1.0.0/".into(),
         };
         let item = |path: &str| {
             format!(
@@ -774,6 +781,16 @@ mod test {
         .await;
         assert_eq!(list.lists(&asset.name), Some(true));
         assert_eq!(list.lists("WinSCP-6.3.5-Portable.tgz"), Some(false));
+
+        // SourceForge redirects to the project in lower case, and so are the
+        // links in the feed.
+        let (asset, list) = fetch(
+            Forge::SourceForge,
+            "https://sourceforge.net/projects/WinSCP",
+            "https://sourceforge.net/projects/WinSCP/files/WinSCP/6.3.5/WinSCP-6.3.5-Portable.zip/download",
+        )
+        .await;
+        assert_eq!(list.lists(&asset.name), Some(true));
 
         let (_, list) = fetch(
             Forge::SourceForge,
