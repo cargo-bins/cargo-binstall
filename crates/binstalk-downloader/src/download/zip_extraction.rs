@@ -111,7 +111,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use tempfile::TempDir;
+    use binstalk_types::TempDir;
 
     use super::*;
     use crate::download::UnpackLimit;
