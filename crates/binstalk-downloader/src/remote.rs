@@ -18,6 +18,8 @@ use tracing::{debug, info, instrument};
 pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
 pub use url::Url;
 
+pub use crate::download::UnpackLimit;
+
 mod delay_request;
 use delay_request::DelayRequest;
 
@@ -151,6 +153,7 @@ struct Inner {
     client: reqwest::Client,
     service: DelayRequest,
     mirrors: Mirrors,
+    unpack_limit: UnpackLimit,
 }
 
 #[derive(Clone, Debug)]
@@ -260,7 +263,11 @@ impl Client {
     }
 
     fn from_client_builder(
-        ClientBuilder { inner, mirrors }: ClientBuilder,
+        ClientBuilder {
+            inner,
+            mirrors,
+            unpack_limit,
+        }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
     ) -> Result<Self, Error> {
@@ -274,7 +281,13 @@ impl Client {
                 client,
             ),
             mirrors: mirrors.into(),
+            unpack_limit,
         })))
+    }
+
+    /// The limit set by [`ClientBuilder::unpack_limit`].
+    pub fn unpack_limit(&self) -> UnpackLimit {
+        self.0.unpack_limit
     }
 
     /// Whether requests for `url` are sent to a [`Mirror`].
@@ -429,7 +442,8 @@ impl Client {
                 })
             })
             .map(move |response| {
-                let response = response?;
+                let mut response = response?;
+                response.unpack_limit = self.unpack_limit();
                 if error_for_status {
                     response.error_for_status()
                 } else {
