@@ -249,10 +249,10 @@ impl PkgOverrides {
     /// in declaration order.
     pub fn get_matching<'a>(
         &'a self,
-        target: &'a str,
+        target: &str,
         cfgs: &'a [Cfg],
         binstall_version: &Version,
-    ) -> impl Iterator<Item = &'a PkgOverride> + Clone {
+    ) -> impl Iterator<Item = &'a PkgOverride> + Clone + use<'a> {
         let name = self.0.get(&Platform::Name(target.to_owned()));
         // Cloning a version without pre-release or build metadata doesn't
         // allocate.
@@ -274,13 +274,15 @@ fn cfg_matches(expr: &CfgExpr, cfgs: &[Cfg], binstall_version: &Version) -> bool
         CfgExpr::All(e) => e.iter().all(matches),
         CfgExpr::Any(e) => e.iter().any(matches),
         CfgExpr::Value(Cfg::KeyPair(key, min)) if key.name == "binstall_version_at_least" => {
-            min.parse().is_ok_and(|min| {
-                Comparator {
-                    op: Op::GreaterEq,
-                    ..min
-                }
-                .matches(binstall_version)
-            })
+            // `Comparator` also parses an operator, which `op` would replace.
+            min.starts_with(|c: char| c.is_ascii_digit())
+                && min.parse().is_ok_and(|min| {
+                    Comparator {
+                        op: Op::GreaterEq,
+                        ..min
+                    }
+                    .matches(binstall_version)
+                })
         }
         e => e.matches(cfgs),
     }
@@ -459,6 +461,35 @@ mod tests {
         assert!(matches("1.30.0"));
         assert!(matches("1.31.2"));
         assert!(matches("2.0.0"));
+    }
+
+    #[test]
+    fn test_pkg_overrides_binstall_version_at_least_rejects_operators() {
+        let overrides: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(binstall_version_at_least = "<2")"#: { "pkg-fmt": "zip" },
+            r#"cfg(binstall_version_at_least = "=1.29")"#: { "pkg-fmt": "tar" },
+        }))
+        .unwrap();
+
+        for version in ["1.29.0", "1.30.0", "2.0.0"] {
+            let version = Version::parse(version).unwrap();
+            assert_eq!(
+                overrides
+                    .get_matching("x86_64-unknown-linux-gnu", &[], &version)
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn test_pkg_overrides_get_matching_outlives_binstall_version() {
+        let overrides = PkgOverrides::default();
+        let matching = {
+            let version = Version::new(1, 30, 0);
+            overrides.get_matching("x86_64-unknown-linux-gnu", &[], &version)
+        };
+        assert_eq!(matching.count(), 0);
     }
 
     #[test]
