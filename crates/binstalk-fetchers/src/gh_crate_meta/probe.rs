@@ -5,9 +5,11 @@
 //! previous version was found with are checked first, see
 //! [`Probe::resolve_hint`]. The others are narrowed down before any of them
 //! is checked, see [`Probe::resolve`]: by which release tags exist, with one
-//! request to the repository's git server, then for a public GitHub
-//! repository by the releases' asset lists on github.com, which cost no API
-//! quota, and only then with the API.
+//! request to the repository's git server, then by the releases' asset
+//! lists: on github.com for a public GitHub repository, which cost no API
+//! quota, or from the website of a repository on GitLab, Codeberg, Bitbucket
+//! or SourceForge. Only then with the GitHub API, or one request per
+//! candidate.
 //!
 //! Each candidate is checked in the repository it is in, which is not
 //! always the crate's: a `pkg-url` may point at another one, such as
@@ -24,6 +26,7 @@ use binstalk_git_repo_api::{
         ReleaseAssetsPage,
     },
     git_refs::{self, ReleaseTag},
+    release_assets::{self, AssetList, ListedAsset},
 };
 use compact_str::CompactString;
 use itertools::Itertools;
@@ -32,7 +35,7 @@ use url::Url;
 
 use binstalk_types::crate_info::PkgUrlHint;
 
-use super::Resolved;
+use super::{Resolved, hosting::RepositoryHost};
 use crate::{
     Data, FetchError, RepoInfo, common::*, futures_resolver::FuturesResolver,
     gh_api_rate_limit_wait,
@@ -53,6 +56,8 @@ pub(super) struct Candidate {
     release_tag: Option<ReleaseTag>,
     /// The GitHub release asset it is.
     gh_artifact: Option<GhReleaseArtifact>,
+    /// The release asset it is on another git hosting website.
+    listed: Option<ListedAsset>,
     /// Whether it is in a private GitHub repository, see
     /// [`Probe::find_repos`].
     is_private: bool,
@@ -72,6 +77,7 @@ impl Candidate {
         Self {
             release_tag: ReleaseTag::of_asset(&url),
             gh_artifact: GhReleaseArtifact::try_extract_from_url(&url),
+            listed: listed_asset(&url),
             is_private: false,
             name: None,
             url,
@@ -105,8 +111,16 @@ impl Candidate {
         debug!("{} redirects to {url}", self.url);
         self.release_tag = ReleaseTag::of_asset(&url);
         self.gh_artifact = GhReleaseArtifact::try_extract_from_url(&url);
+        self.listed = listed_asset(&url);
         self.url = url;
     }
+}
+
+/// The release asset `url` downloads on a git hosting website other than
+/// GitHub, whose asset list [`Probe::check_listed`] asks.
+fn listed_asset(url: &Url) -> Option<ListedAsset> {
+    let forge = RepositoryHost::guess_git_hosting_services(url).forge()?;
+    release_assets::locate_url(forge, url)
 }
 
 /// Whether `a` and `b` are the same repository. github.com and others
@@ -301,9 +315,11 @@ impl Probe {
     /// 2. For a public GitHub repository, check the candidates github.com's
     ///    asset lists have, and drop the ones they don't, see
     ///    [`Probe::check_on_web`].
-    /// 3. With a token, get the assets of the GitHub releases github.com
+    /// 3. The same with the asset lists of the other git hosting websites,
+    ///    see [`Probe::check_listed`].
+    /// 4. With a token, get the assets of the GitHub releases github.com
     ///    could not tell about in one GraphQL query.
-    /// 4. Check the rest at once.
+    /// 5. Check the rest at once.
     pub(super) async fn resolve(mut self) -> Result<Option<Resolved>, FetchError> {
         if let Some(resolved) = self.check_only_candidate().await? {
             return Ok(resolved);
@@ -322,6 +338,14 @@ impl Probe {
         }
         if self.candidates.is_empty() {
             debug!("github.com has none of the candidates");
+            return Ok(None);
+        }
+
+        if let Some(resolved) = self.check_listed().await? {
+            return Ok(Some(resolved));
+        }
+        if self.candidates.is_empty() {
+            debug!("The release asset lists have none of the candidates");
             return Ok(None);
         }
 
@@ -480,6 +504,55 @@ impl Probe {
                     }
                 }
                 ReleaseAssets::Unknown => unknown.append(&mut of_release),
+            }
+        }
+
+        self.candidates.append(&mut unknown);
+        Ok(None)
+    }
+
+    /// Look up the candidates of each release on a git hosting website
+    /// other than GitHub in the release's asset list, one request per
+    /// release. The ones it lists are checked with GET right away, returning
+    /// the first one found; the ones it doesn't are dropped.
+    ///
+    /// The ones of a list that may not be complete, or that couldn't be
+    /// fetched, are kept to check one at a time.
+    async fn check_listed(&mut self) -> Result<Option<Resolved>, FetchError> {
+        let mut unknown = Vec::new();
+
+        while let Some(listing) = self
+            .candidates
+            .iter()
+            .find_map(|candidate| Some(candidate.listed.as_ref()?.listing.clone()))
+        {
+            let of_release = self.candidates.extract_if(.., |candidate| {
+                candidate
+                    .listed
+                    .as_ref()
+                    .is_some_and(|listed| listed.listing == listing)
+            });
+            let of_release: Vec<Candidate> = of_release.collect();
+
+            let list = self.shared.data.context.asset_list(&listing);
+            let list = list
+                .get_or_init(|| AssetList::fetch(&self.shared.client, &listing))
+                .await;
+
+            let mut listed = Vec::new();
+            for candidate in of_release {
+                let name = &candidate.listed.as_ref().expect("filtered above").name;
+                match list.lists(name) {
+                    Some(true) => listed.push(candidate),
+                    Some(false) => (),
+                    None => unknown.push(candidate),
+                }
+            }
+            // Normally only one is listed, the others are other formats.
+            for candidate in listed {
+                if let Some(resolved) = self.shared.check_with_get(candidate).await? {
+                    return Ok(Some(resolved));
+                }
             }
         }
 
@@ -855,6 +928,19 @@ pub(super) mod test {
         let candidate = Candidate::new(url, PkgFmt::Tgz, None, None, OTHER_TEMPLATE.into());
         assert_eq!(tag(&candidate), some(repo, "v1.0.0"));
         assert!(candidate.gh_artifact.is_none());
+        // Its release's asset list is known.
+        let listed = candidate.listed.unwrap();
+        assert_eq!(
+            listed.listing.to_string(),
+            "https://gitlab.com/api/v4/projects/a%2Fb/releases/v1.0.0"
+        );
+        assert_eq!(listed.name, "a.tgz");
+        // A GitHub release asset has github.com's own way.
+        assert!(
+            new_candidate(BINSTALL, "v1/a.tgz", OTHER_TEMPLATE)
+                .listed
+                .is_none()
+        );
 
         // In another repository than the crate's.
         let candidate = |url: &str| {
@@ -967,6 +1053,72 @@ pub(super) mod test {
         // sometimes do.
         let repo = "https://github.com/Cargo-Bins/Cargo-Binstall";
         assert_eq!(probe(repo, &[musl_tgz]).await, on_web(musl_tgz, 1));
+    }
+
+    /// The candidates `{tag}/{filepath}` of the releases of glab on GitLab,
+    /// resolved like [`probe`]: `after_web` is the ones left once the asset
+    /// lists were asked.
+    async fn probe_gitlab(assets: &[&str]) -> Probed {
+        const GLAB: &str = "https://gitlab.com/gitlab-org/cli";
+
+        let candidates = assets
+            .iter()
+            .map(|asset| {
+                let (tag, filepath) = asset.split_once('/').unwrap();
+                let url = Url::parse(&format!("{GLAB}/-/releases/{tag}/downloads/{filepath}"));
+                Candidate::new(
+                    url.unwrap(),
+                    PkgFmt::Tgz,
+                    Some(".tgz"),
+                    None,
+                    OTHER_TEMPLATE.into(),
+                )
+            })
+            .collect();
+        let gh_api_client = GhApiClient::new(client(), None);
+        let mut probe = new_probe(&gh_api_client, GLAB, candidates).await;
+
+        probe.drop_missing_tags().await;
+        let after_tags = probe.candidates.len();
+
+        let found = probe.check_listed().await.unwrap();
+        let after_web = found.is_none().then_some(probe.candidates.len());
+        let found = found.map(|found| {
+            let path = found.url.path().to_owned();
+            let (_, rest) = path.split_once("/-/releases/").unwrap();
+            rest.replacen("/downloads/", "/", 1)
+        });
+        Probed {
+            found,
+            after_tags,
+            after_web,
+        }
+    }
+
+    /// A release on GitLab: its asset list is asked once, and only the asset
+    /// it lists is checked.
+    #[tokio::test]
+    async fn test_probe_gitlab() {
+        let tar_gz = "v1.131.0/glab_1.131.0_linux_amd64.tar.gz";
+        assert_eq!(
+            probe_gitlab(&[
+                "v1.131.0/glab_1.131.0_linux_amd64.zip",
+                "1.131.0/glab_1.131.0_linux_amd64.tar.gz",
+                tar_gz,
+            ])
+            .await,
+            on_web(tar_gz, 2)
+        );
+
+        // The list has every asset: the ones it doesn't have are dropped.
+        assert_eq!(
+            probe_gitlab(&[
+                "v1.131.0/glab-x86_64-unknown-linux-musl.tgz",
+                "v1.131.0/binaries/glab_1.131.0_linux_amd64.tar.gz",
+            ])
+            .await,
+            not_found(2, 0)
+        );
     }
 
     /// The next target, tried when one has nothing, reuses what the first

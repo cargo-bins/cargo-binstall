@@ -21,6 +21,7 @@ use binstalk_downloader::download::ExtractedFiles;
 use binstalk_git_repo_api::{
     gh_api_client::{GhRelease, ReleaseArtifacts, ReleaseAssetsPage},
     git_refs::RepoTags,
+    release_assets::{AssetList, AssetListing},
 };
 use compact_str::CompactString;
 use tokio::sync::{Mutex, OnceCell};
@@ -44,6 +45,8 @@ pub struct FetchContext {
     repo_tags: Cells<Url, Mutex<Tags>>,
     release_assets_pages: Cells<GhRelease, OnceCell<ReleaseAssetsPage>>,
     release_artifacts: Cells<GhRelease, OnceCell<Option<ReleaseArtifacts>>>,
+    /// The release asset lists of git hosting websites other than GitHub.
+    asset_lists: Cells<AssetListing, OnceCell<AssetList>>,
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
@@ -82,6 +85,12 @@ impl FetchContext {
         release: &GhRelease,
     ) -> Arc<OnceCell<Option<ReleaseArtifacts>>> {
         self.release_artifacts.get(release)
+    }
+
+    /// Where the assets listed at `listing`, on a git hosting website other
+    /// than GitHub, are kept.
+    pub(crate) fn asset_list(&self, listing: &AssetListing) -> Arc<OnceCell<AssetList>> {
+        self.asset_lists.get(listing)
     }
 
     /// Extract the package `id` to `dst` with `extract`, unless it was

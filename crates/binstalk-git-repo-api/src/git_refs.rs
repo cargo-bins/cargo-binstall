@@ -18,11 +18,13 @@ use gix_packetline::{
     blocking_io::encode,
     decode::{self, Stream},
 };
-use percent_encoding::percent_decode_str;
 use tracing::debug;
 use url::Url;
 
-use crate::gh_api_client::{GhApiError, check_http_status_and_header};
+use crate::{
+    gh_api_client::{GhApiError, check_http_status_and_header},
+    percent_decode,
+};
 
 /// A release tag of a git repository.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -66,7 +68,7 @@ impl ReleaseTag {
 
         Some(Self {
             repo,
-            tag: percent_decode_str(tag).decode_utf8().ok()?.into(),
+            tag: percent_decode(tag)?,
         })
     }
 }
