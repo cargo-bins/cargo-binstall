@@ -544,10 +544,12 @@ impl GhCrateMetaFound {
         // The same verifier as `download_and_extract`.
         let signing = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => None,
-            (SignaturePolicy::Require, None) => match SignatureVerifier::github_attestations(&resolved.url) {
-                Some(_) => Some((SigningAlgorithm::GithubAttestations, "".into())),
-                None => return Err(FetchError::MissingSignature),
-            },
+            (SignaturePolicy::Require, None) => {
+                match SignatureVerifier::github_attestations(&resolved.url) {
+                    Some(_) => Some((SigningAlgorithm::GithubAttestations, "".into())),
+                    None => return Err(FetchError::MissingSignature),
+                }
+            }
             (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
         Ok(PackageId {
@@ -567,10 +569,12 @@ impl GhCrateMetaFound {
             }
             // Without a signing section, a GitHub release asset can still be
             // attested by its repository.
-            (SignaturePolicy::Require, None) => match SignatureVerifier::github_attestations(&resolved.url) {
-                Some(verifier) => verifier,
-                None => return Err(FetchError::MissingSignature),
-            },
+            (SignaturePolicy::Require, None) => {
+                match SignatureVerifier::github_attestations(&resolved.url) {
+                    Some(verifier) => verifier,
+                    None => return Err(FetchError::MissingSignature),
+                }
+            }
             #[cfg(not(feature = "github-attestations"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
                 error!("Built without the `github-attestations` feature");
