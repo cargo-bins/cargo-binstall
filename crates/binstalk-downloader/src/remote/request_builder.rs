@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
 use reqwest::Method;
 
-use super::{Client, Error, HttpError, StatusCode, Url, header};
+use super::{Client, Error, HttpError, StatusCode, UnpackLimit, Url, header};
 
 pub use reqwest::Body;
 
@@ -88,6 +88,7 @@ impl RequestBuilder {
                 Ok(ref request) => Ok(Response {
                     inner: client.send_request(request, error_for_status).await?,
                     method: request.method().clone(),
+                    unpack_limit: client.unpack_limit(),
                 }),
                 Err(err) => Err(err.into()),
             }
@@ -99,6 +100,8 @@ impl RequestBuilder {
 pub struct Response {
     inner: reqwest::Response,
     method: Method,
+    /// The [`Client::unpack_limit`] of the client that got it.
+    pub(crate) unpack_limit: UnpackLimit,
 }
 
 impl Response {

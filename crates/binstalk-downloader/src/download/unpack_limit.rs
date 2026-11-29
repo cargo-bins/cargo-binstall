@@ -1,0 +1,148 @@
+//! A cap on how much a download may write to disk when extracted, against
+//! decompression bombs.
+//!
+//! Extraction runs before the download's checksum or signature is checked
+//! (both are only known once the whole body has been read) and before the
+//! user is asked to confirm the install, so an archive that inflates to far
+//! more than any real release would fill the disk before anything else gets
+//! a chance to reject it.
+//!
+//! What is counted is what extraction writes to disk, through
+//! [`UnpackBudget::writer`] at each place that writes an extracted file, so
+//! the cap does not depend on which library decompresses or parses the
+//! archive. It is a fixed number of bytes rather than a multiple of the
+//! download's size, since the size of the body reqwest hands over is the
+//! size after any `Content-Encoding` the server chose was decoded, which
+//! says nothing about how much was actually sent.
+
+use std::io::{self, Write};
+
+use super::DownloadError;
+
+/// How many bytes extracting a download may write to disk.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct UnpackLimit(u64);
+
+impl UnpackLimit {
+    /// The default, 2 GiB, well over what real releases unpack to.
+    pub const DEFAULT: Self = Self::new(2 << 30);
+
+    /// Allow writing at most `max` bytes.
+    pub const fn new(max: u64) -> Self {
+        Self(max)
+    }
+
+    /// The most bytes extracting may write.
+    pub const fn max(&self) -> u64 {
+        self.0
+    }
+}
+
+/// How much one download has written so far, checked against its
+/// [`UnpackLimit`].
+#[derive(Debug)]
+pub(crate) struct UnpackBudget {
+    limit: u64,
+    written: u64,
+}
+
+impl UnpackBudget {
+    pub(crate) fn new(limit: UnpackLimit) -> Self {
+        Self {
+            limit: limit.max(),
+            written: 0,
+        }
+    }
+
+    /// Wrap the writer of an extracted file so what is written to it draws
+    /// from this budget.
+    pub(crate) fn writer<W>(&mut self, inner: W) -> LimitedWriter<'_, W> {
+        LimitedWriter {
+            inner,
+            budget: self,
+        }
+    }
+}
+
+/// A writer of an extracted file that fails once its download's
+/// [`UnpackBudget`] runs out, before writing the bytes that would go over it.
+#[derive(Debug)]
+pub(crate) struct LimitedWriter<'a, W> {
+    inner: W,
+    budget: &'a mut UnpackBudget,
+}
+
+impl<W: Write> Write for LimitedWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let UnpackBudget { limit, written } = *self.budget;
+        if written.saturating_add(buf.len() as u64) > limit {
+            return Err(io::Error::other(DownloadError::UnpackLimitExceeded {
+                limit,
+            }));
+        }
+
+        let n = self.inner.write(buf)?;
+        self.budget.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limit_of(err: io::Error) -> u64 {
+        match err.downcast::<DownloadError>() {
+            Ok(DownloadError::UnpackLimitExceeded { limit }) => limit,
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn up_to_the_limit_is_allowed() {
+        let mut budget = UnpackBudget::new(UnpackLimit::new(100));
+        let mut out = Vec::new();
+        budget.writer(&mut out).write_all(&[0; 100]).unwrap();
+        assert_eq!(out.len(), 100);
+    }
+
+    #[test]
+    fn going_over_writes_nothing_and_is_shared_between_files() {
+        let mut budget = UnpackBudget::new(UnpackLimit::new(100));
+
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        budget.writer(&mut a).write_all(&[0; 70]).unwrap();
+
+        // The second file pushes the download as a whole past 100 bytes.
+        let err = budget.writer(&mut b).write_all(&[0; 70]).unwrap_err();
+        assert_eq!(limit_of(err), 100);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn short_writes_are_counted_once() {
+        /// Takes at most one byte per write.
+        struct OneByte(Vec<u8>);
+
+        impl Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.extend(buf.first());
+                Ok(buf.len().min(1))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut budget = UnpackBudget::new(UnpackLimit::new(10));
+        let mut writer = budget.writer(OneByte(Vec::new()));
+        writer.write_all(&[1; 10]).unwrap();
+        assert_eq!(writer.inner.0, [1; 10]);
+        writer.write_all(&[1]).unwrap_err();
+    }
+}

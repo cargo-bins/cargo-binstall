@@ -18,6 +18,8 @@ use tracing::{debug, info, instrument};
 pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
 pub use url::Url;
 
+pub use crate::download::UnpackLimit;
+
 mod delay_request;
 use delay_request::DelayRequest;
 
@@ -107,7 +109,7 @@ struct Inner {
 }
 
 #[derive(Clone, Debug)]
-pub struct Client(Arc<Inner>);
+pub struct Client(Arc<Inner>, UnpackLimit);
 
 /// Returns the hickory-dns resolver to install on the [`reqwest::ClientBuilder`]
 /// for `dns`, or `None` to keep reqwest's default system resolver (`getaddrinfo`).
@@ -210,14 +212,35 @@ impl Client {
     ) -> Result<Self, Error> {
         let client = builder.build()?;
 
-        Ok(Client(Arc::new(Inner {
-            client: client.clone(),
-            service: DelayRequest::new(
-                num_request,
-                Duration::from_millis(per_millis.get() as u64),
-                client,
-            ),
-        })))
+        Ok(Client(
+            Arc::new(Inner {
+                client: client.clone(),
+                service: DelayRequest::new(
+                    num_request,
+                    Duration::from_millis(per_millis.get() as u64),
+                    client,
+                ),
+            }),
+            UnpackLimit::DEFAULT,
+        ))
+    }
+
+    /// Cap how much what this client downloads may unpack to, the default for
+    /// every [`Download`](crate::download::Download) made from it or from its
+    /// responses. [`UnpackLimit::DEFAULT`] unless set.
+    ///
+    /// Extraction fails with
+    /// [`DownloadError::UnpackLimitExceeded`](crate::download::DownloadError::UnpackLimitExceeded)
+    /// once a download goes over it. It counts the bytes extraction writes to
+    /// disk, at the places that write them, so tar archives, whose files the
+    /// tar crate writes itself, are not capped yet.
+    pub fn with_unpack_limit(self, unpack_limit: UnpackLimit) -> Self {
+        Self(self.0, unpack_limit)
+    }
+
+    /// The limit set by [`Client::with_unpack_limit`].
+    pub fn unpack_limit(&self) -> UnpackLimit {
+        self.1
     }
 
     /// Return inner reqwest client.
