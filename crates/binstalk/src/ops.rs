@@ -3,6 +3,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use compact_str::CompactString;
+use semver::Version;
 
 use crate::{
     DesiredTargets,
@@ -78,6 +79,9 @@ pub struct Options {
 
     pub cargo_toml_fetch_override: Option<CargoTomlFetchOverride>,
     pub cli_overrides: PkgOverride,
+    /// Version of cargo-binstall, for overrides using
+    /// `cfg(binstall_version_at_least = "MAJOR.MINOR")`.
+    pub binstall_version: Version,
 
     pub desired_targets: DesiredTargets,
     pub resolvers: Vec<Resolver>,

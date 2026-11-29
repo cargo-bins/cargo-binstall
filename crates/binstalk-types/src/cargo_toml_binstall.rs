@@ -4,9 +4,10 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use cargo_platform::{Cfg, Platform};
+use cargo_platform::{Cfg, CfgExpr, Platform};
 use compact_str::CompactString;
 use indexmap::IndexMap;
+use semver::{Comparator, Op, Version};
 use serde::{Deserialize, Serialize};
 use strum_macros::{EnumCount, VariantArray};
 
@@ -248,15 +249,42 @@ impl PkgOverrides {
     /// in declaration order.
     pub fn get_matching<'a>(
         &'a self,
-        target: &'a str,
+        target: &str,
         cfgs: &'a [Cfg],
-    ) -> impl Iterator<Item = &'a PkgOverride> + Clone {
+        binstall_version: &Version,
+    ) -> impl Iterator<Item = &'a PkgOverride> + Clone + use<'a> {
         let name = self.0.get(&Platform::Name(target.to_owned()));
-        let cfgs = self.0.iter().filter_map(|(p, o)| match p {
-            Platform::Cfg(p) if p.matches(cfgs) => Some(o),
+        // Cloning a version without pre-release or build metadata doesn't
+        // allocate.
+        let binstall_version = binstall_version.clone();
+        let cfgs = self.0.iter().filter_map(move |(p, o)| match p {
+            Platform::Cfg(p) if cfg_matches(p, cfgs, &binstall_version) => Some(o),
             _ => None,
         });
         name.into_iter().chain(cfgs)
+    }
+}
+
+/// [`CfgExpr::matches`], plus `binstall_version_at_least = "X.Y[.Z]"`
+/// matching `binstall_version` >= `X.Y[.Z]`.
+fn cfg_matches(expr: &CfgExpr, cfgs: &[Cfg], binstall_version: &Version) -> bool {
+    let matches = |e: &CfgExpr| cfg_matches(e, cfgs, binstall_version);
+    match expr {
+        CfgExpr::Not(e) => !matches(e),
+        CfgExpr::All(e) => e.iter().all(matches),
+        CfgExpr::Any(e) => e.iter().any(matches),
+        CfgExpr::Value(Cfg::KeyPair(key, min)) if key.name == "binstall_version_at_least" => {
+            // `Comparator` also parses an operator, which `op` would replace.
+            min.starts_with(|c: char| c.is_ascii_digit())
+                && min.parse().is_ok_and(|min| {
+                    Comparator {
+                        op: Op::GreaterEq,
+                        ..min
+                    }
+                    .matches(binstall_version)
+                })
+        }
+        e => e.matches(cfgs),
     }
 }
 
@@ -300,6 +328,8 @@ mod tests {
     use strum::VariantArray;
 
     use super::*;
+
+    static V1: Version = Version::new(1, 0, 0);
 
     #[test]
     fn test_strategy_ser() {
@@ -370,7 +400,7 @@ mod tests {
         ];
 
         let matches: Vec<_> = overrides
-            .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+            .get_matching("x86_64-unknown-linux-gnu", &cfgs, &V1)
             .collect();
 
         // The exact match should come first, followed by the `cfg` match.
@@ -400,13 +430,66 @@ mod tests {
         ];
 
         let matches: Vec<_> = overrides
-            .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+            .get_matching("x86_64-unknown-linux-gnu", &cfgs, &V1)
             .collect();
 
         // `cfg` matches should be returned in declaration order.
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].pkg_fmt, Some(PkgFmt::Tgz)); // Unix.
         assert_eq!(matches[1].pkg_fmt, Some(PkgFmt::Tar)); // Linux.
+    }
+
+    #[test]
+    fn test_pkg_overrides_binstall_version_at_least() {
+        let overrides: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(binstall_version_at_least = "1.30")"#: { "pkg-fmt": "zip" },
+        }))
+        .unwrap();
+
+        let matches = |version| {
+            overrides
+                .get_matching(
+                    "x86_64-unknown-linux-gnu",
+                    &[],
+                    &Version::parse(version).unwrap(),
+                )
+                .count()
+                == 1
+        };
+
+        assert!(!matches("1.29.0"));
+        assert!(matches("1.30.0"));
+        assert!(matches("1.31.2"));
+        assert!(matches("2.0.0"));
+    }
+
+    #[test]
+    fn test_pkg_overrides_binstall_version_at_least_rejects_operators() {
+        let overrides: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(binstall_version_at_least = "<2")"#: { "pkg-fmt": "zip" },
+            r#"cfg(binstall_version_at_least = "=1.29")"#: { "pkg-fmt": "tar" },
+        }))
+        .unwrap();
+
+        for version in ["1.29.0", "1.30.0", "2.0.0"] {
+            let version = Version::parse(version).unwrap();
+            assert_eq!(
+                overrides
+                    .get_matching("x86_64-unknown-linux-gnu", &[], &version)
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn test_pkg_overrides_get_matching_outlives_binstall_version() {
+        let overrides = PkgOverrides::default();
+        let matching = {
+            let version = Version::new(1, 30, 0);
+            overrides.get_matching("x86_64-unknown-linux-gnu", &[], &version)
+        };
+        assert_eq!(matching.count(), 0);
     }
 
     #[test]
@@ -476,7 +559,7 @@ mod tests {
         ];
 
         let matches: Vec<_> = overrides
-            .get_matching("x86_64-unknown-linux-gnu", &cfgs)
+            .get_matching("x86_64-unknown-linux-gnu", &cfgs, &V1)
             .collect();
 
         assert!(matches.is_empty());

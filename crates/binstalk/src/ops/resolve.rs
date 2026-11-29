@@ -93,8 +93,11 @@ async fn resolve_inner(
 
             let cfgs = target_related_info.cfgs();
             let meta = package_info.meta.merge_overrides(
-                iter::once(&opts.cli_overrides)
-                    .chain(package_info.overrides.get_matching(target, &cfgs)),
+                iter::once(&opts.cli_overrides).chain(package_info.overrides.get_matching(
+                    target,
+                    &cfgs,
+                    &opts.binstall_version,
+                )),
             );
 
             debug!("Found metadata: {meta:?}");

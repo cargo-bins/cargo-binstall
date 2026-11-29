@@ -267,6 +267,7 @@ pub fn install_crates(
         #[cfg(not(feature = "git"))]
         cargo_toml_fetch_override: args.manifest_path.map(CargoTomlFetchOverride::Path),
         cli_overrides,
+        binstall_version: binstall_version(),
 
         desired_targets,
         resolvers,
@@ -692,11 +693,7 @@ pub fn self_install(args: Args) -> Result<()> {
         manifests.update(vec![CrateInfo {
             name: CompactString::const_new("cargo-binstall"),
             version_req: CompactString::const_new("*"),
-            current_version: Version::new(
-                env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap(),
-                env!("CARGO_PKG_VERSION_MINOR").parse().unwrap(),
-                env!("CARGO_PKG_VERSION_PATCH").parse().unwrap(),
-            ),
+            current_version: binstall_version(),
             source: CrateSource::cratesio_registry(),
             target: CompactString::const_new(TARGET),
             bins: vec![CompactString::const_new("cargo-binstall")],
@@ -705,6 +702,14 @@ pub fn self_install(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn binstall_version() -> Version {
+    Version::new(
+        env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap(),
+        env!("CARGO_PKG_VERSION_MINOR").parse().unwrap(),
+        env!("CARGO_PKG_VERSION_PATCH").parse().unwrap(),
+    )
 }
 
 fn print_divider(width: usize) {

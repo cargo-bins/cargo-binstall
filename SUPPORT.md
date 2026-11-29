@@ -114,6 +114,24 @@ pkg-fmt = "tgz"
 
 **Precedence:** Exact target names take precedence over `cfg` expressions. When multiple `cfg` expressions match, they're evaluated in the order they appear in `Cargo.toml`.
 
+#### Using features of newer `cargo-binstall` versions
+
+`cfg(binstall_version_at_least = "MAJOR.MINOR")` (or `"MAJOR.MINOR.PATCH"`) matches `cargo-binstall` `MAJOR.MINOR` and newer.
+Older versions ignore overrides using it, so metadata that only newer versions understand can go there, while the default metadata keeps working for older versions:
+
+```toml
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+
+# One package per binary, which older versions don't support.
+[package.metadata.binstall.overrides.'cfg(binstall_version_at_least = "1.30")']
+pkg-url = "{ repo }/releases/download/v{ version }/{ bin }-{ target }{ archive-suffix }"
+```
+
+It is supported since `cargo-binstall` 1.30 and can be combined with the other predicates, for example in `cfg(all(windows, binstall_version_at_least = "1.30"))`.
+Don't use `not(binstall_version_at_least = ...)` to target older versions: 1.17 to 1.29 match it, but older ones don't, since they read the whole key as a target name.
+Keep the metadata for older versions as the default, as above.
+
 
 ### Aliases
 
@@ -151,6 +169,8 @@ Each package only has to provide its own binary, and any `pkg-fmt` works:
 `signing.file` is rendered for each package, so the default `{ url }.sig` gives each package its own signature.
 
 All the packages must be found for the same target, except those of binaries with `required-features`, which are skipped with a warning if missing.
+
+Versions before 1.29 don't support `{ bin }` in `pkg-url`, see [Using features of newer `cargo-binstall` versions](#using-features-of-newer-cargo-binstall-versions) to keep metadata working for them.
 
 ### Defaults
 
