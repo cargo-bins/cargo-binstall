@@ -32,6 +32,10 @@ mod zip_extraction;
 mod resumable;
 use resumable::resumable_stream;
 
+mod unpack_limit;
+use unpack_limit::UnpackBudget;
+pub use unpack_limit::UnpackLimit;
+
 #[derive(Debug, ThisError)]
 #[non_exhaustive]
 pub enum DownloadError {
@@ -40,6 +44,14 @@ pub enum DownloadError {
 
     #[error("Failed to download from remote: {0}")]
     Remote(#[from] RemoteError),
+
+    /// Extraction would have written more than the download's
+    /// [`UnpackLimit`] allows, which is most likely a decompression bomb.
+    #[error(
+        "Extraction would write more than {} MiB, refusing to extract further (possible decompression bomb)",
+        *limit as f64 / (1024.0 * 1024.0)
+    )]
+    UnpackLimitExceeded { limit: u64 },
 
     /// A generic I/O error.
     ///
@@ -364,19 +376,24 @@ impl Download<'_> {
             path: &Path,
         ) -> Result<ExtractedFiles, DownloadError> {
             let has_data_verifier = this.data_verifier.is_some();
+            let budget = UnpackBudget::new(match &this.content {
+                DownloadContent::ToIssue { client, .. } => client.unpack_limit(),
+                DownloadContent::Got(response) => response.unpack_limit,
+                DownloadContent::Response(response) => response.unpack_limit,
+            });
             let mut stream = this.get_stream().await?;
 
             debug!("Downloading and extracting to: '{}'", path.display());
 
             let res = match fmt.decompose() {
                 PkgFmtDecomposed::Tar(fmt) => {
-                    extract_tar_based_stream(&mut stream, path, fmt).await
+                    extract_tar_based_stream(&mut stream, path, fmt, budget).await
                 }
-                PkgFmtDecomposed::Bin => extract_bin(&mut stream, path).await,
+                PkgFmtDecomposed::Bin => extract_bin(&mut stream, path, budget).await,
                 PkgFmtDecomposed::CompressedBin(fmt) => {
-                    extract_compressed_bin(&mut stream, path, fmt).await
+                    extract_compressed_bin(&mut stream, path, fmt, budget).await
                 }
-                PkgFmtDecomposed::Zip => extract_zip(&mut stream, path).await,
+                PkgFmtDecomposed::Zip => extract_zip(&mut stream, path, budget).await,
             };
 
             if has_data_verifier {
