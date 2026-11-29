@@ -27,6 +27,7 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::Manifests,
 };
+use binstalk_types::TempDir;
 use compact_str::{CompactString, format_compact};
 use file_format::FileFormat;
 use itertools::{Itertools, repeat_n};
@@ -590,7 +591,7 @@ fn do_install_fetches(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
@@ -621,7 +622,7 @@ fn do_install_fetches_continue_on_failure(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     errors: &mut Vec<Box<CrateContextError>>,
 ) -> Result<()> {
@@ -660,7 +661,7 @@ fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
 
 fn update_manifest(
     manifests: Option<Manifests>,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     metadata_vec: Vec<CrateInfo>,
 ) -> Result<()> {
@@ -865,7 +866,7 @@ mod tests {
 
     #[test]
     fn installed_version_is_kept_if_it_satisfies_the_version_req() {
-        let root = tempfile::tempdir().unwrap();
+        let root = binstalk_types::TempDir::new().unwrap();
         fs::write(
             root.path().join(".crates.toml"),
             r#"[v1]

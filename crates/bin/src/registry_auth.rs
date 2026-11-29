@@ -266,7 +266,7 @@ mod tests {
     use std::{env, io::Cursor, sync::Mutex};
 
     use super::*;
-    use tempfile::tempdir;
+    use binstalk_types::TempDir;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -544,7 +544,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -571,7 +571,7 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         std::fs::write(
             tempdir.path().join("credentials.toml"),
             r#"
@@ -610,7 +610,7 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -646,7 +646,7 @@ token = "secret-token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -679,7 +679,7 @@ credential-provider = "cargo:libsecret"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();

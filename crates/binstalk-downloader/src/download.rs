@@ -424,12 +424,12 @@ impl Download<'_> {
 mod test {
     use super::*;
 
+    use binstalk_types::TempDir;
     use std::{
         collections::{HashMap, HashSet},
         ffi::OsStr,
         num::NonZeroU16,
     };
-    use tempfile::tempdir;
 
     #[tokio::test]
     async fn test_and_extract() {
@@ -449,7 +449,7 @@ mod test {
 
         let extracted_files =
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
-                .and_extract(PkgFmt::Tgz, tempdir().unwrap())
+                .and_extract(PkgFmt::Tgz, TempDir::new().unwrap())
                 .await
                 .unwrap();
 
@@ -477,7 +477,7 @@ mod test {
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";
 
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
-            .and_extract(PkgFmt::Txz, tempdir().unwrap())
+            .and_extract(PkgFmt::Txz, TempDir::new().unwrap())
             .await
             .unwrap();
 
@@ -533,7 +533,7 @@ mod test {
 
         for (sccache_url, fmt) in sccache_config {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract(fmt, tempdir().unwrap())
+                .and_extract(fmt, TempDir::new().unwrap())
                 .await
                 .unwrap();
 

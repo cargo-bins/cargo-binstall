@@ -448,10 +448,10 @@ mod test {
     /// in CI, nearly all of the unit tests' time, and is a network flake
     /// risk; the git registry code path is the same for a local index.
     #[cfg(feature = "git")]
-    fn create_local_git_index() -> tempfile::TempDir {
+    fn create_local_git_index() -> binstalk_types::TempDir {
         use std::{fs, process::Command};
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path();
 
         fs::write(

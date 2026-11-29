@@ -52,7 +52,6 @@ serde_json = "1.0.149"
 strum = "0.28.0"
 strum_macros = "0.28.0"
 supports-color = "3.0.0"
-tempfile = "3.5.0"
 terminal_size = "0.4.4"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "signal", "process", "time"], default-features = false }
 tracing = { version = "0.1.43", default-features = false }

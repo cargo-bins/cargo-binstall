@@ -6,9 +6,9 @@ use std::{
 
 use binstalk::errors::BinstallError;
 use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::Manifests};
+use binstalk_types::TempDir;
 use home::cargo_home;
 use miette::{Result, WrapErr, bail};
-use tempfile::TempDir;
 use tracing::debug;
 
 use crate::{args::Args, settings::Settings, ui::TimeInPrompts};
@@ -107,9 +107,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     // Put all binaries to a temporary directory under `dst` first, catching
     // some failure modes (e.g., out of space) before touching the existing
     // binaries. This directory will get cleaned up via RAII.
-    let temp_dir = tempfile::Builder::new()
-        .prefix("cargo-binstall")
-        .tempdir_in(&cargo_root)
+    let temp_dir = TempDir::with_prefix_in("cargo-binstall", &cargo_root)
         .map_err(BinstallError::from)
         .wrap_err("Creating a temporary directory failed.")?;
 

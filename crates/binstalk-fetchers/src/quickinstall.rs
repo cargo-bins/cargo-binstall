@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::{
     Data, Extracted, FetchError, Fetched, Found, SignaturePolicy, SignatureVerifier,
-    SigningAlgorithm, TargetDataErased, common::*,
+    SigningAlgorithm, TargetDataErased, common::*, remove_failed_extraction,
 };
 
 const BASE_URL: &str = "https://github.com/cargo-bins/cargo-quickinstall/releases/download";
@@ -314,13 +314,17 @@ impl Found for QuickInstallFound {
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
         let response = self.response.take();
         // Its URLs are per crate, so it is never shared with other crates.
-        let ret = self.download_and_extract(response, dst).await.map(|files| {
-            vec![Fetched {
+        let ret = match self.download_and_extract(response, dst).await {
+            Ok(files) => Ok(vec![Fetched {
                 bin: None,
                 meta: self.target_meta(),
                 extracted: Arc::new(Extracted::new(dst.to_path_buf(), files)),
-            }]
-        });
+            }]),
+            Err(err) => {
+                remove_failed_extraction(dst).await;
+                Err(err)
+            }
+        };
 
         self.fetcher.clone().send_report(match &ret {
             Ok(_) => Status::InstalledFromTarball,

@@ -29,7 +29,7 @@ use url::Url;
 
 use binstalk_types::cargo_toml_binstall::{PkgFmt, SigningAlgorithm};
 
-use crate::{Extracted, FetchError, RepoInfo};
+use crate::{Extracted, FetchError, RepoInfo, remove_failed_extraction};
 
 /// Shared by the fetchers of all crates resolved together, through
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
@@ -97,7 +97,9 @@ impl FetchContext {
     /// extracted for another crate already, or is being extracted: then
     /// that one is returned once ready.
     ///
-    /// If extracting it for another crate failed, it is tried again.
+    /// If extracting it for another crate failed, it is tried again. What a
+    /// failed extraction wrote to `dst` is removed, see
+    /// [`remove_failed_extraction`].
     pub(crate) async fn extract_once<F>(
         &self,
         id: PackageId,
@@ -109,9 +111,12 @@ impl FetchContext {
     {
         self.packages
             .get(&id)
-            .get_or_try_init(async || {
-                let files = extract().await?;
-                Ok(Arc::new(Extracted::new(dst.to_path_buf(), files)))
+            .get_or_try_init(async || match extract().await {
+                Ok(files) => Ok(Arc::new(Extracted::new(dst.to_path_buf(), files))),
+                Err(err) => {
+                    remove_failed_extraction(dst).await;
+                    Err(err)
+                }
             })
             .await
             .cloned()
@@ -235,5 +240,35 @@ mod test {
         tags.add(None);
         assert!(tags.unasked(["v1.0.0", "v2.0.0"]).is_empty());
         assert_eq!(tags.exists("v1.0.0"), None);
+    }
+
+    #[tokio::test]
+    async fn failed_extraction_is_removed_and_retried() {
+        let context = FetchContext::default();
+        let id = PackageId {
+            url: Url::parse("https://example.com/pkg.tgz").unwrap(),
+            pkg_fmt: PkgFmt::Tgz,
+            signing: None,
+        };
+        let root = binstalk_types::TempDir::new().unwrap();
+        let a = root.path().join("a");
+
+        let err = context
+            .extract_once(id.clone(), &a, async || {
+                std::fs::create_dir(&a).unwrap();
+                std::fs::write(a.join("partial"), b"x").unwrap();
+                Err(FetchError::MissingSignature)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
+        assert!(!a.exists());
+
+        // Not cached: the next crate tries again.
+        let err = context
+            .extract_once(id, &a, async || Err(FetchError::InvalidSignature))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
     }
 }

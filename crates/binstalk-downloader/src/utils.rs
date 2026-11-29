@@ -65,11 +65,11 @@ where
             biased;
 
             res = &mut read_fut => {
-                // The stream reaches eof, propagate error and wait for
-                // read task to be done.
+                // The stream reaches eof or fails: wait for the task either
+                // way, so that nothing writes to the destination any more.
+                let task_res = task_fut.await;
                 res?;
-
-                task_fut.await
+                task_res
             },
             res = &mut task_fut => {
                 // The task finishes before the read task, return early
