@@ -90,12 +90,13 @@ esac
 # provenance that cargo-binstall's release workflow attests, independently of
 # cargo-binstall itself. `BINSTALL_VERIFY_ATTESTATION` is one of:
 # - `false` (the default): don't verify;
-# - `auto`: verify if `gh` is installed and the release has the attestation,
-#   otherwise warn;
+# - `auto`: verify if `gh` is installed, the job runs on github.com and the
+#   release has the attestation, otherwise warn;
 # - `true`: verify, and fail if that's not possible.
 # Releases before v1.19.0 have no provenance attestation.
-# `gh` uses `GH_TOKEN`, or else `BINSTALL_GH_TOKEN`, which the action sets to the
-# job's token without exposing it to the installed cargo-binstall.
+# `gh` uses `GH_TOKEN` or `GITHUB_TOKEN`, or else `BINSTALL_GH_TOKEN`, which the
+# action sets to the job's token without exposing it to the installed
+# cargo-binstall.
 verify_attestation() {
     mode="${BINSTALL_VERIFY_ATTESTATION:-false}"
     case "$mode" in
@@ -137,7 +138,7 @@ verify_attestation() {
     # tracing, so that it stays out of the log.
     (
         set +x
-        if [ -z "${GH_TOKEN:-}" ] && [ -n "${BINSTALL_GH_TOKEN:-}" ]; then
+        if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] && [ -n "${BINSTALL_GH_TOKEN:-}" ]; then
             GH_TOKEN="$BINSTALL_GH_TOKEN"
             export GH_TOKEN
         fi
