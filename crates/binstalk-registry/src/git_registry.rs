@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::Client;
+use binstalk_downloader::{remote::Client, temp_dir::TempDir};
 use compact_str::{CompactString, ToCompactString};
 use fs_lock::FileLock;
 use jiff::Timestamp;
@@ -17,7 +17,6 @@ use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
 use simple_git::{GitCancellationToken, GitUrl, Repository};
-use tempfile::TempDir;
 use tokio::task::spawn_blocking;
 use tracing::{debug, info, instrument, warn};
 use url::Url;
@@ -33,7 +32,8 @@ enum IndexDir {
     /// The index's own repository on this machine (a `file://` index), read
     /// in place at its `HEAD`, the commit cargo would fetch from it.
     Local,
-    /// A fresh clone in a temporary directory, removed on drop.
+    /// A fresh clone in a temporary directory, removed on drop, which can
+    /// happen in async code.
     Temp(#[allow(dead_code)] TempDir),
     /// A clone in cargo's `$CARGO_HOME/registry/index/`, shared with cargo.
     /// It must only be used while holding [`lock_package_cache`].
@@ -161,7 +161,7 @@ fn clone_to_tempdir(
     url: &GitUrl,
     cancellation_token: GitCancellationToken,
 ) -> Result<(IndexDir, Repository), RegistryError> {
-    let tempdir = TempDir::new()?;
+    let tempdir = TempDir::from(tempfile::TempDir::new()?);
     let repo = Repository::init(tempdir.path())?;
     repo.fetch_head(url.clone(), true, Some(cancellation_token))?;
 
@@ -573,6 +573,8 @@ impl GitRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tempfile::TempDir;
 
     /// cargo names its index directory after the URL with its credentials,
     /// while `GitUrl`'s `Display` hides them.

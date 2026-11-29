@@ -20,7 +20,7 @@ use crate::{
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
         cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
-        download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
+        download::ExtractedFiles, remote::Client, target_triple::TargetTriple, temp_dir::TempDir,
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -183,17 +183,9 @@ async fn resolve_inner(
             }
         };
 
-        // Generate temporary binary path
-        let bin_path = opts.temp_dir.join(format!(
-            "bin-{}-{}-{}",
-            package_info.name,
-            found.target(),
-            fetcher.fetcher_name()
-        ));
-
         let ret = download_extract_and_verify(
             found.as_mut(),
-            &bin_path,
+            &opts.temp_dir,
             &package_info,
             &opts.install_path,
             opts.no_symlinks,
@@ -280,17 +272,30 @@ async fn resolve_inner(
 /// in the archive downloaded.
 async fn download_extract_and_verify(
     found: &mut dyn Found,
-    bin_path: &Path,
+    temp_dir: &Path,
     package_info: &PackageInfo,
     install_path: &Path,
     no_symlinks: bool,
     bins: &Option<Vec<CompactString>>,
     desired_targets: &DesiredTargets,
 ) -> Result<Vec<bins::BinFile>, BinstallError> {
+    // A dir of its own, so that what a failed extraction wrote, as much as
+    // the unpack limit for a decompression bomb, is removed before the next
+    // fetcher is tried.
+    let dir = spawn_blocking({
+        let prefix = format!("bin-{}-{}-", package_info.name, found.target());
+        let temp_dir = temp_dir.to_owned();
+        move || TempDir::with_prefix_in(&prefix, &temp_dir)
+    })
+    .await??;
+
     // Download and extract it, unless another crate did already: then it is
-    // somewhere else than `bin_path`.
+    // somewhere else than `dir`.
     // If that fails, then ignore this fetcher.
-    let packages = found.fetch_and_extract(bin_path).await?;
+    let packages = found.fetch_and_extract(&dir.path().join("package")).await?;
+    // Other crates may be given what was extracted too, see `FetchContext`,
+    // so it is left to be removed with `temp_dir`.
+    dir.keep();
     debug!("packages = {packages:#?}");
 
     let mut bin_files = Vec::with_capacity(package_info.binaries.len());

@@ -16,6 +16,7 @@ use binstalk::{
         lazy_gh_api_client::LazyGhApiClient,
         remote::{Certificate, Client, UnpackLimit},
         tasks::AutoAbortJoinHandle,
+        temp_dir::TempDir,
     },
     ops::{
         self, CargoTomlFetchOverride, Options, Resolver,
@@ -590,7 +591,7 @@ fn do_install_fetches(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
@@ -621,7 +622,7 @@ fn do_install_fetches_continue_on_failure(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     errors: &mut Vec<Box<CrateContextError>>,
 ) -> Result<()> {
@@ -660,7 +661,7 @@ fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
 
 fn update_manifest(
     manifests: Option<Manifests>,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     metadata_vec: Vec<CrateInfo>,
 ) -> Result<()> {
