@@ -399,14 +399,18 @@ impl GhApiClient {
     ) -> Result<Vec<T>, GhApiError> {
         self.check_retry_after()?;
 
-        match attestations::fetch_attestations_restful_api(
-            &self.0.client,
-            repo,
-            sha256,
-            self.get_auth_token(),
-        )
-        .await
-        {
+        let fetch = |auth_token| {
+            attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256, auth_token)
+        };
+        let auth_token = self.get_auth_token();
+        let mut res = fetch(auth_token).await;
+        // A public repository answers without the token, as in `do_fetch`.
+        if auth_token.is_some() && matches!(res, Err(GhApiError::Unauthorized)) {
+            self.0.is_auth_token_valid.store(false, Relaxed);
+            res = fetch(None).await;
+        }
+
+        match res {
             Ok(bundles) => Ok(bundles),
             Err(GhApiError::NotFound) => Ok(Vec::new()),
             Err(err) => {

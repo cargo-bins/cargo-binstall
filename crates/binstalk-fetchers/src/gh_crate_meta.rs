@@ -665,14 +665,7 @@ impl GhCrateMetaFound {
         }
         drop(data_verifier);
 
-        let info = match &verifier {
-            #[cfg(feature = "github-attestations")]
-            SignatureVerifier::GithubAttestations(verifier) => {
-                Some(verifier.verify(&fetcher.gh_api_client).await?)
-            }
-            verifier => verifier.info(),
-        };
-        if let Some(info) = info {
+        if let Some(info) = verifier.verify(&fetcher.gh_api_client).await? {
             match &resolved.bin {
                 Some(bin) => info!(
                     "Verified signature for package of '{}' bin '{bin}': {info}",

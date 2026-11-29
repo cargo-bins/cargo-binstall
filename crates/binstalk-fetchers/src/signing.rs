@@ -1,4 +1,5 @@
 use binstalk_downloader::download::DataVerifier;
+use binstalk_git_repo_api::gh_api_client::GhApiClient;
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
@@ -39,6 +40,20 @@ impl SignatureVerifier {
 
     pub fn info(&self) -> Option<String> {
         self.trusted_comment().map(Into::into)
+    }
+
+    /// Finish verifying the data once its data verifier has validated it,
+    /// returning what to report about the signature.
+    #[cfg_attr(
+        not(feature = "github-attestations"),
+        expect(unused_variables, reason = "only attestations are looked up")
+    )]
+    pub async fn verify(&self, gh_api_client: &GhApiClient) -> Result<Option<String>, FetchError> {
+        match self {
+            #[cfg(feature = "github-attestations")]
+            Self::GithubAttestations(v) => v.verify(gh_api_client).await.map(Some),
+            verifier => Ok(verifier.info()),
+        }
     }
 
     /// The signature's trusted comment. It is only authenticated once the
