@@ -14,7 +14,7 @@ use binstalk::{
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client},
+        remote::{Certificate, Client, UnpackLimit},
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -151,12 +151,14 @@ pub fn install_crates(
     });
 
     let client = Client::from_builder(
-        client_builder.mirrors(mirror_credentials::fill(
-            settings.mirrors,
-            &cargo_config,
-            cargo_home,
-            registry_name.as_deref(),
-        )),
+        client_builder
+            .mirrors(mirror_credentials::fill(
+                settings.mirrors,
+                &cargo_config,
+                cargo_home,
+                registry_name.as_deref(),
+            ))
+            .unpack_limit(UnpackLimit::new(args.max_unpack_size)),
         rate_limit.duration,
         rate_limit.request_count,
     )
