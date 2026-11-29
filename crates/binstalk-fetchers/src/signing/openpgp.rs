@@ -6,7 +6,7 @@
 //! not checked.
 //!
 //! Supported are v4 and v6 keys and binary-document signatures, with RSA
-//! (2048 bits or more), ECDSA over NIST P-256/384/521, and Ed25519 (both the
+//! (2048 to 8192 bits), ECDSA over NIST P-256/384/521, and Ed25519 (both the
 //! legacy EdDSA and the RFC 9580 encoding), over SHA-256/384/512.
 //!
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
@@ -303,6 +303,23 @@ fn parse_key(body: &[u8]) -> Result<Option<ParsedKey>, String> {
         _ => return Ok(None),
     };
 
+    let fingerprint = fingerprint.as_ref().to_vec();
+    let key = parse_material(version, algorithm, material)?.map(|material| Key {
+        version,
+        algorithm,
+        fingerprint: fingerprint.clone(),
+        material,
+    });
+    Ok(Some(ParsedKey { fingerprint, key }))
+}
+
+/// The algorithm-specific fields of a key, `None` if its algorithm isn't
+/// supported.
+fn parse_material(
+    version: u8,
+    algorithm: u8,
+    material: &[u8],
+) -> Result<Option<KeyMaterial>, String> {
     let mut reader = Reader(material);
     let material = match algorithm {
         ALGO_RSA | ALGO_RSA_SIGN_ONLY => {
@@ -313,10 +330,7 @@ fn parse_key(body: &[u8]) -> Result<Option<ParsedKey>, String> {
         ALGO_ECDSA => {
             let oid_len = reader.u8()?;
             let Some(curve) = Curve::from_oid(reader.bytes(oid_len.into())?) else {
-                return Ok(Some(ParsedKey {
-                    fingerprint: fingerprint.as_ref().to_vec(),
-                    key: None,
-                }));
+                return Ok(None);
             };
             KeyMaterial::Ecdsa {
                 curve,
@@ -326,10 +340,7 @@ fn parse_key(body: &[u8]) -> Result<Option<ParsedKey>, String> {
         ALGO_EDDSA_LEGACY => {
             let oid_len = reader.u8()?;
             if reader.bytes(oid_len.into())? != ED25519_OID {
-                return Ok(Some(ParsedKey {
-                    fingerprint: fingerprint.as_ref().to_vec(),
-                    key: None,
-                }));
+                return Ok(None);
             }
             // Native point format: 0x40 prefix.
             match reader.mpi()? {
@@ -338,29 +349,14 @@ fn parse_key(body: &[u8]) -> Result<Option<ParsedKey>, String> {
             }
         }
         ALGO_ED25519 => KeyMaterial::Ed25519(reader.bytes(32)?.to_vec()),
-        _ => {
-            return Ok(Some(ParsedKey {
-                fingerprint: fingerprint.as_ref().to_vec(),
-                key: None,
-            }));
-        }
+        _ => return Ok(None),
     };
     // v4 key material is not length-prefixed, so trailing data can't be
     // told apart from it.
     if version == 6 {
         reader.finish()?;
     }
-
-    let fingerprint = fingerprint.as_ref().to_vec();
-    Ok(Some(ParsedKey {
-        fingerprint: fingerprint.clone(),
-        key: Some(Key {
-            version,
-            algorithm,
-            fingerprint,
-            material,
-        }),
-    }))
+    Ok(Some(material))
 }
 
 struct PublicKeys {
@@ -474,13 +470,8 @@ impl Signature {
             KeyMaterial::Ecdsa { curve, point } => {
                 let r = reader.mpi().ok()?;
                 let s = reader.mpi().ok()?;
-                // No curve has scalars over 66 bytes (P-521), which
-                // `der_signature` relies on.
-                if r.len() > 66 || s.len() > 66 {
-                    return None;
-                }
                 UnparsedPublicKey::new(curve.algorithm(self.hash), point)
-                    .verify_digest(digest, &der_signature(r, s))
+                    .verify_digest(digest, &der_signature(r, s)?)
                     .ok()
             }
             KeyMaterial::Ed25519(point) => {
@@ -679,8 +670,14 @@ fn left_pad(bytes: &[u8], len: usize) -> Option<Vec<u8>> {
     Some(padded)
 }
 
-/// DER-encode an ECDSA signature: `SEQUENCE { INTEGER r, INTEGER s }`.
-fn der_signature(r: &[u8], s: &[u8]) -> Vec<u8> {
+/// DER-encode an ECDSA signature: `SEQUENCE { INTEGER r, INTEGER s }`,
+/// `None` if a scalar is longer than any curve's.
+fn der_signature(r: &[u8], s: &[u8]) -> Option<Vec<u8>> {
+    // No curve has scalars over 66 bytes (P-521), which `der_len` relies on.
+    if r.len() > 66 || s.len() > 66 {
+        return None;
+    }
+
     fn integer(out: &mut Vec<u8>, mut value: &[u8]) {
         while let [0, rest @ ..] = value {
             value = rest;
@@ -708,7 +705,7 @@ fn der_signature(r: &[u8], s: &[u8]) -> Vec<u8> {
     let mut out = vec![0x30];
     der_len(&mut out, integers.len());
     out.extend(integers);
-    out
+    Some(out)
 }
 
 fn hex_upper(bytes: &[u8]) -> String {

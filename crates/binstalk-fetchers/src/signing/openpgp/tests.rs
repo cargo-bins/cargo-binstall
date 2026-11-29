@@ -109,10 +109,14 @@ fn malformed() {
 #[test]
 fn der() {
     assert_eq!(
-        der_signature(&[1], &[0x80]),
+        der_signature(&[1], &[0x80]).unwrap(),
         [0x30, 7, 2, 1, 1, 2, 2, 0, 0x80]
     );
-    assert_eq!(der_signature(&[0, 0, 1], &[]), [0x30, 6, 2, 1, 1, 2, 1, 0]);
-    let long = der_signature(&[0x7F; 66], &[0xFF; 66]);
+    assert_eq!(
+        der_signature(&[0, 0, 1], &[]).unwrap(),
+        [0x30, 6, 2, 1, 1, 2, 1, 0]
+    );
+    let long = der_signature(&[0x7F; 66], &[0xFF; 66]).unwrap();
     assert_eq!(&long[..3], [0x30, 0x81, 137]);
+    assert!(der_signature(&[1; 67], &[1]).is_none());
 }
