@@ -1,4 +1,5 @@
 use binstalk_downloader::download::DataVerifier;
+use binstalk_git_repo_api::gh_api_client::GhApiClient;
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
@@ -6,9 +7,16 @@ use tracing::{error, trace};
 
 use crate::FetchError;
 
+#[cfg(feature = "github-attestations")]
+mod github_attestations;
+#[cfg(feature = "github-attestations")]
+pub use github_attestations::GithubAttestationsVerifier;
+
 pub enum SignatureVerifier {
     Noop,
     Minisign(Box<MinisignVerifier>),
+    #[cfg(feature = "github-attestations")]
+    GithubAttestations(Box<GithubAttestationsVerifier>),
 }
 
 impl SignatureVerifier {
@@ -21,15 +29,50 @@ impl SignatureVerifier {
         }
     }
 
+    /// A verifier of the GitHub attestations of the package at `url`, if it
+    /// is a GitHub release asset.
+    #[cfg(feature = "github-attestations")]
+    pub fn github_attestations(url: &url::Url) -> Option<Self> {
+        use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
+
+        let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
+        Some(Self::GithubAttestations(Box::new(
+            GithubAttestationsVerifier::new(artifact.release),
+        )))
+    }
+
+    /// GitHub attestations cannot be verified without the
+    /// `github-attestations` feature.
+    #[cfg(not(feature = "github-attestations"))]
+    pub fn github_attestations(_url: &url::Url) -> Option<Self> {
+        None
+    }
+
     pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
         match self {
             Self::Noop => Ok(Box::new(())),
             Self::Minisign(v) => v.data_verifier(),
+            #[cfg(feature = "github-attestations")]
+            Self::GithubAttestations(v) => Ok(v.data_verifier()),
         }
     }
 
     pub fn info(&self) -> Option<String> {
         self.trusted_comment().map(Into::into)
+    }
+
+    /// Finish verifying the data once its data verifier has validated it,
+    /// returning what to report about the signature.
+    #[cfg_attr(
+        not(feature = "github-attestations"),
+        expect(unused_variables, reason = "only attestations are looked up")
+    )]
+    pub async fn verify(&self, gh_api_client: &GhApiClient) -> Result<Option<String>, FetchError> {
+        match self {
+            #[cfg(feature = "github-attestations")]
+            Self::GithubAttestations(v) => v.verify(gh_api_client).await.map(Some),
+            verifier => Ok(verifier.info()),
+        }
     }
 
     /// The signature's trusted comment. It is only authenticated once the
@@ -38,6 +81,8 @@ impl SignatureVerifier {
         match self {
             Self::Noop => None,
             Self::Minisign(v) => Some(v.signature.trusted_comment()),
+            #[cfg(feature = "github-attestations")]
+            Self::GithubAttestations(_) => None,
         }
     }
 }
