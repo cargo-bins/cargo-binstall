@@ -34,6 +34,7 @@ const VALID: &[(&str, &[u8])] = &[
     (key!("nistp384"), fixture!("nistp384.sig")),
     (key!("nistp521"), fixture!("nistp521.sig")),
     (key!("subkey"), fixture!("subkey.sig")),
+    (key!("dsa-primary"), fixture!("dsa-primary.sig")),
     (key!("ed25519"), fixture!("two-signers.sig")),
     (key!("rsa3072"), fixture!("two-signers.sig")),
     (key!("v6"), fixture!("v6.sig")),
@@ -65,11 +66,17 @@ fn info() {
         "{info}"
     );
     // The primary key's fingerprint, not the signing subkey's.
-    assert_eq!(hex_upper(&verifier.keys[0].fingerprint).len(), 40);
-    assert!(info.contains(&hex_upper(&verifier.keys[0].fingerprint)));
+    assert_eq!(hex_upper(&verifier.primary).len(), 40);
+    assert!(info.contains(&hex_upper(&verifier.primary)));
 
     let verifier = OpenPgpVerifier::new(key!("v6"), fixture!("v6.sig")).unwrap();
-    assert_eq!(verifier.keys[0].fingerprint.len(), 32);
+    assert_eq!(verifier.primary.len(), 32);
+
+    // Even if the primary key's algorithm isn't supported.
+    let verifier = OpenPgpVerifier::new(key!("dsa-primary"), fixture!("dsa-primary.sig")).unwrap();
+    let primary = include_str!("../../../tests/openpgp/dsa-primary.fingerprint").trim();
+    assert_eq!(hex_upper(&verifier.primary), primary);
+    assert_ne!(hex_upper(&verifier.keys[0].fingerprint), primary);
 }
 
 #[test]

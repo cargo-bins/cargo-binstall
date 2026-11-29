@@ -100,7 +100,7 @@ gpg --detach-sign package-name.tar.zst
 This writes the binary `package-name.tar.zst.sig`, the default signature file name; armored signatures (`--armor`, usually named `.asc`, see `file` above) work too.
 A signature from any key or subkey in `pubkey` is accepted, and when the signature file holds several signatures, one valid signature is enough.
 
-Supported are v4 and v6 (RFC 9580) keys using RSA (2048 bits or more), ECDSA over NIST P-256/384/521, or Ed25519, and signatures over SHA-256/384/512.
+Supported are v4 and v6 (RFC 9580) keys using RSA (2048 to 8192 bits), ECDSA over NIST P-256/384/521, or Ed25519, and signatures over SHA-256/384/512.
 Text-mode (`--textmode`), cleartext and inline signatures are not supported.
 The key is trusted as written in the Cargo.toml: Binstall doesn't check its self-signatures, expiry or revocation, so publish a new release with a new key rather than revoking the old one.
 An expired signature is rejected.

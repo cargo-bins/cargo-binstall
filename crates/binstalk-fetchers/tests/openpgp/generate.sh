@@ -39,8 +39,13 @@ gen brainpool brainpoolP256r1 sign
 "${gpg[@]}" --quick-gen-key "binstall-test-subkey <subkey@example.com>" ed25519 cert never
 "${gpg[@]}" --quick-add-key "$(fpr subkey)" ed25519 sign never
 "${gpg[@]}" --armor --export binstall-test-subkey >subkey.asc
+# An unsupported (DSA) primary key with a supported signing subkey.
+"${gpg[@]}" --quick-gen-key "binstall-test-dsa-primary <dsa-primary@example.com>" dsa2048 cert never
+"${gpg[@]}" --quick-add-key "$(fpr dsa-primary)" ed25519 sign never
+"${gpg[@]}" --armor --export binstall-test-dsa-primary >dsa-primary.asc
+fpr dsa-primary >dsa-primary.fingerprint
 
-for key in ed25519 rsa3072 nistp256 nistp384 nistp521 brainpool subkey; do
+for key in ed25519 rsa3072 nistp256 nistp384 nistp521 brainpool subkey dsa-primary; do
     sign "$key" "$key.sig"
 done
 sign ed25519 ed25519.sig.asc --armor
@@ -50,7 +55,7 @@ sign ed25519 ed25519-text.sig --textmode
 # Signed by two keys, of which the package only trusts one.
 "${gpg[@]}" -u binstall-test-rsa3072 -u binstall-test-ed25519 --detach-sign -o two-signers.sig message
 
-for key in ed25519 rsa3072 nistp256 nistp384 nistp521 subkey; do
+for key in ed25519 rsa3072 nistp256 nistp384 nistp521 subkey dsa-primary; do
     "${gpg[@]}" --verify "$key.sig" message
 done
 
