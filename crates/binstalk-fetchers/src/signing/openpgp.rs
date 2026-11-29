@@ -50,6 +50,8 @@ const SUBPACKET_ISSUER_KEY_ID: u8 = 16;
 const SUBPACKET_ISSUER_FINGERPRINT: u8 = 33;
 
 pub struct OpenPgpVerifier {
+    /// Fingerprint of the primary key, which may not be one of `keys`.
+    primary: Vec<u8>,
     keys: Vec<Key>,
     signatures: Vec<Signature>,
     /// The first user ID of the key, it is as trusted as the key.
@@ -59,7 +61,11 @@ pub struct OpenPgpVerifier {
 impl OpenPgpVerifier {
     pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
-        let (keys, user_id) = parse_keys(pubkey).map_err(|err| {
+        let PublicKeys {
+            primary,
+            keys,
+            user_id,
+        } = parse_keys(pubkey).map_err(|err| {
             error!("Package public key is invalid: {err}");
             FetchError::InvalidSignature
         })?;
@@ -79,12 +85,13 @@ impl OpenPgpVerifier {
         if signatures.is_empty() {
             error!(
                 "Signature was not made by a supported key of the package's public key {}",
-                hex_upper(&keys[0].fingerprint)
+                hex_upper(&primary)
             );
             return Err(FetchError::InvalidSignature);
         }
 
         Ok(Self {
+            primary,
             keys,
             signatures,
             user_id,
@@ -101,14 +108,14 @@ impl OpenPgpVerifier {
                     let mut context = digest::Context::new(signature.hash.algorithm());
                     // v6 signatures hash their salt first.
                     context.update(&signature.salt);
-                    Some(context)
+                    context
                 })
                 .collect(),
         })
     }
 
     pub fn info(&self) -> String {
-        let primary = hex_upper(&self.keys[0].fingerprint);
+        let primary = hex_upper(&self.primary);
         match &self.user_id {
             Some(user_id) => format!("OpenPGP key {primary} ({user_id})"),
             None => format!("OpenPGP key {primary}"),
@@ -118,22 +125,20 @@ impl OpenPgpVerifier {
 
 struct OpenPgpDataVerifier<'a> {
     verifier: &'a OpenPgpVerifier,
-    /// One per signature.
-    contexts: Vec<Option<digest::Context>>,
+    /// One per signature, empty once validated.
+    contexts: Vec<digest::Context>,
 }
 
 impl DataVerifier for OpenPgpDataVerifier<'_> {
     fn update(&mut self, data: &Bytes) {
-        for context in self.contexts.iter_mut().flatten() {
+        for context in &mut self.contexts {
             context.update(data);
         }
     }
 
     fn validate(&mut self) -> bool {
-        for (signature, context) in self.verifier.signatures.iter().zip(&mut self.contexts) {
-            let Some(mut context) = context.take() else {
-                continue;
-            };
+        let contexts = std::mem::take(&mut self.contexts);
+        for (signature, mut context) in self.verifier.signatures.iter().zip(contexts) {
             context.update(&signature.trailer);
             let digest = context.finish();
             if digest.as_ref()[..2] != signature.left16 {
@@ -253,9 +258,16 @@ impl Key {
     }
 }
 
+/// A public key or subkey packet.
+struct ParsedKey {
+    fingerprint: Vec<u8>,
+    /// `None` if its algorithm isn't supported.
+    key: Option<Key>,
+}
+
 /// RFC 9580 section 5.5.2: parse a public key or subkey packet, `None` if
-/// its version or algorithm isn't supported.
-fn parse_key(body: &[u8]) -> Result<Option<Key>, String> {
+/// its version isn't supported.
+fn parse_key(body: &[u8]) -> Result<Option<ParsedKey>, String> {
     let mut reader = Reader(body);
     let version = reader.u8()?;
     let (fingerprint, algorithm, material) = match version {
@@ -301,7 +313,10 @@ fn parse_key(body: &[u8]) -> Result<Option<Key>, String> {
         ALGO_ECDSA => {
             let oid_len = reader.u8()?;
             let Some(curve) = Curve::from_oid(reader.bytes(oid_len.into())?) else {
-                return Ok(None);
+                return Ok(Some(ParsedKey {
+                    fingerprint: fingerprint.as_ref().to_vec(),
+                    key: None,
+                }));
             };
             KeyMaterial::Ecdsa {
                 curve,
@@ -311,7 +326,10 @@ fn parse_key(body: &[u8]) -> Result<Option<Key>, String> {
         ALGO_EDDSA_LEGACY => {
             let oid_len = reader.u8()?;
             if reader.bytes(oid_len.into())? != ED25519_OID {
-                return Ok(None);
+                return Ok(Some(ParsedKey {
+                    fingerprint: fingerprint.as_ref().to_vec(),
+                    key: None,
+                }));
             }
             // Native point format: 0x40 prefix.
             match reader.mpi()? {
@@ -320,7 +338,12 @@ fn parse_key(body: &[u8]) -> Result<Option<Key>, String> {
             }
         }
         ALGO_ED25519 => KeyMaterial::Ed25519(reader.bytes(32)?.to_vec()),
-        _ => return Ok(None),
+        _ => {
+            return Ok(Some(ParsedKey {
+                fingerprint: fingerprint.as_ref().to_vec(),
+                key: None,
+            }));
+        }
     };
     // v4 key material is not length-prefixed, so trailing data can't be
     // told apart from it.
@@ -328,36 +351,53 @@ fn parse_key(body: &[u8]) -> Result<Option<Key>, String> {
         reader.finish()?;
     }
 
-    Ok(Some(Key {
-        version,
-        algorithm,
-        fingerprint: fingerprint.as_ref().to_vec(),
-        material,
+    let fingerprint = fingerprint.as_ref().to_vec();
+    Ok(Some(ParsedKey {
+        fingerprint: fingerprint.clone(),
+        key: Some(Key {
+            version,
+            algorithm,
+            fingerprint,
+            material,
+        }),
     }))
 }
 
-/// Parse the armored transferable public key, returning its usable keys and
-/// first user ID.
-fn parse_keys(armored: &str) -> Result<(Vec<Key>, Option<String>), String> {
+struct PublicKeys {
+    /// Fingerprint of the primary key.
+    primary: Vec<u8>,
+    /// The primary key and subkeys of a supported version and algorithm.
+    keys: Vec<Key>,
+    /// The first user ID.
+    user_id: Option<String>,
+}
+
+/// Parse the armored transferable public key.
+fn parse_keys(armored: &str) -> Result<PublicKeys, String> {
     let data = dearmor(armored.as_bytes(), "PGP PUBLIC KEY BLOCK")?
         .ok_or("expected an armored PGP PUBLIC KEY BLOCK")?;
 
     let mut keys = Vec::new();
     let mut user_id = None;
-    let mut primary_seen = false;
+    let mut primary = None;
     for packet in packet::Packets(&data) {
         let Packet { tag, body } = packet?;
         match tag {
-            TAG_PUBLIC_KEY if primary_seen => {
+            TAG_PUBLIC_KEY if primary.is_some() => {
                 return Err("expected one key, found several".into());
             }
-            TAG_PUBLIC_KEY | TAG_PUBLIC_SUBKEY => {
-                if tag == TAG_PUBLIC_KEY {
-                    primary_seen = true;
-                } else if !primary_seen {
+            TAG_PUBLIC_KEY => {
+                let ParsedKey { fingerprint, key } =
+                    parse_key(body)?.ok_or("unsupported primary key version")?;
+                primary = Some(fingerprint);
+                keys.extend(key);
+            }
+            TAG_PUBLIC_SUBKEY => {
+                if primary.is_none() {
                     return Err("subkey before the primary key".into());
                 }
-                keys.extend(parse_key(body)?);
+                // Subkeys of an unsupported version are skipped.
+                keys.extend(parse_key(body)?.and_then(|parsed| parsed.key));
             }
             TAG_USER_ID if user_id.is_none() => {
                 user_id = Some(String::from_utf8_lossy(body).into_owned());
@@ -366,13 +406,15 @@ fn parse_keys(armored: &str) -> Result<(Vec<Key>, Option<String>), String> {
         }
     }
 
-    if !primary_seen {
-        return Err("no public key found".into());
-    }
+    let primary = primary.ok_or("no public key found")?;
     if keys.is_empty() {
         return Err("no key or subkey uses a supported version and algorithm".into());
     }
-    Ok((keys, user_id))
+    Ok(PublicKeys {
+        primary,
+        keys,
+        user_id,
+    })
 }
 
 #[derive(Debug)]
@@ -432,6 +474,11 @@ impl Signature {
             KeyMaterial::Ecdsa { curve, point } => {
                 let r = reader.mpi().ok()?;
                 let s = reader.mpi().ok()?;
+                // No curve has scalars over 66 bytes (P-521), which
+                // `der_signature` relies on.
+                if r.len() > 66 || s.len() > 66 {
+                    return None;
+                }
                 UnparsedPublicKey::new(curve.algorithm(self.hash), point)
                     .verify_digest(digest, &der_signature(r, s))
                     .ok()
