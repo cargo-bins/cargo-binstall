@@ -92,16 +92,12 @@ if ($verify -ne "false") {
         $sw.Stop()
         # Only `gh` gets the action's token, see the shell script.
         $gh_token = $Env:GH_TOKEN
-        if (-not $gh_token) {
+        if (-not $gh_token -and -not $Env:GITHUB_TOKEN) {
             $Env:GH_TOKEN = $Env:BINSTALL_GH_TOKEN
         }
-        $verified = $false
-        try {
-            gh attestation verify "$zip" --repo cargo-bins/cargo-binstall --signer-workflow cargo-bins/cargo-binstall/.github/workflows/release-cli.yml
-            $verified = $LASTEXITCODE -eq 0
-        } finally {
-            $Env:GH_TOKEN = $gh_token
-        }
+        gh attestation verify "$zip" --repo cargo-bins/cargo-binstall --signer-workflow cargo-bins/cargo-binstall/.github/workflows/release-cli.yml
+        $verified = $LASTEXITCODE -eq 0
+        $Env:GH_TOKEN = $gh_token
         if (-not $verified) {
             throw "Failed to verify the attestation of cargo-binstall"
         }
