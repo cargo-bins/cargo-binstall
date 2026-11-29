@@ -11,7 +11,7 @@ use std::{
 
 use binstalk_downloader::{download::Download, remote};
 
-use crate::git_refs;
+use crate::{git_refs, percent_decode};
 use compact_str::{CompactString, ToCompactString, format_compact};
 use tracing::{Level, instrument, warn};
 use url::Url;
@@ -25,7 +25,6 @@ mod repo_info;
 mod web;
 
 pub(crate) use common::check_http_status_and_header;
-use common::percent_decode_http_url_path;
 pub use error::{GhApiContextError, GhApiError, GhGraphQLErrors};
 pub use release_artifacts::Artifacts as ReleaseArtifacts;
 pub use repo_info::RepoInfo;
@@ -120,18 +119,20 @@ impl GhReleaseArtifact {
         let tag = path_segments.next()?;
         let artifact_name = path_segments.next()?;
 
-        (path_segments.next().is_none() && url.fragment().is_none() && url.query().is_none()).then(
-            || Self {
-                release: GhRelease {
-                    repo: GhRepo {
-                        owner: percent_decode_http_url_path(owner),
-                        repo: percent_decode_http_url_path(repo),
-                    },
-                    tag: percent_decode_http_url_path(tag),
+        if path_segments.next().is_some() || url.fragment().is_some() || url.query().is_some() {
+            return None;
+        }
+
+        Some(Self {
+            release: GhRelease {
+                repo: GhRepo {
+                    owner: percent_decode(owner)?,
+                    repo: percent_decode(repo)?,
                 },
-                artifact_name: percent_decode_http_url_path(artifact_name),
+                tag: percent_decode(tag)?,
             },
-        )
+            artifact_name: percent_decode(artifact_name)?,
+        })
     }
 }
 

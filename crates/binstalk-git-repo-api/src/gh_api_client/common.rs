@@ -1,22 +1,11 @@
 use std::{fmt::Debug, future::Future, sync::OnceLock};
 
 use binstalk_downloader::remote::{self, Response, Url};
-use compact_str::CompactString;
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::to_string as to_json_string;
 use tracing::debug;
 
 use super::{GhApiError, GhGraphQLErrors};
-
-pub(super) fn percent_decode_http_url_path(input: &str) -> CompactString {
-    if input.contains('%') {
-        percent_decode_str(input).decode_utf8_lossy().into()
-    } else {
-        // No '%', no need to decode.
-        CompactString::new(input)
-    }
-}
 
 pub(crate) fn check_http_status_and_header(response: Response) -> Result<Response, GhApiError> {
     match response.status() {

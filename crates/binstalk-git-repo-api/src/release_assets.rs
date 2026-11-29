@@ -13,12 +13,14 @@ use std::{collections::HashSet, fmt};
 
 use binstalk_downloader::remote;
 use compact_str::CompactString;
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, de::IgnoredAny};
 use tracing::debug;
 use url::Url;
 
-use crate::gh_api_client::{GhApiError, check_http_status_and_header};
+use crate::{
+    gh_api_client::{GhApiError, check_http_status_and_header},
+    percent_decode,
+};
 
 /// A git hosting website [`AssetList::fetch`] knows how to ask.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -66,10 +68,6 @@ pub struct ListedAsset {
     pub listing: AssetListing,
     /// Its name in the listing, percent-decoded.
     pub name: CompactString,
-}
-
-fn decode(s: &str) -> Option<CompactString> {
-    percent_decode_str(s).decode_utf8().ok().map(Into::into)
 }
 
 /// The release asset on `forge` that `url` downloads, if it is one and the
@@ -125,9 +123,9 @@ fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
         Forge::GitLab => {
             let (tag, rest) = rest.strip_prefix("/-/releases/")?.split_once('/')?;
             let name = rest.strip_prefix("downloads/")?;
-            let tag = decode(tag)?;
+            let tag = percent_decode(tag)?;
             // The project is named by its path, subgroups and all.
-            let project = decode(repo_path)?;
+            let project = percent_decode(repo_path)?;
             let url = api(&["api", "v4", "projects", &project, "releases", &tag])?;
             (Kind::GitLab, url, name)
         }
@@ -137,13 +135,13 @@ fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
                 return None;
             }
             let (tag, name) = rest.strip_prefix("/releases/download/")?.split_once('/')?;
-            let tag = decode(tag)?;
+            let tag = percent_decode(tag)?;
             let url = api(&[
                 "api",
                 "v1",
                 "repos",
-                &decode(owner)?,
-                &decode(name_of_repo)?,
+                &percent_decode(owner)?,
+                &percent_decode(name_of_repo)?,
                 "releases",
                 "tags",
                 &tag,
@@ -163,8 +161,8 @@ fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
             url.path_segments_mut().ok()?.extend([
                 "2.0",
                 "repositories",
-                &decode(workspace)?,
-                &decode(slug)?,
+                &percent_decode(workspace)?,
+                &percent_decode(slug)?,
                 "downloads",
             ]);
             // The most it sends at once.
@@ -183,16 +181,16 @@ fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
                 .strip_prefix("/files")?
                 .strip_suffix("/download")?
                 .rsplit_once('/')?;
-            let folder = decode(folder)?;
+            let folder = percent_decode(folder)?;
             let files = format!("/files{folder}/");
 
-            let mut url = api(&["projects", &decode(project)?, "rss"])?;
+            let mut url = api(&["projects", &percent_decode(project)?, "rss"])?;
             url.query_pairs_mut().append_pair("path", &folder);
             (Kind::SourceForge { files }, url, name)
         }
     };
 
-    let name = decode(name)?;
+    let name = percent_decode(name)?;
     if name.is_empty() || (name.contains('/') && !matches!(kind, Kind::GitLab)) {
         return None;
     }
@@ -336,7 +334,7 @@ fn parse(kind: &Kind, body: &[u8]) -> Option<List> {
                     // A link without a `filepath` has its own URL instead.
                     let (_, rest) = link.direct_asset_url.split_once("/-/releases/")?;
                     let (_, filepath) = rest.split_once("/downloads/")?;
-                    decode(filepath)
+                    percent_decode(filepath)
                 })
                 .collect();
             (names, true)
@@ -363,7 +361,7 @@ fn parse(kind: &Kind, body: &[u8]) -> Option<List> {
                 .filter_map(|item| {
                     let (_, link) = item.split_once("<link>")?;
                     let (link, _) = link.split_once("</link>")?;
-                    let link = decode(&unescape_xml(link))?;
+                    let link = percent_decode(&unescape_xml(link))?;
                     let (_, name) = link.split_once(files.as_str())?;
                     let name = name.strip_suffix("/download")?;
                     // In a folder of the folder, the feed has those too.
