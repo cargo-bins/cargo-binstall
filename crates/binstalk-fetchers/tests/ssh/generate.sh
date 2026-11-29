@@ -56,7 +56,7 @@ with open(sys.argv[2], "w") as out:
 EOF
 
 # Cross-check against OpenSSH itself.
-for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa; do
+for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa-sha256; do
     printf 'test %s\n' "$(cat "$key.pub")" >"$key_dir/allowed"
     ssh-keygen -Y verify -f "$key_dir/allowed" -I test -n file -s "$key.sig" <message
 done

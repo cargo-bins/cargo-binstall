@@ -39,7 +39,7 @@ impl SshVerifier {
         })?;
         let key = PublicKey::parse(&key_blob).ok_or_else(|| {
             error!(
-                "Package public key is not a supported ssh-ed25519, ecdsa-sha2-* or ssh-rsa key"
+                "Package public key is not a supported ssh-ed25519, ecdsa-sha2-* or ssh-rsa (2048 to 8192 bits) key"
             );
             FetchError::InvalidSignature
         })?;
@@ -198,6 +198,10 @@ impl PublicKey {
             b"ssh-rsa" => {
                 let e = strip_mpint(reader.string()?)?.to_vec();
                 let n = strip_mpint(reader.string()?)?.to_vec();
+                // RSA_PKCS1_2048_8192_* only verify 2048 to 8192 bit keys.
+                let bits = (n.len() * 8)
+                    .saturating_sub(n.first().map_or(0, |b| b.leading_zeros() as usize));
+                (2048..=8192).contains(&bits).then_some(())?;
                 Self::Rsa { e, n }
             }
             name => {
@@ -260,7 +264,7 @@ impl PublicKey {
 
         match self {
             Self::Ed25519(_) => {
-                (format == b"ssh-ed25519").then_some(())?;
+                (format == b"ssh-ed25519" && blob.len() == 64).then_some(())?;
                 Some(KeySignature::Ed25519(blob.to_vec()))
             }
             Self::Ecdsa {
@@ -280,14 +284,17 @@ impl PublicKey {
                 fixed[scalar_len * 2 - s.len()..].copy_from_slice(s);
                 Some(KeySignature::Ecdsa(fixed))
             }
-            Self::Rsa { .. } => {
+            Self::Rsa { n, .. } => {
                 // sshsig forbids SHA-1 `ssh-rsa` signatures.
                 let params = match format {
                     b"rsa-sha2-256" => &signature::RSA_PKCS1_2048_8192_SHA256,
                     b"rsa-sha2-512" => &signature::RSA_PKCS1_2048_8192_SHA512,
                     _ => return None,
                 };
-                Some(KeySignature::Rsa(params, blob.to_vec()))
+                // Like OpenSSH, left-pad a signature shorter than the modulus.
+                let mut sig = vec![0; n.len().checked_sub(blob.len())?];
+                sig.extend_from_slice(blob);
+                Some(KeySignature::Rsa(params, sig))
             }
         }
     }
@@ -537,6 +544,13 @@ mod tests {
         let rsa = key("ssh-rsa");
         assert!(rsa.signature(&blob(b"ssh-rsa", &[0; 384])).is_none());
         assert!(rsa.signature(&blob(b"rsa-sha2-512", &[0; 384])).is_some());
+        // Like OpenSSH, a signature shorter than the modulus is left-padded,
+        // and a longer one rejected.
+        match rsa.signature(&blob(b"rsa-sha2-512", &[1; 383])) {
+            Some(KeySignature::Rsa(_, sig)) => assert_eq!(sig, [&[0][..], &[1; 383]].concat()),
+            _ => panic!("a short RSA signature is not padded"),
+        }
+        assert!(rsa.signature(&blob(b"rsa-sha2-512", &[1; 385])).is_none());
 
         let ed25519 = key("ssh-ed25519");
         assert!(
@@ -544,6 +558,7 @@ mod tests {
                 .signature(&blob(b"rsa-sha2-512", &[0; 64]))
                 .is_none()
         );
+        assert!(ed25519.signature(&blob(b"ssh-ed25519", &[0; 63])).is_none());
         // Trailing data.
         let mut trailing = blob(b"ssh-ed25519", &[0; 64]);
         trailing.push(0);
@@ -558,6 +573,23 @@ mod tests {
                 .signature(&blob(b"ecdsa-sha2-nistp256", &scalars))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rsa_key_size() {
+        let key = |n: &[u8]| {
+            let mut blob = Vec::new();
+            put_string(&mut blob, b"ssh-rsa");
+            put_string(&mut blob, &[1, 0, 1]);
+            put_string(&mut blob, &[&[0][..], n].concat());
+            PublicKey::parse(&blob)
+        };
+        assert!(key(&[0xff; 128]).is_none());
+        // 2047 bits.
+        assert!(key(&[&[0x7f][..], &[0xff; 255]].concat()).is_none());
+        assert!(key(&[0xff; 256]).is_some());
+        assert!(key(&[0xff; 1024]).is_some());
+        assert!(key(&[&[1][..], &[0; 1024]].concat()).is_none());
     }
 
     #[test]
