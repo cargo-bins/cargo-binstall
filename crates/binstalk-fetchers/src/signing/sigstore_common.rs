@@ -7,10 +7,32 @@ use std::sync::LazyLock;
 
 use aws_lc_rs::digest;
 use sigstore_verify::{
-    VerificationPolicy, Verifier,
+    VerificationPolicy, VerificationResult, Verifier,
     trust_root::{SigstoreInstance, TrustedRoot},
-    types::Sha256Hash,
+    types::{Bundle, Sha256Hash},
 };
+use tracing::debug;
+
+/// Verify `bundle` over `digest` with the trusted roots of Sigstore's
+/// public-good instance and of GitHub's, returning the instance it verifies
+/// with. Who signed it is left for the caller to check.
+pub(super) fn verify_bundle(
+    bundle: &Bundle,
+    digest: &Sha256Hash,
+) -> Result<(SigstoreInstance, VerificationResult), String> {
+    let mut errors = Vec::new();
+    for instance in [SigstoreInstance::PublicGood, SigstoreInstance::GitHub] {
+        let (verifier, policy) = verifier(instance)?;
+        match verifier.verify(digest, bundle, policy) {
+            Ok(result) => return Ok((instance, result)),
+            Err(err) => {
+                debug!(?instance, "bundle does not verify: {err}");
+                errors.push(format!("{instance:?} instance: {err}"));
+            }
+        }
+    }
+    Err(errors.join("; "))
+}
 
 pub(super) fn sha256(context: digest::Context) -> Sha256Hash {
     let digest = context.finish();
@@ -23,9 +45,7 @@ pub(super) fn sha256(context: digest::Context) -> Sha256Hash {
 }
 
 /// The verifier and policy for bundles of `instance`, built once.
-pub(super) fn verifier(
-    instance: SigstoreInstance,
-) -> Result<&'static (Verifier, VerificationPolicy), String> {
+fn verifier(instance: SigstoreInstance) -> Result<&'static (Verifier, VerificationPolicy), String> {
     static PUBLIC_GOOD: LazyLock<Result<(Verifier, VerificationPolicy), String>> =
         LazyLock::new(|| {
             // Who signed is checked by the callers.

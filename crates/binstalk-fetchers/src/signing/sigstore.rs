@@ -12,12 +12,11 @@ use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
 use sigstore_verify::{
     SubjectAltName,
-    trust_root::SigstoreInstance,
     types::{Bundle, Sha256Hash},
 };
-use tracing::{debug, error, trace};
+use tracing::error;
 
-use super::sigstore_common::{sha256, verifier};
+use super::sigstore_common::{sha256, verify_bundle};
 use crate::FetchError;
 
 pub struct SigstoreVerifier {
@@ -28,7 +27,6 @@ pub struct SigstoreVerifier {
 
 impl SigstoreVerifier {
     pub fn new(bundle: &[u8], identity: String, issuer: String) -> Result<Self, FetchError> {
-        trace!(?bundle, "parsing sigstore bundle");
         let bundle = serde_json::from_slice(bundle).map_err(|err| {
             error!("Signature file is not a valid Sigstore bundle: {err}");
             FetchError::InvalidSignature
@@ -52,42 +50,25 @@ impl SigstoreVerifier {
     }
 
     fn verify(&self, digest: &Sha256Hash) -> bool {
-        let mut last_err = None;
-        for instance in [SigstoreInstance::PublicGood, SigstoreInstance::GitHub] {
-            let (verifier, policy) = match verifier(instance) {
-                Ok(verifier) => verifier,
-                Err(err) => {
-                    error!("{err}");
-                    return false;
-                }
-            };
-            let result = match verifier.verify(digest, &self.bundle, policy) {
-                Ok(result) => result,
-                Err(err) => {
-                    debug!(?instance, "bundle does not verify: {err}");
-                    last_err = Some(err);
-                    continue;
-                }
-            };
-
-            let identity = result.identity().map(SubjectAltName::as_str);
-            let issuer = result.issuer();
-            if identity == Some(&self.identity) && issuer == Some(&self.issuer) {
-                return true;
+        let result = match verify_bundle(&self.bundle, digest) {
+            Ok((_, result)) => result,
+            Err(err) => {
+                error!("Sigstore bundle does not match the package: {err}");
+                return false;
             }
-            error!(
-                "Sigstore signature was made by {} ({}), not by {} ({})",
-                identity.unwrap_or("an unknown identity"),
-                issuer.unwrap_or("an unknown issuer"),
-                self.identity,
-                self.issuer,
-            );
-            return false;
-        }
+        };
 
+        let identity = result.identity().map(SubjectAltName::as_str);
+        let issuer = result.issuer();
+        if identity == Some(&self.identity) && issuer == Some(&self.issuer) {
+            return true;
+        }
         error!(
-            "Sigstore bundle does not match the package: {}",
-            last_err.expect("tried at least one instance")
+            "Sigstore signature was made by {} ({}), not by {} ({})",
+            identity.unwrap_or("an unknown identity"),
+            issuer.unwrap_or("an unknown issuer"),
+            self.identity,
+            self.issuer,
         );
         false
     }

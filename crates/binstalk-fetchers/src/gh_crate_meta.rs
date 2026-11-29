@@ -3,9 +3,10 @@ use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 use binstalk_downloader::download::DownloadError;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
-    cargo_toml_binstall::{SigningAlgorithm, Strategy},
+    cargo_toml_binstall::{PkgSigning, SigningAlgorithm, Strategy},
     crate_info::{PkgUrlHint, RenderedWith},
 };
+use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
 use itertools::Itertools;
@@ -530,6 +531,60 @@ But since the bin is optional, it is ignored.",
     }
 }
 
+/// The context that templates other than `pkg-url` are rendered in, with
+/// `{ url }` the package's.
+fn context<'c>(fetcher: &'c GhCrateMeta, resolved: &'c Resolved) -> Context<'c> {
+    let mut ctx = Context::from_data_with_repo(
+        &fetcher.data,
+        &fetcher.target_data.target,
+        &fetcher.target_data.target_related_info,
+        resolved.archive_suffix.as_deref(),
+        resolved.repo.as_deref(),
+        resolved.subcrate.as_deref(),
+    );
+    ctx.target_arch = resolved.target_arch;
+    ctx.bin = resolved.bin.as_deref();
+    ctx.with_url(&resolved.url);
+    ctx
+}
+
+/// The identity, rendered, and the issuer that a Sigstore signature of
+/// `resolved` must be made by.
+fn sigstore_signer<'a>(
+    fetcher: &GhCrateMeta,
+    resolved: &Resolved,
+    config: &'a PkgSigning,
+) -> Result<(String, &'a str), FetchError> {
+    let (Some(identity), Some(issuer)) = (&config.identity, &config.issuer) else {
+        error!("Sigstore signing requires both `identity` and `issuer`");
+        return Err(FetchError::InvalidSignature);
+    };
+    let identity = Template::parse(identity)?.render(&context(fetcher, resolved))?;
+    Ok((identity, issuer))
+}
+
+/// Download the signature file of `resolved`: `config.file`, or `default`.
+async fn download_signature<'a>(
+    fetcher: &GhCrateMeta,
+    resolved: &Resolved,
+    config: &'a PkgSigning,
+    default: Template<'a>,
+) -> Result<Bytes, FetchError> {
+    let template = match config.file.as_deref() {
+        Some(file) => Template::parse(file)?,
+        None => default,
+    };
+    trace!(?template, "parsed signature file template");
+    let sign_url = context(fetcher, resolved).render_url_with(&template)?;
+
+    debug!(?sign_url, "Downloading signature");
+    let signature = Download::new(fetcher.client.clone(), sign_url)
+        .into_bytes()
+        .await?;
+    trace!(?signature, "got signature contents");
+    Ok(signature)
+}
+
 /// The package [`GhCrateMeta`] found.
 struct GhCrateMetaFound {
     fetcher: Arc<GhCrateMeta>,
@@ -552,15 +607,10 @@ impl GhCrateMetaFound {
             }
             // A Sigstore signature is checked against an identity and an
             // issuer instead of a public key.
-            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => Some((
-                config.algorithm,
-                format!(
-                    "{}\n{}",
-                    config.identity.as_deref().unwrap_or_default(),
-                    config.issuer.as_deref().unwrap_or_default()
-                )
-                .into(),
-            )),
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+                let (identity, issuer) = sigstore_signer(fetcher, resolved, config)?;
+                Some((config.algorithm, format!("{identity}\n{issuer}").into()))
+            }
             (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
         Ok(PackageId {
@@ -606,56 +656,32 @@ impl GhCrateMetaFound {
                 error!("Built without the `sigstore-signing` feature");
                 return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
             }
+            #[cfg(feature = "sigstore-signing")]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+                // Check the configuration before downloading anything.
+                let (identity, issuer) = sigstore_signer(fetcher, resolved, config)?;
+                let bundle = download_signature(
+                    fetcher,
+                    resolved,
+                    config,
+                    leon_macros::template!("{ url }.sigstore.json"),
+                )
+                .await?;
+                SignatureVerifier::Sigstore(Box::new(crate::SigstoreVerifier::new(
+                    &bundle,
+                    identity,
+                    issuer.to_owned(),
+                )?))
+            }
             (_, Some(config)) => {
-                let is_sigstore = config.algorithm == SigningAlgorithm::Sigstore;
-                let template = match config.file.as_deref() {
-                    Some(file) => Template::parse(file)?,
-                    None if is_sigstore => leon_macros::template!("{ url }.sigstore.json"),
-                    None => leon_macros::template!("{ url }.sig"),
-                };
-                trace!(?template, "parsed signature file template");
-
-                let (sign_url, sigstore_signer) = {
-                    let mut ctx = Context::from_data_with_repo(
-                        &fetcher.data,
-                        &fetcher.target_data.target,
-                        &fetcher.target_data.target_related_info,
-                        resolved.archive_suffix.as_deref(),
-                        resolved.repo.as_deref(),
-                        resolved.subcrate.as_deref(),
-                    );
-                    ctx.target_arch = resolved.target_arch;
-                    ctx.bin = resolved.bin.as_deref();
-                    ctx.with_url(&resolved.url);
-                    let sign_url = ctx.render_url_with(&template)?;
-
-                    // Check the configuration before downloading anything.
-                    let sigstore_signer = if is_sigstore {
-                        let (Some(identity), Some(issuer)) = (&config.identity, &config.issuer)
-                        else {
-                            error!("Sigstore signing requires both `identity` and `issuer`");
-                            return Err(FetchError::InvalidSignature);
-                        };
-                        Some((Template::parse(identity)?.render(&ctx)?, issuer.clone()))
-                    } else {
-                        None
-                    };
-                    (sign_url, sigstore_signer)
-                };
-
-                debug!(?sign_url, "Downloading signature");
-                let signature = Download::new(fetcher.client.clone(), sign_url)
-                    .into_bytes()
-                    .await?;
-                trace!(?signature, "got signature contents");
-
-                match sigstore_signer {
-                    #[cfg(feature = "sigstore-signing")]
-                    Some((identity, issuer)) => SignatureVerifier::Sigstore(Box::new(
-                        crate::SigstoreVerifier::new(&signature, identity, issuer)?,
-                    )),
-                    _ => SignatureVerifier::new(config, &signature)?,
-                }
+                let signature = download_signature(
+                    fetcher,
+                    resolved,
+                    config,
+                    leon_macros::template!("{ url }.sig"),
+                )
+                .await?;
+                SignatureVerifier::new(config, &signature)?
             }
         };
 
@@ -779,8 +805,8 @@ impl Found for GhCrateMetaFound {
 }
 
 /// Whether the crate's repository is needed: for the default templates, and
-/// to render `{ repo }` and `{ subcrate }` in `pkg-url` or the signature
-/// file, which go by the URL it redirects to. A `pkg-url` pointing elsewhere,
+/// to render `{ repo }` and `{ subcrate }` in `pkg-url`, the signature file
+/// or a Sigstore identity, which go by the URL it redirects to. A `pkg-url` pointing elsewhere,
 /// e.g. at cargo-quickinstall, needs no request for it: each candidate is
 /// checked in its own repository, see [`Probe`].
 fn needs_repo_info(pkg_url: Option<&Template<'_>>, meta: &PkgMeta) -> Result<bool, FetchError> {

@@ -30,7 +30,7 @@ use sigstore_verify::{
 };
 use tracing::{debug, error};
 
-use super::sigstore_common::{sha256, verifier};
+use super::sigstore_common::{sha256, verify_bundle};
 use crate::FetchError;
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
@@ -108,21 +108,9 @@ impl GithubAttestationsVerifier {
         let bundle: Bundle =
             serde_json::from_value(bundle).map_err(|err| format!("malformed bundle: {err}"))?;
 
-        let mut last_err = None;
-        for instance in [SigstoreInstance::PublicGood, SigstoreInstance::GitHub] {
-            let (verifier, policy) = verifier(instance)?;
-            match verifier.verify(digest, &bundle, policy) {
-                Ok(result) => return self.check_signer(instance, &result, &bundle),
-                Err(err) => {
-                    debug!(?instance, "bundle does not verify: {err}");
-                    last_err = Some(err);
-                }
-            }
-        }
-        Err(format!(
-            "invalid bundle: {}",
-            last_err.expect("tried at least one instance")
-        ))
+        let (instance, result) =
+            verify_bundle(&bundle, digest).map_err(|err| format!("invalid bundle: {err}"))?;
+        self.check_signer(instance, &result, &bundle)
     }
 
     /// Check that the verified `bundle` was made for this release.
