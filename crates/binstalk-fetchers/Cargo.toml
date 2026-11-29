@@ -12,7 +12,10 @@ license = "GPL-3.0-only"
 
 [dependencies]
 async-trait = "0.1.88"
-aws-lc-rs = { version = "1.19.0", optional = true }
+aws-lc-rs = { version = "1.19.0", optional = true, default-features = false, features = [
+    "aws-lc-sys",
+    "prebuilt-nasm",
+] }
 binstalk-downloader = { version = "0.15.0", path = "../binstalk-downloader", default-features = false }
 binstalk-git-repo-api = { version = "0.6.0", path = "../binstalk-git-repo-api" }
 binstalk-types = { version = "0.12.0", path = "../binstalk-types" }

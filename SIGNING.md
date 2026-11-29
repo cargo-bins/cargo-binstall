@@ -93,6 +93,7 @@ For private repositories, a GitHub token is needed, as for downloading the packa
 
 Crates without a `[...signing]` section can be verified this way too: with `--only-signed`, Binstall checks the GitHub attestations of packages downloaded from GitHub releases instead of refusing them.
 Without `--only-signed`, attestations are not looked up for such crates, to save the API request.
+This lookup happens after the package is downloaded and extracted, since the attestations are found by the package's digest: a crate whose releases have no attestations is downloaded before `--only-signed` rejects it and Binstall moves on to the next source.
 
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "github-attestations"` as an unsupported algorithm.

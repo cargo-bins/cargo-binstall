@@ -28,7 +28,7 @@ use sigstore_verify::{
     trust_root::{SigstoreInstance, TrustedRoot},
     types::{Bundle, Sha256Hash, SignatureContent},
 };
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 use crate::FetchError;
 
@@ -81,16 +81,24 @@ impl GithubAttestationsVerifier {
         }
 
         let count = bundles.len();
+        // Only reported if no bundle is accepted: a repository can have other
+        // attestations of the package, an SBOM say, next to its provenance.
+        let mut reasons = Vec::with_capacity(count);
         for bundle in bundles {
             match self.verify_bundle(bundle, digest) {
                 Ok(attested_by) => return Ok(attested_by),
-                Err(reason) => warn!("Rejected a GitHub attestation of the package: {reason}"),
+                Err(reason) => {
+                    debug!("Rejected a GitHub attestation of the package: {reason}");
+                    reasons.push(reason);
+                }
             }
         }
 
         error!(
-            "None of the {count} GitHub attestations of the package is valid and made by {}/{}",
-            repo.owner, repo.repo
+            "None of the {count} GitHub attestations of the package is valid and made by {}/{}: {}",
+            repo.owner,
+            repo.repo,
+            reasons.join("; ")
         );
         Err(FetchError::InvalidSignature)
     }
