@@ -149,6 +149,7 @@ pub(crate) struct PackageId {
     pub(crate) url: Url,
     pub(crate) pkg_fmt: PkgFmt,
     /// The algorithm and public key its signature is checked with, if it is.
+    /// For Sigstore, the rendered identity and the issuer, on two lines.
     pub(crate) signing: Option<(SigningAlgorithm, Box<str>)>,
 }
 

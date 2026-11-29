@@ -806,9 +806,9 @@ impl Found for GhCrateMetaFound {
 
 /// Whether the crate's repository is needed: for the default templates, and
 /// to render `{ repo }` and `{ subcrate }` in `pkg-url`, the signature file
-/// or a Sigstore identity, which go by the URL it redirects to. A `pkg-url` pointing elsewhere,
-/// e.g. at cargo-quickinstall, needs no request for it: each candidate is
-/// checked in its own repository, see [`Probe`].
+/// or a Sigstore identity, which go by the URL it redirects to. A `pkg-url`
+/// pointing elsewhere, e.g. at cargo-quickinstall, needs no request for it:
+/// each candidate is checked in its own repository, see [`Probe`].
 fn needs_repo_info(pkg_url: Option<&Template<'_>>, meta: &PkgMeta) -> Result<bool, FetchError> {
     let uses_repo = |template: &Template<'_>| template.has_any_of_keys(&["repo", "subcrate"]);
     let Some(pkg_url) = pkg_url else {
@@ -1368,6 +1368,78 @@ mod test {
             )
             .unwrap()
         );
+    }
+
+    /// Two crates sharing a package share its extraction only if their
+    /// rendered Sigstore identity is the same, as that is what the bundle is
+    /// checked against.
+    #[test]
+    fn sigstore_package_id_uses_the_rendered_identity() {
+        use std::sync::Arc;
+
+        use binstalk_types::cargo_toml_binstall::{PkgMeta, PkgSigning, SigningAlgorithm};
+
+        use super::{GhCrateMeta, GhCrateMetaFound, Resolved};
+        use crate::{SignaturePolicy, TargetData, common::GhApiClient};
+
+        let client = super::probe::test::client();
+        let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
+        let package_id = |name: &str, issuer: &str| {
+            let signing = PkgSigning {
+                algorithm: SigningAlgorithm::Sigstore,
+                pubkey: "".into(),
+                file: None,
+                identity: Some(
+                    "https://github.com/o/r/.github/workflows/{ name }.yml@refs/tags/v{ version }"
+                        .into(),
+                ),
+                issuer: Some(issuer.into()),
+            };
+            let fetcher = Arc::new(GhCrateMeta {
+                client: client.clone(),
+                gh_api_client: GhApiClient::new(client.clone(), None),
+                data: Arc::new(Data::new(
+                    Default::default(),
+                    name.into(),
+                    "1.0.0".into(),
+                    None,
+                )),
+                target_data: Arc::new(TargetData {
+                    target: "x86_64-unknown-linux-musl".into(),
+                    meta: PkgMeta {
+                        signing: Some(signing),
+                        ..Default::default()
+                    },
+                    target_related_info: leon::vals(|_| None),
+                }),
+                signature_policy: SignaturePolicy::IfPresent,
+            });
+            let resolved = Resolved {
+                url: url.clone(),
+                pkg_fmt: PkgFmt::Tgz,
+                archive_suffix: None,
+                repo: None,
+                subcrate: None,
+                gh_release_artifact_url: None,
+                is_repo_private: false,
+                target_arch: None,
+                pkg_url: "".into(),
+                response: None,
+                bin: None,
+                name: None,
+            };
+            GhCrateMetaFound { fetcher, resolved }.package_id().unwrap()
+        };
+
+        let issuer = "https://token.actions.githubusercontent.com";
+        let a = package_id("a", issuer);
+        assert_eq!(
+            a.signing.as_ref().unwrap().1.as_ref(),
+            format!("https://github.com/o/r/.github/workflows/a.yml@refs/tags/v1.0.0\n{issuer}")
+        );
+        assert_eq!(a, package_id("a", issuer));
+        assert_ne!(a, package_id("b", issuer));
+        assert_ne!(a, package_id("a", "https://accounts.google.com"));
     }
 
     /// A crate whose packages are named after its binary, not after it, is

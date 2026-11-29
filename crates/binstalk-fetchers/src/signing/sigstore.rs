@@ -53,7 +53,7 @@ impl SigstoreVerifier {
         let result = match verify_bundle(&self.bundle, digest) {
             Ok((_, result)) => result,
             Err(err) => {
-                error!("Sigstore bundle does not match the package: {err}");
+                error!("Sigstore bundle does not verify: {err}");
                 return false;
             }
         };
