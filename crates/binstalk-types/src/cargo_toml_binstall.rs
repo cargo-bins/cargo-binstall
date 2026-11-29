@@ -7,7 +7,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 use cargo_platform::{Cfg, CfgExpr, Platform};
 use compact_str::CompactString;
 use indexmap::IndexMap;
-use semver::{Version, VersionReq};
+use semver::{Comparator, Op, Version};
 use serde::{Deserialize, Serialize};
 use strum_macros::{EnumCount, VariantArray};
 
@@ -251,11 +251,14 @@ impl PkgOverrides {
         &'a self,
         target: &'a str,
         cfgs: &'a [Cfg],
-        binstall_version: &'a Version,
+        binstall_version: &Version,
     ) -> impl Iterator<Item = &'a PkgOverride> + Clone {
         let name = self.0.get(&Platform::Name(target.to_owned()));
+        // Cloning a version without pre-release or build metadata doesn't
+        // allocate.
+        let binstall_version = binstall_version.clone();
         let cfgs = self.0.iter().filter_map(move |(p, o)| match p {
-            Platform::Cfg(p) if cfg_matches(p, cfgs, binstall_version) => Some(o),
+            Platform::Cfg(p) if cfg_matches(p, cfgs, &binstall_version) => Some(o),
             _ => None,
         });
         name.into_iter().chain(cfgs)
@@ -271,7 +274,13 @@ fn cfg_matches(expr: &CfgExpr, cfgs: &[Cfg], binstall_version: &Version) -> bool
         CfgExpr::All(e) => e.iter().all(matches),
         CfgExpr::Any(e) => e.iter().any(matches),
         CfgExpr::Value(Cfg::KeyPair(key, min)) if key.name == "binstall_version_at_least" => {
-            VersionReq::parse(&format!(">={min}")).is_ok_and(|req| req.matches(binstall_version))
+            min.parse().is_ok_and(|min| {
+                Comparator {
+                    op: Op::GreaterEq,
+                    ..min
+                }
+                .matches(binstall_version)
+            })
         }
         e => e.matches(cfgs),
     }
