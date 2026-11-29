@@ -126,7 +126,8 @@ We provide a first-party, minimal action that installs Binstall:
 ```
 
 Before running the downloaded Binstall, the action checks it with [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) against the provenance attested by Binstall's release workflow, so a tampered release asset is caught without trusting Binstall to check itself.
-With the default `auto`, the check is skipped with a warning when `gh` isn't installed (it is on GitHub-hosted runners) or the version predates attestations (before 1.19.0); `true` fails instead, and `false` turns the check off.
+With the default `auto`, the check is skipped with a warning when `gh` isn't installed (it is on GitHub-hosted runners), the job runs on GitHub Enterprise Server or GHE.com (its token is not for github.com), or the version predates attestations (before 1.19.0); `true` fails instead, and `false` turns the check off.
+Only `gh` gets the job's token, not the installed Binstall.
 
 For more features, we recommend the excellent
 [taiki-e/install-action](https://github.com/marketplace/actions/install-development-tools),
