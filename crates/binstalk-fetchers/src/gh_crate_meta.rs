@@ -59,26 +59,6 @@ struct Resolved {
     name: Option<CompactString>,
 }
 
-/// A verifier of the GitHub attestations of `resolved`, if it is a GitHub
-/// release asset.
-#[cfg(feature = "github-attestations")]
-fn attestations_verifier(resolved: &Resolved) -> Option<SignatureVerifier> {
-    use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
-
-    use crate::GithubAttestationsVerifier;
-
-    let artifact = GhReleaseArtifact::try_extract_from_url(&resolved.url)?;
-    Some(SignatureVerifier::GithubAttestations(Box::new(
-        GithubAttestationsVerifier::new(artifact.release),
-    )))
-}
-
-/// GitHub attestations cannot be verified without the `github-attestations` feature.
-#[cfg(not(feature = "github-attestations"))]
-fn attestations_verifier(_resolved: &Resolved) -> Option<SignatureVerifier> {
-    None
-}
-
 /// Write `template` back to `s`, in the syntax [`Template::parse`] reads.
 ///
 /// `s` is cleared first, so that one buffer can be reused for every
@@ -564,7 +544,7 @@ impl GhCrateMetaFound {
         // The same verifier as `download_and_extract`.
         let signing = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => None,
-            (SignaturePolicy::Require, None) => match attestations_verifier(resolved) {
+            (SignaturePolicy::Require, None) => match SignatureVerifier::github_attestations(&resolved.url) {
                 Some(_) => Some((SigningAlgorithm::GithubAttestations, "".into())),
                 None => return Err(FetchError::MissingSignature),
             },
@@ -587,7 +567,7 @@ impl GhCrateMetaFound {
             }
             // Without a signing section, a GitHub release asset can still be
             // attested by its repository.
-            (SignaturePolicy::Require, None) => match attestations_verifier(resolved) {
+            (SignaturePolicy::Require, None) => match SignatureVerifier::github_attestations(&resolved.url) {
                 Some(verifier) => verifier,
                 None => return Err(FetchError::MissingSignature),
             },
@@ -598,7 +578,7 @@ impl GhCrateMetaFound {
             }
             #[cfg(feature = "github-attestations")]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                attestations_verifier(resolved).ok_or_else(|| {
+                SignatureVerifier::github_attestations(&resolved.url).ok_or_else(|| {
                     error!(
                         url=%resolved.url,
                         "Only GitHub release assets can have GitHub attestations"

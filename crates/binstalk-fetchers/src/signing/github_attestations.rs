@@ -83,7 +83,7 @@ impl GithubAttestationsVerifier {
         let count = bundles.len();
         // Only reported if no bundle is accepted: a repository can have other
         // attestations of the package, an SBOM say, next to its provenance.
-        let mut reasons = Vec::with_capacity(count);
+        let mut reasons = Vec::new();
         for bundle in bundles {
             match self.verify_bundle(bundle, digest) {
                 Ok(attested_by) => return Ok(attested_by),

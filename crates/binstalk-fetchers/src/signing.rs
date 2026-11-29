@@ -29,6 +29,25 @@ impl SignatureVerifier {
         }
     }
 
+    /// A verifier of the GitHub attestations of the package at `url`, if it
+    /// is a GitHub release asset.
+    #[cfg(feature = "github-attestations")]
+    pub fn github_attestations(url: &url::Url) -> Option<Self> {
+        use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
+
+        let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
+        Some(Self::GithubAttestations(Box::new(
+            GithubAttestationsVerifier::new(artifact.release),
+        )))
+    }
+
+    /// GitHub attestations cannot be verified without the
+    /// `github-attestations` feature.
+    #[cfg(not(feature = "github-attestations"))]
+    pub fn github_attestations(_url: &url::Url) -> Option<Self> {
+        None
+    }
+
     pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
         match self {
             Self::Noop => Ok(Box::new(())),
