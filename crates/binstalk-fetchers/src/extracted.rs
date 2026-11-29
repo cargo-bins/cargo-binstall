@@ -1,4 +1,5 @@
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -29,6 +30,18 @@ impl Extracted {
     pub fn files(&self) -> &ExtractedFiles {
         &self.files
     }
+}
+
+/// Remove what a failed extraction wrote to `dst`, which can be as much as
+/// the unpack limit for a decompression bomb, before the next fetcher is
+/// tried.
+pub(crate) async fn remove_failed_extraction(dst: &Path) {
+    let dst = dst.to_owned();
+    // A package of a single binary is extracted to the file `dst`.
+    let _ = tokio::task::spawn_blocking(move || {
+        fs::remove_dir_all(&dst).or_else(|_| fs::remove_file(&dst))
+    })
+    .await;
 }
 
 /// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)

@@ -215,10 +215,10 @@ impl Manifests {
 mod tests {
     use super::*;
     use crate::binstall_crates_v1::append_to_path;
+    use binstalk_types::TempDir;
     use binstalk_types::crate_info::{CrateInfo, CrateSource};
     use std::fs::File;
     use std::io::Write;
-    use tempfile::TempDir;
 
     #[test]
     fn test_list_and_prune() {

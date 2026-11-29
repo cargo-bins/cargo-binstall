@@ -140,7 +140,7 @@ mod test {
 
     #[test]
     fn registry_token_on_the_same_host() {
-        let cargo_home = tempfile::tempdir().unwrap();
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
         fs::write(
             cargo_home.path().join("credentials.toml"),
             "[registries.artifactory]\ntoken = \"Bearer secret\"\n",
@@ -187,7 +187,7 @@ mod test {
             );
             env::set_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN", "env-token");
         }
-        let cargo_home = tempfile::tempdir().unwrap();
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
         let cargo_config = CargoConfig::load_from_reader(
             "[registries.b]\nindex = \"sparse+https://b.example.com/\"\n[registries.a]\nindex = \"sparse+https://a.example.com/\"\n"
                 .as_bytes(),

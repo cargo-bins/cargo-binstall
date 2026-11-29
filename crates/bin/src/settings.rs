@@ -82,7 +82,7 @@ mod test {
 
     #[test]
     fn mirrors_from_settings() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path().join("binstall.toml");
         fs::write(
             &path,
