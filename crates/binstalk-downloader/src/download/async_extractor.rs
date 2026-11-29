@@ -281,7 +281,7 @@ mod tests {
         let content: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
 
         for fmt in FMTS {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = binstalk_types::TempDir::new().unwrap();
             let path = dir.path().join("bin-mycrate");
 
             let extracted = extract_compressed_bin(
@@ -301,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn concatenated_streams_are_one_file() {
         for fmt in FMTS {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = binstalk_types::TempDir::new().unwrap();
             let path = dir.path().join("bin");
 
             let mut data = compress(fmt, b"hello, ");
@@ -323,7 +323,7 @@ mod tests {
     #[tokio::test]
     async fn truncated_stream_is_an_error() {
         for fmt in FMTS {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = binstalk_types::TempDir::new().unwrap();
             let path = dir.path().join("bin");
 
             let mut data = compress(fmt, &[0x42; 4096]);
@@ -343,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn uncompressed_data_is_an_error() {
         for fmt in FMTS {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = binstalk_types::TempDir::new().unwrap();
             let path = dir.path().join("bin");
 
             extract_compressed_bin(
@@ -373,7 +373,7 @@ mod tests {
         }
         let tgz = compress(CompressionFmt::Gz, &builder.into_inner().unwrap());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path().join("out");
 
         let budget = UnpackBudget::new(UnpackLimit::new((1 << 20) + (1 << 19)));
@@ -400,7 +400,7 @@ mod tests {
 
         for fmt in FMTS {
             let data = compress(fmt, &zeros);
-            let dir = tempfile::tempdir().unwrap();
+            let dir = binstalk_types::TempDir::new().unwrap();
             let path = dir.path().join("bin");
 
             let budget = UnpackBudget::new(UnpackLimit::new(1 << 20));
@@ -420,5 +420,23 @@ mod tests {
                 .unwrap();
             assert_eq!(fs::metadata(&path).unwrap().len(), 4 << 20, "{fmt}");
         }
+    }
+
+    #[tokio::test]
+    async fn stream_error_waits_for_the_writer() {
+        let dir = binstalk_types::TempDir::new().unwrap();
+        let path = dir.path().join("bin");
+        let chunks = stream::iter([
+            Ok(Bytes::from(vec![1; 1 << 20])),
+            Ok(Bytes::from(vec![2; 1 << 20])),
+            Err(DownloadError::from(io::Error::other("connection reset"))),
+        ]);
+
+        extract_bin(chunks, &path, UnpackBudget::new(UnpackLimit::DEFAULT))
+            .await
+            .unwrap_err();
+
+        // Nothing writes to `path` any more, so it can be removed.
+        assert_eq!(fs::metadata(&path).unwrap().len(), 2 << 20);
     }
 }
