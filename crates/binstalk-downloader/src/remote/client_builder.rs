@@ -5,7 +5,7 @@ use super::{Error, Mirror, proxy::ClientBuilderExt};
 /// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
 /// it, see [`Client::default_builder`](super::Client::default_builder).
 ///
-/// reqwest's own settings take the builder by value, use
+/// reqwest's own settings take the builder by value, so use
 /// [`ClientBuilder::map`] for those.
 #[derive(Debug)]
 pub struct ClientBuilder {
