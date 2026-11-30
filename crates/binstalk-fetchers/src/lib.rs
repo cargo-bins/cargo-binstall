@@ -864,21 +864,24 @@ mod test {
             }
         });
 
-        Client::new(
+        let builder = Client::default_builder(
             "user-agent",
             None,
             true,
             Default::default(),
-            NonZeroU16::new(1000).unwrap(),
-            NonZeroU64::new(1000).unwrap(),
-            [],
+            &mut std::iter::empty(),
         )
-        .unwrap()
-        .with_mirrors(
+        .mirrors(
             froms
                 .iter()
                 .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
+        );
+        Client::from_builder(
+            builder,
+            NonZeroU16::new(1000).unwrap(),
+            NonZeroU64::new(1000).unwrap(),
         )
+        .unwrap()
     }
 
     /// A mirror that 404s a repository's page may not serve the website's

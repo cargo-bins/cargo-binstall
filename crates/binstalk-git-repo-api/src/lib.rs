@@ -38,19 +38,22 @@ mod test {
             }
         });
 
-        remote::Client::new(
+        let builder = remote::Client::default_builder(
             "test",
             None,
             true,
             Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            NonZeroU64::new(100).unwrap(),
-            [],
+            &mut std::iter::empty(),
         )
-        .unwrap()
-        .with_mirrors(
+        .mirrors(
             ["https://github.com/", "https://gitlab.com/"]
                 .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
+        );
+        remote::Client::from_builder(
+            builder,
+            NonZeroU16::new(10).unwrap(),
+            NonZeroU64::new(100).unwrap(),
         )
+        .unwrap()
     }
 }

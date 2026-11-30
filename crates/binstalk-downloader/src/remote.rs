@@ -27,6 +27,9 @@ pub use certificate::Certificate;
 mod dns_resolver;
 pub use dns_resolver::{DnsResolver, HickoryDnsError};
 
+mod client_builder;
+pub use client_builder::ClientBuilder;
+
 mod mirror;
 pub use mirror::{Mirror, MirrorError};
 
@@ -107,10 +110,11 @@ impl HttpError {
 struct Inner {
     client: reqwest::Client,
     service: DelayRequest,
+    mirrors: Box<[Mirror]>,
 }
 
 #[derive(Clone, Debug)]
-pub struct Client(Arc<Inner>, Arc<[Mirror]>);
+pub struct Client(Arc<Inner>);
 
 /// Returns the hickory-dns resolver to install on the [`reqwest::ClientBuilder`]
 /// for `dns`, or `None` to keep reqwest's default system resolver (`getaddrinfo`).
@@ -163,7 +167,7 @@ impl Client {
         )
     }
 
-    /// Constructs a default [`reqwest::ClientBuilder`].
+    /// Constructs a default [`ClientBuilder`].
     ///
     /// This may be used alongside [`Client::from_builder`] to start from reasonable
     /// defaults, but still be able to customise the reqwest instance. Arguments are
@@ -174,7 +178,7 @@ impl Client {
         allow_insecure_http: bool,
         dns: DnsResolver,
         certificates: &mut dyn Iterator<Item = Certificate>,
-    ) -> reqwest::ClientBuilder {
+    ) -> ClientBuilder {
         let mut builder = reqwest::ClientBuilder::new()
             .user_agent(user_agent)
             .https_only(!allow_insecure_http)
@@ -200,47 +204,29 @@ impl Client {
             builder = builder.http3_congestion_bbr().tls_early_data(true);
         }
 
-        builder
+        builder.into()
     }
 
-    /// Construct a custom client from a [`reqwest::ClientBuilder`].
+    /// Construct a custom client from a [`ClientBuilder`].
     ///
     /// You may want to also use [`Client::default_builder`].
     pub fn from_builder(
-        builder: reqwest::ClientBuilder,
+        builder: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
     ) -> Result<Self, Error> {
-        let client = builder.build()?;
+        let ClientBuilder { inner, mirrors } = builder;
+        let client = inner.build()?;
 
-        Ok(Client(
-            Arc::new(Inner {
-                client: client.clone(),
-                service: DelayRequest::new(
-                    num_request,
-                    Duration::from_millis(per_millis.get() as u64),
-                    client,
-                ),
-            }),
-            Arc::default(),
-        ))
-    }
-
-    /// Send the requests for urls under a [`Mirror`]'s prefix to the mirror
-    /// instead, see [`Mirror`].
-    ///
-    /// When several mirrors match a url, the one with the longest prefix is
-    /// used. Response urls under a mirror are mapped back, so callers see the
-    /// urls they asked for.
-    pub fn with_mirrors(mut self, mirrors: impl IntoIterator<Item = Mirror>) -> Self {
-        self.1 = mirrors
-            .into_iter()
-            .map(|mut mirror| {
-                mirror.extract_auth(&self.0.client);
-                mirror
-            })
-            .collect();
-        self
+        Ok(Client(Arc::new(Inner {
+            client: client.clone(),
+            service: DelayRequest::new(
+                num_request,
+                Duration::from_millis(per_millis.get() as u64),
+                client,
+            ),
+            mirrors: mirrors.into(),
+        })))
     }
 
     /// Whether requests for `url` are sent to a [`Mirror`].
@@ -248,7 +234,7 @@ impl Client {
     /// What a mirror answers for a host's own pages and APIs can't be
     /// relied on, e.g. a 404 may only mean that it doesn't proxy them.
     pub fn is_mirrored(&self, url: &Url) -> bool {
-        mirror::is_mirrored(&self.1, url)
+        mirror::is_mirrored(&self.0.mirrors, url)
     }
 
     /// Return inner reqwest client.
@@ -378,7 +364,7 @@ impl Client {
     /// Have `request` sent to its mirror, if there is one, before it is
     /// given to [`Client::send_request`] with the mirror returned.
     fn mirror(&self, request: &mut Request) -> Option<&Mirror> {
-        mirror::rewrite(&self.1, request)
+        mirror::rewrite(&self.0.mirrors, request)
     }
 
     /// * `request` - `Request::try_clone` must always return `Some`.
@@ -400,13 +386,7 @@ impl Client {
                     Ok(response)
                 }
             })
-            .map(|inner| Response {
-                unmirrored_url: mirror
-                    .and_then(|mirror| mirror::unmirror(mirror, inner.url()))
-                    .map(Box::new),
-                inner,
-                method: request.method().clone(),
-            })
+            .map(|response| Response::new(response, request.method().clone(), mirror))
             .map_err(|err| {
                 Error::Http(Box::new(HttpError {
                     method: request.method().clone(),
@@ -618,6 +598,24 @@ mod tests {
         Duration::from_secs(secs)
     }
 
+    /// A client allowing plaintext HTTP, with `mirrors`.
+    fn test_client_with_mirrors(mirrors: impl IntoIterator<Item = Mirror>) -> Client {
+        let builder = Client::default_builder(
+            "cargo-binstall-test",
+            None,
+            true,
+            DnsResolver::default(),
+            &mut std::iter::empty(),
+        )
+        .mirrors(mirrors);
+        Client::from_builder(
+            builder,
+            NonZeroU16::new(10).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap()
+    }
+
     fn test_client(allow_insecure_http: bool) -> Client {
         Client::new(
             "cargo-binstall-test",
@@ -778,11 +776,10 @@ mod tests {
             heads
         });
 
-        let client = test_client(true).with_mirrors([format!(
-            "https://github.com/=http://user:pass@{addr}/m/"
-        )
-        .parse()
-        .unwrap()]);
+        let client =
+            test_client_with_mirrors([format!("https://github.com/=http://user:pass@{addr}/m/")
+                .parse()
+                .unwrap()]);
         assert!(client.is_mirrored(&Url::parse("https://github.com/o/r").unwrap()));
         assert!(!client.is_mirrored(&Url::parse("https://gitlab.com/o/r").unwrap()));
         let response = client
@@ -825,10 +822,9 @@ mod tests {
             &[b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
         );
 
-        let client =
-            test_client(true).with_mirrors([format!("https://github.com/=http://{addr}/m/")
-                .parse()
-                .unwrap()]);
+        let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
+            .parse()
+            .unwrap()]);
         let url = Url::parse(&format!("http://{addr}/m/o/r")).unwrap();
         let response = client.get(url.clone()).send(true).await.unwrap();
         assert_eq!(response.url(), &url);

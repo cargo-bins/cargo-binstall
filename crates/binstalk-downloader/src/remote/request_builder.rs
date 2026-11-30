@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
 use reqwest::Method;
 
-use super::{Client, Error, HttpError, StatusCode, Url, header};
+use super::{Client, Error, HttpError, Mirror, StatusCode, Url, header, mirror};
 
 pub use reqwest::Body;
 
@@ -97,14 +97,26 @@ impl RequestBuilder {
 
 #[derive(Debug)]
 pub struct Response {
-    pub(super) inner: reqwest::Response,
-    pub(super) method: Method,
+    inner: reqwest::Response,
+    method: Method,
     /// [`Self::url`] when the response came from a mirror: the url it
     /// mirrors. Boxed, since it is normally `None`.
-    pub(super) unmirrored_url: Option<Box<Url>>,
+    unmirrored_url: Option<Box<Url>>,
 }
 
 impl Response {
+    /// * `mirror` - The mirror the request was sent to, see
+    ///   [`Client::mirror`].
+    pub(super) fn new(inner: reqwest::Response, method: Method, mirror: Option<&Mirror>) -> Self {
+        Self {
+            unmirrored_url: mirror
+                .and_then(|mirror| mirror::unmirror(mirror, inner.url()))
+                .map(Box::new),
+            inner,
+            method,
+        }
+    }
+
     pub fn bytes(self) -> impl Future<Output = Result<Bytes, Error>> {
         self.inner.bytes().map_err(Error::from)
     }

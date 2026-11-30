@@ -137,18 +137,16 @@ pub fn install_crates(
         .unwrap_or(30);
     if timeout != 0 {
         let timeout = Duration::from_secs(timeout);
-        client_builder = client_builder
-            .connect_timeout(timeout)
-            .read_timeout(timeout);
+        client_builder =
+            client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
     }
 
     let client = Client::from_builder(
-        client_builder,
+        client_builder.mirrors(settings.mirrors),
         rate_limit.duration,
         rate_limit.request_count,
     )
-    .map_err(BinstallError::from)?
-    .with_mirrors(settings.mirrors);
+    .map_err(BinstallError::from)?;
 
     let gh_api_client = args
         .github_token

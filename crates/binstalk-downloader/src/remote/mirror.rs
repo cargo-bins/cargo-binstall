@@ -1,5 +1,8 @@
 use std::{fmt, str::FromStr};
 
+use base64::{Engine, prelude::BASE64_STANDARD};
+use binstalk_types::redact_url_userinfo;
+use percent_encoding::percent_decode_str;
 use reqwest::{
     Request,
     header::{AUTHORIZATION, HeaderValue},
@@ -23,7 +26,10 @@ use url::{Position, Url};
 #[derive(Clone)]
 pub struct Mirror {
     from: Url,
+    /// As given, with its credentials, see [`Mirror::to`].
     to: Url,
+    /// `to` without its credentials, which are in `auth`.
+    base: Url,
     auth: Option<HeaderValue>,
 }
 
@@ -55,7 +61,7 @@ impl Mirror {
                 || url.query().is_some()
                 || url.fragment().is_some()
             {
-                return Err(MirrorError::NotAPrefix(redact(url).into()));
+                return Err(MirrorError::NotAPrefix(redact(url)));
             }
             // So that the prefix ends at a path segment.
             if !url.path().ends_with('/') {
@@ -63,13 +69,19 @@ impl Mirror {
             }
         }
         if !from.username().is_empty() || from.password().is_some() {
-            return Err(MirrorError::CredentialsInFrom(redact(&from).into()));
+            return Err(MirrorError::CredentialsInFrom(redact(&from)));
         }
+
+        let auth = basic_auth(&to);
+        let mut base = to.clone();
+        let _ = base.set_username("");
+        let _ = base.set_password(None);
 
         Ok(Self {
             from,
             to,
-            auth: None,
+            base,
+            auth,
         })
     }
 
@@ -89,18 +101,6 @@ impl Mirror {
     /// The prefix they are sent to instead, with its credentials, if any.
     pub fn to(&self) -> &Url {
         &self.to
-    }
-
-    /// Moves the credentials in `to` into a basic auth header, built by
-    /// `client` (reqwest turns them into one).
-    pub(super) fn extract_auth(&mut self, client: &reqwest::Client) {
-        if self.to.username().is_empty() && self.to.password().is_none() {
-            return;
-        }
-        if let Ok(request) = client.get(self.to.clone()).build() {
-            self.auth = request.headers().get(AUTHORIZATION).cloned();
-            self.to = request.url().clone();
-        }
     }
 
     /// The path of `url` after the prefix `prefix`, if it is under it.
@@ -131,23 +131,29 @@ impl FromStr for Mirror {
     }
 }
 
-/// The url with its credentials hidden: a token may be given as the user
-/// alone, `https://TOKEN@host/`.
-fn redact(url: &Url) -> String {
+fn redact(url: &Url) -> Box<str> {
+    redact_url_userinfo(url.as_str()).to_string().into()
+}
+
+/// The basic auth header for the credentials in `url`, if it has any.
+fn basic_auth(url: &Url) -> Option<HeaderValue> {
     if url.username().is_empty() && url.password().is_none() {
-        return url.as_str().to_owned();
+        return None;
     }
-    let mut url = url.clone();
-    let _ = url.set_username("***");
-    if url.password().is_some() {
-        let _ = url.set_password(Some("***"));
-    }
-    url.into()
+    let mut credentials = percent_decode_str(url.username()).collect::<Vec<u8>>();
+    credentials.push(b':');
+    credentials.extend(percent_decode_str(url.password().unwrap_or_default()));
+
+    let mut header =
+        HeaderValue::try_from(format!("Basic {}", BASE64_STANDARD.encode(credentials)))
+            .expect("base64 is a valid header value");
+    header.set_sensitive(true);
+    Some(header)
 }
 
 impl fmt::Display for Mirror {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}={}", self.from, redact(&self.to))
+        write!(f, "{}={}", self.from, redact_url_userinfo(self.to.as_str()))
     }
 }
 
@@ -179,7 +185,7 @@ pub(super) fn is_mirrored(mirrors: &[Mirror], url: &Url) -> bool {
 pub(super) fn rewrite<'m>(mirrors: &'m [Mirror], request: &mut Request) -> Option<&'m Mirror> {
     let (mirror, matched) = find(mirrors, request.url())?;
     let url = request.url();
-    let new = Mirror::replace_prefix(url, &url.path()[matched..], &mirror.to);
+    let new = Mirror::replace_prefix(url, &url.path()[matched..], &mirror.base);
     *request.url_mut() = new;
 
     let headers = request.headers_mut();
@@ -195,7 +201,7 @@ pub(super) fn rewrite<'m>(mirrors: &'m [Mirror], request: &mut Request) -> Optio
 /// it mirrors, so that callers see the urls they asked for, e.g. when
 /// following redirects.
 pub(super) fn unmirror(mirror: &Mirror, url: &Url) -> Option<Url> {
-    let rest = Mirror::strip_prefix(&mirror.to, url)?;
+    let rest = Mirror::strip_prefix(&mirror.base, url)?;
     Some(Mirror::replace_prefix(url, rest, &mirror.from))
 }
 
@@ -210,15 +216,7 @@ mod tests {
     }
 
     fn mirrors(specs: &[&str]) -> Vec<Mirror> {
-        let client = reqwest::Client::builder().build().unwrap();
-        specs
-            .iter()
-            .map(|spec| {
-                let mut mirror: Mirror = spec.parse().unwrap();
-                mirror.extract_auth(&client);
-                mirror
-            })
-            .collect()
+        specs.iter().map(|spec| spec.parse().unwrap()).collect()
     }
 
     fn rewritten(mirrors: &[Mirror], from: &str) -> Option<String> {
@@ -342,7 +340,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             token_as_user.to_string(),
-            "https://github.com/=https://***@mirror.example.com/"
+            "https://github.com/=https://<redacted>@mirror.example.com/"
         );
 
         // Requests that are not mirrored keep their headers.
