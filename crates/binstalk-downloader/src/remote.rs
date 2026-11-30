@@ -207,15 +207,16 @@ impl Client {
         builder.into()
     }
 
-    /// Construct a custom client from a [`ClientBuilder`].
+    /// Construct a custom client from a [`ClientBuilder`], or a
+    /// [`reqwest::ClientBuilder`].
     ///
     /// You may want to also use [`Client::default_builder`].
     pub fn from_builder(
-        builder: ClientBuilder,
+        builder: impl Into<ClientBuilder>,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
     ) -> Result<Self, Error> {
-        let ClientBuilder { inner, mirrors } = builder;
+        let ClientBuilder { inner, mirrors } = builder.into();
         let client = inner.build()?;
 
         Ok(Client(Arc::new(Inner {
