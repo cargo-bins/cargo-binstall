@@ -30,15 +30,21 @@ target="$("$1" -vV | sed -n 's/^build-target: //p')"
 install() {
     : >"$HTTPS_SERVER_LOG"
     # Anything but the mirror, which is in NO_PROXY, goes to a closed port.
-    HTTPS_PROXY=http://127.0.0.1:9 "$1" binstall --force \
+    HTTPS_PROXY=http://127.0.0.1:9 GITHUB_TOKEN=ghp_e2eMirrorTestTokenNotSent "$1" binstall --force \
         --manifest-path manifests/signing-Cargo.toml --no-confirm \
         --strategies crate-meta-data --skip-signatures --targets "$target" \
         --pkg-url "$pkg_url" "${@:2}" signing-test
 
     cat "$HTTPS_SERVER_LOG"
-    # Downloaded from the mirror, with its credentials: base64("us:p@ss").
-    grep -qE "^GET /$release_path/signing-test.tar .*Authorization: Basic dXM6cEBzcw==\$" \
-        "$HTTPS_SERVER_LOG"
+    # Everything was asked from the mirror, with its credentials:
+    # base64("us:p@ss"). A request sent elsewhere fails at the closed port,
+    # and binstall goes on without it, so it shows up as a missing line.
+    auth="Authorization: Basic dXM6cEBzcw=="
+    diff <(LC_ALL=C sort "$HTTPS_SERVER_LOG") - <<LOG
+GET /$release_path/signing-test.tar $auth
+HEAD /gh/cargo-bins/mirror-e2e-test $auth
+HEAD /gh/cargo-bins/mirror-e2e-test/ $auth
+LOG
 }
 
 install "$1" --mirror "$mirror"

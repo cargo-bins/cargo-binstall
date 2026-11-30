@@ -63,3 +63,35 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_http_proxy_accepts_libcurl_formats() {
+        for proxy in [
+            "",
+            "proxy.example",
+            "user:pass@proxy.example:3128",
+            "https://proxy.example",
+            "socks5://proxy.example:1080",
+        ] {
+            ClientBuilder::from(reqwest::ClientBuilder::new())
+                .cargo_http_proxy(proxy)
+                .unwrap()
+                .inner
+                .build()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn cargo_http_proxy_rejects_invalid_proxy() {
+        assert!(
+            ClientBuilder::from(reqwest::ClientBuilder::new())
+                .cargo_http_proxy("http://[::1")
+                .is_err()
+        );
+    }
+}

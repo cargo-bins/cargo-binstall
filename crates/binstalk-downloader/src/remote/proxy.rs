@@ -27,7 +27,7 @@ pub(super) fn libcurl_proxy_url(proxy: &str) -> Result<Url, url::ParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::ClientBuilder, *};
+    use super::*;
 
     #[test]
     fn libcurl_proxy_url_matches_libcurl_defaults() {
@@ -63,33 +63,6 @@ mod tests {
                 .unwrap()
                 .port_or_known_default(),
             Some(80)
-        );
-    }
-
-    #[test]
-    fn cargo_http_proxy_accepts_libcurl_formats() {
-        for proxy in [
-            "",
-            "proxy.example",
-            "user:pass@proxy.example:3128",
-            "https://proxy.example",
-            "socks5://proxy.example:1080",
-        ] {
-            ClientBuilder::from(reqwest::ClientBuilder::new())
-                .cargo_http_proxy(proxy)
-                .unwrap()
-                .inner
-                .build()
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn cargo_http_proxy_rejects_invalid_proxy() {
-        assert!(
-            ClientBuilder::from(reqwest::ClientBuilder::new())
-                .cargo_http_proxy("http://[::1")
-                .is_err()
         );
     }
 }
