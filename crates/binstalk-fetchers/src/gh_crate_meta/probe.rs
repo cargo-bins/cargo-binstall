@@ -393,7 +393,9 @@ impl Probe {
     /// A repository whose candidates are all of one release isn't asked:
     /// its asset list or the API tells that the release is missing with one
     /// request just as well, e.g. for a `pkg-url` pointing at
-    /// cargo-quickinstall, which has a release per crate version.
+    /// cargo-quickinstall, which has a release per crate version. Unless they
+    /// are sent to a mirror, whose 404 for the asset list may only mean that
+    /// it doesn't serve it.
     ///
     /// A private repository on github.com is asked with the token.
     ///
@@ -407,24 +409,22 @@ impl Probe {
             .iter()
             .filter_map(|candidate| {
                 let ReleaseTag { repo, tag } = candidate.release_tag.as_ref()?;
-                Some((repo, (tag.as_str(), candidate.is_private)))
+                let is_mirrored = shared.client.is_mirrored(&candidate.url);
+                Some((repo, (tag.as_str(), candidate.is_private, is_mirrored)))
             })
             .into_grouping_map()
             .collect::<BTreeSet<_>>();
 
         let mut missing = HashSet::new();
         for (repo, tags) in repos {
-            let is_private = tags.iter().any(|(_, is_private)| *is_private);
-            let tags = || tags.iter().map(|(tag, _)| *tag);
+            let is_private = tags.iter().any(|(_, is_private, _)| *is_private);
+            let is_mirrored = tags.iter().any(|(_, _, is_mirrored)| *is_mirrored);
+            let tags = || tags.iter().map(|(tag, ..)| *tag);
 
             let known = shared.data.context.repo_tags(repo);
             let mut known = known.lock().await;
             let unasked = known.unasked(tags());
-            // With one tag the asset list tells, but not a mirror's, whose
-            // 404 may only mean that it doesn't serve the list.
-            if !unasked.is_empty()
-                && (tags().dedup().nth(1).is_some() || shared.client.is_mirrored(repo))
-            {
+            if !unasked.is_empty() && (tags().dedup().nth(1).is_some() || is_mirrored) {
                 let listed = match GhRepo::try_extract_from_url(repo) {
                     Some(gh_repo) if is_private => {
                         shared
@@ -1571,6 +1571,52 @@ pub(super) mod test {
         assert_eq!(tags.exists("v1.0.0"), None);
         // Not asked again.
         assert!(tags.unasked(["v1.0.0", "2.0.0"]).is_empty());
+    }
+
+    /// The release of candidates sent to a mirror is asked with ls-refs even
+    /// when it is the only one, also when only the repository is mirrored.
+    #[tokio::test]
+    async fn test_drop_missing_tags_mirrored_one_release() {
+        let client = crate::test::client_with_404_mirror(BINSTALL);
+        let data = Data::new(
+            Default::default(),
+            "test".into(),
+            "0.0.0".into(),
+            Some(BINSTALL.into()),
+        );
+        // Without a request to github.com, which is not mirrored.
+        data.repo_info
+            .set(Some(RepoInfo {
+                repo: Url::parse(BINSTALL).unwrap(),
+                repository_host: RepositoryHost::GitHub,
+                subcrate: None,
+                is_private: false,
+                is_hidden: false,
+            }))
+            .unwrap();
+        let mut probe = Probe::new(
+            Arc::new(data),
+            client.clone(),
+            GhApiClient::new(client, None),
+            Some(BINSTALL),
+            None,
+            vec![
+                new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE),
+                new_candidate(BINSTALL, "v1.0.0/a.zip", OTHER_TEMPLATE),
+            ],
+        )
+        .await;
+        probe.drop_missing_tags().await;
+        // The mirror is no git server: kept, to check some other way.
+        assert_eq!(probe.candidates.len(), 2);
+
+        let tags = probe
+            .shared
+            .data
+            .context
+            .repo_tags(&Url::parse(BINSTALL).unwrap());
+        // Asked, and not again.
+        assert!(tags.lock().await.unasked(["v1.0.0"]).is_empty());
     }
 
     #[tokio::test]
