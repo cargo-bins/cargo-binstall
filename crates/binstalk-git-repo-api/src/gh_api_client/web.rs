@@ -227,7 +227,7 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
 }
 
 #[cfg(test)]
-pub(crate) mod test {
+mod test {
     use compact_str::CompactString;
 
     use super::*;
@@ -507,44 +507,6 @@ pub(crate) mod test {
         );
     }
 
-    /// A client sending github.com and gitlab.com to a local mirror that
-    /// 404s everything, as one that doesn't serve their pages.
-    pub(crate) fn client_with_404_mirror() -> remote::Client {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-            num::{NonZeroU16, NonZeroU64},
-            thread,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        // Detached: it answers until the test ends.
-        thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let _ = stream.read(&mut [0; 1024]);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
-
-        remote::Client::new(
-            "test",
-            None,
-            true,
-            Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            NonZeroU64::new(100).unwrap(),
-            [],
-        )
-        .unwrap()
-        .with_mirrors(
-            ["https://github.com/", "https://gitlab.com/"]
-                .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
-        )
-    }
-
     /// A 404 from a mirror doesn't mean the release is missing.
     #[tokio::test]
     async fn test_mirror_404_is_unknown() {
@@ -555,7 +517,7 @@ pub(crate) mod test {
             },
             tag: CompactString::const_new("v1"),
         };
-        let page = ReleaseAssetsPage::fetch(&client_with_404_mirror(), &release).await;
+        let page = ReleaseAssetsPage::fetch(&crate::test::client_with_404_mirror(), &release).await;
         assert_eq!(page.lists(["a.tgz"]), ReleaseAssets::Unknown);
     }
 }

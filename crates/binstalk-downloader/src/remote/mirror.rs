@@ -158,15 +158,11 @@ impl fmt::Debug for Mirror {
 }
 
 /// Finds the mirror with the longest `from` prefix of `url`.
-fn find<'m>(
-    mirrors: &'m [Mirror],
-    url: &Url,
-    prefix: impl Fn(&Mirror) -> &Url,
-) -> Option<(&'m Mirror, usize)> {
+fn find<'m>(mirrors: &'m [Mirror], url: &Url) -> Option<(&'m Mirror, usize)> {
     mirrors
         .iter()
         .filter_map(|mirror| {
-            Mirror::strip_prefix(prefix(mirror), url)
+            Mirror::strip_prefix(&mirror.from, url)
                 .map(|rest| (mirror, url.path().len() - rest.len()))
         })
         .max_by_key(|(_, matched)| *matched)
@@ -174,14 +170,14 @@ fn find<'m>(
 
 /// Whether `url` is sent to a mirror.
 pub(super) fn is_mirrored(mirrors: &[Mirror], url: &Url) -> bool {
-    find(mirrors, url, |mirror| &mirror.from).is_some()
+    find(mirrors, url).is_some()
 }
 
 /// Sends `request` to its mirror, if there is one.
 ///
 /// Returns the mirror it is sent to, to [`unmirror`] the response with.
 pub(super) fn rewrite<'m>(mirrors: &'m [Mirror], request: &mut Request) -> Option<&'m Mirror> {
-    let (mirror, matched) = find(mirrors, request.url(), |mirror| &mirror.from)?;
+    let (mirror, matched) = find(mirrors, request.url())?;
     let url = request.url();
     let new = Mirror::replace_prefix(url, &url.path()[matched..], &mirror.to);
     *request.url_mut() = new;

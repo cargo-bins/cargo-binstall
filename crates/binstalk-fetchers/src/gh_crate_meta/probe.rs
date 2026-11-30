@@ -420,7 +420,11 @@ impl Probe {
             let known = shared.data.context.repo_tags(repo);
             let mut known = known.lock().await;
             let unasked = known.unasked(tags());
-            if !unasked.is_empty() && tags().dedup().nth(1).is_some() {
+            // With one tag the asset list tells, but not a mirror's, whose
+            // 404 may only mean that it doesn't serve the list.
+            if !unasked.is_empty()
+                && (tags().dedup().nth(1).is_some() || shared.client.is_mirrored(repo))
+            {
                 let listed = match GhRepo::try_extract_from_url(repo) {
                     Some(gh_repo) if is_private => {
                         shared

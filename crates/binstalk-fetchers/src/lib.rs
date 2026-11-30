@@ -381,8 +381,7 @@ fn redirected_final_url(
     client: &GhApiClient,
     url: Url,
 ) -> impl Future<Output = Result<Url, RemoteError>> + '_ {
-    // A mirror may not answer HEAD like the website it mirrors.
-    let get_after_404 = !trusts_head(&url) || client.remote_client().is_mirrored(&url);
+    let get_after_404 = !trusts_head(&url);
     client
         .remote_client()
         .get_redirected_final_url(url, get_after_404)

@@ -809,7 +809,7 @@ mod test {
             &Url::parse("https://gitlab.com/o/r/-/releases/v1/downloads/a.tgz").unwrap(),
         )
         .unwrap();
-        let client = crate::gh_api_client::web::test::client_with_404_mirror();
+        let client = crate::test::client_with_404_mirror();
         let list = AssetList::fetch(&client, &asset.listing).await;
         assert_eq!(list.lists(&asset.name), None);
     }
