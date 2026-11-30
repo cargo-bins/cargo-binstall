@@ -1,5 +1,3 @@
-use std::ops::{Deref, DerefMut};
-
 use super::{Error, Mirror, proxy::ClientBuilderExt};
 
 /// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
@@ -38,20 +36,6 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
             inner,
             mirrors: Vec::new(),
         }
-    }
-}
-
-impl Deref for ClientBuilder {
-    type Target = reqwest::ClientBuilder;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for ClientBuilder {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }
 
