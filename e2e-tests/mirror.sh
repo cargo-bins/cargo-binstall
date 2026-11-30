@@ -30,6 +30,7 @@ target="$("$1" -vV | sed -n 's/^build-target: //p')"
 install() {
     : >"$HTTPS_SERVER_LOG"
     # Anything but the mirror, which is in NO_PROXY, goes to a closed port.
+    # A fake token keeps CI's real one out of this log, which has `Authorization`.
     HTTPS_PROXY=http://127.0.0.1:9 GITHUB_TOKEN=ghp_e2eMirrorTestTokenNotSent "$1" binstall --force \
         --manifest-path manifests/signing-Cargo.toml --no-confirm \
         --strategies crate-meta-data --skip-signatures --targets "$target" \
