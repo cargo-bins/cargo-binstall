@@ -1577,14 +1577,17 @@ pub(super) mod test {
     /// when it is the only one, also when only the repository is mirrored.
     #[tokio::test]
     async fn test_drop_missing_tags_mirrored_one_release() {
-        let client = crate::test::client_with_404_mirror(BINSTALL);
+        // A mirror of the repository only: its url, without the trailing
+        // `/` of the prefix, is not under it. Its git server is mirrored too,
+        // so that ls-refs is answered without asking github.com.
+        let client = crate::test::client_with_404_mirror(&[BINSTALL, &format!("{BINSTALL}.git")]);
         let data = Data::new(
             Default::default(),
             "test".into(),
             "0.0.0".into(),
             Some(BINSTALL.into()),
         );
-        // Without a request to github.com, which is not mirrored.
+        // What `get_repo_info` finds, without asking github.com.
         data.repo_info
             .set(Some(RepoInfo {
                 repo: Url::parse(BINSTALL).unwrap(),
@@ -1607,7 +1610,7 @@ pub(super) mod test {
         )
         .await;
         probe.drop_missing_tags().await;
-        // The mirror is no git server: kept, to check some other way.
+        // The mirror's git server 404s: kept, to check some other way.
         assert_eq!(probe.candidates.len(), 2);
 
         let tags = probe

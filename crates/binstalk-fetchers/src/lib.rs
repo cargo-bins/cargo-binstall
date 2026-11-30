@@ -843,9 +843,9 @@ mod test {
         );
     }
 
-    /// A client sending urls under `from` to a local mirror that 404s
-    /// everything, as one that doesn't serve the website's pages.
-    pub(crate) fn client_with_404_mirror(from: &str) -> Client {
+    /// A client sending urls under each of `froms` to a local mirror that
+    /// 404s everything, as one that doesn't serve the website's pages.
+    pub(crate) fn client_with_404_mirror(froms: &[&str]) -> Client {
         use std::{
             io::{Read, Write},
             net::TcpListener,
@@ -874,14 +874,18 @@ mod test {
             [],
         )
         .unwrap()
-        .with_mirrors([format!("{from}=http://{addr}/m/").parse().unwrap()])
+        .with_mirrors(
+            froms
+                .iter()
+                .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
+        )
     }
 
     /// A mirror that 404s a repository's page may not serve the website's
     /// pages at all: the repository is not taken as hidden.
     #[tokio::test]
     async fn test_repo_behind_mirror_not_hidden() {
-        let gh_client = GhApiClient::new(client_with_404_mirror("https://github.com/"), None);
+        let gh_client = GhApiClient::new(client_with_404_mirror(&["https://github.com/"]), None);
         let data = Data::new(
             Default::default(),
             "cargo-binstall".into(),
