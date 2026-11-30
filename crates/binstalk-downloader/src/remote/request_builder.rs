@@ -86,8 +86,8 @@ impl RequestBuilder {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
                 Ok(ref mut request) => {
-                    client.mirror(request);
-                    client.send_request(request, error_for_status).await
+                    let mirror = client.mirror(request);
+                    client.send_request(request, mirror, error_for_status).await
                 }
                 Err(err) => Err(err.into()),
             }

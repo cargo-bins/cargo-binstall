@@ -22,7 +22,7 @@ mod error;
 mod graphql;
 mod release_artifacts;
 mod repo_info;
-mod web;
+pub(crate) mod web;
 
 pub(crate) use common::check_http_status_and_header;
 pub use error::{GhApiContextError, GhApiError, GhGraphQLErrors};

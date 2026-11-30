@@ -62,7 +62,7 @@ impl Mirror {
                 url.set_path(&format!("{}/", url.path()));
             }
         }
-        if from.has_authority() && (!from.username().is_empty() || from.password().is_some()) {
+        if !from.username().is_empty() || from.password().is_some() {
             return Err(MirrorError::CredentialsInFrom(redact(&from).into()));
         }
 
@@ -131,15 +131,18 @@ impl FromStr for Mirror {
     }
 }
 
-/// The url with its password hidden.
+/// The url with its credentials hidden: a token may be given as the user
+/// alone, `https://TOKEN@host/`.
 fn redact(url: &Url) -> String {
-    if url.password().is_some() {
-        let mut url = url.clone();
-        let _ = url.set_password(Some("***"));
-        url.into()
-    } else {
-        url.as_str().to_owned()
+    if url.username().is_empty() && url.password().is_none() {
+        return url.as_str().to_owned();
     }
+    let mut url = url.clone();
+    let _ = url.set_username("***");
+    if url.password().is_some() {
+        let _ = url.set_password(Some("***"));
+    }
+    url.into()
 }
 
 impl fmt::Display for Mirror {
@@ -176,11 +179,9 @@ pub(super) fn is_mirrored(mirrors: &[Mirror], url: &Url) -> bool {
 
 /// Sends `request` to its mirror, if there is one.
 ///
-/// Returns whether it was rewritten.
-pub(super) fn rewrite(mirrors: &[Mirror], request: &mut Request) -> bool {
-    let Some((mirror, matched)) = find(mirrors, request.url(), |mirror| &mirror.from) else {
-        return false;
-    };
+/// Returns the mirror it is sent to, to [`unmirror`] the response with.
+pub(super) fn rewrite<'m>(mirrors: &'m [Mirror], request: &mut Request) -> Option<&'m Mirror> {
+    let (mirror, matched) = find(mirrors, request.url(), |mirror| &mirror.from)?;
     let url = request.url();
     let new = Mirror::replace_prefix(url, &url.path()[matched..], &mirror.to);
     *request.url_mut() = new;
@@ -191,18 +192,15 @@ pub(super) fn rewrite(mirrors: &[Mirror], request: &mut Request) -> bool {
         headers.insert(AUTHORIZATION, auth.clone());
     }
 
-    true
+    Some(mirror)
 }
 
-/// Maps `url` under a mirror back to the url it mirrors, so that callers see
-/// the urls they asked for, e.g. when following redirects.
-pub(super) fn unmirror(mirrors: &[Mirror], url: &Url) -> Option<Url> {
-    let (mirror, matched) = find(mirrors, url, |mirror| &mirror.to)?;
-    Some(Mirror::replace_prefix(
-        url,
-        &url.path()[matched..],
-        &mirror.from,
-    ))
+/// Maps `url` under `mirror`, which a request was sent to, back to the url
+/// it mirrors, so that callers see the urls they asked for, e.g. when
+/// following redirects.
+pub(super) fn unmirror(mirror: &Mirror, url: &Url) -> Option<Url> {
+    let rest = Mirror::strip_prefix(&mirror.to, url)?;
+    Some(Mirror::replace_prefix(url, rest, &mirror.from))
 }
 
 #[cfg(test)]
@@ -229,7 +227,7 @@ mod tests {
 
     fn rewritten(mirrors: &[Mirror], from: &str) -> Option<String> {
         let mut request = Request::new(Method::GET, url(from));
-        rewrite(mirrors, &mut request).then(|| request.url().to_string())
+        rewrite(mirrors, &mut request).map(|_| request.url().to_string())
     }
 
     #[test]
@@ -342,6 +340,14 @@ mod tests {
             "Basic dXM6ZXI6cEBzcw=="
         );
         assert!(!mirrors[1].to_string().contains("p%40ss"));
+        assert!(!mirrors[1].to_string().contains("us%3Aer"));
+        let token_as_user: Mirror = "https://github.com/=https://TOKEN@mirror.example.com/"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            token_as_user.to_string(),
+            "https://github.com/=https://***@mirror.example.com/"
+        );
 
         // Requests that are not mirrored keep their headers.
         let other = request("https://gitlab.com/o/r");
@@ -354,7 +360,7 @@ mod tests {
 
         assert_eq!(
             unmirror(
-                &mirrors,
+                &mirrors[0],
                 &url("https://mirror.example.com/github/Cargo-Bins/x?a#b")
             )
             .unwrap()
@@ -362,7 +368,7 @@ mod tests {
             "https://github.com/Cargo-Bins/x?a#b"
         );
         assert_eq!(
-            unmirror(&mirrors, &url("https://mirror.example.com/gitlab/a")),
+            unmirror(&mirrors[0], &url("https://mirror.example.com/gitlab/a")),
             None
         );
     }

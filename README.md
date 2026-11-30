@@ -265,9 +265,10 @@ cargo binstall \
 Tokens for GitHub are not sent to a mirror, and its API is not used for
 packages behind one: credentials in the mirror's url, percent-encoded, are sent
 to it instead. The mirror must serve the content itself rather than redirect to
-the host it mirrors. One that also serves the repository pages, not only the
-release downloads, is asked a few requests per crate; otherwise each possible
-package name is tried. Any other host works the same way, e.g.
+the host it mirrors. A mirror's 404 for GitHub's release pages is not taken to
+mean that a release is missing, since the mirror may not serve them, so more
+possible package names may be tried than with github.com itself. Any other host
+works the same way, e.g.
 `https://raw.githubusercontent.com/` for QuickInstall, and crates.io itself can
 be replaced with `--registry`.
 

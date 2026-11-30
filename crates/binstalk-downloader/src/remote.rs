@@ -376,15 +376,17 @@ impl Client {
     }
 
     /// Have `request` sent to its mirror, if there is one, before it is
-    /// given to [`Client::send_request`].
-    fn mirror(&self, request: &mut Request) {
-        mirror::rewrite(&self.1, request);
+    /// given to [`Client::send_request`] with the mirror returned.
+    fn mirror(&self, request: &mut Request) -> Option<&Mirror> {
+        mirror::rewrite(&self.1, request)
     }
 
     /// * `request` - `Request::try_clone` must always return `Some`.
+    /// * `mirror` - The mirror `request` was sent to, see [`Client::mirror`].
     async fn send_request(
         &self,
         request: &Request,
+        mirror: Option<&Mirror>,
         error_for_status: bool,
     ) -> Result<Response, Error> {
         debug!("Downloading from: '{}'", request.url());
@@ -399,7 +401,9 @@ impl Client {
                 }
             })
             .map(|inner| Response {
-                unmirrored_url: mirror::unmirror(&self.1, inner.url()).map(Box::new),
+                unmirrored_url: mirror
+                    .and_then(|mirror| mirror::unmirror(mirror, inner.url()))
+                    .map(Box::new),
                 inner,
                 method: request.method().clone(),
             })
@@ -421,8 +425,8 @@ impl Client {
         get_after_404: bool,
     ) -> Result<Response, Error> {
         let mut request = Request::new(Method::HEAD, url);
-        self.mirror(&mut request);
-        let res = self.send_request(&request, error_for_status).await;
+        let mirror = self.mirror(&mut request);
+        let res = self.send_request(&request, mirror, error_for_status).await;
 
         let is_retryable = |status| match status {
             StatusCode::NOT_FOUND => get_after_404,
@@ -445,7 +449,7 @@ impl Client {
 
         info!("HEAD on {} is not allowed, fallback to GET", request.url());
         *request.method_mut() = Method::GET;
-        self.send_request(&request, error_for_status).await
+        self.send_request(&request, mirror, error_for_status).await
     }
 
     /// Check if remote exists using `Method::GET`.
@@ -808,6 +812,28 @@ mod tests {
             heads[0]
         );
         assert!(!heads.iter().any(|head| head.contains("gh-token")));
+    }
+
+    /// A request for the mirror's own url is not mirrored, so its response
+    /// keeps its url.
+    #[tokio::test]
+    async fn requests_to_the_mirror_itself_are_not_mapped_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = serve_responses(
+            listener,
+            &[b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+        );
+
+        let client =
+            test_client(true).with_mirrors([format!("https://github.com/=http://{addr}/m/")
+                .parse()
+                .unwrap()]);
+        let url = Url::parse(&format!("http://{addr}/m/o/r")).unwrap();
+        let response = client.get(url.clone()).send(true).await.unwrap();
+        assert_eq!(response.url(), &url);
+
+        assert_eq!(server.join().unwrap(), 1);
     }
 
     /// Serve each of `responses` to one connection, in order, returning how

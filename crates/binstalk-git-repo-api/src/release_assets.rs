@@ -232,7 +232,8 @@ impl AssetList {
             .and_then(check_http_status_and_header);
         let body = match response {
             Ok(response) => response.bytes().await,
-            Err(GhApiError::NotFound) => {
+            // A mirror may 404 a page it doesn't serve.
+            Err(GhApiError::NotFound) if !client.is_mirrored(url) => {
                 return Self(match kind {
                     Kind::Forgejo {
                         trust_not_found: false,
@@ -797,5 +798,19 @@ mod test {
         )
         .await;
         assert_eq!(list.exists(), Some(false));
+    }
+
+    /// A 404 from a mirror doesn't mean the release is missing.
+    #[tokio::test]
+    async fn test_mirror_404_is_unknown() {
+        let asset = locate(
+            Forge::GitLab,
+            "https://gitlab.com/o/r",
+            &Url::parse("https://gitlab.com/o/r/-/releases/v1/downloads/a.tgz").unwrap(),
+        )
+        .unwrap();
+        let client = crate::gh_api_client::web::test::client_with_404_mirror();
+        let list = AssetList::fetch(&client, &asset.listing).await;
+        assert_eq!(list.lists(&asset.name), None);
     }
 }

@@ -94,14 +94,6 @@ impl Candidate {
         self
     }
 
-    /// Check it with GET only, like a url on an unknown website, see
-    /// [`RepoInfo::is_behind_opaque_mirror`].
-    fn forget_website(&mut self) {
-        self.release_tag = None;
-        self.gh_artifact = None;
-        self.listed = None;
-    }
-
     /// Move the release asset from repository `from`, its
     /// [`ReleaseTag::repo`], to `to`, which `from` redirects to.
     fn move_to(&mut self, from: &Url, to: &Url) {
@@ -147,8 +139,6 @@ struct CandidateRepo {
     is_private: bool,
     /// See [`RepoInfo::is_hidden`].
     is_hidden: bool,
-    /// See [`RepoInfo::is_behind_opaque_mirror`].
-    is_behind_opaque_mirror: bool,
 }
 
 impl CandidateRepo {
@@ -160,7 +150,6 @@ impl CandidateRepo {
                 .cloned(),
             is_private: info.is_some_and(|info| info.is_private),
             is_hidden: info.is_some_and(|info| info.is_hidden),
-            is_behind_opaque_mirror: info.is_some_and(|info| info.is_behind_opaque_mirror),
         }
     }
 }
@@ -223,9 +212,6 @@ impl Probe {
     /// - whether github.com hides it without a token, see
     ///   [`RepoInfo::is_hidden`]: its candidates are dropped, none of them
     ///   can be downloaded.
-    /// - whether it is behind a mirror that doesn't serve its pages, see
-    ///   [`RepoInfo::is_behind_opaque_mirror`]: its candidates are checked
-    ///   with GET only.
     ///
     /// The crate's repository is known already. Another one is looked up
     /// once per run, see [`FetchContext`](crate::FetchContext).
@@ -258,11 +244,6 @@ impl Probe {
             };
             if info.is_hidden {
                 candidates.swap_remove(i);
-                continue;
-            }
-            if info.is_behind_opaque_mirror {
-                candidate.forget_website();
-                i += 1;
                 continue;
             }
             if let Some(to) = &info.moved_to {
@@ -1414,7 +1395,6 @@ pub(super) mod test {
                 subcrate: None,
                 is_private: true,
                 is_hidden: false,
-                is_behind_opaque_mirror: false,
             }))
             .unwrap();
         // cargo-quickinstall is looked up, and public.
@@ -1458,7 +1438,6 @@ pub(super) mod test {
                 subcrate: None,
                 is_private: false,
                 is_hidden: true,
-                is_behind_opaque_mirror: false,
             }))
             .unwrap();
         let probe = Probe::new(
@@ -1484,46 +1463,6 @@ pub(super) mod test {
             urls,
             [format!("{QUICKINSTALL}/releases/download/a-0.12.0/a.tgz")]
         );
-    }
-
-    /// The candidates of a repository behind a mirror that doesn't serve
-    /// its pages are checked with GET only.
-    #[tokio::test]
-    async fn test_opaque_mirror_candidates_checked_with_get_only() {
-        let data = Data::new(
-            Default::default(),
-            "test".into(),
-            "0.0.0".into(),
-            Some(BINSTALL.into()),
-        );
-        data.repo_info
-            .set(Some(RepoInfo {
-                repo: Url::parse(BINSTALL).unwrap(),
-                repository_host: RepositoryHost::GitHub,
-                subcrate: None,
-                is_private: false,
-                is_hidden: false,
-                is_behind_opaque_mirror: true,
-            }))
-            .unwrap();
-        let probe = Probe::new(
-            Arc::new(data),
-            client(),
-            GhApiClient::new(client(), None),
-            Some(BINSTALL),
-            None,
-            vec![
-                new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE),
-                new_candidate(BINSTALL, "1.0.0/a.tgz", OTHER_TEMPLATE),
-            ],
-        )
-        .await;
-        assert_eq!(probe.candidates.len(), 2);
-        for candidate in &probe.candidates {
-            assert!(candidate.release_tag.is_none());
-            assert!(candidate.gh_artifact.is_none());
-            assert!(candidate.listed.is_none());
-        }
     }
 
     #[test]
