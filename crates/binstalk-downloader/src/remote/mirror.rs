@@ -4,10 +4,11 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use binstalk_types::redact_url_userinfo;
 use percent_encoding::percent_decode_str;
 use reqwest::{
-    Request,
+    Request, ResponseBuilderExt,
     header::{AUTHORIZATION, HeaderValue},
 };
 use thiserror::Error as ThisError;
+use tracing::debug;
 use url::{Position, Url};
 
 /// Sends the requests for urls under one prefix to another prefix instead,
@@ -163,46 +164,102 @@ impl fmt::Debug for Mirror {
     }
 }
 
-/// Finds the mirror with the longest `from` prefix of `url`.
-fn find<'m>(mirrors: &'m [Mirror], url: &Url) -> Option<(&'m Mirror, usize)> {
-    mirrors
-        .iter()
-        .filter_map(|mirror| {
-            Mirror::strip_prefix(&mirror.from, url)
-                .map(|rest| (mirror, url.path().len() - rest.len()))
-        })
-        .max_by_key(|(_, matched)| *matched)
+/// The [`Mirror`]s of a [`Client`](super::Client): a layer between it and
+/// the requests it sends, which sends each request to its mirror and maps
+/// the url of the response back.
+#[derive(Debug, Default)]
+pub(super) struct Mirrors(Box<[Mirror]>);
+
+impl From<Vec<Mirror>> for Mirrors {
+    fn from(mirrors: Vec<Mirror>) -> Self {
+        Self(mirrors.into())
+    }
 }
 
-/// Whether `url` is sent to a mirror.
-pub(super) fn is_mirrored(mirrors: &[Mirror], url: &Url) -> bool {
-    find(mirrors, url).is_some()
-}
-
-/// Sends `request` to its mirror, if there is one.
-///
-/// Returns the mirror it is sent to, to [`unmirror`] the response with.
-pub(super) fn rewrite<'m>(mirrors: &'m [Mirror], request: &mut Request) -> Option<&'m Mirror> {
-    let (mirror, matched) = find(mirrors, request.url())?;
-    let url = request.url();
-    let new = Mirror::replace_prefix(url, &url.path()[matched..], &mirror.base);
-    *request.url_mut() = new;
-
-    let headers = request.headers_mut();
-    headers.remove(AUTHORIZATION);
-    if let Some(auth) = &mirror.auth {
-        headers.insert(AUTHORIZATION, auth.clone());
+impl Mirrors {
+    /// Finds the mirror with the longest `from` prefix of `url`, with the
+    /// length of the path it matched.
+    fn find(&self, url: &Url) -> Option<(&Mirror, usize)> {
+        self.0
+            .iter()
+            .filter_map(|mirror| {
+                Mirror::strip_prefix(&mirror.from, url)
+                    .map(|rest| (mirror, url.path().len() - rest.len()))
+            })
+            .max_by_key(|(_, matched)| *matched)
     }
 
-    Some(mirror)
+    /// Whether `url` is sent to a mirror.
+    pub(super) fn is_mirrored(&self, url: &Url) -> bool {
+        self.find(url).is_some()
+    }
+
+    /// Sends `request` with `send`, or a copy of it sent to its mirror if
+    /// there is one, whose response then has its url mapped back, so that
+    /// callers see the urls they asked for, e.g. when following redirects.
+    ///
+    /// * `request` - `Request::try_clone` must always return `Some`.
+    pub(super) async fn send<E>(
+        &self,
+        request: &Request,
+        send: impl AsyncFnOnce(&Request) -> Result<reqwest::Response, E>,
+    ) -> Result<reqwest::Response, E> {
+        let Some((mirror, matched)) = self.find(request.url()) else {
+            return send(request).await;
+        };
+        // Boxed, so that the future of a request that is not mirrored has
+        // no room for it.
+        let mirrored = Box::new(mirror.rewrite(request, matched));
+        debug!("Sending it to the mirror: '{}'", mirrored.url());
+
+        send(&mirrored)
+            .await
+            .map(|response| mirror.unmirror(response))
+    }
 }
 
-/// Maps `url` under `mirror`, which a request was sent to, back to the url
-/// it mirrors, so that callers see the urls they asked for, e.g. when
-/// following redirects.
-pub(super) fn unmirror(mirror: &Mirror, url: &Url) -> Option<Url> {
-    let rest = Mirror::strip_prefix(&mirror.base, url)?;
-    Some(Mirror::replace_prefix(url, rest, &mirror.from))
+impl Mirror {
+    /// A copy of `request`, whose path matched `from` up to `matched`, sent
+    /// to `to` instead.
+    fn rewrite(&self, request: &Request, matched: usize) -> Request {
+        let mut request = request
+            .try_clone()
+            .expect("the requests a client sends can be cloned");
+        let url = request.url();
+        *request.url_mut() = Self::replace_prefix(url, &url.path()[matched..], &self.base);
+
+        let headers = request.headers_mut();
+        headers.remove(AUTHORIZATION);
+        if let Some(auth) = &self.auth {
+            headers.insert(AUTHORIZATION, auth.clone());
+        }
+
+        request
+    }
+
+    /// `url` under `to` mapped back to the url under `from` it mirrors.
+    fn unmirror_url(&self, url: &Url) -> Option<Url> {
+        let rest = Self::strip_prefix(&self.base, url)?;
+        Some(Self::replace_prefix(url, rest, &self.from))
+    }
+
+    /// `response` from the mirror, with its url mapped back.
+    ///
+    /// reqwest can only set the url of a response built from an
+    /// [`http::Response`], so it is converted to one and back.
+    fn unmirror(&self, response: reqwest::Response) -> reqwest::Response {
+        let Some(url) = self.unmirror_url(response.url()) else {
+            return response;
+        };
+        let (mut parts, body) = http::Response::from(response).into_parts();
+        let (url_parts, ()) = http::Response::builder()
+            .url(url)
+            .body(())
+            .expect("a response without a status or headers set is valid")
+            .into_parts();
+        parts.extensions.extend(url_parts.extensions);
+        http::Response::from_parts(parts, body).into()
+    }
 }
 
 #[cfg(test)]
@@ -215,13 +272,23 @@ mod tests {
         Url::parse(s).unwrap()
     }
 
-    fn mirrors(specs: &[&str]) -> Vec<Mirror> {
-        specs.iter().map(|spec| spec.parse().unwrap()).collect()
+    fn mirrors(specs: &[&str]) -> Mirrors {
+        specs
+            .iter()
+            .map(|spec| spec.parse().unwrap())
+            .collect::<Vec<Mirror>>()
+            .into()
     }
 
-    fn rewritten(mirrors: &[Mirror], from: &str) -> Option<String> {
-        let mut request = Request::new(Method::GET, url(from));
-        rewrite(mirrors, &mut request).map(|_| request.url().to_string())
+    /// `request` as it is sent, if it is sent to a mirror.
+    fn rewrite(mirrors: &Mirrors, request: &Request) -> Option<Request> {
+        let (mirror, matched) = mirrors.find(request.url())?;
+        Some(mirror.rewrite(request, matched))
+    }
+
+    fn rewritten(mirrors: &Mirrors, from: &str) -> Option<String> {
+        rewrite(mirrors, &Request::new(Method::GET, url(from)))
+            .map(|request| request.url().to_string())
     }
 
     #[test]
@@ -314,8 +381,7 @@ mod tests {
             request
                 .headers_mut()
                 .insert(AUTHORIZATION, HeaderValue::from_static("Bearer gh-token"));
-            rewrite(&mirrors, &mut request);
-            request
+            rewrite(&mirrors, &request).unwrap_or(request)
         };
 
         // The GitHub token is not sent to the mirror.
@@ -333,8 +399,8 @@ mod tests {
             // base64("us:er:p@ss")
             "Basic dXM6ZXI6cEBzcw=="
         );
-        assert!(!mirrors[1].to_string().contains("p%40ss"));
-        assert!(!mirrors[1].to_string().contains("us%3Aer"));
+        assert!(!mirrors.0[1].to_string().contains("p%40ss"));
+        assert!(!mirrors.0[1].to_string().contains("us%3Aer"));
         let token_as_user: Mirror = "https://github.com/=https://TOKEN@mirror.example.com/"
             .parse()
             .unwrap();
@@ -353,16 +419,14 @@ mod tests {
         let mirrors = mirrors(&["https://github.com/=https://mirror.example.com/github/"]);
 
         assert_eq!(
-            unmirror(
-                &mirrors[0],
-                &url("https://mirror.example.com/github/Cargo-Bins/x?a#b")
-            )
-            .unwrap()
-            .as_str(),
+            mirrors.0[0]
+                .unmirror_url(&url("https://mirror.example.com/github/Cargo-Bins/x?a#b"))
+                .unwrap()
+                .as_str(),
             "https://github.com/Cargo-Bins/x?a#b"
         );
         assert_eq!(
-            unmirror(&mirrors[0], &url("https://mirror.example.com/gitlab/a")),
+            mirrors.0[0].unmirror_url(&url("https://mirror.example.com/gitlab/a")),
             None
         );
     }

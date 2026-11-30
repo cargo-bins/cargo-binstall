@@ -14,7 +14,7 @@ use binstalk::{
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client, ClientBuilderExt},
+        remote::{Certificate, Client},
         tasks::AutoAbortJoinHandle,
     },
     ops::{

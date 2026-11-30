@@ -307,6 +307,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hickory-resolver",
+ "http",
  "httpdate",
  "liblzma",
  "native-tls",

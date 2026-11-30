@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
 use reqwest::Method;
 
-use super::{Client, Error, HttpError, Mirror, StatusCode, Url, header, mirror};
+use super::{Client, Error, HttpError, StatusCode, Url, header};
 
 pub use reqwest::Body;
 
@@ -79,16 +79,16 @@ impl RequestBuilder {
         let Self { client, inner } = self;
         // Built here, so that the future holds the request and nothing of
         // the builder it was built from.
-        let mut request = inner.build();
+        let request = inner.build();
 
         async move {
             match request {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
-                Ok(ref mut request) => {
-                    let mirror = client.mirror(request);
-                    client.send_request(request, mirror, error_for_status).await
-                }
+                Ok(ref request) => Ok(Response {
+                    inner: client.send_request(request, error_for_status).await?,
+                    method: request.method().clone(),
+                }),
                 Err(err) => Err(err.into()),
             }
         }
@@ -99,24 +99,9 @@ impl RequestBuilder {
 pub struct Response {
     inner: reqwest::Response,
     method: Method,
-    /// [`Self::url`] when the response came from a mirror: the url it
-    /// mirrors. Boxed, since it is normally `None`.
-    unmirrored_url: Option<Box<Url>>,
 }
 
 impl Response {
-    /// * `mirror` - The mirror the request was sent to, see
-    ///   [`Client::mirror`].
-    pub(super) fn new(inner: reqwest::Response, method: Method, mirror: Option<&Mirror>) -> Self {
-        Self {
-            unmirrored_url: mirror
-                .and_then(|mirror| mirror::unmirror(mirror, inner.url()))
-                .map(Box::new),
-            inner,
-            method,
-        }
-    }
-
     pub fn bytes(self) -> impl Future<Output = Result<Bytes, Error>> {
         self.inner.bytes().map_err(Error::from)
     }
@@ -151,10 +136,8 @@ impl Response {
         self.inner.status()
     }
 
-    /// The final url after redirects, mapped back from a mirror if the
-    /// request was sent to one.
     pub fn url(&self) -> &Url {
-        self.unmirrored_url.as_deref().unwrap_or(self.inner.url())
+        self.inner.url()
     }
 
     pub fn method(&self) -> &Method {
@@ -166,7 +149,7 @@ impl Response {
             Ok(_) => Ok(self),
             Err(err) => Err(Error::Http(Box::new(HttpError {
                 method: self.method().clone(),
-                url: self.inner.url().clone(),
+                url: self.url().clone(),
                 err,
             }))),
         }

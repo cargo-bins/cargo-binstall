@@ -21,8 +21,8 @@
 # - BINSTALL_HTTPS_ROOT_CERTS, so cargo-binstall trusts the CA
 # - NO_PROXY/no_proxy, so a proxy from the environment is bypassed
 # - HTTPS_SERVER_LOG, a file the server appends `METHOD PATH` (and
-#   ` Range: ...`, if any) to for every request, so that a test can check
-#   what was requested, and how often
+#   ` Range: ...` and ` Authorization: ...`, if any) to for every request,
+#   so that a test can check what was requested, and how often
 # - HTTPS_SERVER_SENT_LOG, a file the server appends the path to once it
 #   has sent the whole body of a GET, so that a test can tell how often a
 #   file was downloaded rather than only asked for

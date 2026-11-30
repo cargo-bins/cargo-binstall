@@ -1,4 +1,4 @@
-use super::{Error, Mirror, proxy::ClientBuilderExt};
+use super::{Error, Mirror, proxy};
 
 /// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
 /// it, see [`Client::default_builder`](super::Client::default_builder).
@@ -16,6 +16,20 @@ impl ClientBuilder {
     pub fn map(mut self, f: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
         self.inner = f(self.inner);
         self
+    }
+
+    /// Sends every request through `proxy`, a proxy in the format of Cargo's
+    /// `http.proxy` setting, which is libcurl's:
+    /// `[scheme://][user:password@]host[:port]`.
+    ///
+    /// As with Cargo, `proxy` takes precedence over the proxy reqwest takes
+    /// from the `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` environment
+    /// variables and the system settings, while hosts in `NO_PROXY` are still
+    /// reached directly. An empty `proxy` leaves the builder unchanged, so
+    /// reqwest's default proxies still apply.
+    pub fn cargo_http_proxy(mut self, proxy: &str) -> Result<Self, Error> {
+        self.inner = proxy::cargo_http_proxy(self.inner, proxy)?;
+        Ok(self)
     }
 
     /// Send the requests for urls under a [`Mirror`]'s prefix to the mirror
@@ -36,12 +50,5 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
             inner,
             mirrors: Vec::new(),
         }
-    }
-}
-
-impl ClientBuilderExt for ClientBuilder {
-    fn cargo_http_proxy(mut self, proxy: &str) -> Result<Self, Error> {
-        self.inner = self.inner.cargo_http_proxy(proxy)?;
-        Ok(self)
     }
 }

@@ -10,7 +10,8 @@ busy with the other e2e tests, starting Python and importing http.server and
 ssl can take seconds. Connections made meanwhile wait in the listen backlog.
 
 Every request is appended to REQUEST_LOG as `METHOD PATH`, followed by
-` Range: ...` when it asks for a range.
+` Range: ...` when it asks for a range and ` Authorization: ...` when it
+sends credentials (only ever test ones).
 
 Once the whole body of a file has been sent for a GET (or the rest of it,
 for a range), its path is appended to SENT_LOG, so that a test can tell a
@@ -87,6 +88,9 @@ def serve(sock, directory, cert, key, request_log, sent_log, routes_file):
                 with open(self.request_log, "a", newline="\n") as f:
                     range_header = self.headers.get("Range")
                     suffix = f" Range: {range_header}" if range_header else ""
+                    auth_header = self.headers.get("Authorization")
+                    if auth_header:
+                        suffix += f" Authorization: {auth_header}"
                     f.write(f"{self.command} {path}{suffix}\n")
                 actions = self.routes.get(path)
                 return actions.pop(0) if actions else None

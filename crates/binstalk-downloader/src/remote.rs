@@ -31,10 +31,10 @@ mod client_builder;
 pub use client_builder::ClientBuilder;
 
 mod mirror;
+use mirror::Mirrors;
 pub use mirror::{Mirror, MirrorError};
 
 mod proxy;
-pub use proxy::ClientBuilderExt;
 
 mod request_builder;
 pub use request_builder::{Body, GetResponse, RequestBuilder, Response};
@@ -110,7 +110,7 @@ impl HttpError {
 struct Inner {
     client: reqwest::Client,
     service: DelayRequest,
-    mirrors: Box<[Mirror]>,
+    mirrors: Mirrors,
 }
 
 #[derive(Clone, Debug)]
@@ -216,7 +216,14 @@ impl Client {
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
     ) -> Result<Self, Error> {
-        let ClientBuilder { inner, mirrors } = builder.into();
+        Self::from_client_builder(builder.into(), per_millis, num_request)
+    }
+
+    fn from_client_builder(
+        ClientBuilder { inner, mirrors }: ClientBuilder,
+        per_millis: NonZeroU16,
+        num_request: NonZeroU64,
+    ) -> Result<Self, Error> {
         let client = inner.build()?;
 
         Ok(Client(Arc::new(Inner {
@@ -235,7 +242,7 @@ impl Client {
     /// What a mirror answers for a host's own pages and APIs can't be
     /// relied on, e.g. a 404 may only mean that it doesn't proxy them.
     pub fn is_mirrored(&self, url: &Url) -> bool {
-        mirror::is_mirrored(&self.0.mirrors, url)
+        self.0.mirrors.is_mirrored(url)
     }
 
     /// Return inner reqwest client.
@@ -362,23 +369,19 @@ impl Client {
         }
     }
 
-    /// Have `request` sent to its mirror, if there is one, before it is
-    /// given to [`Client::send_request`] with the mirror returned.
-    fn mirror(&self, request: &mut Request) -> Option<&Mirror> {
-        mirror::rewrite(&self.0.mirrors, request)
-    }
-
     /// * `request` - `Request::try_clone` must always return `Some`.
-    /// * `mirror` - The mirror `request` was sent to, see [`Client::mirror`].
     async fn send_request(
         &self,
         request: &Request,
-        mirror: Option<&Mirror>,
         error_for_status: bool,
-    ) -> Result<Response, Error> {
+    ) -> Result<reqwest::Response, Error> {
         debug!("Downloading from: '{}'", request.url());
 
-        self.send_request_inner(request)
+        self.0
+            .mirrors
+            .send(request, async |request| {
+                self.send_request_inner(request).await
+            })
             .await
             .and_then(|response| {
                 if error_for_status {
@@ -387,7 +390,6 @@ impl Client {
                     Ok(response)
                 }
             })
-            .map(|response| Response::new(response, request.method().clone(), mirror))
             .map_err(|err| {
                 Error::Http(Box::new(HttpError {
                     method: request.method().clone(),
@@ -404,10 +406,9 @@ impl Client {
         url: Url,
         error_for_status: bool,
         get_after_404: bool,
-    ) -> Result<Response, Error> {
+    ) -> Result<reqwest::Response, Error> {
         let mut request = Request::new(Method::HEAD, url);
-        let mirror = self.mirror(&mut request);
-        let res = self.send_request(&request, mirror, error_for_status).await;
+        let res = self.send_request(&request, error_for_status).await;
 
         let is_retryable = |status| match status {
             StatusCode::NOT_FOUND => get_after_404,
@@ -430,7 +431,7 @@ impl Client {
 
         info!("HEAD on {} is not allowed, fallback to GET", request.url());
         *request.method_mut() = Method::GET;
-        self.send_request(&request, mirror, error_for_status).await
+        self.send_request(&request, error_for_status).await
     }
 
     /// Check if remote exists using `Method::GET`.

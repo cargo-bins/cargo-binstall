@@ -2,36 +2,24 @@ use url::Url;
 
 use super::Error;
 
-/// Extension methods for [`reqwest::ClientBuilder`].
-pub trait ClientBuilderExt: Sized {
-    /// Sends every request through `proxy`, a proxy in the format of Cargo's
-    /// `http.proxy` setting, which is libcurl's:
-    /// `[scheme://][user:password@]host[:port]`.
-    ///
-    /// As with Cargo, `proxy` takes precedence over the proxy reqwest takes
-    /// from the `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` environment
-    /// variables and the system settings, while hosts in `NO_PROXY` are still
-    /// reached directly. An empty `proxy` leaves the builder unchanged, so
-    /// reqwest's default proxies still apply.
-    fn cargo_http_proxy(self, proxy: &str) -> Result<Self, Error>;
-}
-
-impl ClientBuilderExt for reqwest::ClientBuilder {
-    fn cargo_http_proxy(self, proxy: &str) -> Result<Self, Error> {
-        if proxy.is_empty() {
-            return Ok(self);
-        }
-
-        let proxy =
-            reqwest::Proxy::all(libcurl_proxy_url(proxy)?)?.no_proxy(reqwest::NoProxy::from_env());
-
-        // `ClientBuilder::proxy` also turns off reqwest's default proxies,
-        // which reqwest has no public API to add back. They would never be
-        // reached anyway: they are only tried for a request no added proxy
-        // takes, and this one takes every request except to hosts in
-        // `NO_PROXY`, which reqwest's defaults leave out too.
-        Ok(self.proxy(proxy))
+/// See [`ClientBuilder::cargo_http_proxy`](super::ClientBuilder::cargo_http_proxy).
+pub(super) fn cargo_http_proxy(
+    builder: reqwest::ClientBuilder,
+    proxy: &str,
+) -> Result<reqwest::ClientBuilder, Error> {
+    if proxy.is_empty() {
+        return Ok(builder);
     }
+
+    let proxy =
+        reqwest::Proxy::all(libcurl_proxy_url(proxy)?)?.no_proxy(reqwest::NoProxy::from_env());
+
+    // `ClientBuilder::proxy` also turns off reqwest's default proxies,
+    // which reqwest has no public API to add back. They would never be
+    // reached anyway: they are only tried for a request no added proxy
+    // takes, and this one takes every request except to hosts in
+    // `NO_PROXY`, which reqwest's defaults leave out too.
+    Ok(builder.proxy(proxy))
 }
 
 /// Port libcurl uses for a proxy with no port given, unless it is an
@@ -109,8 +97,7 @@ mod tests {
             "https://proxy.example",
             "socks5://proxy.example:1080",
         ] {
-            reqwest::ClientBuilder::new()
-                .cargo_http_proxy(proxy)
+            cargo_http_proxy(reqwest::ClientBuilder::new(), proxy)
                 .unwrap()
                 .build()
                 .unwrap();
@@ -119,10 +106,6 @@ mod tests {
 
     #[test]
     fn cargo_http_proxy_rejects_invalid_proxy() {
-        assert!(
-            reqwest::ClientBuilder::new()
-                .cargo_http_proxy("http://[::1")
-                .is_err()
-        );
+        assert!(cargo_http_proxy(reqwest::ClientBuilder::new(), "http://[::1").is_err());
     }
 }
