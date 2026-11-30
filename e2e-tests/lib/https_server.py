@@ -10,8 +10,10 @@ busy with the other e2e tests, starting Python and importing http.server and
 ssl can take seconds. Connections made meanwhile wait in the listen backlog.
 
 Every request is appended to REQUEST_LOG as `METHOD PATH`, followed by
-` Range: ...` when it asks for a range and ` Authorization: ...` when it
-sends credentials (only ever test ones).
+` Range: ...` when it asks for a range and, if the environment variable
+HTTPS_SERVER_LOG_AUTH is 1, ` Authorization: ...` when it sends credentials.
+It is opt-in, so that a test that sends no credentials on purpose (but runs
+with a real GITHUB_TOKEN in CI) never gets one into its log.
 
 Once the whole body of a file has been sent for a GET (or the rest of it,
 for a range), its path is appended to SENT_LOG, so that a test can tell a
@@ -89,7 +91,7 @@ def serve(sock, directory, cert, key, request_log, sent_log, routes_file):
                     range_header = self.headers.get("Range")
                     suffix = f" Range: {range_header}" if range_header else ""
                     auth_header = self.headers.get("Authorization")
-                    if auth_header:
+                    if auth_header and os.environ.get("HTTPS_SERVER_LOG_AUTH") == "1":
                         suffix += f" Authorization: {auth_header}"
                     f.write(f"{self.command} {path}{suffix}\n")
                 actions = self.routes.get(path)

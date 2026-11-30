@@ -1,34 +1,12 @@
 use url::Url;
 
-use super::Error;
-
-/// See [`ClientBuilder::cargo_http_proxy`](super::ClientBuilder::cargo_http_proxy).
-pub(super) fn cargo_http_proxy(
-    builder: reqwest::ClientBuilder,
-    proxy: &str,
-) -> Result<reqwest::ClientBuilder, Error> {
-    if proxy.is_empty() {
-        return Ok(builder);
-    }
-
-    let proxy =
-        reqwest::Proxy::all(libcurl_proxy_url(proxy)?)?.no_proxy(reqwest::NoProxy::from_env());
-
-    // `ClientBuilder::proxy` also turns off reqwest's default proxies,
-    // which reqwest has no public API to add back. They would never be
-    // reached anyway: they are only tried for a request no added proxy
-    // takes, and this one takes every request except to hosts in
-    // `NO_PROXY`, which reqwest's defaults leave out too.
-    Ok(builder.proxy(proxy))
-}
-
 /// Port libcurl uses for a proxy with no port given, unless it is an
 /// `https://` proxy, which uses 443 as URLs do.
 const LIBCURL_DEFAULT_PROXY_PORT: u16 = 1080;
 
 /// Parses a proxy in libcurl's format: libcurl assumes `http://` without a
 /// scheme, and port 1080 without a port, while reqwest would use port 80.
-fn libcurl_proxy_url(proxy: &str) -> Result<Url, url::ParseError> {
+pub(super) fn libcurl_proxy_url(proxy: &str) -> Result<Url, url::ParseError> {
     let proxy = if proxy.contains("://") {
         proxy.into()
     } else {
@@ -49,7 +27,7 @@ fn libcurl_proxy_url(proxy: &str) -> Result<Url, url::ParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::ClientBuilder, *};
 
     #[test]
     fn libcurl_proxy_url_matches_libcurl_defaults() {
@@ -97,8 +75,10 @@ mod tests {
             "https://proxy.example",
             "socks5://proxy.example:1080",
         ] {
-            cargo_http_proxy(reqwest::ClientBuilder::new(), proxy)
+            ClientBuilder::from(reqwest::ClientBuilder::new())
+                .cargo_http_proxy(proxy)
                 .unwrap()
+                .inner
                 .build()
                 .unwrap();
         }
@@ -106,6 +86,10 @@ mod tests {
 
     #[test]
     fn cargo_http_proxy_rejects_invalid_proxy() {
-        assert!(cargo_http_proxy(reqwest::ClientBuilder::new(), "http://[::1").is_err());
+        assert!(
+            ClientBuilder::from(reqwest::ClientBuilder::new())
+                .cargo_http_proxy("http://[::1")
+                .is_err()
+        );
     }
 }

@@ -1,4 +1,4 @@
-use super::{Error, Mirror, proxy};
+use super::{Error, Mirror, proxy::libcurl_proxy_url};
 
 /// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
 /// it, see [`Client::default_builder`](super::Client::default_builder).
@@ -27,9 +27,20 @@ impl ClientBuilder {
     /// variables and the system settings, while hosts in `NO_PROXY` are still
     /// reached directly. An empty `proxy` leaves the builder unchanged, so
     /// reqwest's default proxies still apply.
-    pub fn cargo_http_proxy(mut self, proxy: &str) -> Result<Self, Error> {
-        self.inner = proxy::cargo_http_proxy(self.inner, proxy)?;
-        Ok(self)
+    pub fn cargo_http_proxy(self, proxy: &str) -> Result<Self, Error> {
+        if proxy.is_empty() {
+            return Ok(self);
+        }
+
+        let proxy =
+            reqwest::Proxy::all(libcurl_proxy_url(proxy)?)?.no_proxy(reqwest::NoProxy::from_env());
+
+        // `ClientBuilder::proxy` also turns off reqwest's default proxies,
+        // which reqwest has no public API to add back. They would never be
+        // reached anyway: they are only tried for a request no added proxy
+        // takes, and this one takes every request except to hosts in
+        // `NO_PROXY`, which reqwest's defaults leave out too.
+        Ok(self.map(|builder| builder.proxy(proxy)))
     }
 
     /// Send the requests for urls under a [`Mirror`]'s prefix to the mirror
