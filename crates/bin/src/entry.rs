@@ -218,12 +218,12 @@ pub fn install_crates(
                 Default::default()
             };
 
-            let registry_auth = resolve_registry_auth(
-                &cargo_config,
-                cargo_home,
-                registry_name.as_deref(),
-                &registry,
-            );
+            // Only for a named registry, as before: a global
+            // `cargo:token-from-stdout` would otherwise run for crates.io too,
+            // whose token is never sent.
+            let registry_auth = registry_name.as_deref().and_then(|registry_name| {
+                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
+            });
 
             (
                 binstalk::registry::ResolvedRegistry::new(
