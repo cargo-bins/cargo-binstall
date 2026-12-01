@@ -28,7 +28,7 @@ use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
 
-use crate::registry_auth::{get_registry_env_var, resolve_registry_auth};
+use crate::registry_auth::{get_registry_env_var, normalize_registry_name, resolve_registry_auth};
 
 /// * `default_registry` - The registry `--registry` or `registry.default`
 ///   names, whose token is preferred when several registries share a host.
@@ -87,8 +87,10 @@ fn registry_names(
     cargo_config: &CargoConfig,
     default_registry: Option<&str>,
 ) -> Vec<CompactString> {
-    let from_env = env::vars().filter_map(|(key, _)| {
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    let from_env = env::vars_os().filter_map(|(key, _)| {
         let name = key
+            .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix("_INDEX")?;
         // As cargo names it in the environment.
@@ -102,7 +104,7 @@ fn registry_names(
         .into_iter()
         .chain(cargo_config.registries.keys().cloned())
         .chain(from_env)
-        .unique_by(|name| name.to_ascii_lowercase().replace('-', "_"))
+        .unique_by(|name| normalize_registry_name(name))
         .collect()
 }
 
@@ -305,7 +307,8 @@ mod test {
 
     #[test]
     fn registries_from_env_and_default_first() {
-        // Unique names, since the environment is shared with other tests.
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
         unsafe {
             env::set_var(
                 "CARGO_REGISTRIES_MIRROR_ENV_ONLY_INDEX",
@@ -333,5 +336,11 @@ mod test {
             || None,
         );
         assert!(filled[0].has_credentials());
+
+        // SAFETY: as above.
+        unsafe {
+            env::remove_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_INDEX");
+            env::remove_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN");
+        }
     }
 }

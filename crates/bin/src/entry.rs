@@ -53,7 +53,7 @@ pub fn install_crates(
     time_in_prompts: TimeInPrompts,
 ) -> Result<Option<AutoAbortJoinHandle<Result<()>>>> {
     let Init {
-        mut cargo_config,
+        cargo_config,
         cargo_home,
         settings,
         cargo_root,
@@ -61,7 +61,7 @@ pub fn install_crates(
         manifests,
         temp_dir,
     } = crate::initialise::initialise(&args, &time_in_prompts)?;
-    let cargo_home = cargo_home.unwrap_or_else(|| cargo_root.clone());
+    let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
     let mut cargo_install_fallback = false;
     let resolvers: Vec<_> = settings
@@ -143,17 +143,19 @@ pub fn install_crates(
             client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
     }
 
+    let registry_name = args.registry.clone().or_else(|| {
+        cargo_config
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.default.clone())
+    });
+
     let client = Client::from_builder(
         client_builder.mirrors(mirror_credentials::fill(
             settings.mirrors,
             &cargo_config,
-            &cargo_home,
-            args.registry.as_deref().or_else(|| {
-                cargo_config
-                    .registry
-                    .as_ref()
-                    .and_then(|registry| registry.default.as_deref())
-            }),
+            cargo_home,
+            registry_name.as_deref(),
         )),
         rate_limit.duration,
         rate_limit.request_count,
@@ -193,18 +195,11 @@ pub fn install_crates(
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
         if let Some(index) = args.index.clone() {
             let resolved_registry =
-                binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(&cargo_home), None);
+                binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(cargo_home), None);
             let cargo_install_index = resolved_registry.cargo_install_index_arg().into();
 
             (resolved_registry, None, Some(cargo_install_index))
         } else {
-            let registry_name = args.registry.clone().or_else(|| {
-                cargo_config
-                    .registry
-                    .take()
-                    .and_then(|registry| registry.default)
-            });
-
             let registry = if let Some(registry_name) = registry_name.as_deref() {
                 let index = get_registry_env_var(registry_name, "INDEX");
 
@@ -225,14 +220,14 @@ pub fn install_crates(
 
             let registry_auth = resolve_registry_auth(
                 &cargo_config,
-                &cargo_home,
+                cargo_home,
                 registry_name.as_deref(),
                 &registry,
             );
 
             (
                 binstalk::registry::ResolvedRegistry::new(
-                    registry.with_cargo_home(&cargo_home),
+                    registry.with_cargo_home(cargo_home),
                     registry_auth,
                 ),
                 registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),

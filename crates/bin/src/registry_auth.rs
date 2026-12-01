@@ -18,7 +18,7 @@ enum SupportedRegistryCredentialProvider {
     CargoTokenFromStdout(Vec<CompactString>),
 }
 
-fn normalize_registry_name(value: &str) -> String {
+pub(crate) fn normalize_registry_name(value: &str) -> String {
     value
         .chars()
         .map(|ch| match ch {
@@ -85,12 +85,16 @@ pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
     let normalized_name = normalize_registry_name(name);
     let suffix = format!("_{}", suffix.to_ascii_uppercase());
 
-    env::vars().find_map(|(key, value)| {
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    env::vars_os().find_map(|(key, value)| {
         let registry_name = key
+            .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix(&suffix)?;
 
-        (normalize_registry_name(registry_name) == normalized_name).then_some(value)
+        (normalize_registry_name(registry_name) == normalized_name)
+            .then(|| value.into_string().ok())
+            .flatten()
     })
 }
 
