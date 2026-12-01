@@ -5,45 +5,58 @@
 //! 1. the token of a cargo registry on the same host (scheme, host and
 //!    port), e.g. an Artifactory serving both a cargo registry and a mirror
 //!    of github.com, found as cargo finds it: `CARGO_REGISTRIES_<NAME>_TOKEN`,
-//!    `credentials.toml` or `cargo:token-from-stdout`;
+//!    `credentials.toml` or `cargo:token-from-stdout`, the `--registry` or
+//!    default one first if several share the host;
 //! 2. the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
 //!    (`~/_netrc` on Windows), as basic auth.
 //!
 //! They are only ever sent to that host, as with cargo and curl.
 
 use std::{
+    cell::LazyCell,
     env, fs,
     path::{Path, PathBuf},
 };
 
-use binstalk::helpers::remote::Url;
-use binstalk::{helpers::remote::Mirror, registry::Registry};
+use binstalk::{
+    helpers::remote::{Mirror, Url},
+    registry::Registry,
+};
 use binstalk_manifests::cargo_config::Config as CargoConfig;
+use binstalk_types::SecretString;
+use compact_str::CompactString;
+use itertools::Itertools;
 use tracing::{debug, warn};
 
 use crate::registry_auth::{get_registry_env_var, resolve_registry_auth};
 
+/// * `default_registry` - The registry `--registry` or `registry.default`
+///   names, whose token is preferred when several registries share a host.
 pub(crate) fn fill(
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
+    default_registry: Option<&str>,
 ) -> Vec<Mirror> {
-    fill_with(mirrors, cargo_config, cargo_home, read_netrc)
+    fill_with(
+        mirrors,
+        cargo_config,
+        cargo_home,
+        default_registry,
+        read_netrc,
+    )
 }
 
 fn fill_with(
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
-    read_netrc: impl FnOnce() -> Option<String>,
+    default_registry: Option<&str>,
+    read_netrc: impl FnOnce() -> Option<SecretString>,
 ) -> Vec<Mirror> {
-    if mirrors.iter().all(Mirror::has_credentials) {
-        return mirrors;
-    }
-
+    let registries = LazyCell::new(|| registry_names(cargo_config, default_registry));
     // Read once, and only if a mirror needs it.
-    let mut read_netrc = Some(read_netrc);
-    let mut netrc = None;
+    let netrc = LazyCell::new(read_netrc);
 
     mirrors
         .into_iter()
@@ -52,12 +65,11 @@ fn fill_with(
                 return mirror;
             }
 
-            if let Some(mirror) = from_registry(&mirror, cargo_config, cargo_home) {
+            if let Some(mirror) = from_registry(&mirror, &registries, cargo_config, cargo_home) {
                 return mirror;
             }
 
             let host = mirror.to().host_str().unwrap_or_default();
-            let netrc = netrc.get_or_insert_with(|| read_netrc.take().and_then(|read| read()));
             match netrc.as_deref().and_then(|netrc| netrc_login(netrc, host)) {
                 Some((login, password)) => {
                     debug!(%host, "Using the credentials of .netrc for the mirror");
@@ -69,11 +81,41 @@ fn fill_with(
         .collect()
 }
 
+/// The names of the registries cargo knows, from its config and from
+/// `CARGO_REGISTRIES_<NAME>_INDEX`, `default_registry` first.
+fn registry_names(
+    cargo_config: &CargoConfig,
+    default_registry: Option<&str>,
+) -> Vec<CompactString> {
+    let from_env = env::vars().filter_map(|(key, _)| {
+        let name = key
+            .strip_prefix("CARGO_REGISTRIES_")?
+            .strip_suffix("_INDEX")?;
+        // As cargo names it in the environment.
+        Some(CompactString::from(
+            name.to_ascii_lowercase().replace('_', "-"),
+        ))
+    });
+
+    default_registry
+        .map(CompactString::from)
+        .into_iter()
+        .chain(cargo_config.registries.keys().cloned())
+        .chain(from_env)
+        .unique_by(|name| name.to_ascii_lowercase().replace('-', "_"))
+        .collect()
+}
+
 /// `mirror` with the token of a cargo registry on its host, if one has one.
-fn from_registry(mirror: &Mirror, cargo_config: &CargoConfig, cargo_home: &Path) -> Option<Mirror> {
+fn from_registry(
+    mirror: &Mirror,
+    registries: &[CompactString],
+    cargo_config: &CargoConfig,
+    cargo_home: &Path,
+) -> Option<Mirror> {
     let origin = mirror.to().origin();
 
-    cargo_config.registries.keys().find_map(|name| {
+    registries.iter().find_map(|name| {
         let index = get_registry_env_var(name, "INDEX")
             .or_else(|| cargo_config.get_registry_index(name).map(Into::into))?;
         let url = index.strip_prefix("sparse+").unwrap_or(&index);
@@ -110,10 +152,11 @@ fn netrc_path() -> Option<PathBuf> {
     }
 }
 
-fn read_netrc() -> Option<String> {
+fn read_netrc() -> Option<SecretString> {
     let path = netrc_path()?;
     match fs::read_to_string(&path) {
-        Ok(netrc) => Some(netrc),
+        // It holds the passwords of other hosts too.
+        Ok(netrc) => Some(SecretString::from_string(netrc)),
         Err(err) => {
             if err.kind() != std::io::ErrorKind::NotFound {
                 warn!(path = %path.display(), "Failed to read the netrc file: {err}");
@@ -126,8 +169,12 @@ fn read_netrc() -> Option<String> {
 /// The `login` and `password` of the `machine` `host` in `netrc`.
 ///
 /// `default` is not used: it would send its credentials to any mirror.
+/// Lines starting with `#` are comments, as for curl.
 fn netrc_login<'a>(netrc: &'a str, host: &str) -> Option<(&'a str, Option<&'a str>)> {
-    let mut tokens = netrc.split_whitespace();
+    let mut tokens = netrc
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(str::split_whitespace);
     let mut in_host = false;
     let mut login = None;
     let mut password = None;
@@ -195,6 +242,14 @@ mod test {
             netrc_login("machine a.example.com login x", "a.example.com"),
             Some(("x", None))
         );
+        // Comments are skipped.
+        assert_eq!(
+            netrc_login(
+                "# machine a.example.com login old password old\nmachine a.example.com login new",
+                "a.example.com"
+            ),
+            Some(("new", None))
+        );
         // A `machine` named like a keyword is still matched by name only.
         assert_eq!(
             netrc_login("machine login login x password y", "login"),
@@ -233,7 +288,12 @@ mod test {
             ],
             &cargo_config,
             cargo_home.path(),
-            || Some("machine netrc.example.com login u password p".into()),
+            None,
+            || {
+                Some(SecretString::from_string(
+                    "machine netrc.example.com login u password p".into(),
+                ))
+            },
         );
 
         let has_credentials = filled
@@ -241,5 +301,37 @@ mod test {
             .map(Mirror::has_credentials)
             .collect::<Vec<_>>();
         assert_eq!(has_credentials, [true, false, false, true, true]);
+    }
+
+    #[test]
+    fn registries_from_env_and_default_first() {
+        // Unique names, since the environment is shared with other tests.
+        unsafe {
+            env::set_var(
+                "CARGO_REGISTRIES_MIRROR_ENV_ONLY_INDEX",
+                "sparse+https://env-only.example.com/index/",
+            );
+            env::set_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN", "env-token");
+        }
+        let cargo_home = tempfile::tempdir().unwrap();
+        let cargo_config = CargoConfig::load_from_reader(
+            "[registries.b]\nindex = \"sparse+https://b.example.com/\"\n[registries.a]\nindex = \"sparse+https://a.example.com/\"\n"
+                .as_bytes(),
+            cargo_home.path(),
+        )
+        .unwrap();
+
+        let names = registry_names(&cargo_config, Some("b"));
+        assert_eq!(names[..2], ["b", "a"]);
+        assert!(names.iter().any(|name| name == "mirror-env-only"));
+
+        let filled = fill_with(
+            vec![mirror("https://env-only.example.com/github/")],
+            &cargo_config,
+            cargo_home.path(),
+            None,
+            || None,
+        );
+        assert!(filled[0].has_credentials());
     }
 }
