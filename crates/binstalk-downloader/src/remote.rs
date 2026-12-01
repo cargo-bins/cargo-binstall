@@ -111,7 +111,7 @@ enum HttpErrorKind {
     /// A status that is not a success, but that
     /// [`reqwest::Response::error_for_status`] lets through since it is
     /// neither 4xx nor 5xx, e.g. the 618 GitHub sometimes answers with.
-    #[error("HTTP status {0}")]
+    #[error("HTTP status error ({0})")]
     Status(StatusCode),
 }
 
@@ -119,9 +119,11 @@ impl HttpErrorKind {
     /// `Err` unless `response` is a success.
     fn check_status(response: &reqwest::Response) -> Result<(), Self> {
         response.error_for_status_ref()?;
-        match response.status() {
-            status if status.is_success() => Ok(()),
-            status => Err(Self::Status(status)),
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(Self::Status(status))
         }
     }
 }
