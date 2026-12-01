@@ -576,6 +576,9 @@ pub struct Args {
     /// Tokens for `FROM`, such as the GitHub token, are not sent to the mirror,
     /// and the GitHub API is not used for packages behind one; credentials in
     /// `TO` (`https://user:password@host/`) are sent to it as basic auth instead.
+    /// Without them, the token of a cargo registry on the same host is sent,
+    /// as cargo would, or else the login of the host in netrc (`$NETRC` or
+    /// `~/.netrc`) as basic auth.
     ///
     /// Only requests binstall makes itself are mirrored, not those of `git` for
     /// a git registry nor those of `cargo install` when falling back to it.

@@ -53,6 +53,10 @@ pub enum MirrorError {
 
     #[error("`{0}` must not contain credentials, only the mirror may")]
     CredentialsInFrom(Box<str>),
+
+    /// The value is left out: it is a credential.
+    #[error("the mirror's credentials are not a valid `Authorization` header")]
+    InvalidAuthorization,
 }
 
 impl Mirror {
@@ -104,6 +108,31 @@ impl Mirror {
         &self.to
     }
 
+    /// Whether requests to the mirror carry credentials, from `TO` or set
+    /// with [`Mirror::with_authorization`] or [`Mirror::with_basic_auth`].
+    pub fn has_credentials(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    /// Sends `value` as the `Authorization` header to the mirror, e.g. a
+    /// cargo registry token, which cargo sends as is.
+    pub fn with_authorization(mut self, value: &str) -> Result<Self, MirrorError> {
+        let mut value =
+            HeaderValue::from_str(value).map_err(|_| MirrorError::InvalidAuthorization)?;
+        value.set_sensitive(true);
+        self.auth = Some(value);
+        Ok(self)
+    }
+
+    /// Sends `user` and `password` to the mirror as basic auth.
+    pub fn with_basic_auth(mut self, user: &str, password: Option<&str>) -> Self {
+        self.auth = Some(basic_auth_header(
+            user.as_bytes(),
+            password.map(str::as_bytes),
+        ));
+        self
+    }
+
     /// The path of `url` after the prefix `prefix`, if it is under it.
     fn strip_prefix<'u>(prefix: &Url, url: &'u Url) -> Option<&'u str> {
         // Scheme, credentials, host and port must be the same.
@@ -141,15 +170,23 @@ fn basic_auth(url: &Url) -> Option<HeaderValue> {
     if url.username().is_empty() && url.password().is_none() {
         return None;
     }
-    let mut credentials = percent_decode_str(url.username()).collect::<Vec<u8>>();
+    let user = percent_decode_str(url.username()).collect::<Vec<u8>>();
+    let password = url
+        .password()
+        .map(|password| percent_decode_str(password).collect::<Vec<u8>>());
+    Some(basic_auth_header(&user, password.as_deref()))
+}
+
+fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
+    let mut credentials = user.to_vec();
     credentials.push(b':');
-    credentials.extend(percent_decode_str(url.password().unwrap_or_default()));
+    credentials.extend_from_slice(password.unwrap_or_default());
 
     let mut header =
         HeaderValue::try_from(format!("Basic {}", BASE64_STANDARD.encode(credentials)))
             .expect("base64 is a valid header value");
     header.set_sensitive(true);
-    Some(header)
+    header
 }
 
 impl fmt::Display for Mirror {
@@ -412,6 +449,30 @@ mod tests {
         // Requests that are not mirrored keep their headers.
         let other = request("https://gitlab.com/o/r");
         assert_eq!(other.headers()[AUTHORIZATION], "Bearer gh-token");
+    }
+
+    #[test]
+    fn credentials_set_on_a_mirror() {
+        let mirror: Mirror = "https://github.com/=https://mirror.example.com/"
+            .parse()
+            .unwrap();
+        assert!(!mirror.has_credentials());
+        let header = |mirror: &Mirror| {
+            let request = Request::new(Method::GET, url("https://github.com/o/r"));
+            mirror.rewrite(&request, 1).headers()[AUTHORIZATION].clone()
+        };
+
+        let token = mirror.clone().with_authorization("Bearer secret").unwrap();
+        assert!(token.has_credentials());
+        assert_eq!(header(&token), "Bearer secret");
+        assert!(header(&token).is_sensitive());
+        assert!(!format!("{token:?}").contains("secret"));
+
+        let basic = mirror.clone().with_basic_auth("us:er", Some("p@ss"));
+        // base64("us:er:p@ss")
+        assert_eq!(header(&basic), "Basic dXM6ZXI6cEBzcw==");
+
+        assert!(mirror.with_authorization("a\nb").is_err());
     }
 
     #[test]

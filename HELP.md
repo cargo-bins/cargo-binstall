@@ -249,7 +249,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
    `FROM` matches whole path segments, and the mirror with the longest `FROM` wins. The mirror must serve the content itself rather than redirect to the host it mirrors.
 
-   Tokens for `FROM`, such as the GitHub token, are not sent to the mirror, and the GitHub API is not used for packages behind one; credentials in `TO` (`https://user:password@host/`) are sent to it as basic auth instead.
+   Tokens for `FROM`, such as the GitHub token, are not sent to the mirror, and the GitHub API is not used for packages behind one; credentials in `TO` (`https://user:password@host/`) are sent to it as basic auth instead. Without them, the token of a cargo registry on the same host is sent, as cargo would, or else the login of the host in netrc (`$NETRC` or `~/.netrc`) as basic auth.
 
    Only requests binstall makes itself are mirrored, not those of `git` for a git registry nor those of `cargo install` when falling back to it.
 

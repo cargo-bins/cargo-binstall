@@ -37,12 +37,15 @@ use terminal_size::{Width, terminal_size};
 use tokio::task::block_in_place;
 use tracing::{debug, info, warn};
 
-use crate::registry_auth::{get_registry_env_var, resolve_registry_auth};
 use crate::{
     args::Args,
     gh_token, git_credentials,
     initialise::Init,
     ui::{TimeInPrompts, confirm},
+};
+use crate::{
+    mirror_credentials,
+    registry_auth::{get_registry_env_var, resolve_registry_auth},
 };
 
 pub fn install_crates(
@@ -142,7 +145,11 @@ pub fn install_crates(
     }
 
     let client = Client::from_builder(
-        client_builder.mirrors(settings.mirrors),
+        client_builder.mirrors(mirror_credentials::fill(
+            settings.mirrors,
+            &cargo_config,
+            cargo_home.as_deref().unwrap_or(&cargo_root),
+        )),
         rate_limit.duration,
         rate_limit.request_count,
     )

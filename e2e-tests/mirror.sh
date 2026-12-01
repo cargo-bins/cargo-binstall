@@ -4,7 +4,8 @@ set -euxo pipefail
 
 # `--mirror`, `BINSTALL_MIRRORS` and binstall.toml's `[mirrors]`: a package
 # on github.com is installed from a local mirror of it, which wants basic
-# auth, without asking anything else.
+# auth, without asking anything else. The credentials are in the mirror's
+# url, or else taken from a cargo registry on the same host or from netrc.
 
 # shellcheck disable=SC1091
 source lib/https-server.sh
@@ -22,6 +23,8 @@ start_https_server "$serve_dir"
 pkg_url="https://github.com/cargo-bins/mirror-e2e-test/releases/download/v0.1.0/signing-test.tar"
 # user `us`, password `p@ss`
 mirror="https://github.com/=${HTTPS_SERVER_URL/https:\/\//https://us:p%40ss@}/gh/"
+# base64("us:p@ss")
+auth="Authorization: Basic dXM6cEBzcw=="
 
 # One target, so that the number of requests doesn't depend on how many
 # targets the host has.
@@ -37,10 +40,9 @@ install() {
         --pkg-url "$pkg_url" "${@:2}" signing-test
 
     cat "$HTTPS_SERVER_LOG"
-    # Everything was asked from the mirror, with its credentials:
-    # base64("us:p@ss"). A request sent elsewhere fails at the closed port,
-    # and binstall goes on without it, so it shows up as a missing line.
-    auth="Authorization: Basic dXM6cEBzcw=="
+    # Everything was asked from the mirror, with its credentials. A request
+    # sent elsewhere fails at the closed port, and binstall goes on without
+    # it, so it shows up as a missing line.
     diff <(LC_ALL=C sort "$HTTPS_SERVER_LOG") - <<LOG
 GET /$release_path/signing-test.tar $auth
 HEAD /gh/cargo-bins/mirror-e2e-test $auth
@@ -58,3 +60,24 @@ cat >"$settings" <<TOML
 "https://github.com/" = "${mirror#https://github.com/=}"
 TOML
 install "$1" --settings "$settings"
+
+# A mirror without credentials in its url: they come from netrc, ...
+mirror="https://github.com/=$HTTPS_SERVER_URL/gh/"
+netrc="$serve_dir/netrc"
+printf 'machine localhost\n  login us\n  password p@ss\n' >"$netrc"
+if command -v cygpath >/dev/null 2>&1; then
+    netrc="$(cygpath -w "$netrc")"
+fi
+NETRC="$netrc" install "$1" --mirror "$mirror"
+
+# ... or from a cargo registry on the same host, before netrc.
+cat >>"$CARGO_HOME/config.toml" <<TOML
+[registries.e2e-mirror-host]
+index = "sparse+$HTTPS_SERVER_URL/index/"
+TOML
+cat >>"$CARGO_HOME/credentials.toml" <<'TOML'
+[registries.e2e-mirror-host]
+token = "Bearer e2e-registry-token"
+TOML
+auth="Authorization: Bearer e2e-registry-token"
+NETRC="$netrc" install "$1" --mirror "$mirror"
