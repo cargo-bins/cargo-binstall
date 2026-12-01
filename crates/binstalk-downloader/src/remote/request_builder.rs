@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
 use reqwest::Method;
 
-use super::{Client, Error, HttpError, StatusCode, Url, header};
+use super::{Client, Error, HttpError, HttpErrorKind, StatusCode, Url, header};
 
 pub use reqwest::Body;
 
@@ -112,7 +112,7 @@ impl Response {
             Error::Http(Box::new(HttpError {
                 method: self.method.clone(),
                 url: self.inner.url().clone(),
-                err,
+                err: err.into(),
             }))
         })
     }
@@ -126,7 +126,7 @@ impl Response {
                 Error::Http(Box::new(HttpError {
                     method: method.clone(),
                     url: Url::clone(&*url),
-                    err,
+                    err: err.into(),
                 }))
             })
         })
@@ -145,8 +145,8 @@ impl Response {
     }
 
     pub fn error_for_status_ref(&self) -> Result<&Self, Error> {
-        match self.inner.error_for_status_ref() {
-            Ok(_) => Ok(self),
+        match HttpErrorKind::check_status(&self.inner) {
+            Ok(()) => Ok(self),
             Err(err) => Err(Error::Http(Box::new(HttpError {
                 method: self.method().clone(),
                 url: self.url().clone(),
