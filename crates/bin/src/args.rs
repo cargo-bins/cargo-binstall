@@ -570,9 +570,9 @@ pub struct Args {
     /// QuickInstall also needs `https://raw.githubusercontent.com/`.
     ///
     /// `FROM` matches whole path segments, and the mirror with the longest
-    /// `FROM` wins. The mirror must serve the content itself rather than
-    /// redirect to the host it mirrors, following that host's redirects, e.g.
-    /// of a renamed repository.
+    /// `FROM` wins. The mirror must follow the redirects of the host it
+    /// mirrors, e.g. of a renamed repository, and serve the content itself
+    /// rather than redirect to that host.
     ///
     /// Tokens for `FROM`, such as the GitHub token, are not sent to the mirror,
     /// and the GitHub API is not used for packages behind one; credentials in

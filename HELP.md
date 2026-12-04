@@ -247,7 +247,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
    For example `--mirror https://github.com/=https://artifactory.example.com/artifactory/github/` downloads `https://github.com/o/r/releases/download/v1/a.tgz` from `https://artifactory.example.com/artifactory/github/o/r/releases/download/v1/a.tgz`. QuickInstall also needs `https://raw.githubusercontent.com/`.
 
-   `FROM` matches whole path segments, and the mirror with the longest `FROM` wins. The mirror must serve the content itself rather than redirect to the host it mirrors, following that host's redirects, e.g. of a renamed repository.
+   `FROM` matches whole path segments, and the mirror with the longest `FROM` wins. The mirror must follow the redirects of the host it mirrors, e.g. of a renamed repository, and serve the content itself rather than redirect to that host.
 
    Tokens for `FROM`, such as the GitHub token, are not sent to the mirror, and the GitHub API is not used for packages behind one; credentials in `TO` (`https://user:password@host/`) are sent to it as basic auth instead. Without them, the token of a cargo registry on the same host is sent, as cargo would, or else the login of the host in netrc (`$NETRC` or `~/.netrc`) as basic auth.
 

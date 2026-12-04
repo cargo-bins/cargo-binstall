@@ -274,8 +274,8 @@ are, so they need not be written into binstall.toml:
 - otherwise the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
   (`~/_netrc` on Windows), as basic auth.
 
-The mirror must serve the content itself rather than redirect to the host it
-mirrors, following that host's redirects, e.g. of a renamed repository. A
+The mirror must follow the redirects of the host it mirrors, e.g. of a renamed
+repository, and serve the content itself rather than redirect to that host. A
 mirror's 404 for a release's asset list, on GitHub or
 another forge, is not taken to mean that the release is missing, since the
 mirror may not serve it, so more possible package names may be tried. Any other
