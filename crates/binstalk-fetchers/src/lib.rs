@@ -377,14 +377,16 @@ fn strip_github_dot_git(url: &mut Url) {
 }
 
 /// Where `url` redirects to.
-fn redirected_final_url(
-    client: &GhApiClient,
-    url: Url,
-) -> impl Future<Output = Result<Url, RemoteError>> + '_ {
+async fn redirected_final_url(client: &GhApiClient, url: Url) -> Result<Url, RemoteError> {
+    let client = client.remote_client();
+    // A mirror follows redirects itself, and one such as a generic remote of
+    // Artifactory stores the page of a repository as a file, after which
+    // nothing under it, i.e. its releases, can be fetched through it.
+    if client.is_mirrored(&url) {
+        return Ok(url);
+    }
     let get_after_404 = !trusts_head(&url);
-    client
-        .remote_client()
-        .get_redirected_final_url(url, get_after_404)
+    client.get_redirected_final_url(url, get_after_404).await
 }
 
 impl RepoInfo {

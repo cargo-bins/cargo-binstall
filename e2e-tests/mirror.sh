@@ -45,8 +45,6 @@ install() {
     # it, so it shows up as a missing line.
     diff <(LC_ALL=C sort "$HTTPS_SERVER_LOG") - <<LOG
 GET /$release_path/signing-test.tar $auth
-HEAD /gh/cargo-bins/mirror-e2e-test $auth
-HEAD /gh/cargo-bins/mirror-e2e-test/ $auth
 LOG
 }
 
