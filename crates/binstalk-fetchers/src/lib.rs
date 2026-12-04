@@ -376,12 +376,13 @@ fn strip_github_dot_git(url: &mut Url) {
     }
 }
 
-/// Where `url` redirects to.
+/// Where `url` redirects to, `url` itself if it is mirrored.
+///
+/// A mirror follows redirects itself, and one such as a generic remote of
+/// Artifactory stores the page of a repository asked for as a file, after
+/// which nothing under it, i.e. its releases, can be fetched through it.
 async fn redirected_final_url(client: &GhApiClient, url: Url) -> Result<Url, RemoteError> {
     let client = client.remote_client();
-    // A mirror follows redirects itself, and one such as a generic remote of
-    // Artifactory stores the page of a repository as a file, after which
-    // nothing under it, i.e. its releases, can be fetched through it.
     if client.is_mirrored(&url) {
         return Ok(url);
     }
@@ -423,16 +424,14 @@ impl RepoInfo {
             let mut repo = Url::parse(repo)?;
             strip_github_dot_git(&mut repo);
             let redirected = redirected_final_url(client, repo.clone()).await;
-            // The GitHub token is not sent to a mirror, and the API may not
-            // be mirrored: a repository behind one is taken as public.
-            let is_mirrored = client.remote_client().is_mirrored(&repo);
             // github.com shows a private repository only to its members
             // signed in with a browser, so one whose page loads is public:
-            // no need to spend the API on it.
-            let has_public_page = redirected.is_ok() || is_mirrored;
+            // no need to spend the API on it. A mirrored one is never asked
+            // for, see `redirected_final_url`: the GitHub token is not sent
+            // to a mirror, and the API may not be mirrored.
+            let has_public_page = redirected.is_ok();
             // github.com answers HEAD like GET, see `trusts_head`.
             let is_hidden = !client.has_gh_token()
-                && !is_mirrored
                 && is_github_com(&repo)
                 && matches!(
                     &redirected,
@@ -886,8 +885,8 @@ mod test {
         .unwrap()
     }
 
-    /// A mirror that 404s a repository's page may not serve the website's
-    /// pages at all: the repository is not taken as hidden.
+    /// A mirrored repository's page is not asked for, and the repository is
+    /// not taken as hidden.
     #[tokio::test]
     async fn test_repo_behind_mirror_not_hidden() {
         let gh_client = GhApiClient::new(client_with_404_mirror(&["https://github.com/"]), None);

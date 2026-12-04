@@ -11,8 +11,8 @@ unset CARGO_INSTALL_ROOT GITHUB_TOKEN GH_TOKEN
 bin="$1"
 art="${ARTIFACTORY_URL:-http://localhost:8082/artifactory}"
 # The default admin of a throwaway container.
-user=admin
-password=password
+user='admin'
+password='password'
 
 # The REST API that creates repositories is in Artifactory Pro only.
 curl -sSf -u "$user:$password" -X PATCH "$art/api/system/configuration" \

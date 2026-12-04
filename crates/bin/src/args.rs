@@ -571,7 +571,8 @@ pub struct Args {
     ///
     /// `FROM` matches whole path segments, and the mirror with the longest
     /// `FROM` wins. The mirror must serve the content itself rather than
-    /// redirect to the host it mirrors.
+    /// redirect to the host it mirrors, following that host's redirects, e.g.
+    /// of a renamed repository.
     ///
     /// Tokens for `FROM`, such as the GitHub token, are not sent to the mirror,
     /// and the GitHub API is not used for packages behind one; credentials in
