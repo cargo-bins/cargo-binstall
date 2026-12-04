@@ -1,15 +1,15 @@
 #!/bin/bash
 
 # `--mirror` through a generic remote repository of github.com in a real
-# Artifactory, which the `artifactory-mirror` job of ci.yml starts in docker,
-# so this isn't part of `just e2e-tests`.
+# Artifactory, which the `artifactory-mirror` job of ci.yml starts in docker
+# as `artifactory`, so this isn't part of `just e2e-tests`.
 
 set -euxo pipefail
 
 unset CARGO_INSTALL_ROOT GITHUB_TOKEN GH_TOKEN
 
 bin="$1"
-art="${ARTIFACTORY_URL:-http://localhost:8082/artifactory}"
+art=http://localhost:8082/artifactory
 # The default admin of a throwaway container.
 user='admin'
 password='password'
@@ -33,11 +33,19 @@ install() {
     "$root/bin/rg" --version
 }
 
-# Anonymous access is off: no credentials, no install.
+# Anonymous access is off: no credentials, no install, and Artifactory said
+# why, rather than binstall giving up on its own, e.g. on a timeout.
 if install --mirror "$mirror"; then
     echo "Installed without credentials for the mirror"
     exit 1
 fi
+unauthorized() {
+    docker exec artifactory cat /var/opt/jfrog/artifactory/log/artifactory-request.log |
+        awk -F'|' '$7 == 401 && /cargo-binstall/ { n++ } END { exit !n }'
+}
+# The log is written a little later.
+for _ in $(seq 10); do unauthorized && break; sleep 1; done
+unauthorized
 
 # Credentials in the url.
 install --mirror "${mirror/:\/\/localhost/://$user:$password@localhost}"
