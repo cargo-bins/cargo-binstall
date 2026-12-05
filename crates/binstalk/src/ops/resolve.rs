@@ -1,4 +1,6 @@
-use std::{borrow::Cow, collections::BTreeSet, io, iter, mem, path::Path, str::FromStr, sync::Arc};
+use std::{
+    borrow::Cow, collections::BTreeSet, fs, io, iter, mem, path::Path, str::FromStr, sync::Arc,
+};
 
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy},
@@ -226,6 +228,14 @@ async fn resolve_inner(
                 err
             ),
         }
+
+        // Don't keep what the fetcher extracted, which can be as much as the
+        // unpack limit for a decompression bomb, in the temp dir while the
+        // next one is tried.
+        let _ = spawn_blocking(move || {
+            fs::remove_dir_all(&bin_path).or_else(|_| fs::remove_file(&bin_path))
+        })
+        .await;
     }
 
     if !opts.cargo_install_fallback {

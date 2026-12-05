@@ -14,7 +14,7 @@ use binstalk::{
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client, ClientBuilderExt},
+        remote::{Certificate, Client, ClientBuilderExt, UnpackLimit},
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -147,7 +147,8 @@ pub fn install_crates(
         rate_limit.duration,
         rate_limit.request_count,
     )
-    .map_err(BinstallError::from)?;
+    .map_err(BinstallError::from)?
+    .with_unpack_limit(UnpackLimit::new(args.max_unpack_size));
 
     let gh_api_client = args
         .github_token

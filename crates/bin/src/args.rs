@@ -463,6 +463,21 @@ pub struct Args {
     )]
     pub(crate) min_publish_age: Option<Duration>,
 
+    /// The most extracting a package may write to disk, against
+    /// decompression bombs. Tar archives are not capped yet.
+    ///
+    /// A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB`
+    /// (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.
+    #[clap(
+        help_heading = "Overrides",
+        long,
+        env = "BINSTALL_MAX_UNPACK_SIZE",
+        value_name = "SIZE",
+        default_value = "2GiB",
+        value_parser = parse_unpack_size,
+    )]
+    pub(crate) max_unpack_size: u64,
+
     /// This option will be passed through to all `cargo-install` invocations.
     ///
     /// It will require `Cargo.lock` to be up to date.
@@ -677,6 +692,36 @@ pub struct Args {
     #[cfg(feature = "clap-markdown")]
     #[clap(long, hide = true)]
     pub(crate) markdown_help: bool,
+}
+
+/// Parse `--max-unpack-size`: bytes with an optional binary unit, or
+/// `unlimited`.
+fn parse_unpack_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("unlimited") {
+        return Ok(u64::MAX);
+    }
+
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kib" => 10,
+        "m" | "mib" => 20,
+        "g" | "gib" => 30,
+        "t" | "tib" => 40,
+        unit => {
+            return Err(format!(
+                "unknown unit `{unit}`, expected KiB, MiB, GiB or TiB"
+            ));
+        }
+    };
+    let num: u64 = num
+        .parse()
+        .map_err(|_| format!("`{s}` is not a size, such as `512MiB`"))?;
+
+    num.checked_mul(1 << shift)
+        .ok_or_else(|| format!("`{s}` is too large"))
 }
 
 /// `Debug` does not print the token: `Zeroizing`'s does not since 1.9.1.
@@ -1054,6 +1099,21 @@ mod test {
 
         let token = GithubToken::from("ghp_secret-token");
         assert!(!format!("{token:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn test_parse_unpack_size() {
+        assert_eq!(parse_unpack_size("0"), Ok(0));
+        assert_eq!(parse_unpack_size("1234"), Ok(1234));
+        assert_eq!(parse_unpack_size("512MiB"), Ok(512 << 20));
+        assert_eq!(parse_unpack_size("2 GiB"), Ok(2 << 30));
+        assert_eq!(parse_unpack_size("3g"), Ok(3 << 30));
+        assert_eq!(parse_unpack_size("1T"), Ok(1 << 40));
+        assert_eq!(parse_unpack_size("Unlimited"), Ok(u64::MAX));
+
+        for bad in ["", "MiB", "1.5GiB", "-1", "1PiB", "99999999999TiB"] {
+            assert!(parse_unpack_size(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
