@@ -4,7 +4,8 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 /// Given multiple futures with output = `Result<Option<T>, E>`,
-/// returns the first `Ok(Some(_))`, logging any `Err(_)` but a fatal one.
+/// returns the first `Ok(Some(_))`, or the first `Err(_)` that
+/// [`FuturesResolver::resolve`] is told is fatal, logging the other errors.
 pub struct FuturesResolver<T, E> {
     rx: mpsc::Receiver<Result<T, E>>,
     tx: mpsc::Sender<Result<T, E>>,

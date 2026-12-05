@@ -319,7 +319,7 @@ impl Probe {
     ///    see [`Probe::check_listed`].
     /// 4. With a token, get the assets of the GitHub releases github.com
     ///    could not tell about in one GraphQL query.
-    /// 5. Check the rest at once.
+    /// 5. Check the rest at once, stopping at a mirror's 401.
     pub(super) async fn resolve(mut self) -> Result<Option<Resolved>, FetchError> {
         if let Some(resolved) = self.check_only_candidate().await? {
             return Ok(resolved);
@@ -357,7 +357,7 @@ impl Probe {
             let shared = Arc::clone(&shared);
             async move { shared.check(candidate).await }
         }));
-        // Not every other candidate, if the mirror refuses them all.
+        // A mirror that answers 401 refuses the rest too: stop at the first.
         resolver.resolve(FetchError::is_mirror_unauthorized).await
     }
 

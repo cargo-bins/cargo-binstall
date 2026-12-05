@@ -78,6 +78,14 @@ GET /$release_path/signing-test.tar $auth
 LOG
 # The same with several candidates, which are checked at once.
 fails_with_401 "$1" --pkg-url "${pkg_url%.tar}{ archive-suffix }" --pkg-fmt tgz
+# Which of them were asked depends on timing, but nothing else was.
+if grep -vxF \
+    -e "GET /gh/cargo-bins/mirror-e2e-test/releases/expanded_assets/v0.1.0 $auth" \
+    -e "GET /$release_path/signing-test.tgz $auth" \
+    -e "GET /$release_path/signing-test.tar.gz $auth" \
+    "$HTTPS_SERVER_LOG"; then
+    exit 1
+fi
 
 install "$1" --mirror "$mirror"
 

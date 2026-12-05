@@ -103,8 +103,7 @@ pub enum FetchError {
 }
 
 impl FetchError {
-    /// Whether a mirror answered 401, which it answers every other request
-    /// to it with too.
+    /// Whether a mirror answered 401, as it then does for every other request.
     pub(crate) fn is_mirror_unauthorized(&self) -> bool {
         matches!(
             self,
