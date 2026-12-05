@@ -1,4 +1,4 @@
-use std::{fmt, future::Future, mem, ops::Deref, str::FromStr};
+use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use binstalk_types::{Redacted, SecretString, SecretUrl, ZeroizingUrl, redact_url_userinfo};
@@ -68,17 +68,13 @@ pub enum MirrorError {
 }
 
 impl Mirror {
-    pub fn new(mut from: Url, mut to: Url) -> Result<Self, MirrorError> {
-        for url in [&mut from, &mut to] {
+    pub fn new(mut from: Url, to: Url) -> Result<Self, MirrorError> {
+        for url in [&from, &to] {
             if !matches!(url.scheme(), "http" | "https")
                 || url.query().is_some()
                 || url.fragment().is_some()
             {
                 return Err(MirrorError::NotAPrefix(redact(url)));
-            }
-            // So that the prefix ends at a path segment.
-            if !url.path().ends_with('/') {
-                url.set_path(&format!("{}/", url.path()));
             }
         }
         if !from.username().is_empty() || from.password().is_some() {
@@ -86,17 +82,26 @@ impl Mirror {
         }
 
         let auth = basic_auth(&to);
-        // Parsed again without them, rather than removed in place, which
-        // would leave them in the spare capacity of its serialization.
-        let to_with_credentials = auth.is_some().then(|| {
+        // `TO` with credentials is kept as given: changing it in place could
+        // leave a copy of them in a buffer it outgrew, or in its spare
+        // capacity. The one requests go to is parsed again without them.
+        let (mut to, to_with_credentials) = if auth.is_some() {
             let without = Url::parse(&format!(
                 "{}://{}",
                 to.scheme(),
                 &to[Position::BeforeHost..]
             ))
             .expect("the same url without credentials");
-            Redacted::new(ZeroizingUrl::new(mem::replace(&mut to, without)))
-        });
+            (without, Some(Redacted::new(ZeroizingUrl::new(to))))
+        } else {
+            (to, None)
+        };
+        for url in [&mut from, &mut to] {
+            // So that the prefix ends at a path segment.
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+        }
 
         Ok(Self {
             from,
@@ -287,18 +292,24 @@ impl Mirrors {
             }
             None => ToSend::Asked(request),
         };
-        let mirror = mirror.map(|(mirror, _)| mirror);
 
         send(to_send).map(move |response| {
             let response = response?;
             let asked_url = match mirror {
                 // Not one from where the mirror redirected to.
-                Some(mirror)
+                Some((mirror, matched))
                     if response.status() == StatusCode::UNAUTHORIZED
                         && response.url().origin() == mirror.to.origin() =>
                 {
+                    let url = request.url();
                     return Err(Error::MirrorUnauthorized {
-                        url: Box::new(response.url().clone()),
+                        // Where it was sent, rather than the url that
+                        // answered, which the mirror may have redirected to.
+                        url: Box::new(Mirror::replace_prefix(
+                            url,
+                            &url.path()[matched..],
+                            &mirror.to,
+                        )),
                         sent_credentials: mirror.has_credentials(),
                     });
                 }
@@ -386,6 +397,17 @@ mod tests {
         assert_eq!(
             mirror.to_string(),
             "https://github.com/=https://mirror.example.com/github/"
+        );
+
+        // `TO` with credentials is kept as given, only the url requests are
+        // sent to gets the `/`.
+        let mirror: Mirror = "https://github.com/=https://u:p@mirror.example.com/github"
+            .parse()
+            .unwrap();
+        assert_eq!(mirror.to().as_str(), "https://mirror.example.com/github/");
+        assert_eq!(
+            mirror.to_with_credentials().unwrap().as_str(),
+            "https://u:p@mirror.example.com/github"
         );
 
         for invalid in [

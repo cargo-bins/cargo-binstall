@@ -13,8 +13,9 @@
 //! They are only ever sent to that host, as with cargo and curl.
 
 use std::{
+    borrow::Cow,
     cell::LazyCell,
-    env, fs,
+    env, fs, iter,
     path::{Path, PathBuf},
 };
 
@@ -169,6 +170,41 @@ fn read_netrc() -> Option<Netrc> {
     }
 }
 
+/// The tokens of a line of a netrc file, split at whitespace. One in double
+/// quotes may have whitespace in it, and `\` in it escapes the next
+/// character.
+fn line_tokens(mut line: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    iter::from_fn(move || {
+        line = line.trim_start();
+        if line.is_empty() {
+            return None;
+        }
+        let Some(quoted) = line.strip_prefix('"') else {
+            let (token, rest) = line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
+            line = rest;
+            return Some(Cow::Borrowed(token));
+        };
+
+        // Large enough not to grow, which would leave a copy of a secret
+        // behind.
+        let mut token = String::with_capacity(quoted.len());
+        let mut chars = quoted.char_indices();
+        let mut end = quoted.len();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => {
+                    end = i + 1;
+                    break;
+                }
+                '\\' => token.extend(chars.next().map(|(_, c)| c)),
+                c => token.push(c),
+            }
+        }
+        line = &quoted[end..];
+        Some(Cow::Owned(token))
+    })
+}
+
 /// The `machine`s of a netrc file that have a `login`.
 ///
 /// `default` is not kept: it would send its credentials to any mirror.
@@ -183,18 +219,19 @@ struct NetrcLogin {
 }
 
 impl Netrc {
-    /// Lines starting with `#` are comments, as for curl.
+    /// Lines starting with `#` are comments, and a value may be quoted, as
+    /// for curl.
     fn parse(netrc: &str) -> Self {
         let mut tokens = netrc
             .lines()
             .filter(|line| !line.trim_start().starts_with('#'))
-            .flat_map(str::split_whitespace);
+            .flat_map(line_tokens);
         let mut machines = Vec::new();
         let mut machine = None;
         let mut login = None;
         let mut password = None;
 
-        let secret = |token: &str| Some(SecretString::from_string(token.into()));
+        let secret = |token: Cow<'_, str>| Some(SecretString::from_string(token.into_owned()));
         let mut push = |machine: Option<CompactString>, login, password| {
             if let (Some(machine), Some(login)) = (machine, login) {
                 machines.push((machine, NetrcLogin { login, password }));
@@ -206,12 +243,16 @@ impl Netrc {
         // is skipped instead.
         while let Some(key) = tokens
             .next()
-            .filter(|key| !matches!(*key, "default" | "macdef"))
+            .filter(|key| !matches!(key.as_ref(), "default" | "macdef"))
             && let Some(value) = tokens.next()
         {
-            match key {
+            match key.as_ref() {
                 "machine" => {
-                    push(machine.replace(value.into()), login.take(), password.take());
+                    push(
+                        machine.replace(value.as_ref().into()),
+                        login.take(),
+                        password.take(),
+                    );
                 }
                 "login" => login = secret(value),
                 "password" => password = secret(value),
@@ -282,6 +323,26 @@ mod test {
             ),
             some("new", None)
         );
+        // Quoted values, as curl takes them, don't shift the ones after.
+        let quoted = r#"
+            machine a.example.com login "u s" password "p \"w\" \\"
+            machine b.example.com login b password "p w"
+        "#;
+        assert_eq!(
+            netrc_login(quoted, "a.example.com"),
+            some("u s", Some(r#"p "w" \"#))
+        );
+        assert_eq!(netrc_login(quoted, "b.example.com"), some("b", Some("p w")));
+        // A macro ends the file: its lines can't be told apart.
+        let macdef = "
+            machine a.example.com login a
+            macdef init
+            cd /pub
+
+            machine b.example.com login b
+        ";
+        assert_eq!(netrc_login(macdef, "a.example.com"), some("a", None));
+        assert_eq!(netrc_login(macdef, "b.example.com"), None);
         // A `machine` named like a keyword is still matched by name only.
         assert_eq!(
             netrc_login("machine login login x password y", "login"),
