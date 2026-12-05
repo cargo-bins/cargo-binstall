@@ -331,6 +331,8 @@ name = "binstalk-fetchers"
 version = "0.11.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "base64",
  "binstalk-bins",
  "binstalk-downloader",
  "binstalk-git-repo-api",

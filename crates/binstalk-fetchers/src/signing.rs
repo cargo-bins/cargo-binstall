@@ -6,9 +6,16 @@ use tracing::{error, trace};
 
 use crate::FetchError;
 
+#[cfg(feature = "ssh-signing")]
+mod ssh;
+#[cfg(feature = "ssh-signing")]
+use ssh::SshVerifier;
+
 pub enum SignatureVerifier {
     Noop,
     Minisign(Box<MinisignVerifier>),
+    #[cfg(feature = "ssh-signing")]
+    Ssh(Box<SshVerifier>),
 }
 
 impl SignatureVerifier {
@@ -17,6 +24,15 @@ impl SignatureVerifier {
             SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)
                 .map(Box::new)
                 .map(Self::Minisign),
+            #[cfg(feature = "ssh-signing")]
+            SigningAlgorithm::Ssh => SshVerifier::new(&config.pubkey, signature)
+                .map(Box::new)
+                .map(Self::Ssh),
+            #[cfg(not(feature = "ssh-signing"))]
+            SigningAlgorithm::Ssh => {
+                error!("Built without the `ssh-signing` feature");
+                Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm))
+            }
             algorithm => Err(FetchError::UnsupportedSigningAlgorithm(algorithm)),
         }
     }
@@ -25,19 +41,29 @@ impl SignatureVerifier {
         match self {
             Self::Noop => Ok(Box::new(())),
             Self::Minisign(v) => v.data_verifier(),
+            #[cfg(feature = "ssh-signing")]
+            Self::Ssh(v) => Ok(v.data_verifier()),
         }
     }
 
     pub fn info(&self) -> Option<String> {
-        self.trusted_comment().map(Into::into)
+        match self {
+            Self::Noop => None,
+            Self::Minisign(v) => Some(v.signature.trusted_comment().into()),
+            #[cfg(feature = "ssh-signing")]
+            Self::Ssh(v) => Some(v.info()),
+        }
     }
 
     /// The signature's trusted comment. It is only authenticated once the
     /// data verifier has validated the data.
+    #[cfg(feature = "quickinstall")]
     pub fn trusted_comment(&self) -> Option<&str> {
         match self {
             Self::Noop => None,
             Self::Minisign(v) => Some(v.signature.trusted_comment()),
+            #[cfg(feature = "ssh-signing")]
+            Self::Ssh(_) => None,
         }
     }
 }
