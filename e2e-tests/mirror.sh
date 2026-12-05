@@ -109,8 +109,9 @@ TOML
 auth="Authorization: Bearer e2e-registry-token"
 NETRC="$netrc" install "$1" --mirror "$mirror"
 
-# A 401 with several candidates, which are checked at once. Last, since a
-# request already sent may still be logged after binstall exits.
+# A 401 with several candidates, which are checked at once, here with the
+# registry token from above. Last, since a request already sent may still be
+# logged after binstall exits.
 fails_with_401 "$1" --pkg-url "${pkg_url%.tar}{ archive-suffix }" --pkg-fmt tgz
 # Which of them were asked depends on timing, but nothing else was.
 if grep -vxF \
