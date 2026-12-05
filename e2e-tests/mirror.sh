@@ -62,7 +62,7 @@ LOG
 # reading as a missing package that other urls are tried for.
 fails_with_401() {
     : >"$HTTPS_SERVER_LOG"
-    if output="$(HTTPS_PROXY=http://127.0.0.1:9 "$1" binstall --force \
+    if output="$(HTTPS_PROXY=http://127.0.0.1:9 GITHUB_TOKEN=ghp_e2eMirrorTestTokenNotSent "$1" binstall --force \
         --manifest-path manifests/signing-Cargo.toml --no-confirm \
         --strategies crate-meta-data --skip-signatures --targets "$target" \
         --mirror "$mirror" "${@:2}" signing-test 2>&1)"; then
@@ -76,16 +76,6 @@ fails_with_401 "$1" --pkg-url "$pkg_url"
 diff "$HTTPS_SERVER_LOG" - <<LOG
 GET /$release_path/signing-test.tar $auth
 LOG
-# The same with several candidates, which are checked at once.
-fails_with_401 "$1" --pkg-url "${pkg_url%.tar}{ archive-suffix }" --pkg-fmt tgz
-# Which of them were asked depends on timing, but nothing else was.
-if grep -vxF \
-    -e "GET /gh/cargo-bins/mirror-e2e-test/releases/expanded_assets/v0.1.0 $auth" \
-    -e "GET /$release_path/signing-test.tgz $auth" \
-    -e "GET /$release_path/signing-test.tar.gz $auth" \
-    "$HTTPS_SERVER_LOG"; then
-    exit 1
-fi
 
 install "$1" --mirror "$mirror"
 
@@ -118,3 +108,15 @@ token = "Bearer e2e-registry-token"
 TOML
 auth="Authorization: Bearer e2e-registry-token"
 NETRC="$netrc" install "$1" --mirror "$mirror"
+
+# A 401 with several candidates, which are checked at once. Last, since a
+# request already sent may still be logged after binstall exits.
+fails_with_401 "$1" --pkg-url "${pkg_url%.tar}{ archive-suffix }" --pkg-fmt tgz
+# Which of them were asked depends on timing, but nothing else was.
+if grep -vxF \
+    -e "GET /gh/cargo-bins/mirror-e2e-test/releases/expanded_assets/v0.1.0 $auth" \
+    -e "GET /$release_path/signing-test.tgz $auth" \
+    -e "GET /$release_path/signing-test.tar.gz $auth" \
+    "$HTTPS_SERVER_LOG"; then
+    exit 1
+fi
