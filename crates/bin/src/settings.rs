@@ -120,10 +120,10 @@ impl Settings {
             self.targets = Some(targets.clone());
         }
         if !args.strategies.is_empty() {
-            self.strategies = args.strategies.clone();
+            self.strategies.clone_from(&args.strategies);
         }
         if !args.mirrors.is_empty() {
-            self.mirrors = args.mirrors.clone();
+            self.mirrors.clone_from(&args.mirrors);
         }
         if !self.telemetry.consent_asked {
             self.telemetry.enabled = false;

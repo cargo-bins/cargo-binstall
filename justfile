@@ -255,8 +255,6 @@ e2e-test-manifest-lock: (e2e-test "manifest-lock")
 e2e-test-shared-package: (e2e-test "shared-package")
 e2e-test-candidate-repos: (e2e-test "candidate-repos")
 e2e-test-mirror: (e2e-test "mirror")
-# Needs the Artifactory that the `artifactory-mirror` job of ci.yml starts.
-e2e-test-artifactory-mirror: (e2e-test "artifactory-mirror")
 
 # WinTLS (Windows in CI) does not have TLS 1.3 support
 [windows]

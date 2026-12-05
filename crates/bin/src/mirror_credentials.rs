@@ -194,31 +194,28 @@ impl Netrc {
         let mut login = None;
         let mut password = None;
 
-        let secret =
-            |token: Option<&str>| token.map(|token| SecretString::from_string(token.into()));
+        let secret = |token: &str| Some(SecretString::from_string(token.into()));
         let mut push = |machine: Option<CompactString>, login, password| {
             if let (Some(machine), Some(login)) = (machine, login) {
                 machines.push((machine, NetrcLogin { login, password }));
             }
         };
 
-        while let Some(token) = tokens.next() {
-            match token {
-                "machine" | "default" => {
-                    push(machine.take(), login.take(), password.take());
-                    machine = (token == "machine")
-                        .then(|| tokens.next().map(CompactString::from))
-                        .flatten();
+        // `default` comes after every `machine`. A macro runs until an empty
+        // line, which whitespace splitting can't see: the rest of the file
+        // is skipped instead.
+        while let Some(key) = tokens
+            .next()
+            .filter(|key| !matches!(*key, "default" | "macdef"))
+            && let Some(value) = tokens.next()
+        {
+            match key {
+                "machine" => {
+                    push(machine.replace(value.into()), login.take(), password.take());
                 }
-                "login" => login = secret(tokens.next()),
-                "password" => password = secret(tokens.next()),
-                "account" => {
-                    tokens.next();
-                }
-                // A macro runs until an empty line, which whitespace
-                // splitting can't see: the rest of the file is skipped
-                // instead.
-                "macdef" => break,
+                "login" => login = secret(value),
+                "password" => password = secret(value),
+                // `account`
                 _ => (),
             }
         }

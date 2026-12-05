@@ -392,8 +392,8 @@ impl Client {
         let response = self
             .0
             .mirrors
-            .send(request, async |sent| {
-                self.send_request_inner(sent).await.map_err(|err| {
+            .send(request, |to_send| async move {
+                self.send_request_inner(&to_send).await.map_err(|err| {
                     Error::Http(Box::new(HttpError {
                         method: request.method().clone(),
                         url: request.url().clone(),

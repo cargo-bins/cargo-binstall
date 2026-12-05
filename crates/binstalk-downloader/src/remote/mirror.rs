@@ -1,7 +1,8 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, future::Future, mem, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use binstalk_types::{SecretString, redact_url_userinfo};
+use binstalk_types::{Redacted, SecretString, SecretUrl, ZeroizingUrl, redact_url_userinfo};
+use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
 use reqwest::{
     Request,
@@ -37,7 +38,7 @@ pub struct Mirror {
     to: Url,
     /// `TO` as given, if it has credentials, see
     /// [`Mirror::to_with_credentials`].
-    to_with_credentials: Option<SecretString>,
+    to_with_credentials: Option<SecretUrl>,
     auth: Option<HeaderValue>,
 }
 
@@ -85,11 +86,17 @@ impl Mirror {
         }
 
         let auth = basic_auth(&to);
-        let to_with_credentials = auth
-            .is_some()
-            .then(|| SecretString::from_string(to.as_str().into()));
-        let _ = to.set_username("");
-        let _ = to.set_password(None);
+        // Parsed again without them, rather than removed in place, which
+        // would leave them in the spare capacity of its serialization.
+        let to_with_credentials = auth.is_some().then(|| {
+            let without = Url::parse(&format!(
+                "{}://{}",
+                to.scheme(),
+                &to[Position::BeforeHost..]
+            ))
+            .expect("the same url without credentials");
+            Redacted::new(ZeroizingUrl::new(mem::replace(&mut to, without)))
+        });
 
         Ok(Self {
             from,
@@ -119,7 +126,7 @@ impl Mirror {
 
     /// `TO` as given, if it has credentials, e.g. to write it back to where
     /// it was read from.
-    pub fn to_with_credentials(&self) -> Option<&SecretString> {
+    pub fn to_with_credentials(&self) -> Option<&SecretUrl> {
         self.to_with_credentials.as_ref()
     }
 
@@ -263,35 +270,62 @@ impl Mirrors {
     /// reads as missing: every other request to it would be refused too.
     ///
     /// * `request` - `Request::try_clone` must always return `Some`.
-    pub(super) async fn send(
-        &self,
-        request: &Request,
-        send: impl AsyncFnOnce(&Request) -> Result<reqwest::Response, Error>,
-    ) -> Result<Response, Error> {
-        let Some((mirror, matched)) = self.find(request.url()) else {
-            let response = send(request).await?;
-            return Ok(Response::new(response, request.method().clone(), None));
+    pub(super) fn send<'a, Fut>(
+        &'a self,
+        request: &'a Request,
+        send: impl FnOnce(ToSend<'a>) -> Fut,
+    ) -> impl Future<Output = Result<Response, Error>> + 'a
+    where
+        Fut: Future<Output = Result<reqwest::Response, Error>> + 'a,
+    {
+        let mirror = self.find(request.url());
+        let to_send = match mirror {
+            Some((mirror, matched)) => {
+                let mirrored = mirror.rewrite(request, matched);
+                debug!("Sending it to the mirror: '{}'", mirrored.url());
+                ToSend::Mirrored(Box::new(mirrored))
+            }
+            None => ToSend::Asked(request),
         };
-        // Boxed, so that the future of a request that is not mirrored has
-        // no room for it.
-        let mirrored = Box::new(mirror.rewrite(request, matched));
-        debug!("Sending it to the mirror: '{}'", mirrored.url());
+        let mirror = mirror.map(|(mirror, _)| mirror);
 
-        let response = send(&mirrored).await?;
-        // Not one from where the mirror redirected to.
-        if response.status() == StatusCode::UNAUTHORIZED
-            && response.url().origin() == mirrored.url().origin()
-        {
-            return Err(Error::MirrorUnauthorized {
-                url: Box::new(mirrored.url().clone()),
-                sent_credentials: mirror.has_credentials(),
-            });
+        send(to_send).map(move |response| {
+            let response = response?;
+            let asked_url = match mirror {
+                // Not one from where the mirror redirected to.
+                Some(mirror)
+                    if response.status() == StatusCode::UNAUTHORIZED
+                        && response.url().origin() == mirror.to.origin() =>
+                {
+                    return Err(Error::MirrorUnauthorized {
+                        url: Box::new(response.url().clone()),
+                        sent_credentials: mirror.has_credentials(),
+                    });
+                }
+                Some(_) => Some(request.url().clone()),
+                None => None,
+            };
+            Ok(Response::new(response, request.method().clone(), asked_url))
+        })
+    }
+}
+
+/// The request [`Mirrors::send`] sends: the one asked for, or a copy of it
+/// sent to its mirror, boxed so that a request that is not mirrored has no
+/// room for it.
+pub(super) enum ToSend<'a> {
+    Asked(&'a Request),
+    Mirrored(Box<Request>),
+}
+
+impl Deref for ToSend<'_> {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        match self {
+            Self::Asked(request) => request,
+            Self::Mirrored(request) => request,
         }
-        Ok(Response::new(
-            response,
-            request.method().clone(),
-            Some(request.url().clone()),
-        ))
     }
 }
 
