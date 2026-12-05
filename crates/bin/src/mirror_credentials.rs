@@ -253,24 +253,28 @@ impl Netrc {
     ///
     /// It fails on a keyword it doesn't know, one without its value, a
     /// `login`, `password` or `account` before any `machine`, and a quote
-    /// without its end, so a `#` comment after a value fails too.
+    /// without its end. A `#` after a value starts no comment, so it fails as
+    /// an unknown keyword.
     fn parse(netrc: &str) -> Result<Self, NetrcError> {
         // The line where the macro being skipped ends, if any.
-        let macro_end = Cell::new(0);
+        let macro_end = &Cell::new(0);
         let mut tokens = netrc
             .lines()
             .enumerate()
-            .filter(|(i, line)| *i >= macro_end.get() && !line.trim_start().starts_with('#'))
+            .filter(|(_, line)| !line.trim_start().starts_with('#'))
             .flat_map(|(i, text)| {
                 let line = i + 1;
-                line_tokens(text).map(move |token| {
-                    token
-                        .map(|token| (line, token))
-                        .map_err(|UnterminatedQuote| NetrcError {
-                            line,
-                            reason: "unterminated quote",
-                        })
-                })
+                // Stops within a line too: a macro starts after `macdef`.
+                line_tokens(text)
+                    .take_while(move |_| i >= macro_end.get())
+                    .map(move |token| {
+                        token
+                            .map(|token| (line, token))
+                            .map_err(|UnterminatedQuote| NetrcError {
+                                line,
+                                reason: "unterminated quote",
+                            })
+                    })
             });
 
         let mut machines = HashMap::new();
@@ -285,7 +289,20 @@ impl Netrc {
             match key.as_str() {
                 // It comes after every `machine`.
                 "default" => break,
-                "machine" | "login" | "password" | "account" | "macdef" => (),
+                // A macro, for ftp, runs until an empty line, and ends the
+                // `machine` before it, as for curl.
+                "macdef" => {
+                    macro_end.set(
+                        netrc
+                            .lines()
+                            .skip(line)
+                            .position(str::is_empty)
+                            .map_or(usize::MAX, |n| line + n),
+                    );
+                    machine = None;
+                    continue;
+                }
+                "machine" | "login" | "password" | "account" => (),
                 _ => return Err(error("unknown keyword")),
             }
             let (_, value) = tokens.next().transpose()?.ok_or(error("missing value"))?;
@@ -296,14 +313,6 @@ impl Netrc {
                     login = None;
                     password = None;
                 }
-                // A macro, for ftp, runs until an empty line.
-                ("macdef", _) => macro_end.set(
-                    netrc
-                        .lines()
-                        .skip(line)
-                        .position(|line| line.trim().is_empty())
-                        .map_or(usize::MAX, |n| line + n),
-                ),
                 ("login", Some(_)) => login = Some(value),
                 ("password", Some(_)) => password = Some(value),
                 ("account", Some(_)) => (),
@@ -402,17 +411,20 @@ mod test {
             ),
             some("a", "a")
         );
-        // A macro runs until an empty line, even if it reads like keywords.
+        // A macro runs until an empty line (not one of spaces), even if it
+        // reads like keywords, and its name is optional.
         let macdef = "
             machine a.example.com login a password a
-            macdef init
+            macdef init machine d.example.com login d password d
             machine c.example.com login c password c
+            \x20
 
             MACHINE b.example.com Login b PASSWORD b
         ";
         assert_eq!(netrc_login(macdef, "a.example.com"), some("a", "a"));
         assert_eq!(netrc_login(macdef, "b.example.com"), some("b", "b"));
         assert_eq!(netrc_login(macdef, "c.example.com"), None);
+        assert_eq!(netrc_login(macdef, "d.example.com"), None);
         // A `machine` named like a keyword is still matched by name only.
         assert_eq!(
             netrc_login("machine login login x password y account z", "login"),
@@ -431,6 +443,11 @@ mod test {
             ),
             ("machine a login a password", "missing value on line 1"),
             ("login a password a", "no `machine` before on line 1"),
+            // A macro ends the `machine` before it.
+            (
+                "machine a login a\nmacdef init\ncd /pub\n\npassword secret",
+                "no `machine` before on line 5",
+            ),
             (
                 "machine a\nlogin a pasword secret",
                 "unknown keyword on line 2",
