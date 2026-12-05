@@ -224,12 +224,12 @@ fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
     credentials.push(b':');
     credentials.extend_from_slice(password.unwrap_or_default());
 
-    // Large enough not to grow, which would leave a copy behind.
-    // Encoded in place, so that nothing can grow.
+    // Encoded in place: growing would leave a copy behind.
+    const BASIC: &[u8] = b"Basic ";
     let len = base64::encoded_len(credentials.len(), true).expect("not too long");
-    let mut header = Zeroizing::new(vec![0; "Basic ".len() + len]);
-    let (basic, encoded) = header.split_at_mut("Basic ".len());
-    basic.copy_from_slice(b"Basic ");
+    let mut header = Zeroizing::new(vec![0; BASIC.len() + len]);
+    let (basic, encoded) = header.split_at_mut(BASIC.len());
+    basic.copy_from_slice(BASIC);
     BASE64_STANDARD
         .encode_slice(&*credentials, encoded)
         .expect("sized for it");
