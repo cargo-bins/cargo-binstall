@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.14.0...binstalk-registry-v0.14.1) - 2026-12-05
+
+### Other
+
+- updated the following local packages: binstalk-types, binstalk-downloader
+
 ## [0.14.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.13.0...binstalk-registry-v0.14.0) - 2026-11-28
 
 ### Added

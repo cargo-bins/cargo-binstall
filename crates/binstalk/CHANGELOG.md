@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-v0.32.0...binstalk-v0.33.0) - 2026-12-05
+
+### Added
+
+- Add `cfg(binstall_version_at_least = "MAJOR.MINOR")` for overrides ([#2889](https://github.com/cargo-bins/cargo-binstall/pull/2889))
+
 ## [0.32.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-v0.31.0...binstalk-v0.32.0) - 2026-11-28
 
 ### Added

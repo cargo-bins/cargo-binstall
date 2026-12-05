@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.15.0...binstalk-downloader-v0.15.1) - 2026-12-05
+
+### Added
+
+- keep the client-side rate limit per host ([#2838](https://github.com/cargo-bins/cargo-binstall/pull/2838))
+
+### Other
+
+- *(deps)* bump netdev from 0.47.0 to 0.48.0 in the deps group ([#2901](https://github.com/cargo-bins/cargo-binstall/pull/2901))
+
 ## [0.15.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.14.2...binstalk-downloader-v0.15.0) - 2026-11-28
 
 ### Added
