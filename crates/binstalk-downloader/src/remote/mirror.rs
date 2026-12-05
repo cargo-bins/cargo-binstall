@@ -1,4 +1,4 @@
-use std::{fmt, future::Future, mem, ops::Deref, str::FromStr};
+use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use binstalk_types::{Redacted, SecretString, SecretUrl, ZeroizingUrl, redact_url_userinfo};
@@ -147,7 +147,7 @@ impl Mirror {
     /// cargo registry token, which cargo sends as is.
     pub fn with_authorization(mut self, value: &SecretString) -> Result<Self, MirrorError> {
         self.auth = Some(
-            sensitive_header(value.as_bytes().to_vec())
+            sensitive_header(Zeroizing::new(value.as_bytes().to_vec()))
                 .map_err(|_| MirrorError::InvalidAuthorization)?,
         );
         Ok(self)
@@ -225,18 +225,21 @@ fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
     credentials.extend_from_slice(password.unwrap_or_default());
 
     // Large enough not to grow, which would leave a copy behind.
-    let mut header = Zeroizing::new(String::with_capacity(
-        "Basic ".len() + base64::encoded_len(credentials.len(), true).expect("not too long"),
-    ));
-    header.push_str("Basic ");
-    BASE64_STANDARD.encode_string(&*credentials, &mut header);
-    sensitive_header(mem::take(&mut *header).into_bytes()).expect("base64 is a valid header value")
+    // Encoded in place, so that nothing can grow.
+    let len = base64::encoded_len(credentials.len(), true).expect("not too long");
+    let mut header = Zeroizing::new(vec![0; "Basic ".len() + len]);
+    let (basic, encoded) = header.split_at_mut("Basic ".len());
+    basic.copy_from_slice(b"Basic ");
+    BASE64_STANDARD
+        .encode_slice(&*credentials, encoded)
+        .expect("sized for it");
+    sensitive_header(header).expect("base64 is a valid header value")
 }
 
 /// A sensitive header value, which keeps `value` without copying it and
 /// zeroes it once its last clone is dropped.
-fn sensitive_header(value: Vec<u8>) -> Result<HeaderValue, InvalidHeaderValue> {
-    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(Zeroizing::new(value)))?;
+fn sensitive_header(value: Zeroizing<Vec<u8>>) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(value))?;
     value.set_sensitive(true);
     Ok(value)
 }

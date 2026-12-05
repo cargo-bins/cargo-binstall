@@ -173,7 +173,7 @@ fn read_netrc() -> Option<Netrc> {
 /// quotes may have whitespace in it, and `\` in it escapes the next
 /// character; without its closing quote, it runs to the end of the line.
 ///
-/// Each is a secret: a value is.
+/// Each is a secret, since any of them may be a value.
 fn line_tokens(mut line: &str) -> impl Iterator<Item = SecretString> + '_ {
     iter::from_fn(move || {
         line = line.trim_start();
@@ -339,10 +339,9 @@ mod test {
             netrc_login("machine a login a password \"\"", "a"),
             some("a", Some(""))
         );
-        assert_eq!(
-            netrc_login("machine a login a password \"p w\nmachine b login b", "a"),
-            some("a", Some("p w"))
-        );
+        let unterminated = "machine a login a password \"p w\nmachine b login b";
+        assert_eq!(netrc_login(unterminated, "a"), some("a", Some("p w")));
+        assert_eq!(netrc_login(unterminated, "b"), some("b", None));
         // A macro ends the file: its lines can't be told apart.
         let macdef = "
             machine a.example.com login a
