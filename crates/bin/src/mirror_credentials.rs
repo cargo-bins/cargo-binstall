@@ -15,7 +15,7 @@
 use std::{
     cell::LazyCell,
     collections::HashMap,
-    env, fs, iter,
+    env, fmt, fs, iter,
     path::{Path, PathBuf},
 };
 
@@ -74,7 +74,7 @@ fn fill_with(
             match netrc.as_ref().and_then(|netrc| netrc.login(host)) {
                 Some(login) => {
                     debug!(%host, "Using the credentials of .netrc for the mirror");
-                    mirror.with_basic_auth(&login.login, login.password.as_ref())
+                    mirror.with_basic_auth(&login.login, Some(&login.password))
                 }
                 None => mirror,
             }
@@ -160,7 +160,13 @@ fn read_netrc() -> Option<Netrc> {
     let path = netrc_path()?;
     match fs::read_to_string(&path) {
         // It holds the passwords of other hosts too.
-        Ok(netrc) => Some(Netrc::parse(&SecretString::from_string(netrc))),
+        Ok(netrc) => match Netrc::parse(&SecretString::from_string(netrc)) {
+            Ok(netrc) => Some(netrc),
+            Err(err) => {
+                warn!(path = %path.display(), "Ignoring the netrc file: {err}");
+                None
+            }
+        },
         Err(err) => {
             if err.kind() != std::io::ErrorKind::NotFound {
                 warn!(path = %path.display(), "Failed to read the netrc file: {err}");
@@ -172,49 +178,49 @@ fn read_netrc() -> Option<Netrc> {
 
 /// The tokens of a line of a netrc file, split at whitespace. One in double
 /// quotes may have whitespace in it, and `\` in it escapes the next
-/// character; without its closing quote, it runs to the end of the line.
+/// character.
 ///
 /// Each is a secret, since any of them may be a value.
-fn line_tokens(line: &str) -> impl Iterator<Item = SecretString> + '_ {
-    // What is left of the line after the tokens returned so far.
-    let mut rest = line;
-    iter::from_fn(move || {
-        let line = rest.trim_start();
-        if line.is_empty() {
-            return None;
-        }
-        let Some(quoted) = line.strip_prefix('"') else {
-            let (token, after) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            rest = after;
-            return Some(SecretString::from_string(token.into()));
-        };
+fn line_tokens(line: &str) -> impl Iterator<Item = Result<SecretString, UnterminatedQuote>> + '_ {
+    iter::successors(next_token(line), |(_, rest)| next_token(rest)).map(|(token, _)| token)
+}
 
-        // Split at the closing quote, the first one not escaped, ...
-        let mut escaped = false;
-        let end = quoted
-            .find(|c| {
-                let closing = c == '"' && !escaped;
-                escaped = c == '\\' && !escaped;
-                closing
-            })
-            .unwrap_or(quoted.len());
-        let (quoted, after) = quoted.split_at(end);
-        rest = after.strip_prefix('"').unwrap_or(after);
+/// A quoted token without its closing quote.
+struct UnterminatedQuote;
 
-        // ... then skip each `\`, keeping the character it escapes, into a
-        // string large enough not to grow, which would leave a copy of a
-        // secret behind.
-        let mut token = SecretString::from_string(String::with_capacity(quoted.len()));
-        let mut chars = quoted.chars();
-        while let Some(c) = chars.next() {
-            token.extend(if c == '\\' { chars.next() } else { Some(c) });
-        }
-        Some(token)
+/// The first token of `line`, and the rest of the line after it.
+fn next_token(line: &str) -> Option<(Result<SecretString, UnterminatedQuote>, &str)> {
+    let line = line.trim_start();
+    if line.is_empty() {
+        return None;
+    }
+    let Some(quoted) = line.strip_prefix('"') else {
+        let (token, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        return Some((Ok(SecretString::from_string(token.into())), rest));
+    };
+
+    let Some((end, ..)) = unescape(quoted).find(|&(_, c, escaped)| c == '"' && !escaped) else {
+        // Nothing after it is read.
+        return Some((Err(UnterminatedQuote), ""));
+    };
+    // Large enough not to grow, which would leave a copy of a secret behind.
+    let mut token = SecretString::from_string(String::with_capacity(end));
+    token.extend(unescape(&quoted[..end]).map(|(_, c, _)| c));
+    Some((Ok(token), &quoted[end + 1..]))
+}
+
+/// The characters of a quoted token with their positions: each `\` is
+/// dropped, and the character after it is marked as escaped.
+fn unescape(quoted: &str) -> impl Iterator<Item = (usize, char, bool)> + '_ {
+    let mut chars = quoted.char_indices();
+    iter::from_fn(move || match chars.next()? {
+        (_, '\\') => chars.next().map(|(i, c)| (i, c, true)),
+        (i, c) => Some((i, c, false)),
     })
 }
 
-/// The `machine`s of a netrc file that have a `login`, by their name in
-/// lower case: host names are case-insensitive.
+/// The `machine`s of a netrc file that have a `login` and a `password`, by
+/// their name in lower case: host names are case-insensitive.
 ///
 /// `default` is not kept: it would send its credentials to any mirror.
 #[derive(Debug, Default)]
@@ -224,56 +230,88 @@ struct Netrc(HashMap<CompactString, NetrcLogin>);
 #[derive(Debug)]
 struct NetrcLogin {
     login: SecretString,
-    password: Option<SecretString>,
+    password: SecretString,
+}
+
+/// Why a netrc file is not used. Only the line is given, since the token
+/// may be a secret.
+#[derive(Debug)]
+struct NetrcError {
+    line: usize,
+    reason: &'static str,
+}
+
+impl fmt::Display for NetrcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} on line {}", self.reason, self.line)
+    }
 }
 
 impl Netrc {
     /// Lines starting with `#` are comments, and a value may be quoted, as
     /// for curl, but keywords are case-sensitive and no escape is mapped.
-    fn parse(netrc: &str) -> Self {
+    ///
+    /// It fails on a keyword it doesn't know, one without its value, a
+    /// `login`, `password` or `account` before any `machine`, and a quote
+    /// without its end.
+    fn parse(netrc: &str) -> Result<Self, NetrcError> {
         let mut tokens = netrc
             .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .flat_map(line_tokens);
+            .enumerate()
+            .filter(|(_, line)| !line.trim_start().starts_with('#'))
+            .flat_map(|(i, line)| line_tokens(line).map(move |token| (i + 1, token)));
+        let mut next = || {
+            tokens.next().map(|(line, token)| {
+                token
+                    .map_err(|UnterminatedQuote| NetrcError {
+                        line,
+                        reason: "unterminated quote",
+                    })
+                    .map(|token| (line, token))
+            })
+        };
+
         let mut machines = HashMap::new();
         let mut machine = None;
         let mut login = None;
         let mut password = None;
 
-        let mut push = |machine: Option<CompactString>, login, password| {
-            if let (Some(machine), Some(login)) = (machine, login) {
+        while let Some((line, key)) = next().transpose()? {
+            let error = |reason| NetrcError { line, reason };
+            // `default` comes after every `machine`. A macro runs until an
+            // empty line; macros are for ftp, so the rest of the file is
+            // skipped instead.
+            if matches!(key.as_str(), "default" | "macdef") {
+                break;
+            }
+            let (_, value) = next().transpose()?.ok_or(error("missing value"))?;
+
+            match (key.as_str(), &machine) {
+                ("machine", _) => {
+                    machine = Some(CompactString::from(value.to_ascii_lowercase()));
+                    login = None;
+                    password = None;
+                }
+                ("login", Some(_)) => login = Some(value),
+                ("password", Some(_)) => password = Some(value),
+                ("account", Some(_)) => (),
+                ("login" | "password" | "account", None) => {
+                    return Err(error("no `machine` before"));
+                }
+                _ => return Err(error("unknown keyword")),
+            }
+
+            if let (Some(machine), Some(_), Some(_)) = (&machine, &login, &password)
+                && let (Some(login), Some(password)) = (login.take(), password.take())
+            {
                 // The first one of a name wins, as for curl.
                 machines
-                    .entry(machine)
+                    .entry(machine.clone())
                     .or_insert(NetrcLogin { login, password });
             }
-        };
-
-        // `default` comes after every `machine`. A macro runs until an empty
-        // line; macros are for ftp, so the rest of the file is skipped
-        // instead.
-        while let Some(key) = tokens
-            .next()
-            .filter(|key| !matches!(key.as_str(), "default" | "macdef"))
-            && let Some(value) = tokens.next()
-        {
-            match key.as_str() {
-                "machine" => {
-                    push(
-                        machine.replace(value.to_ascii_lowercase().into()),
-                        login.take(),
-                        password.take(),
-                    );
-                }
-                "login" => login = Some(value),
-                "password" => password = Some(value),
-                // `account`
-                _ => (),
-            }
         }
-        push(machine, login, password);
 
-        Self(machines)
+        Ok(Self(machines))
     }
 
     /// The login of the first `machine` `host`, in lower case as
@@ -287,13 +325,15 @@ impl Netrc {
 mod test {
     use super::*;
 
-    fn netrc_login(netrc: &str, host: &str) -> Option<(String, Option<String>)> {
-        Netrc::parse(netrc).login(host).map(|login| {
-            (
-                login.login.to_string(),
-                login.password.as_ref().map(|password| password.to_string()),
-            )
-        })
+    fn netrc_login(netrc: &str, host: &str) -> Option<(String, String)> {
+        Netrc::parse(netrc)
+            .unwrap()
+            .login(host)
+            .map(|login| (login.login.to_string(), login.password.to_string()))
+    }
+
+    fn some(login: &str, password: &str) -> Option<(String, String)> {
+        Some((login.to_owned(), password.to_owned()))
     }
 
     #[test]
@@ -306,31 +346,29 @@ mod test {
             default login anonymous password me@example.com
         ";
 
-        let some = |login: &str, password: Option<&str>| {
-            Some((login.to_owned(), password.map(str::to_owned)))
-        };
         assert_eq!(
             netrc_login(netrc, "artifactory.example.com"),
-            some("user", Some("p@ss"))
+            some("user", "p@ss")
         );
-        assert_eq!(netrc_login(netrc, "github.com"), some("gh", Some("ghp_x")));
+        assert_eq!(netrc_login(netrc, "github.com"), some("gh", "ghp_x"));
         // Not `default`.
         assert_eq!(netrc_login(netrc, "other.example.com"), None);
         assert_eq!(
-            netrc_login("machine a.example.com login x", "b.example.com"),
+            netrc_login("machine a.example.com login x password y", "b.example.com"),
             None
         );
+        // Only one with both a login and a password.
         assert_eq!(
             netrc_login("machine a.example.com login x", "a.example.com"),
-            some("x", None)
+            None
         );
         // Comments are skipped.
         assert_eq!(
             netrc_login(
-                "# machine a.example.com login old password old\nmachine a.example.com login new",
-                "a.example.com"
+                "# machine a login old password old\nmachine a password new login new",
+                "a"
             ),
-            some("new", None)
+            some("new", "new")
         );
         // Quoted values, as curl takes them, don't shift the ones after.
         let quoted = r#"
@@ -339,43 +377,57 @@ mod test {
         "#;
         assert_eq!(
             netrc_login(quoted, "a.example.com"),
-            some("u s", Some(r#"p "w" \"#))
+            some("u s", r#"p "w" \"#)
         );
-        assert_eq!(netrc_login(quoted, "b.example.com"), some("b", Some("p w")));
-        // An empty one, and one without its closing quote, to the end of the
-        // line.
+        assert_eq!(netrc_login(quoted, "b.example.com"), some("b", "p w"));
         assert_eq!(
             netrc_login("machine a login a password \"\"", "a"),
-            some("a", Some(""))
+            some("a", "")
         );
-        let unterminated = "machine a login a password \"p w\nmachine b login b";
-        assert_eq!(netrc_login(unterminated, "a"), some("a", Some("p w")));
-        assert_eq!(netrc_login(unterminated, "b"), some("b", None));
         // The first `machine` of a name wins, whatever its case.
         assert_eq!(
             netrc_login(
-                "machine A.example.com login a\nmachine a.example.com login b",
+                "machine A.example.com login a password a\nmachine a.example.com login b password b",
                 "a.example.com"
             ),
-            some("a", None)
+            some("a", "a")
         );
         // A macro ends the file: its lines can't be told apart.
         let macdef = "
-            machine a.example.com login a
+            machine a.example.com login a password a
             macdef init
             cd /pub
 
-            machine b.example.com login b
+            machine b.example.com login b password b
         ";
-        assert_eq!(netrc_login(macdef, "a.example.com"), some("a", None));
+        assert_eq!(netrc_login(macdef, "a.example.com"), some("a", "a"));
         assert_eq!(netrc_login(macdef, "b.example.com"), None);
         // A `machine` named like a keyword is still matched by name only.
         assert_eq!(
-            netrc_login("machine login login x password y", "login"),
-            some("x", Some("y"))
+            netrc_login("machine login login x password y account z", "login"),
+            some("x", "y")
         );
         // Secrets stay out of `Debug`.
         assert!(!format!("{:?}", Netrc::parse(netrc)).contains("ghp_x"));
+    }
+
+    #[test]
+    fn invalid_netrc_is_rejected() {
+        for (netrc, expected) in [
+            (
+                "machine a login a password \"p w\nmachine b login b password b",
+                "unterminated quote on line 1",
+            ),
+            ("machine a login a password", "missing value on line 1"),
+            ("login a password a", "no `machine` before on line 1"),
+            (
+                "machine a\nlogin a pasword secret",
+                "unknown keyword on line 2",
+            ),
+        ] {
+            let err = Netrc::parse(netrc).unwrap_err().to_string();
+            assert_eq!(err, expected, "{netrc}");
+        }
     }
 
     fn mirror(to: &str) -> Mirror {
@@ -410,7 +462,7 @@ mod test {
             &cargo_config,
             cargo_home.path(),
             None,
-            || Some(Netrc::parse("machine netrc.example.com login u password p")),
+            || Netrc::parse("machine netrc.example.com login u password p").ok(),
         );
 
         let has_credentials = filled

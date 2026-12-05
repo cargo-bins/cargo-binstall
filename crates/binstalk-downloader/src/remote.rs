@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::{Stream, TryFutureExt};
+use futures_util::{FutureExt, Stream, TryFutureExt};
 use httpdate::parse_http_date;
 use reqwest::{
     Request,
@@ -382,15 +382,14 @@ impl Client {
     }
 
     /// * `request` - `Request::try_clone` must always return `Some`.
-    async fn send_request(
-        &self,
-        request: &Request,
+    fn send_request<'a>(
+        &'a self,
+        request: &'a Request,
         error_for_status: bool,
-    ) -> Result<Response, Error> {
+    ) -> impl Future<Output = Result<Response, Error>> + 'a {
         debug!("Downloading from: '{}'", request.url());
 
-        let response = self
-            .0
+        self.0
             .mirrors
             .send(request, |to_send| {
                 self.send_request_inner(to_send).map_err(|err| {
@@ -401,12 +400,14 @@ impl Client {
                     }))
                 })
             })
-            .await?;
-        if error_for_status {
-            response.error_for_status()
-        } else {
-            Ok(response)
-        }
+            .map(move |response| {
+                let response = response?;
+                if error_for_status {
+                    response.error_for_status()
+                } else {
+                    Ok(response)
+                }
+            })
     }
 
     /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
