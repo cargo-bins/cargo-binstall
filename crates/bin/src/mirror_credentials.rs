@@ -289,14 +289,14 @@ impl Netrc {
             match key.as_str() {
                 // It comes after every `machine`.
                 "default" => break,
-                // A macro, for ftp, runs until an empty or blank line, and ends the
+                // A macro, for ftp, runs until a blank line, and ends the
                 // `machine` before it, as for curl.
                 "macdef" => {
                     macro_end.set(
                         netrc
                             .lines()
                             .skip(line)
-                            .position(|line| line.trim().is_empty())
+                            .position(|text| text.trim().is_empty())
                             .map_or(usize::MAX, |n| line + n),
                     );
                     machine = None;
