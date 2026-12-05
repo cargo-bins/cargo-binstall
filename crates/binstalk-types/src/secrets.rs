@@ -4,7 +4,7 @@ use std::{
 };
 
 use url::Url;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 #[repr(transparent)]
 #[derive(Clone, Default)]
@@ -48,17 +48,18 @@ impl<T> fmt::Debug for Redacted<T> {
 
 pub type SecretString = Redacted<Zeroizing<String>>;
 
-/// A [`Url`], zeroed when dropped, like [`Zeroizing`] does for a `String`.
+/// A [`Url`] that implements [`Zeroize`], to be zeroed when dropped with
+/// [`Zeroizing`].
 #[derive(Clone)]
-pub struct ZeroizingUrl(Url);
+pub struct ZeroizableUrl(Url);
 
-impl ZeroizingUrl {
-    pub fn new(url: Url) -> Self {
+impl From<Url> for ZeroizableUrl {
+    fn from(url: Url) -> Self {
         Self(url)
     }
 }
 
-impl Deref for ZeroizingUrl {
+impl Deref for ZeroizableUrl {
     type Target = Url;
 
     fn deref(&self) -> &Self::Target {
@@ -66,7 +67,7 @@ impl Deref for ZeroizingUrl {
     }
 }
 
-impl Zeroize for ZeroizingUrl {
+impl Zeroize for ZeroizableUrl {
     /// Zeroes its serialization, the only place it keeps the url, and
     /// leaves `data:,` in its place.
     fn zeroize(&mut self) {
@@ -75,16 +76,14 @@ impl Zeroize for ZeroizingUrl {
     }
 }
 
-impl Drop for ZeroizingUrl {
-    fn drop(&mut self) {
-        self.zeroize();
+/// A url with credentials, such as `https://user:password@host/`.
+pub type SecretUrl = Redacted<Zeroizing<ZeroizableUrl>>;
+
+impl Redacted<Zeroizing<ZeroizableUrl>> {
+    pub fn from_url(url: Url) -> Self {
+        Self::new(Zeroizing::new(url.into()))
     }
 }
-
-impl ZeroizeOnDrop for ZeroizingUrl {}
-
-/// A url with credentials, such as `https://user:password@host/`.
-pub type SecretUrl = Redacted<ZeroizingUrl>;
 
 /// `url` with the user name and password it may hold replaced, for logs and
 /// error messages.
@@ -132,9 +131,9 @@ mod test {
     use super::*;
 
     #[test]
-    fn zeroizing_url() {
+    fn zeroizable_url() {
         let url = Url::parse("https://user:secret@example.com/a/").unwrap();
-        let mut url = Redacted::new(ZeroizingUrl::new(url));
+        let mut url = SecretUrl::from_url(url);
         assert_eq!(url.password(), Some("secret"));
         assert_eq!(format!("{url:?}"), "<redacted>");
         url.zeroize();

@@ -14,6 +14,7 @@
 
 use std::{
     cell::LazyCell,
+    collections::HashMap,
     env, fs, iter,
     path::{Path, PathBuf},
 };
@@ -174,43 +175,50 @@ fn read_netrc() -> Option<Netrc> {
 /// character; without its closing quote, it runs to the end of the line.
 ///
 /// Each is a secret, since any of them may be a value.
-fn line_tokens(mut line: &str) -> impl Iterator<Item = SecretString> + '_ {
+fn line_tokens(line: &str) -> impl Iterator<Item = SecretString> + '_ {
+    // What is left of the line after the tokens returned so far.
+    let mut rest = line;
     iter::from_fn(move || {
-        line = line.trim_start();
+        let line = rest.trim_start();
         if line.is_empty() {
             return None;
         }
         let Some(quoted) = line.strip_prefix('"') else {
-            let (token, rest) = line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
-            line = rest;
+            let (token, after) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            rest = after;
             return Some(SecretString::from_string(token.into()));
         };
 
-        // Large enough not to grow, which would leave a copy of a secret
-        // behind.
+        // Split at the closing quote, the first one not escaped, ...
+        let mut escaped = false;
+        let end = quoted
+            .find(|c| {
+                let closing = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                closing
+            })
+            .unwrap_or(quoted.len());
+        let (quoted, after) = quoted.split_at(end);
+        rest = after.strip_prefix('"').unwrap_or(after);
+
+        // ... then skip each `\`, keeping the character it escapes, into a
+        // string large enough not to grow, which would leave a copy of a
+        // secret behind.
         let mut token = SecretString::from_string(String::with_capacity(quoted.len()));
-        let mut chars = quoted.char_indices();
-        let mut end = quoted.len();
-        while let Some((i, c)) = chars.next() {
-            match c {
-                '"' => {
-                    end = i + 1;
-                    break;
-                }
-                '\\' => token.extend(chars.next().map(|(_, c)| c)),
-                c => token.push(c),
-            }
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            token.extend(if c == '\\' { chars.next() } else { Some(c) });
         }
-        line = &quoted[end..];
         Some(token)
     })
 }
 
-/// The `machine`s of a netrc file that have a `login`.
+/// The `machine`s of a netrc file that have a `login`, by their name in
+/// lower case: host names are case-insensitive.
 ///
 /// `default` is not kept: it would send its credentials to any mirror.
 #[derive(Debug, Default)]
-struct Netrc(Vec<(CompactString, NetrcLogin)>);
+struct Netrc(HashMap<CompactString, NetrcLogin>);
 
 /// Both are secrets: a token is commonly passed as either of them.
 #[derive(Debug)]
@@ -227,14 +235,17 @@ impl Netrc {
             .lines()
             .filter(|line| !line.trim_start().starts_with('#'))
             .flat_map(line_tokens);
-        let mut machines = Vec::new();
+        let mut machines = HashMap::new();
         let mut machine = None;
         let mut login = None;
         let mut password = None;
 
         let mut push = |machine: Option<CompactString>, login, password| {
             if let (Some(machine), Some(login)) = (machine, login) {
-                machines.push((machine, NetrcLogin { login, password }));
+                // The first one of a name wins, as for curl.
+                machines
+                    .entry(machine)
+                    .or_insert(NetrcLogin { login, password });
             }
         };
 
@@ -249,7 +260,7 @@ impl Netrc {
             match key.as_str() {
                 "machine" => {
                     push(
-                        machine.replace(value.as_str().into()),
+                        machine.replace(value.to_ascii_lowercase().into()),
                         login.take(),
                         password.take(),
                     );
@@ -267,10 +278,7 @@ impl Netrc {
 
     /// The login of the first `machine` `host`.
     fn login(&self, host: &str) -> Option<&NetrcLogin> {
-        self.0
-            .iter()
-            .find(|(machine, _)| machine.eq_ignore_ascii_case(host))
-            .map(|(_, login)| login)
+        self.0.get(host.to_ascii_lowercase().as_str())
     }
 }
 
@@ -342,6 +350,14 @@ mod test {
         let unterminated = "machine a login a password \"p w\nmachine b login b";
         assert_eq!(netrc_login(unterminated, "a"), some("a", Some("p w")));
         assert_eq!(netrc_login(unterminated, "b"), some("b", None));
+        // The first `machine` of a name wins, whatever its case.
+        assert_eq!(
+            netrc_login(
+                "machine A.example.com login a\nmachine a.example.com login b",
+                "a.example.com"
+            ),
+            some("a", None)
+        );
         // A macro ends the file: its lines can't be told apart.
         let macdef = "
             machine a.example.com login a

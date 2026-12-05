@@ -1,7 +1,7 @@
 use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use binstalk_types::{Redacted, SecretString, SecretUrl, ZeroizingUrl, redact_url_userinfo};
+use binstalk_types::{SecretString, SecretUrl, redact_url_userinfo};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
@@ -94,7 +94,7 @@ impl Mirror {
                 &to[Position::BeforeHost..]
             ))
             .expect("the same url without credentials");
-            (without, Some(Redacted::new(ZeroizingUrl::new(to))))
+            (without, Some(SecretUrl::from_url(to)))
         } else {
             (to, None)
         };
@@ -304,28 +304,41 @@ impl Mirrors {
     where
         Fut: Future<Output = Result<reqwest::Response, Error>> + 'a,
     {
-        let mirror = self.find(request.url());
-        let to_send = match mirror {
+        // The mirror, with the url `request` is sent to there.
+        let mut mirrored = None;
+        let to_send = match self.find(request.url()) {
             Some((mirror, matched)) => {
-                let mirrored = mirror.rewrite(request, matched);
-                debug!("Sending it to the mirror: '{}'", mirrored.url());
-                ToSend::Mirrored(Box::new(mirrored))
+                let url = mirror.mirrored_url(request.url(), matched);
+                debug!("Sending it to the mirror: '{url}'");
+
+                let mut request = request
+                    .try_clone()
+                    .expect("the requests a client sends can be cloned");
+                *request.url_mut() = url.clone();
+                let headers = request.headers_mut();
+                headers.remove(AUTHORIZATION);
+                if let Some(auth) = &mirror.auth {
+                    headers.insert(AUTHORIZATION, auth.clone());
+                }
+
+                mirrored = Some((mirror, url));
+                ToSend::Mirrored(Box::new(request))
             }
             None => ToSend::Asked(request),
         };
 
         send(to_send).map(move |response| {
             let response = response?;
-            let asked_url = match mirror {
+            let asked_url = match mirrored {
                 // Not one from where the mirror redirected to.
-                Some((mirror, matched))
+                Some((mirror, url))
                     if response.status() == StatusCode::UNAUTHORIZED
                         && response.url().origin() == mirror.to.origin() =>
                 {
                     return Err(Error::MirrorUnauthorized {
                         // Where it was sent, rather than the url that
                         // answered, which the mirror may have redirected to.
-                        url: Box::new(mirror.mirrored_url(request.url(), matched)),
+                        url: Box::new(url),
                         sent_credentials: mirror.has_credentials(),
                     });
                 }
@@ -356,25 +369,6 @@ impl Deref for ToSend<'_> {
     }
 }
 
-impl Mirror {
-    /// A copy of `request`, whose path matched `from` up to `matched`, sent
-    /// to `to` instead.
-    fn rewrite(&self, request: &Request, matched: usize) -> Request {
-        let mut request = request
-            .try_clone()
-            .expect("the requests a client sends can be cloned");
-        *request.url_mut() = self.mirrored_url(request.url(), matched);
-
-        let headers = request.headers_mut();
-        headers.remove(AUTHORIZATION);
-        if let Some(auth) = &self.auth {
-            headers.insert(AUTHORIZATION, auth.clone());
-        }
-
-        request
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,8 +389,22 @@ mod tests {
 
     /// `request` as it is sent, if it is sent to a mirror.
     fn rewrite(mirrors: &Mirrors, request: &Request) -> Option<Request> {
-        let (mirror, matched) = mirrors.find(request.url())?;
-        Some(mirror.rewrite(request, matched))
+        let mut sent = None;
+        let _ = mirrors
+            .send(request, |to_send| {
+                let url = Box::new(to_send.url().clone());
+                if let ToSend::Mirrored(request) = to_send {
+                    sent = Some(*request);
+                }
+                // Any error, so that nothing is sent.
+                std::future::ready(Err(Error::MirrorUnauthorized {
+                    url,
+                    sent_credentials: false,
+                }))
+            })
+            .now_or_never()
+            .expect("ready");
+        sent
     }
 
     fn rewritten(mirrors: &Mirrors, from: &str) -> Option<String> {
@@ -546,7 +554,10 @@ mod tests {
         assert!(!mirror.has_credentials());
         let header = |mirror: &Mirror| {
             let request = Request::new(Method::GET, url("https://github.com/o/r"));
-            mirror.rewrite(&request, 1).headers()[AUTHORIZATION].clone()
+            rewrite(&vec![mirror.clone()].into(), &request)
+                .unwrap()
+                .headers()[AUTHORIZATION]
+                .clone()
         };
 
         let secret = |s: &str| SecretString::from_string(s.into());

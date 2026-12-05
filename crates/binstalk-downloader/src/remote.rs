@@ -361,7 +361,7 @@ impl Client {
     /// * `request` - `Request::try_clone` must always return `Some`.
     async fn send_request_inner(
         &self,
-        request: &Request,
+        request: mirror::ToSend<'_>,
     ) -> Result<reqwest::Response, ReqwestError> {
         let mut count = 0;
         let max_retry_count = NonZeroU8::new(MAX_RETRY_COUNT).unwrap();
@@ -371,7 +371,7 @@ impl Client {
             // Increment the counter before checking for terminal condition.
             count += 1;
 
-            match self.do_send_request(request).await? {
+            match self.do_send_request(&request).await? {
                 ControlFlow::Break(response) => break Ok(response),
                 ControlFlow::Continue(res) if count >= max_retry_count.get() => {
                     break res;
@@ -392,8 +392,8 @@ impl Client {
         let response = self
             .0
             .mirrors
-            .send(request, |to_send| async move {
-                self.send_request_inner(&to_send).await.map_err(|err| {
+            .send(request, |to_send| {
+                self.send_request_inner(to_send).map_err(|err| {
                     Error::Http(Box::new(HttpError {
                         method: request.method().clone(),
                         url: request.url().clone(),

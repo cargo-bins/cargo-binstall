@@ -4,5 +4,5 @@ pub mod secrets;
 
 pub use maybe_owned;
 pub use secrets::{
-    RedactUrlUserinfo, Redacted, SecretString, SecretUrl, ZeroizingUrl, redact_url_userinfo,
+    RedactUrlUserinfo, Redacted, SecretString, SecretUrl, ZeroizableUrl, redact_url_userinfo,
 };
