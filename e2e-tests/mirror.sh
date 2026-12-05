@@ -18,10 +18,16 @@ release_path="gh/cargo-bins/mirror-e2e-test/releases/download/v0.1.0"
 mkdir -p "$serve_dir/$release_path"
 cp signing/signing-test.tar "$serve_dir/$release_path/signing-test.tar"
 
-# The first request for the package is refused, as by a mirror that
+# The first request for each of these is refused, as by a mirror that
 # doesn't take the credentials sent to it.
 routes="$(mktemp 2>/dev/null || mktemp -t 'mirror')"
-echo "{\"/$release_path/signing-test.tar\": [{\"status\": 401}]}" >"$routes"
+cat >"$routes" <<JSON
+{
+  "/$release_path/signing-test.tar": [{"status": 401}],
+  "/$release_path/signing-test.tgz": [{"status": 401}],
+  "/$release_path/signing-test.tar.gz": [{"status": 401}]
+}
+JSON
 start_https_server "$serve_dir" "$routes"
 
 pkg_url="https://github.com/cargo-bins/mirror-e2e-test/releases/download/v0.1.0/signing-test.tar"
@@ -54,20 +60,24 @@ LOG
 
 # A 401 from the mirror stops the install there, saying why, rather than
 # reading as a missing package that other urls are tried for.
-: >"$HTTPS_SERVER_LOG"
-if output="$(HTTPS_PROXY=http://127.0.0.1:9 "$1" binstall --force \
-    --manifest-path manifests/signing-Cargo.toml --no-confirm \
-    --strategies crate-meta-data --skip-signatures --targets "$target" \
-    --pkg-url "$pkg_url" --mirror "$mirror" signing-test 2>&1)"; then
-    echo "Installed though the mirror answered 401"
-    exit 1
-fi
-echo "$output"
-grep -F 'the mirror answered 401 Unauthorized' <<<"$output"
-grep -F 'it rejected the credentials sent to it' <<<"$output"
+fails_with_401() {
+    : >"$HTTPS_SERVER_LOG"
+    if output="$(HTTPS_PROXY=http://127.0.0.1:9 "$1" binstall --force \
+        --manifest-path manifests/signing-Cargo.toml --no-confirm \
+        --strategies crate-meta-data --skip-signatures --targets "$target" \
+        --mirror "$mirror" "${@:2}" signing-test 2>&1)"; then
+        echo "Installed though the mirror answered 401"
+        exit 1
+    fi
+    echo "$output"
+    grep -E 'checking fetcher GhCrateMeta: .*the mirror answered 401 Unauthorized for .*: it rejected the credentials sent to it' <<<"$output"
+}
+fails_with_401 "$1" --pkg-url "$pkg_url"
 diff "$HTTPS_SERVER_LOG" - <<LOG
 GET /$release_path/signing-test.tar $auth
 LOG
+# The same with several candidates, which are checked at once.
+fails_with_401 "$1" --pkg-url "${pkg_url%.tar}{ archive-suffix }" --pkg-fmt tgz
 
 install "$1" --mirror "$mirror"
 

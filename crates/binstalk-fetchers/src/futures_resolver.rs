@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 /// Given multiple futures with output = `Result<Option<T>, E>`,
-/// returns the first `Ok(Some(_))`, logging any `Err(_)`.
+/// returns the first `Ok(Some(_))`, logging any `Err(_)` but a fatal one.
 pub struct FuturesResolver<T, E> {
     rx: mpsc::Receiver<Result<T, E>>,
     tx: mpsc::Sender<Result<T, E>>,
@@ -59,17 +59,22 @@ impl<T: Send + 'static, E: Send + Debug + 'static> FuturesResolver<T, E> {
         iter.into_iter().for_each(|fut| self.push(fut));
     }
 
-    /// Return the resolution.
-    pub fn resolve(self) -> impl Future<Output = Option<T>> {
+    /// Return the resolution, or the first error that `is_fatal`, which
+    /// stops the futures still running.
+    pub fn resolve(
+        self,
+        is_fatal: impl Fn(&E) -> bool,
+    ) -> impl Future<Output = Result<Option<T>, E>> {
         let mut rx = self.rx;
         drop(self.tx);
 
         async move {
             loop {
                 match rx.recv().await {
-                    Some(Ok(ret)) => return Some(ret),
+                    Some(Ok(ret)) => return Ok(Some(ret)),
+                    Some(Err(err)) if is_fatal(&err) => return Err(err),
                     Some(Err(err)) => warn!(?err, "Fail to resolve the future"),
-                    None => return None,
+                    None => return Ok(None),
                 }
             }
         }
@@ -90,7 +95,30 @@ mod test {
         let success = Box::pin(async { Ok(Some(42)) });
         let send = FuturesResolver::spawn_inner(success, resolver.tx.clone());
         // Poll the success before resolve frees the slot.
-        let ((), resolved) = tokio::join!(biased; send, resolver.resolve());
-        assert_eq!(resolved, Some(42));
+        let ((), resolved) = tokio::join!(biased; send, resolver.resolve(|_| false));
+        assert_eq!(resolved, Ok(Some(42)));
+    }
+
+    /// A fatal error is returned, and stops the futures still running.
+    #[tokio::test]
+    async fn fatal_error_stops_the_others() {
+        let resolver = FuturesResolver::<u8, &str>::default();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        resolver.push(async move {
+            // Sent once this future is dropped, never finished.
+            let _dropped = dropped_tx;
+            started_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+            Ok(Some(1))
+        });
+        started_rx.await.unwrap();
+        resolver.push(async { Err("ignored") });
+        resolver.push(async { Err("fatal") });
+
+        let resolved = resolver.resolve(|err| *err == "fatal").await;
+        assert_eq!(resolved, Err("fatal"));
+        // The pending one was dropped.
+        assert!(dropped_rx.await.is_err());
     }
 }

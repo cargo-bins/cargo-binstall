@@ -357,7 +357,8 @@ impl Probe {
             let shared = Arc::clone(&shared);
             async move { shared.check(candidate).await }
         }));
-        Ok(resolver.resolve().await)
+        // Not every other candidate, if the mirror refuses them all.
+        resolver.resolve(FetchError::is_mirror_unauthorized).await
     }
 
     /// Check the only candidate left of a public repository with GET, e.g.

@@ -102,6 +102,19 @@ pub enum FetchError {
     TaskJoinError(#[from] JoinError),
 }
 
+impl FetchError {
+    /// Whether a mirror answered 401, which it answers every other request
+    /// to it with too.
+    pub(crate) fn is_mirror_unauthorized(&self) -> bool {
+        matches!(
+            self,
+            Self::Download(DownloadError::Remote(
+                RemoteError::MirrorUnauthorized { .. }
+            ))
+        )
+    }
+}
+
 impl From<RemoteError> for FetchError {
     fn from(e: RemoteError) -> Self {
         DownloadError::from(e).into()
