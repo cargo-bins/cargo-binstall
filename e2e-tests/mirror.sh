@@ -18,7 +18,11 @@ release_path="gh/cargo-bins/mirror-e2e-test/releases/download/v0.1.0"
 mkdir -p "$serve_dir/$release_path"
 cp signing/signing-test.tar "$serve_dir/$release_path/signing-test.tar"
 
-start_https_server "$serve_dir"
+# The first request for the package is refused, as by a mirror that
+# doesn't take the credentials sent to it.
+routes="$(mktemp 2>/dev/null || mktemp -t 'mirror')"
+echo "{\"/$release_path/signing-test.tar\": [{\"status\": 401}]}" >"$routes"
+start_https_server "$serve_dir" "$routes"
 
 pkg_url="https://github.com/cargo-bins/mirror-e2e-test/releases/download/v0.1.0/signing-test.tar"
 # user `us`, password `p@ss`
@@ -47,6 +51,23 @@ install() {
 GET /$release_path/signing-test.tar $auth
 LOG
 }
+
+# A 401 from the mirror stops the install there, saying why, rather than
+# reading as a missing package that other urls are tried for.
+: >"$HTTPS_SERVER_LOG"
+if output="$(HTTPS_PROXY=http://127.0.0.1:9 "$1" binstall --force \
+    --manifest-path manifests/signing-Cargo.toml --no-confirm \
+    --strategies crate-meta-data --skip-signatures --targets "$target" \
+    --pkg-url "$pkg_url" --mirror "$mirror" signing-test 2>&1)"; then
+    echo "Installed though the mirror answered 401"
+    exit 1
+fi
+echo "$output"
+grep -F 'the mirror answered 401 Unauthorized' <<<"$output"
+grep -F 'it rejected the credentials sent to it' <<<"$output"
+diff "$HTTPS_SERVER_LOG" - <<LOG
+GET /$release_path/signing-test.tar $auth
+LOG
 
 install "$1" --mirror "$mirror"
 

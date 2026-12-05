@@ -82,6 +82,18 @@ pub enum Error {
     #[cfg(feature = "json")]
     #[error("Failed to parse http response body as Json: {0}")]
     Json(#[from] JsonError),
+
+    /// A [`Mirror`] answered 401 Unauthorized.
+    #[error(
+        "the mirror answered 401 Unauthorized for {url}: {}",
+        if *.sent_credentials { "it rejected the credentials sent to it" } else { "it needs credentials" }
+    )]
+    MirrorUnauthorized {
+        /// Where the request was sent, without credentials.
+        url: Box<url::Url>,
+        /// Whether credentials were sent to the mirror.
+        sent_credentials: bool,
+    },
 }
 
 #[derive(Debug, ThisError)]
@@ -380,17 +392,16 @@ impl Client {
         let response = self
             .0
             .mirrors
-            .send(request, async |request| {
-                self.send_request_inner(request).await
+            .send(request, async |sent| {
+                self.send_request_inner(sent).await.map_err(|err| {
+                    Error::Http(Box::new(HttpError {
+                        method: request.method().clone(),
+                        url: request.url().clone(),
+                        err,
+                    }))
+                })
             })
-            .await
-            .map_err(|err| {
-                Error::Http(Box::new(HttpError {
-                    method: request.method().clone(),
-                    url: request.url().clone(),
-                    err,
-                }))
-            })?;
+            .await?;
         if error_for_status {
             response.error_for_status()
         } else {
@@ -793,6 +804,63 @@ mod tests {
             heads[0]
         );
         assert!(!heads.iter().any(|head| head.contains("gh-token")));
+    }
+
+    /// A 401 from a mirror is an error, not a missing file, and isn't asked
+    /// again with `GET` after a `HEAD`.
+    #[tokio::test]
+    async fn mirror_401_is_an_error() {
+        for (to, sent_credentials) in [("", false), ("user:pass@", true)] {
+            let server = TestServer::bind().await;
+            let addr = server.addr();
+            let server = server.serve(vec![empty_response("401 Unauthorized"); 2]);
+
+            let client =
+                test_client_with_mirrors([format!("https://github.com/=http://{to}{addr}/m/")
+                    .parse()
+                    .unwrap()]);
+            let url = Url::parse("https://github.com/o/r/releases/download/v1/a.tgz").unwrap();
+            let err = client.get_if_exists(url.clone()).await.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    Error::MirrorUnauthorized { url, sent_credentials: sent }
+                        if url.as_str() == format!("http://{addr}/m/o/r/releases/download/v1/a.tgz")
+                            && *sent == sent_credentials
+                ),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains("pass"), "{err}");
+            let err = client
+                .get_redirected_final_url(url, true)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::MirrorUnauthorized { .. }), "{err:?}");
+
+            assert_eq!(server.requests().await.len(), 2);
+        }
+    }
+
+    /// A 401 from where the mirror redirected to is not the mirror's.
+    #[tokio::test]
+    async fn mirror_redirect_to_401_is_not_the_mirrors() {
+        let elsewhere = TestServer::bind().await;
+        let elsewhere_url = elsewhere.url("/a.tgz");
+        let elsewhere = elsewhere.serve([empty_response("401 Unauthorized")]);
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        let server = server.serve([format!(
+            "HTTP/1.1 302 Found\r\nLocation: {elsewhere_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )]);
+
+        let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
+            .parse()
+            .unwrap()]);
+        let url = Url::parse("https://github.com/o/r/releases/download/v1/a.tgz").unwrap();
+        assert!(client.get_if_exists(url).await.unwrap().is_none());
+
+        assert_eq!(server.requests().await.len(), 1);
+        assert_eq!(elsewhere.requests().await.len(), 1);
     }
 
     /// A request for the mirror's own url is not mirrored, so its response

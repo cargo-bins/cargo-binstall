@@ -12,7 +12,7 @@ use tracing::debug;
 use url::{Position, Url};
 use zeroize::Zeroizing;
 
-use super::Response;
+use super::{Error, Response, StatusCode};
 
 /// Sends the requests for urls under one prefix to another prefix instead,
 /// e.g. `https://github.com/` to an Artifactory remote repository that
@@ -264,12 +264,15 @@ impl Mirrors {
     /// there is one, whose response keeps the url of `request`, so that
     /// callers see the urls they asked for.
     ///
+    /// A 401 from the mirror itself is an error, rather than a response that
+    /// reads as missing: every other request to it would be refused too.
+    ///
     /// * `request` - `Request::try_clone` must always return `Some`.
-    pub(super) async fn send<E>(
+    pub(super) async fn send(
         &self,
         request: &Request,
-        send: impl AsyncFnOnce(&Request) -> Result<reqwest::Response, E>,
-    ) -> Result<Response, E> {
+        send: impl AsyncFnOnce(&Request) -> Result<reqwest::Response, Error>,
+    ) -> Result<Response, Error> {
         let method = request.method().clone();
         let Some((mirror, matched)) = self.find(request.url()) else {
             return Ok(Response::new(send(request).await?, method, None));
@@ -280,6 +283,15 @@ impl Mirrors {
         debug!("Sending it to the mirror: '{}'", mirrored.url());
 
         let response = send(&mirrored).await?;
+        // Not one from where the mirror redirected to.
+        if response.status() == StatusCode::UNAUTHORIZED
+            && response.url().origin() == mirrored.url().origin()
+        {
+            return Err(Error::MirrorUnauthorized {
+                url: Box::new(mirrored.url().clone()),
+                sent_credentials: mirror.has_credentials(),
+            });
+        }
         Ok(Response::new(response, method, Some(request.url().clone())))
     }
 }

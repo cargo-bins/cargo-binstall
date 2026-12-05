@@ -579,7 +579,8 @@ pub struct Args {
     /// `TO` (`https://user:password@host/`) are sent to it as basic auth instead.
     /// Without them, the token of a cargo registry on the same host is sent,
     /// as cargo would, or else the login of the host in netrc (`$NETRC` or
-    /// `~/.netrc`) as basic auth.
+    /// `~/.netrc`) as basic auth. A 401 from the mirror is an error, rather
+    /// than a missing package.
     ///
     /// Only requests binstall makes itself are mirrored, not those of `git` for
     /// a git registry nor those of `cargo install` when falling back to it.

@@ -53,13 +53,23 @@ downloaded_with_credentials() {
             '$4 == user && $5 == "GET" && $6 == path && $7 == 200 { n++ } END { exit !n }'
 }
 
+# Fails, saying that the mirror answered 401 and why, rather than giving up
+# on its own, e.g. on the resolution timeout.
+fails_with_401() {
+    if output="$(install "$@" 2>&1)"; then
+        echo "$output"
+        echo "Installed though the mirror answered 401"
+        exit 1
+    fi
+    echo "$output"
+    grep -F 'the mirror answered 401 Unauthorized' <<<"$output"
+}
+
 # Anonymous access is off: no credentials, no install, and Artifactory said
-# why, rather than binstall giving up on its own, e.g. on a timeout.
+# why.
 mark
-if install --mirror "$mirror"; then
-    echo "Installed without credentials for the mirror"
-    exit 1
-fi
+fails_with_401 --mirror "$mirror"
+grep -F 'it needs credentials' <<<"$output"
 requests_since_mark | awk -F'|' '$7 == 401 && /cargo-binstall/ { n++ } END { exit !n }'
 
 # Credentials in the url.
@@ -89,3 +99,7 @@ TOML
 mark
 install --mirror "$mirror"
 downloaded_with_credentials
+
+# A wrong password, last: Artifactory may block the user for a while after.
+fails_with_401 --mirror "${mirror/:\/\/localhost/://$user:wrong-password@localhost}"
+grep -F 'it rejected the credentials sent to it' <<<"$output"
