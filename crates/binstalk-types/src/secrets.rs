@@ -1,3 +1,5 @@
+//! Values that should be hidden from logs and diagnostic output.
+
 use std::{
     fmt,
     ops::{Deref, DerefMut, Range},
@@ -5,11 +7,16 @@ use std::{
 
 use zeroize::Zeroizing;
 
+/// Wraps a value while suppressing it in [`fmt::Debug`] output.
+///
+/// Access to the underlying value remains available through [`Deref`](std::ops::Deref)
+/// and [`DerefMut`](std::ops::DerefMut) for code that needs to use it.
 #[repr(transparent)]
 #[derive(Clone, Default)]
 pub struct Redacted<T>(T);
 
 impl<T> Redacted<T> {
+    /// Wrap `value` so that debug output does not reveal it.
     pub const fn new(value: T) -> Self {
         Self(value)
     }
@@ -45,6 +52,7 @@ impl<T> fmt::Debug for Redacted<T> {
     }
 }
 
+/// A string whose contents are zeroed when dropped and hidden in debug output.
 pub type SecretString = Redacted<Zeroizing<String>>;
 
 /// `url` with the user name and password it may hold replaced, for logs and
