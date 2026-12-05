@@ -117,13 +117,10 @@ impl Mirror {
         &self.to
     }
 
-    /// `TO` as given, with its credentials, if any, e.g. to write it back
-    /// to where it was read from.
-    pub fn to_with_credentials(&self) -> &str {
-        match &self.to_with_credentials {
-            Some(to) => to,
-            None => self.to.as_str(),
-        }
+    /// `TO` as given, if it has credentials, e.g. to write it back to where
+    /// it was read from.
+    pub fn to_with_credentials(&self) -> Option<&SecretString> {
+        self.to_with_credentials.as_ref()
     }
 
     /// Whether requests to the mirror carry credentials, from `TO` or set
@@ -216,12 +213,10 @@ fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
 
 impl fmt::Display for Mirror {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}={}",
-            self.from,
-            redact_url_userinfo(self.to_with_credentials())
-        )
+        match &self.to_with_credentials {
+            Some(to) => write!(f, "{}={}", self.from, redact_url_userinfo(to.as_str())),
+            None => write!(f, "{}={}", self.from, self.to),
+        }
     }
 }
 
@@ -273,9 +268,9 @@ impl Mirrors {
         request: &Request,
         send: impl AsyncFnOnce(&Request) -> Result<reqwest::Response, Error>,
     ) -> Result<Response, Error> {
-        let method = request.method().clone();
         let Some((mirror, matched)) = self.find(request.url()) else {
-            return Ok(Response::new(send(request).await?, method, None));
+            let response = send(request).await?;
+            return Ok(Response::new(response, request.method().clone(), None));
         };
         // Boxed, so that the future of a request that is not mirrored has
         // no room for it.
@@ -292,7 +287,11 @@ impl Mirrors {
                 sent_credentials: mirror.has_credentials(),
             });
         }
-        Ok(Response::new(response, method, Some(request.url().clone())))
+        Ok(Response::new(
+            response,
+            request.method().clone(),
+            Some(request.url().clone()),
+        ))
     }
 }
 

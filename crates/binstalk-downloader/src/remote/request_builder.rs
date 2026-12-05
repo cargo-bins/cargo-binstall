@@ -145,7 +145,7 @@ impl Response {
     }
 
     /// The url asked for, after the redirects followed, or as it was asked
-    /// for if it was sent to a mirror, which follows them itself.
+    /// for if it was sent to a mirror, whatever redirects it passed on.
     pub fn url(&self) -> &Url {
         self.asked_url.as_deref().unwrap_or(self.inner.url())
     }

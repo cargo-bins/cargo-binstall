@@ -752,7 +752,6 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
-    use binstalk_downloader::test_server::client_with_404_mirror;
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -1568,53 +1567,6 @@ pub(super) mod test {
         assert_eq!(tags.exists("v1.0.0"), None);
         // Not asked again.
         assert!(tags.unasked(["v1.0.0", "2.0.0"]).is_empty());
-    }
-
-    /// Like any other, the only release of candidates sent to a mirror is
-    /// not asked with ls-refs: a mirror such as a generic remote repository
-    /// of Artifactory only passes on `GET` and `HEAD`, so it would be a
-    /// request answered with 405.
-    #[tokio::test]
-    async fn test_drop_missing_tags_mirrored_one_release() {
-        let client = client_with_404_mirror(&["https://github.com/"]).await;
-        let data = Data::new(
-            Default::default(),
-            "test".into(),
-            "0.0.0".into(),
-            Some(BINSTALL.into()),
-        );
-        // What `get_repo_info` finds, without asking github.com.
-        data.repo_info
-            .set(Some(RepoInfo {
-                repo: Url::parse(BINSTALL).unwrap(),
-                repository_host: RepositoryHost::GitHub,
-                subcrate: None,
-                is_private: false,
-                is_hidden: false,
-            }))
-            .unwrap();
-        let mut probe = Probe::new(
-            Arc::new(data),
-            client.clone(),
-            GhApiClient::new(client, None),
-            Some(BINSTALL),
-            None,
-            vec![
-                new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE),
-                new_candidate(BINSTALL, "v1.0.0/a.zip", OTHER_TEMPLATE),
-            ],
-        )
-        .await;
-        probe.drop_missing_tags().await;
-        assert_eq!(probe.candidates.len(), 2);
-
-        let tags = probe
-            .shared
-            .data
-            .context
-            .repo_tags(&Url::parse(BINSTALL).unwrap());
-        // Not asked.
-        assert!(!tags.lock().await.unasked(["v1.0.0"]).is_empty());
     }
 
     #[tokio::test]

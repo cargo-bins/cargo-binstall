@@ -59,7 +59,13 @@ mod mirrors_table {
     ) -> Result<S::Ok, S::Error> {
         mirrors
             .iter()
-            .map(|mirror| (mirror.from().as_str(), mirror.to_with_credentials()))
+            .map(|mirror| {
+                let to = mirror.to_with_credentials();
+                (
+                    mirror.from().as_str(),
+                    to.map_or(mirror.to().as_str(), |to| to.as_str()),
+                )
+            })
             .collect::<BTreeMap<_, _>>()
             .serialize(serializer)
     }

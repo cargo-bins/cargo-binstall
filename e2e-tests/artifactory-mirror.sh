@@ -33,24 +33,30 @@ install() {
     "$root/bin/rg" --version
 }
 
-# Artifactory's log of the requests since the last `mark`, written a little
-# later: date|trace|ip|user|method|path|status|...|user agent
+# Artifactory's log of requests, written a little after each:
+# date|trace|ip|user|method|path|status|...|user agent
 log=/var/opt/jfrog/artifactory/log/artifactory-request.log
 mark() {
     lines="$(docker exec artifactory sh -c "wc -l <$log")"
 }
-requests_since_mark() {
-    sleep 2
-    docker exec artifactory sh -c "tail -n +$((lines + 1)) $log"
+# Whether a request since the last `mark` matches the awk condition `$1`,
+# waiting up to 30s for it to be logged.
+logged_since_mark() {
+    for _ in $(seq 30); do
+        docker exec artifactory sh -c "tail -n +$((lines + 1)) $log" |
+            awk -F'|' -v user="$user" -v path="/github/$asset" \
+                "$1 { n++ } END { exit !n }" && return
+        sleep 1
+    done
+    return 1
 }
 
 # Downloaded by Artifactory for `user`, i.e. binstall sent the credentials. A
 # HEAD of the page of the repository used to make it store
 # `BurntSushi/ripgrep` as a file, after which everything under it was a 400.
 downloaded_with_credentials() {
-    requests_since_mark |
-        awk -F'|' -v user="$user" -v path="/github/$asset" \
-            '$4 == user && $5 == "GET" && $6 == path && $7 == 200 { n++ } END { exit !n }'
+    # shellcheck disable=SC2016 # an awk condition
+    logged_since_mark '$4 == user && $5 == "GET" && $6 == path && $7 == 200'
 }
 
 # Fails, saying that the mirror answered 401 and why, rather than giving up
@@ -70,7 +76,8 @@ fails_with_401() {
 mark
 fails_with_401 --mirror "$mirror"
 grep -F 'it needs credentials' <<<"$output"
-requests_since_mark | awk -F'|' '$7 == 401 && /cargo-binstall/ { n++ } END { exit !n }'
+# shellcheck disable=SC2016 # an awk condition
+logged_since_mark '$7 == 401 && /cargo-binstall/'
 
 # Credentials in the url.
 mark

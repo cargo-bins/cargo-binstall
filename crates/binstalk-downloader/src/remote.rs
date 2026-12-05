@@ -777,7 +777,7 @@ mod tests {
             .send(true)
             .await
             .unwrap();
-        // The url asked for: the mirror follows the redirects.
+        // The url asked for, not where the mirror redirected to.
         assert_eq!(response.url().as_str(), "https://github.com/old/repo?x=1");
         assert_eq!(&response.bytes().await.unwrap()[..], b"ok");
 
