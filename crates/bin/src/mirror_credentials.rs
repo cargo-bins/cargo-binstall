@@ -13,7 +13,7 @@
 //! They are only ever sent to that host, as with cargo and curl.
 
 use std::{
-    cell::LazyCell,
+    cell::{Cell, LazyCell},
     collections::HashMap,
     env, fmt, fs, iter,
     path::{Path, PathBuf},
@@ -248,43 +248,47 @@ impl fmt::Display for NetrcError {
 }
 
 impl Netrc {
-    /// Lines starting with `#` are comments, and a value may be quoted, as
-    /// for curl, but keywords are case-sensitive and no escape is mapped.
+    /// Lines starting with `#` are comments, a value may be quoted and
+    /// keywords are case-insensitive, as for curl, but no escape is mapped.
     ///
     /// It fails on a keyword it doesn't know, one without its value, a
     /// `login`, `password` or `account` before any `machine`, and a quote
-    /// without its end.
+    /// without its end, so a `#` comment after a value fails too.
     fn parse(netrc: &str) -> Result<Self, NetrcError> {
+        // The line where the macro being skipped ends, if any.
+        let macro_end = Cell::new(0);
         let mut tokens = netrc
             .lines()
             .enumerate()
-            .filter(|(_, line)| !line.trim_start().starts_with('#'))
-            .flat_map(|(i, line)| line_tokens(line).map(move |token| (i + 1, token)));
-        let mut next = || {
-            tokens.next().map(|(line, token)| {
-                token
-                    .map_err(|UnterminatedQuote| NetrcError {
-                        line,
-                        reason: "unterminated quote",
-                    })
-                    .map(|token| (line, token))
-            })
-        };
+            .filter(|(i, line)| *i >= macro_end.get() && !line.trim_start().starts_with('#'))
+            .flat_map(|(i, text)| {
+                let line = i + 1;
+                line_tokens(text).map(move |token| {
+                    token
+                        .map(|token| (line, token))
+                        .map_err(|UnterminatedQuote| NetrcError {
+                            line,
+                            reason: "unterminated quote",
+                        })
+                })
+            });
 
         let mut machines = HashMap::new();
         let mut machine = None;
         let mut login = None;
         let mut password = None;
 
-        while let Some((line, key)) = next().transpose()? {
+        while let Some((line, mut key)) = tokens.next().transpose()? {
             let error = |reason| NetrcError { line, reason };
-            // `default` comes after every `machine`. A macro runs until an
-            // empty line; macros are for ftp, so the rest of the file is
-            // skipped instead.
-            if matches!(key.as_str(), "default" | "macdef") {
-                break;
+            // In place, which leaves no copy of a value read as a key.
+            key.make_ascii_lowercase();
+            match key.as_str() {
+                // It comes after every `machine`.
+                "default" => break,
+                "machine" | "login" | "password" | "account" | "macdef" => (),
+                _ => return Err(error("unknown keyword")),
             }
-            let (_, value) = next().transpose()?.ok_or(error("missing value"))?;
+            let (_, value) = tokens.next().transpose()?.ok_or(error("missing value"))?;
 
             match (key.as_str(), &machine) {
                 ("machine", _) => {
@@ -292,22 +296,28 @@ impl Netrc {
                     login = None;
                     password = None;
                 }
+                // A macro, for ftp, runs until an empty line.
+                ("macdef", _) => macro_end.set(
+                    netrc
+                        .lines()
+                        .skip(line)
+                        .position(|line| line.trim().is_empty())
+                        .map_or(usize::MAX, |n| line + n),
+                ),
                 ("login", Some(_)) => login = Some(value),
                 ("password", Some(_)) => password = Some(value),
                 ("account", Some(_)) => (),
-                ("login" | "password" | "account", None) => {
-                    return Err(error("no `machine` before"));
-                }
-                _ => return Err(error("unknown keyword")),
+                _ => return Err(error("no `machine` before")),
             }
 
-            if let (Some(machine), Some(_), Some(_)) = (&machine, &login, &password)
-                && let (Some(login), Some(password)) = (login.take(), password.take())
-            {
+            if let (Some(machine), Some(login), Some(password)) = (&machine, &login, &password) {
                 // The first one of a name wins, as for curl.
                 machines
                     .entry(machine.clone())
-                    .or_insert(NetrcLogin { login, password });
+                    .or_insert_with(|| NetrcLogin {
+                        login: login.clone(),
+                        password: password.clone(),
+                    });
             }
         }
 
@@ -392,16 +402,17 @@ mod test {
             ),
             some("a", "a")
         );
-        // A macro ends the file: its lines can't be told apart.
+        // A macro runs until an empty line, even if it reads like keywords.
         let macdef = "
             machine a.example.com login a password a
             macdef init
-            cd /pub
+            machine c.example.com login c password c
 
-            machine b.example.com login b password b
+            MACHINE b.example.com Login b PASSWORD b
         ";
         assert_eq!(netrc_login(macdef, "a.example.com"), some("a", "a"));
-        assert_eq!(netrc_login(macdef, "b.example.com"), None);
+        assert_eq!(netrc_login(macdef, "b.example.com"), some("b", "b"));
+        assert_eq!(netrc_login(macdef, "c.example.com"), None);
         // A `machine` named like a keyword is still matched by name only.
         assert_eq!(
             netrc_login("machine login login x password y account z", "login"),
@@ -423,6 +434,11 @@ mod test {
             (
                 "machine a\nlogin a pasword secret",
                 "unknown keyword on line 2",
+            ),
+            // A value with a space, unquoted, shifts the ones after.
+            (
+                "machine a login a password p w",
+                "unknown keyword on line 1",
             ),
         ] {
             let err = Netrc::parse(netrc).unwrap_err().to_string();
