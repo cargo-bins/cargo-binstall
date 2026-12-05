@@ -1,12 +1,13 @@
-use std::{fmt, future::Future, ops::Deref, str::FromStr};
+use std::{fmt, future::Future, mem, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use binstalk_types::{Redacted, SecretString, SecretUrl, ZeroizingUrl, redact_url_userinfo};
+use bytes::Bytes;
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
 use reqwest::{
     Request,
-    header::{AUTHORIZATION, HeaderValue},
+    header::{AUTHORIZATION, HeaderValue, InvalidHeaderValue},
 };
 use thiserror::Error as ThisError;
 use tracing::debug;
@@ -29,8 +30,9 @@ use super::{Error, Response, StatusCode};
 /// redirect to another host); credentials in `TO`
 /// (`https://user:password@host/`) are sent to it as basic auth instead.
 ///
-/// The credentials are kept as secrets, zeroed when dropped and left out of
-/// its `Debug` and `Display` output.
+/// The credentials are kept as secrets, zeroed when dropped (best effort:
+/// not the strings it was parsed from, nor copies made while sending) and
+/// left out of its `Debug` and `Display` output.
 #[derive(Clone)]
 pub struct Mirror {
     from: Url,
@@ -144,10 +146,10 @@ impl Mirror {
     /// Sends `value` as the `Authorization` header to the mirror, e.g. a
     /// cargo registry token, which cargo sends as is.
     pub fn with_authorization(mut self, value: &SecretString) -> Result<Self, MirrorError> {
-        let mut value =
-            HeaderValue::from_str(value).map_err(|_| MirrorError::InvalidAuthorization)?;
-        value.set_sensitive(true);
-        self.auth = Some(value);
+        self.auth = Some(
+            sensitive_header(value.as_bytes().to_vec())
+                .map_err(|_| MirrorError::InvalidAuthorization)?,
+        );
         Ok(self)
     }
 
@@ -171,9 +173,10 @@ impl Mirror {
         url.path().strip_prefix(prefix.path())
     }
 
-    fn replace_prefix(url: &Url, rest: &str, new_prefix: &Url) -> Url {
-        let mut new = new_prefix.clone();
-        new.set_path(&format!("{}{rest}", new_prefix.path()));
+    /// `url`, whose path matched `from` up to `matched`, under `to` instead.
+    fn mirrored_url(&self, url: &Url, matched: usize) -> Url {
+        let mut new = self.to.clone();
+        new.set_path(&format!("{}{}", self.to.path(), &url.path()[matched..]));
         new.set_query(url.query());
         new.set_fragment(url.fragment());
         new
@@ -199,7 +202,12 @@ fn basic_auth(url: &Url) -> Option<HeaderValue> {
     if url.username().is_empty() && url.password().is_none() {
         return None;
     }
-    let decode = |s| Zeroizing::new(percent_decode_str(s).collect::<Vec<u8>>());
+    let decode = |s: &str| {
+        // Large enough not to grow, which would leave a copy behind.
+        let mut decoded = Zeroizing::new(Vec::with_capacity(s.len()));
+        decoded.extend(percent_decode_str(s));
+        decoded
+    };
     let user = decode(url.username());
     let password = url.password().map(decode);
     Some(basic_auth_header(
@@ -216,11 +224,21 @@ fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
     credentials.push(b':');
     credentials.extend_from_slice(password.unwrap_or_default());
 
-    let mut header = Zeroizing::new(String::from("Basic "));
+    // Large enough not to grow, which would leave a copy behind.
+    let mut header = Zeroizing::new(String::with_capacity(
+        "Basic ".len() + base64::encoded_len(credentials.len(), true).expect("not too long"),
+    ));
+    header.push_str("Basic ");
     BASE64_STANDARD.encode_string(&*credentials, &mut header);
-    let mut header = HeaderValue::from_str(&header).expect("base64 is a valid header value");
-    header.set_sensitive(true);
-    header
+    sensitive_header(mem::take(&mut *header).into_bytes()).expect("base64 is a valid header value")
+}
+
+/// A sensitive header value, which keeps `value` without copying it and
+/// zeroes it once its last clone is dropped.
+fn sensitive_header(value: Vec<u8>) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(Zeroizing::new(value)))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 impl fmt::Display for Mirror {
@@ -301,15 +319,10 @@ impl Mirrors {
                     if response.status() == StatusCode::UNAUTHORIZED
                         && response.url().origin() == mirror.to.origin() =>
                 {
-                    let url = request.url();
                     return Err(Error::MirrorUnauthorized {
                         // Where it was sent, rather than the url that
                         // answered, which the mirror may have redirected to.
-                        url: Box::new(Mirror::replace_prefix(
-                            url,
-                            &url.path()[matched..],
-                            &mirror.to,
-                        )),
+                        url: Box::new(mirror.mirrored_url(request.url(), matched)),
                         sent_credentials: mirror.has_credentials(),
                     });
                 }
@@ -347,8 +360,7 @@ impl Mirror {
         let mut request = request
             .try_clone()
             .expect("the requests a client sends can be cloned");
-        let url = request.url();
-        *request.url_mut() = Self::replace_prefix(url, &url.path()[matched..], &self.to);
+        *request.url_mut() = self.mirrored_url(request.url(), matched);
 
         let headers = request.headers_mut();
         headers.remove(AUTHORIZATION);

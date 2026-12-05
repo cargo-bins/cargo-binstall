@@ -13,7 +13,6 @@
 //! They are only ever sent to that host, as with cargo and curl.
 
 use std::{
-    borrow::Cow,
     cell::LazyCell,
     env, fs, iter,
     path::{Path, PathBuf},
@@ -172,8 +171,10 @@ fn read_netrc() -> Option<Netrc> {
 
 /// The tokens of a line of a netrc file, split at whitespace. One in double
 /// quotes may have whitespace in it, and `\` in it escapes the next
-/// character.
-fn line_tokens(mut line: &str) -> impl Iterator<Item = Cow<'_, str>> {
+/// character; without its closing quote, it runs to the end of the line.
+///
+/// Each is a secret: a value is.
+fn line_tokens(mut line: &str) -> impl Iterator<Item = SecretString> + '_ {
     iter::from_fn(move || {
         line = line.trim_start();
         if line.is_empty() {
@@ -182,12 +183,12 @@ fn line_tokens(mut line: &str) -> impl Iterator<Item = Cow<'_, str>> {
         let Some(quoted) = line.strip_prefix('"') else {
             let (token, rest) = line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
             line = rest;
-            return Some(Cow::Borrowed(token));
+            return Some(SecretString::from_string(token.into()));
         };
 
         // Large enough not to grow, which would leave a copy of a secret
         // behind.
-        let mut token = String::with_capacity(quoted.len());
+        let mut token = SecretString::from_string(String::with_capacity(quoted.len()));
         let mut chars = quoted.char_indices();
         let mut end = quoted.len();
         while let Some((i, c)) = chars.next() {
@@ -201,7 +202,7 @@ fn line_tokens(mut line: &str) -> impl Iterator<Item = Cow<'_, str>> {
             }
         }
         line = &quoted[end..];
-        Some(Cow::Owned(token))
+        Some(token)
     })
 }
 
@@ -220,7 +221,7 @@ struct NetrcLogin {
 
 impl Netrc {
     /// Lines starting with `#` are comments, and a value may be quoted, as
-    /// for curl.
+    /// for curl, but keywords are case-sensitive and no escape is mapped.
     fn parse(netrc: &str) -> Self {
         let mut tokens = netrc
             .lines()
@@ -231,7 +232,6 @@ impl Netrc {
         let mut login = None;
         let mut password = None;
 
-        let secret = |token: Cow<'_, str>| Some(SecretString::from_string(token.into_owned()));
         let mut push = |machine: Option<CompactString>, login, password| {
             if let (Some(machine), Some(login)) = (machine, login) {
                 machines.push((machine, NetrcLogin { login, password }));
@@ -239,23 +239,23 @@ impl Netrc {
         };
 
         // `default` comes after every `machine`. A macro runs until an empty
-        // line, which whitespace splitting can't see: the rest of the file
-        // is skipped instead.
+        // line; macros are for ftp, so the rest of the file is skipped
+        // instead.
         while let Some(key) = tokens
             .next()
-            .filter(|key| !matches!(key.as_ref(), "default" | "macdef"))
+            .filter(|key| !matches!(key.as_str(), "default" | "macdef"))
             && let Some(value) = tokens.next()
         {
-            match key.as_ref() {
+            match key.as_str() {
                 "machine" => {
                     push(
-                        machine.replace(value.as_ref().into()),
+                        machine.replace(value.as_str().into()),
                         login.take(),
                         password.take(),
                     );
                 }
-                "login" => login = secret(value),
-                "password" => password = secret(value),
+                "login" => login = Some(value),
+                "password" => password = Some(value),
                 // `account`
                 _ => (),
             }
@@ -333,6 +333,16 @@ mod test {
             some("u s", Some(r#"p "w" \"#))
         );
         assert_eq!(netrc_login(quoted, "b.example.com"), some("b", Some("p w")));
+        // An empty one, and one without its closing quote, to the end of the
+        // line.
+        assert_eq!(
+            netrc_login("machine a login a password \"\"", "a"),
+            some("a", Some(""))
+        );
+        assert_eq!(
+            netrc_login("machine a login a password \"p w\nmachine b login b", "a"),
+            some("a", Some("p w"))
+        );
         // A macro ends the file: its lines can't be told apart.
         let macdef = "
             machine a.example.com login a

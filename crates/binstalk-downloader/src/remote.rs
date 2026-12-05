@@ -841,6 +841,33 @@ mod tests {
         }
     }
 
+    /// A 401 after a redirect on the mirror's own host is the mirror's, with
+    /// the url the request was sent to, not the one that answered.
+    #[tokio::test]
+    async fn mirror_redirect_to_its_own_401() {
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        let server = server.serve([
+            b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            empty_response("401 Unauthorized"),
+        ]);
+
+        let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
+            .parse()
+            .unwrap()]);
+        let url = Url::parse("https://github.com/o/r/releases/download/v1/a.tgz").unwrap();
+        let err = client.get_if_exists(url).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::MirrorUnauthorized { url, .. }
+                    if url.as_str() == format!("http://{addr}/m/o/r/releases/download/v1/a.tgz")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(server.requests().await.len(), 2);
+    }
+
     /// A 401 from where the mirror redirected to is not the mirror's.
     #[tokio::test]
     async fn mirror_redirect_to_401_is_not_the_mirrors() {
