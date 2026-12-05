@@ -393,9 +393,7 @@ impl Probe {
     /// A repository whose candidates are all of one release isn't asked:
     /// its asset list or the API tells that the release is missing with one
     /// request just as well, e.g. for a `pkg-url` pointing at
-    /// cargo-quickinstall, which has a release per crate version. Unless they
-    /// are sent to a mirror, whose 404 for the asset list may only mean that
-    /// it doesn't serve it.
+    /// cargo-quickinstall, which has a release per crate version.
     ///
     /// A private repository on github.com is asked with the token.
     ///
@@ -409,22 +407,20 @@ impl Probe {
             .iter()
             .filter_map(|candidate| {
                 let ReleaseTag { repo, tag } = candidate.release_tag.as_ref()?;
-                let is_mirrored = shared.client.is_mirrored(&candidate.url);
-                Some((repo, (tag.as_str(), candidate.is_private, is_mirrored)))
+                Some((repo, (tag.as_str(), candidate.is_private)))
             })
             .into_grouping_map()
             .collect::<BTreeSet<_>>();
 
         let mut missing = HashSet::new();
-        for (repo, tags) in repos {
-            let is_private = tags.iter().any(|(_, is_private, _)| *is_private);
-            let is_mirrored = tags.iter().any(|(_, _, is_mirrored)| *is_mirrored);
-            let tags = || tags.iter().map(|(tag, ..)| *tag);
+        for (repo, tags_and_flags) in repos {
+            let is_private = tags_and_flags.iter().any(|(_, is_private)| *is_private);
+            let tags = || tags_and_flags.iter().map(|(tag, _)| *tag);
 
             let known = shared.data.context.repo_tags(repo);
             let mut known = known.lock().await;
             let unasked = known.unasked(tags());
-            if !unasked.is_empty() && (tags().dedup().nth(1).is_some() || is_mirrored) {
+            if !unasked.is_empty() && tags().dedup().nth(1).is_some() {
                 let listed = match GhRepo::try_extract_from_url(repo) {
                     Some(gh_repo) if is_private => {
                         shared
@@ -756,6 +752,7 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
+    use binstalk_downloader::test_server::client_with_404_mirror;
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -1573,14 +1570,13 @@ pub(super) mod test {
         assert!(tags.unasked(["v1.0.0", "2.0.0"]).is_empty());
     }
 
-    /// The release of candidates sent to a mirror is asked with ls-refs even
-    /// when it is the only one, also when only the repository is mirrored.
+    /// Like any other, the only release of candidates sent to a mirror is
+    /// not asked with ls-refs: a mirror such as a generic remote repository
+    /// of Artifactory only passes on `GET` and `HEAD`, so it would be a
+    /// request answered with 405.
     #[tokio::test]
     async fn test_drop_missing_tags_mirrored_one_release() {
-        // A mirror of the repository only: its url, without the trailing
-        // `/` of the prefix, is not under it. Its git server is mirrored too,
-        // so that ls-refs is answered without asking github.com.
-        let client = crate::test::client_with_404_mirror(&[BINSTALL, &format!("{BINSTALL}.git")]);
+        let client = client_with_404_mirror(&["https://github.com/"]).await;
         let data = Data::new(
             Default::default(),
             "test".into(),
@@ -1610,7 +1606,6 @@ pub(super) mod test {
         )
         .await;
         probe.drop_missing_tags().await;
-        // The mirror's git server 404s: kept, to check some other way.
         assert_eq!(probe.candidates.len(), 2);
 
         let tags = probe
@@ -1618,8 +1613,8 @@ pub(super) mod test {
             .data
             .context
             .repo_tags(&Url::parse(BINSTALL).unwrap());
-        // Asked, and not again.
-        assert!(tags.lock().await.unasked(["v1.0.0"]).is_empty());
+        // Not asked.
+        assert!(!tags.lock().await.unasked(["v1.0.0"]).is_empty());
     }
 
     #[tokio::test]

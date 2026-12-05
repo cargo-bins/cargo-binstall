@@ -389,6 +389,8 @@ fn unescape_xml(s: &str) -> String {
 mod test {
     use std::num::{NonZeroU16, NonZeroU64};
 
+    use binstalk_downloader::test_server::client_with_404_mirror;
+
     use super::*;
 
     fn located(forge: Forge, repo: &str, url: &str) -> Option<(String, String)> {
@@ -809,7 +811,7 @@ mod test {
             &Url::parse("https://gitlab.com/o/r/-/releases/v1/downloads/a.tgz").unwrap(),
         )
         .unwrap();
-        let client = crate::test::client_with_404_mirror();
+        let client = client_with_404_mirror(&["https://gitlab.com/"]).await;
         let list = AssetList::fetch(&client, &asset.listing).await;
         assert_eq!(list.lists(&asset.name), None);
     }

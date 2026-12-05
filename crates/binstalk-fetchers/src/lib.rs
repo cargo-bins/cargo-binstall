@@ -605,6 +605,8 @@ pub type TargetDataErased = TargetData<dyn leon::Values + Send + Sync + 'static>
 mod test {
     use std::num::{NonZeroU16, NonZeroU64};
 
+    use binstalk_downloader::test_server::client_with_404_mirror;
+
     use super::*;
 
     #[test]
@@ -844,52 +846,12 @@ mod test {
         );
     }
 
-    /// A client sending urls under each of `froms` to a local mirror that
-    /// 404s everything, as one that doesn't serve the website's pages.
-    pub(crate) fn client_with_404_mirror(froms: &[&str]) -> Client {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-            thread,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        // Detached: it answers until the test ends.
-        thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let _ = stream.read(&mut [0; 1024]);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
-
-        let builder = Client::default_builder(
-            "user-agent",
-            None,
-            true,
-            Default::default(),
-            &mut std::iter::empty(),
-        )
-        .mirrors(
-            froms
-                .iter()
-                .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
-        );
-        Client::from_builder(
-            builder,
-            NonZeroU16::new(1000).unwrap(),
-            NonZeroU64::new(1000).unwrap(),
-        )
-        .unwrap()
-    }
-
     /// A mirrored repository's page is not asked for, and the repository is
     /// not taken as hidden.
     #[tokio::test]
     async fn test_repo_behind_mirror_not_hidden() {
-        let gh_client = GhApiClient::new(client_with_404_mirror(&["https://github.com/"]), None);
+        let gh_client =
+            GhApiClient::new(client_with_404_mirror(&["https://github.com/"]).await, None);
         let data = Data::new(
             Default::default(),
             "cargo-binstall".into(),

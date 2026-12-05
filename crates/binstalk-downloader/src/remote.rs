@@ -374,29 +374,28 @@ impl Client {
         &self,
         request: &Request,
         error_for_status: bool,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<Response, Error> {
         debug!("Downloading from: '{}'", request.url());
 
-        self.0
+        let response = self
+            .0
             .mirrors
             .send(request, async |request| {
                 self.send_request_inner(request).await
             })
             .await
-            .and_then(|response| {
-                if error_for_status {
-                    response.error_for_status()
-                } else {
-                    Ok(response)
-                }
-            })
             .map_err(|err| {
                 Error::Http(Box::new(HttpError {
                     method: request.method().clone(),
                     url: request.url().clone(),
                     err,
                 }))
-            })
+            })?;
+        if error_for_status {
+            response.error_for_status()
+        } else {
+            Ok(response)
+        }
     }
 
     /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
@@ -406,7 +405,7 @@ impl Client {
         url: Url,
         error_for_status: bool,
         get_after_404: bool,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<Response, Error> {
         let mut request = Request::new(Method::HEAD, url);
         let res = self.send_request(&request, error_for_status).await;
 
@@ -590,11 +589,7 @@ fn parse_header_ratelimit_reset_with_current_time(
 mod tests {
     use super::*;
 
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        thread,
-    };
+    use crate::test_server::{TestServer, empty_response};
 
     fn epoch(secs: u64) -> Duration {
         Duration::from_secs(secs)
@@ -729,20 +724,10 @@ mod tests {
 
     #[tokio::test]
     async fn allow_insecure_http_permits_plaintext_http() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([OK]);
 
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf).unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .unwrap();
-            stream.flush().unwrap();
-        });
-
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let body = test_client(true)
             .get(url)
             .send(true)
@@ -753,30 +738,21 @@ mod tests {
             .unwrap();
         assert_eq!(&body[..], b"ok");
 
-        server.join().unwrap();
+        assert_eq!(server.requests().await.len(), 1);
     }
+
+    /// A 200 with `ok` in it.
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
     #[tokio::test]
     async fn sends_requests_to_mirror() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
+        let server = TestServer::bind().await;
+        let addr = server.addr();
         // Like a mirror passing on a redirect of a renamed GitHub repo.
-        let server = thread::spawn(move || {
-            let mut heads = Vec::new();
-            for response in [
-                &b"HTTP/1.1 301 Moved Permanently\r\nLocation: /m/New/Repo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            ] {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 1024];
-                let n = stream.read(&mut buf).unwrap();
-                heads.push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
-                stream.write_all(response).unwrap();
-                stream.flush().unwrap();
-            }
-            heads
-        });
+        let server = server.serve([
+            &b"HTTP/1.1 301 Moved Permanently\r\nLocation: /m/New/Repo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            OK,
+        ]);
 
         let client =
             test_client_with_mirrors([format!("https://github.com/=http://user:pass@{addr}/m/")
@@ -790,10 +766,16 @@ mod tests {
             .send(true)
             .await
             .unwrap();
-        assert_eq!(response.url().as_str(), "https://github.com/New/Repo");
+        // The url asked for: the mirror follows the redirects.
+        assert_eq!(response.url().as_str(), "https://github.com/old/repo?x=1");
         assert_eq!(&response.bytes().await.unwrap()[..], b"ok");
 
-        let heads = server.join().unwrap();
+        let heads = server
+            .requests()
+            .await
+            .into_iter()
+            .map(|head| head.to_lowercase())
+            .collect::<Vec<_>>();
         assert!(
             heads[0].starts_with("get /m/old/repo?x=1 http/1.1"),
             "{}",
@@ -817,61 +799,27 @@ mod tests {
     /// keeps its url.
     #[tokio::test]
     async fn requests_to_the_mirror_itself_are_not_mapped_back() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve_responses(
-            listener,
-            &[b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
-        );
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        let url = server.url("/m/o/r");
+        let server = server.serve([empty_response("200 OK")]);
 
         let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
             .parse()
             .unwrap()]);
-        let url = Url::parse(&format!("http://{addr}/m/o/r")).unwrap();
         let response = client.get(url.clone()).send(true).await.unwrap();
         assert_eq!(response.url(), &url);
 
-        assert_eq!(server.join().unwrap(), 1);
-    }
-
-    /// Serve each of `responses` to one connection, in order, returning how
-    /// many requests were answered.
-    fn serve_responses(
-        listener: TcpListener,
-        responses: &'static [&'static [u8]],
-    ) -> thread::JoinHandle<usize> {
-        thread::spawn(move || {
-            for (i, response) in responses.iter().enumerate() {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return i;
-                };
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).unwrap();
-                stream.write_all(response).unwrap();
-                stream.flush().unwrap();
-            }
-            responses.len()
-        })
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[tokio::test]
     async fn retries_transient_server_errors() {
         for status in ["500 Internal Server Error", "502 Bad Gateway"] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            let server = server.serve([empty_response(status), OK.to_vec()]);
 
-            let error: &'static [u8] =
-                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .into_bytes()
-                    .leak();
-            let responses: &'static [&'static [u8]] = vec![
-                error,
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            ]
-            .leak();
-            let server = serve_responses(listener, responses);
-
-            let url = Url::parse(&format!("http://{addr}/")).unwrap();
             let body = test_client(true)
                 .get(url)
                 .send(true)
@@ -881,7 +829,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(&body[..], b"ok", "after a {status}");
-            assert_eq!(server.join().unwrap(), 2, "after a {status}");
+            assert_eq!(server.requests().await.len(), 2, "after a {status}");
         }
     }
 
@@ -899,16 +847,13 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_retry_long_rate_limits() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // Like GitHub's REST API once the hourly limit is used up.
-        let server = serve_responses(
-            listener,
-            &[b"HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
-        );
+        let server = server.serve([
+            b"HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let start = std::time::Instant::now();
         let response = test_client(true).get(url).send(false).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -917,21 +862,18 @@ mod tests {
             Some(Duration::from_secs(3600))
         );
         assert!(start.elapsed() < Duration::from_secs(10));
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[tokio::test]
     async fn keeps_successful_response_with_rate_limit_headers() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // The last request allowed before the limit resets.
-        let server = serve_responses(
-            listener,
-            &[b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"],
-        );
+        let server = server.serve([
+            b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let body = test_client(true)
             .get(url)
             .send(true)
@@ -941,37 +883,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"ok");
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
-
-    /// A 404 for the `HEAD`, then a 200 for a `GET` asking again.
-    const NOT_FOUND_THEN_OK: &[&[u8]] = &[
-        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    ];
 
     #[tokio::test]
     async fn get_redirected_final_url_asks_again_with_get_after_head_404() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve_responses(listener, NOT_FOUND_THEN_OK);
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        // A 404 for the `HEAD`, then a 200 for a `GET` asking again.
+        let server = server.serve([empty_response("404 Not Found"), empty_response("200 OK")]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         test_client(true)
             .get_redirected_final_url(url, true)
             .await
             .unwrap();
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 
     #[tokio::test]
     async fn get_redirected_final_url_without_get_after_404_does_not_ask_again() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // Only the 404: a GET asking again finds nobody listening.
-        let server = serve_responses(listener, &NOT_FOUND_THEN_OK[..1]);
+        let server = server.serve([empty_response("404 Not Found")]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let err = test_client(true)
             .get_redirected_final_url(url, false)
             .await
@@ -981,69 +916,53 @@ mod tests {
         };
         assert_eq!(err.method, Method::HEAD);
         assert_eq!(err.err.status(), Some(StatusCode::NOT_FOUND));
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[tokio::test]
     async fn get_redirected_final_url_without_get_after_404_still_gets_after_405() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // Like a proxy that rejects HEAD.
-        let server = serve_responses(
-            listener,
-            &[
-                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ],
-        );
+        let server = server.serve([
+            empty_response("405 Method Not Allowed"),
+            empty_response("200 OK"),
+        ]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         test_client(true)
             .get_redirected_final_url(url, false)
             .await
             .unwrap();
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 
     #[tokio::test]
     async fn get_redirected_final_url_without_get_after_404_follows_redirects() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let redirect: &'static [u8] = format!(
-            "HTTP/1.1 301 Moved Permanently\r\nLocation: http://{addr}/new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .into_bytes()
-        .leak();
-        let responses: &'static [&'static [u8]] = vec![
-            redirect,
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ]
-        .leak();
-        let server = serve_responses(listener, responses);
+        let server = TestServer::bind().await;
+        let url = server.url("/old");
+        let redirect = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            server.url("/new"),
+        );
+        let server = server.serve([redirect.into_bytes(), empty_response("200 OK")]);
 
-        let url = Url::parse(&format!("http://{addr}/old")).unwrap();
         let final_url = test_client(true)
             .get_redirected_final_url(url, false)
             .await
             .unwrap();
         assert_eq!(final_url.path(), "/new");
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 
     #[tokio::test]
     async fn retries_short_rate_limits() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([
+            &b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            OK,
+        ]);
 
-        let server = serve_responses(
-            listener,
-            &[
-                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            ],
-        );
-
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let body = test_client(true)
             .get(url)
             .send(true)
@@ -1053,6 +972,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"ok");
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 }

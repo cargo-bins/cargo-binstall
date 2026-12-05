@@ -52,7 +52,7 @@ fn fill_with(
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     default_registry: Option<&str>,
-    read_netrc: impl FnOnce() -> Option<SecretString>,
+    read_netrc: impl FnOnce() -> Option<Netrc>,
 ) -> Vec<Mirror> {
     let registries = LazyCell::new(|| registry_names(cargo_config, default_registry));
     // Read once, and only if a mirror needs it.
@@ -70,10 +70,10 @@ fn fill_with(
             }
 
             let host = mirror.to().host_str().unwrap_or_default();
-            match netrc.as_deref().and_then(|netrc| netrc_login(netrc, host)) {
-                Some((login, password)) => {
+            match netrc.as_ref().and_then(|netrc| netrc.login(host)) {
+                Some(login) => {
                     debug!(%host, "Using the credentials of .netrc for the mirror");
-                    mirror.with_basic_auth(login, password)
+                    mirror.with_basic_auth(&login.login, login.password.as_ref())
                 }
                 None => mirror,
             }
@@ -154,11 +154,12 @@ fn netrc_path() -> Option<PathBuf> {
     }
 }
 
-fn read_netrc() -> Option<SecretString> {
+/// The netrc file, parsed, if there is one.
+fn read_netrc() -> Option<Netrc> {
     let path = netrc_path()?;
     match fs::read_to_string(&path) {
         // It holds the passwords of other hosts too.
-        Ok(netrc) => Some(SecretString::from_string(netrc)),
+        Ok(netrc) => Some(Netrc::parse(&SecretString::from_string(netrc))),
         Err(err) => {
             if err.kind() != std::io::ErrorKind::NotFound {
                 warn!(path = %path.display(), "Failed to read the netrc file: {err}");
@@ -168,53 +169,85 @@ fn read_netrc() -> Option<SecretString> {
     }
 }
 
-/// The `login` and `password` of the `machine` `host` in `netrc`.
+/// The `machine`s of a netrc file that have a `login`.
 ///
-/// `default` is not used: it would send its credentials to any mirror.
-/// Lines starting with `#` are comments, as for curl.
-fn netrc_login<'a>(netrc: &'a str, host: &str) -> Option<(&'a str, Option<&'a str>)> {
-    let mut tokens = netrc
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .flat_map(str::split_whitespace);
-    let mut in_host = false;
-    let mut login = None;
-    let mut password = None;
+/// `default` is not kept: it would send its credentials to any mirror.
+#[derive(Debug, Default)]
+struct Netrc(Vec<(CompactString, NetrcLogin)>);
 
-    while let Some(token) = tokens.next() {
-        match token {
-            "machine" | "default" => {
-                if in_host {
-                    break;
+/// Both are secrets: a token is commonly passed as either of them.
+#[derive(Debug)]
+struct NetrcLogin {
+    login: SecretString,
+    password: Option<SecretString>,
+}
+
+impl Netrc {
+    /// Lines starting with `#` are comments, as for curl.
+    fn parse(netrc: &str) -> Self {
+        let mut tokens = netrc
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(str::split_whitespace);
+        let mut machines = Vec::new();
+        let mut machine = None;
+        let mut login = None;
+        let mut password = None;
+
+        let secret =
+            |token: Option<&str>| token.map(|token| SecretString::from_string(token.into()));
+        let mut push = |machine: Option<CompactString>, login, password| {
+            if let (Some(machine), Some(login)) = (machine, login) {
+                machines.push((machine, NetrcLogin { login, password }));
+            }
+        };
+
+        while let Some(token) = tokens.next() {
+            match token {
+                "machine" | "default" => {
+                    push(machine.take(), login.take(), password.take());
+                    machine = (token == "machine")
+                        .then(|| tokens.next().map(CompactString::from))
+                        .flatten();
                 }
-                in_host = token == "machine"
-                    && tokens
-                        .next()
-                        .is_some_and(|machine| machine.eq_ignore_ascii_case(host));
-            }
-            "login" if in_host => login = tokens.next(),
-            "password" if in_host => password = tokens.next(),
-            "login" | "password" | "account" => {
-                tokens.next();
-            }
-            // A macro runs until an empty line, which whitespace splitting
-            // can't see: the rest of the file is skipped instead.
-            "macdef" => {
-                if in_host {
-                    break;
+                "login" => login = secret(tokens.next()),
+                "password" => password = secret(tokens.next()),
+                "account" => {
+                    tokens.next();
                 }
-                return None;
+                // A macro runs until an empty line, which whitespace
+                // splitting can't see: the rest of the file is skipped
+                // instead.
+                "macdef" => break,
+                _ => (),
             }
-            _ => (),
         }
+        push(machine, login, password);
+
+        Self(machines)
     }
 
-    login.map(|login| (login, password))
+    /// The login of the first `machine` `host`.
+    fn login(&self, host: &str) -> Option<&NetrcLogin> {
+        self.0
+            .iter()
+            .find(|(machine, _)| machine.eq_ignore_ascii_case(host))
+            .map(|(_, login)| login)
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn netrc_login(netrc: &str, host: &str) -> Option<(String, Option<String>)> {
+        Netrc::parse(netrc).login(host).map(|login| {
+            (
+                login.login.to_string(),
+                login.password.as_ref().map(|password| password.to_string()),
+            )
+        })
+    }
 
     #[test]
     fn netrc_login_finds_machine() {
@@ -226,14 +259,14 @@ mod test {
             default login anonymous password me@example.com
         ";
 
+        let some = |login: &str, password: Option<&str>| {
+            Some((login.to_owned(), password.map(str::to_owned)))
+        };
         assert_eq!(
             netrc_login(netrc, "Artifactory.example.com"),
-            Some(("user", Some("p@ss")))
+            some("user", Some("p@ss"))
         );
-        assert_eq!(
-            netrc_login(netrc, "github.com"),
-            Some(("gh", Some("ghp_x")))
-        );
+        assert_eq!(netrc_login(netrc, "github.com"), some("gh", Some("ghp_x")));
         // Not `default`.
         assert_eq!(netrc_login(netrc, "other.example.com"), None);
         assert_eq!(
@@ -242,7 +275,7 @@ mod test {
         );
         assert_eq!(
             netrc_login("machine a.example.com login x", "a.example.com"),
-            Some(("x", None))
+            some("x", None)
         );
         // Comments are skipped.
         assert_eq!(
@@ -250,13 +283,15 @@ mod test {
                 "# machine a.example.com login old password old\nmachine a.example.com login new",
                 "a.example.com"
             ),
-            Some(("new", None))
+            some("new", None)
         );
         // A `machine` named like a keyword is still matched by name only.
         assert_eq!(
             netrc_login("machine login login x password y", "login"),
-            Some(("x", Some("y")))
+            some("x", Some("y"))
         );
+        // Secrets stay out of `Debug`.
+        assert!(!format!("{:?}", Netrc::parse(netrc)).contains("ghp_x"));
     }
 
     fn mirror(to: &str) -> Mirror {
@@ -291,11 +326,7 @@ mod test {
             &cargo_config,
             cargo_home.path(),
             None,
-            || {
-                Some(SecretString::from_string(
-                    "machine netrc.example.com login u password p".into(),
-                ))
-            },
+            || Some(Netrc::parse("machine netrc.example.com login u password p")),
         );
 
         let has_credentials = filled

@@ -588,7 +588,7 @@ token = "secret-token"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert_eq!(auth.token(), "secret-token");
+        assert_eq!(auth.token().as_str(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
@@ -619,7 +619,7 @@ credential-provider = "cargo:token"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert_eq!(auth.token(), "secret-token");
+        assert_eq!(auth.token().as_str(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other

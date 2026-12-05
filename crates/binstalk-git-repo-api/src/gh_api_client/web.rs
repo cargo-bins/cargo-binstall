@@ -228,6 +228,7 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
 
 #[cfg(test)]
 mod test {
+    use binstalk_downloader::test_server::client_with_404_mirror;
     use compact_str::CompactString;
 
     use super::*;
@@ -517,7 +518,11 @@ mod test {
             },
             tag: CompactString::const_new("v1"),
         };
-        let page = ReleaseAssetsPage::fetch(&crate::test::client_with_404_mirror(), &release).await;
+        let page = ReleaseAssetsPage::fetch(
+            &client_with_404_mirror(&["https://github.com/"]).await,
+            &release,
+        )
+        .await;
         assert_eq!(page.lists(["a.tgz"]), ReleaseAssets::Unknown);
     }
 }

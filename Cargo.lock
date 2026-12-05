@@ -307,7 +307,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "hickory-resolver",
- "http",
  "httpdate",
  "liblzma",
  "native-tls",
@@ -326,6 +325,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "zeroize",
  "zstd 0.14.5",
 ]
 

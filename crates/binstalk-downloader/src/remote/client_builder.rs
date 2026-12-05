@@ -47,8 +47,8 @@ impl ClientBuilder {
     /// instead, see [`Mirror`].
     ///
     /// When several mirrors match a url, the one with the longest prefix is
-    /// used. Response urls under a mirror are mapped back, so callers see the
-    /// urls they asked for.
+    /// used. The responses of the mirror keep the urls asked for, see
+    /// [`Response::url`](super::Response::url).
     pub fn mirrors(mut self, mirrors: impl IntoIterator<Item = Mirror>) -> Self {
         self.mirrors.extend(mirrors);
         self

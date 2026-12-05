@@ -6,7 +6,7 @@
 
 set -euxo pipefail
 
-unset CARGO_INSTALL_ROOT GITHUB_TOKEN GH_TOKEN
+unset CARGO_INSTALL_ROOT GITHUB_TOKEN GH_TOKEN NETRC
 
 bin="$1"
 art=http://localhost:8082/artifactory
@@ -33,28 +33,59 @@ install() {
     "$root/bin/rg" --version
 }
 
+# Artifactory's log of the requests since the last `mark`, written a little
+# later: date|trace|ip|user|method|path|status|...|user agent
+log=/var/opt/jfrog/artifactory/log/artifactory-request.log
+mark() {
+    lines="$(docker exec artifactory sh -c "wc -l <$log")"
+}
+requests_since_mark() {
+    sleep 2
+    docker exec artifactory sh -c "tail -n +$((lines + 1)) $log"
+}
+
+# Downloaded by Artifactory for `user`, i.e. binstall sent the credentials. A
+# HEAD of the page of the repository used to make it store
+# `BurntSushi/ripgrep` as a file, after which everything under it was a 400.
+downloaded_with_credentials() {
+    requests_since_mark |
+        awk -F'|' -v user="$user" -v path="/github/$asset" \
+            '$4 == user && $5 == "GET" && $6 == path && $7 == 200 { n++ } END { exit !n }'
+}
+
 # Anonymous access is off: no credentials, no install, and Artifactory said
 # why, rather than binstall giving up on its own, e.g. on a timeout.
+mark
 if install --mirror "$mirror"; then
     echo "Installed without credentials for the mirror"
     exit 1
 fi
-unauthorized() {
-    docker exec artifactory cat /var/opt/jfrog/artifactory/log/artifactory-request.log |
-        awk -F'|' '$7 == 401 && /cargo-binstall/ { n++ } END { exit !n }'
-}
-# The log is written a little later.
-for _ in $(seq 10); do unauthorized && break; sleep 1; done
-unauthorized
+requests_since_mark | awk -F'|' '$7 == 401 && /cargo-binstall/ { n++ } END { exit !n }'
 
 # Credentials in the url.
+mark
 install --mirror "${mirror/:\/\/localhost/://$user:$password@localhost}"
-# Downloaded by Artifactory. A HEAD of the page of the repository used to make
-# it store `BurntSushi/ripgrep` as a file, after which everything under it was
-# a 400.
+downloaded_with_credentials
 curl -sSf -u "$user:$password" "$art/api/storage/github-cache/$asset"
 
-# Credentials in netrc.
-netrc="$(mktemp)"
-printf 'machine localhost login %s password %s\n' "$user" "$password" >"$netrc"
-NETRC="$netrc" install --mirror "$mirror"
+# Credentials in ~/.netrc, where curl and git look too.
+home="$(mktemp -d)"
+printf 'machine localhost login %s password %s\n' "$user" "$password" >"$home/.netrc"
+chmod 600 "$home/.netrc"
+mark
+HOME="$home" install --mirror "$mirror"
+downloaded_with_credentials
+
+# The token of a cargo registry on the same host, in credentials.toml, as
+# cargo finds it. Cargo sends it as is, and Artifactory takes basic auth too.
+cat >>"$CARGO_HOME/config.toml" <<TOML
+[registries.artifactory]
+index = "sparse+$art/api/cargo/cargo/index/"
+TOML
+cat >"$CARGO_HOME/credentials.toml" <<TOML
+[registries.artifactory]
+token = "Basic $(printf '%s:%s' "$user" "$password" | base64)"
+TOML
+mark
+install --mirror "$mirror"
+downloaded_with_credentials

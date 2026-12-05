@@ -541,12 +541,17 @@ jobs:
         working-directory: crates/fs-lock
 
 
-  # `--mirror` through a real Artifactory. It needs docker and takes a few
-  # minutes to start, so it only runs where the e2e tests do.
+  # `--mirror` through a real Artifactory, with the package release-dry-run
+  # built. It needs docker and takes a few minutes to start, so it only runs
+  # where the e2e tests do.
   artifactory-mirror:
+    needs: release-dry-run
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      JUST_FOR_RELEASE: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -567,10 +572,20 @@ jobs:
             -e JF_SHARED_DATABASE_PASSWORD=artifactory \
             releases-docker.jfrog.io/jfrog/artifactory-oss@sha256:d103c0464d33645acdcbfbb6fc61310d7faf14c9893975cbee562487eaeac1d1
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          save-if: ${{ github.event_name != 'merge_group' }}
-      - run: cargo build -p cargo-binstall
+          tool: just
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-x86_64-unknown-linux-gnu
+          path: packages/
+      # Where `just e2e-test` looks for it.
+      - run: |
+          mkdir -p "target/$CARGO_BUILD_TARGET/release"
+          tar xzf "packages/cargo-binstall-$CARGO_BUILD_TARGET.tgz" -C "target/$CARGO_BUILD_TARGET/release"
 
       - name: Wait for Artifactory
         run: |
@@ -581,7 +596,7 @@ jobs:
           docker logs artifactory 2>&1 | tail -100
           exit 1
 
-      - run: bash e2e-tests/run_tests.sh artifactory-mirror target/debug/cargo-binstall
+      - run: just e2e-test-artifactory-mirror
 
       - if: failure()
         run: docker exec artifactory tail -200 /var/opt/jfrog/artifactory/log/artifactory-request.log
