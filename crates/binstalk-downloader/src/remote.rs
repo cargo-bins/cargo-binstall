@@ -84,19 +84,47 @@ pub struct HttpError {
     method: reqwest::Method,
     url: url::Url,
     #[source]
-    err: reqwest::Error,
+    err: HttpErrorKind,
 }
 
 impl HttpError {
     /// Returns true if the error is from [`Response::error_for_status`].
     pub fn is_status(&self) -> bool {
-        self.err.is_status()
+        self.status().is_some()
     }
 
     /// The status the server answered with, if the error is from
     /// [`Response::error_for_status`].
     pub fn status(&self) -> Option<StatusCode> {
-        self.err.status()
+        match &self.err {
+            HttpErrorKind::Reqwest(err) => err.status(),
+            HttpErrorKind::Status(status) => Some(*status),
+        }
+    }
+}
+
+#[derive(Debug, ThisError)]
+enum HttpErrorKind {
+    #[error(transparent)]
+    Reqwest(#[from] reqwest::Error),
+
+    /// A status that is not a success, but that
+    /// [`reqwest::Response::error_for_status`] lets through since it is
+    /// neither 4xx nor 5xx, e.g. the 618 GitHub sometimes answers with.
+    #[error("HTTP status error ({0})")]
+    Status(StatusCode),
+}
+
+impl HttpErrorKind {
+    /// `Err` unless `response` is a success.
+    fn check_status(response: &reqwest::Response) -> Result<(), Self> {
+        response.error_for_status_ref()?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(Self::Status(status))
+        }
     }
 }
 
@@ -354,12 +382,12 @@ impl Client {
 
         self.send_request_inner(request)
             .await
+            .map_err(HttpErrorKind::from)
             .and_then(|response| {
                 if error_for_status {
-                    response.error_for_status()
-                } else {
-                    Ok(response)
+                    HttpErrorKind::check_status(&response)?;
                 }
+                Ok(response)
             })
             .map_err(|err| {
                 Error::Http(Box::new(HttpError {
@@ -392,7 +420,7 @@ impl Client {
         };
 
         let retry_with_get = match &res {
-            Err(Error::Http(http_error)) => http_error.err.status().is_some_and(is_retryable),
+            Err(Error::Http(http_error)) => http_error.status().is_some_and(is_retryable),
             Ok(response) => is_retryable(response.status()),
             Err(_) => false,
         };
@@ -761,6 +789,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_unknown_non_success_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = serve_responses(
+            listener,
+            &[b"HTTP/1.1 618 Unknown\r\nContent-Length: 4\r\nConnection: close\r\n\r\njunk"],
+        );
+
+        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let err = test_client(true).get(url).send(true).await.unwrap_err();
+        let Error::Http(err) = err else {
+            panic!("expected an http error, got {err:?}")
+        };
+        assert_eq!(err.status(), Some(StatusCode::from_u16(618).unwrap()));
+        assert_eq!(server.join().unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn https_only_rejects_plaintext_http_by_default() {
         // No server is needed here: with `https_only` the request is rejected
         // before any connection is attempted.
@@ -855,7 +901,7 @@ mod tests {
             panic!("expected an http error, got {err:?}")
         };
         assert_eq!(err.method, Method::HEAD);
-        assert_eq!(err.err.status(), Some(StatusCode::NOT_FOUND));
+        assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
         assert_eq!(server.join().unwrap(), 1);
     }
 
