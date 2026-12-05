@@ -276,9 +276,10 @@ impl Netrc {
         Self(machines)
     }
 
-    /// The login of the first `machine` `host`.
+    /// The login of the first `machine` `host`, in lower case as
+    /// `Url::host_str` gives it.
     fn login(&self, host: &str) -> Option<&NetrcLogin> {
-        self.0.get(host.to_ascii_lowercase().as_str())
+        self.0.get(host)
     }
 }
 
@@ -309,7 +310,7 @@ mod test {
             Some((login.to_owned(), password.map(str::to_owned)))
         };
         assert_eq!(
-            netrc_login(netrc, "Artifactory.example.com"),
+            netrc_login(netrc, "artifactory.example.com"),
             some("user", Some("p@ss"))
         );
         assert_eq!(netrc_login(netrc, "github.com"), some("gh", Some("ghp_x")));

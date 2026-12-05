@@ -308,13 +308,14 @@ impl Mirrors {
         let mut mirrored = None;
         let to_send = match self.find(request.url()) {
             Some((mirror, matched)) => {
-                let url = mirror.mirrored_url(request.url(), matched);
+                // Boxed as the error takes it, which keeps the future small.
+                let url = Box::new(mirror.mirrored_url(request.url(), matched));
                 debug!("Sending it to the mirror: '{url}'");
 
                 let mut request = request
                     .try_clone()
                     .expect("the requests a client sends can be cloned");
-                *request.url_mut() = url.clone();
+                *request.url_mut() = Url::clone(&url);
                 let headers = request.headers_mut();
                 headers.remove(AUTHORIZATION);
                 if let Some(auth) = &mirror.auth {
@@ -338,7 +339,7 @@ impl Mirrors {
                     return Err(Error::MirrorUnauthorized {
                         // Where it was sent, rather than the url that
                         // answered, which the mirror may have redirected to.
-                        url: Box::new(url),
+                        url,
                         sent_credentials: mirror.has_credentials(),
                     });
                 }
@@ -392,18 +393,13 @@ mod tests {
         let mut sent = None;
         let _ = mirrors
             .send(request, |to_send| {
-                let url = Box::new(to_send.url().clone());
                 if let ToSend::Mirrored(request) = to_send {
                     sent = Some(*request);
                 }
-                // Any error, so that nothing is sent.
-                std::future::ready(Err(Error::MirrorUnauthorized {
-                    url,
-                    sent_credentials: false,
-                }))
+                // Never sent: only the request is wanted.
+                std::future::pending()
             })
-            .now_or_never()
-            .expect("ready");
+            .now_or_never();
         sent
     }
 
