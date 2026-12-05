@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.15](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.14...binstalk-manifests-v0.19.15) - 2026-12-05
+
+### Other
+
+- updated the following local packages: binstalk-types, detect-targets
+
 ## [0.19.14](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.13...binstalk-manifests-v0.19.14) - 2026-11-28
 
 ### Fixed
