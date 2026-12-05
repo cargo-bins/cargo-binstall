@@ -85,10 +85,7 @@ impl RequestBuilder {
             match request {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
-                Ok(ref request) => Ok(Response {
-                    inner: client.send_request(request, error_for_status).await?,
-                    method: request.method().clone(),
-                }),
+                Ok(ref request) => client.send_request(request, error_for_status).await,
                 Err(err) => Err(err.into()),
             }
         }
@@ -99,9 +96,20 @@ impl RequestBuilder {
 pub struct Response {
     inner: reqwest::Response,
     method: Method,
+    /// The url asked for, if the request was sent to a mirror instead: the
+    /// url of `inner` is then the mirror's.
+    asked_url: Option<Box<Url>>,
 }
 
 impl Response {
+    pub(super) fn new(inner: reqwest::Response, method: Method, asked_url: Option<Url>) -> Self {
+        Self {
+            inner,
+            method,
+            asked_url: asked_url.map(Box::new),
+        }
+    }
+
     pub fn bytes(self) -> impl Future<Output = Result<Bytes, Error>> {
         self.inner.bytes().map_err(Error::from)
     }
@@ -111,14 +119,14 @@ impl Response {
         self.inner.chunk().await.map_err(|err| {
             Error::Http(Box::new(HttpError {
                 method: self.method.clone(),
-                url: self.inner.url().clone(),
+                url: self.url().clone(),
                 err,
             }))
         })
     }
 
     pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes, Error>> {
-        let url = Box::new(self.inner.url().clone());
+        let url = Box::new(self.url().clone());
         let method = self.method;
 
         self.inner.bytes_stream().map(move |res| {
@@ -136,8 +144,10 @@ impl Response {
         self.inner.status()
     }
 
+    /// The url asked for, after the redirects followed, or as it was asked
+    /// for if it was sent to a mirror, whatever redirects it passed on.
     pub fn url(&self) -> &Url {
-        self.inner.url()
+        self.asked_url.as_deref().unwrap_or(self.inner.url())
     }
 
     pub fn method(&self) -> &Method {

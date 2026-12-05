@@ -18,6 +18,7 @@ async-compression = { version = "0.4.29", features = [
     "bzip2",
     "tokio",
 ] }
+base64 = "0.23.1"
 binstalk-types = { version = "0.12.0", path = "../binstalk-types" }
 bytes = "1.11.1"
 bzip2 = "0.6.0"
@@ -26,6 +27,7 @@ flate2 = { version = "1.1.8", default-features = false }
 futures-util = "0.3.30"
 httpdate = "1.0.2"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
+percent-encoding = "2.3.2"
 rc-zip-sync = { version = "4.3.5", features = [
     "deflate",
     "bzip2",
@@ -68,6 +70,7 @@ hickory-resolver = { version = "0.26.1", optional = true, features = [
 ] }
 once_cell = { version = "1.18.0", optional = true }
 url = "2.5.8"
+zeroize = "1.9.1"
 
 liblzma = "0.4"
 
@@ -128,6 +131,10 @@ cross-lang-fat-lto = ["zstd/fat-lto"]
 
 json = ["serde", "serde_json"]
 
+# A local HTTP server for the tests of this crate and the ones using it, in
+# `binstalk_downloader::test_server`. Not for use outside of tests.
+__test-server = ["tokio/net", "tokio/io-util"]
+
 [target."cfg(unix)".dependencies]
 resolv-conf = { version = "0.7.6", optional = true }
 
@@ -141,4 +148,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reqwest_unstable)'] }
 
 [dev-dependencies]
-tokio = { version = "1.52.3", features = ["test-util", "macros", "rt"], default-features = false }
+tokio = { version = "1.52.3", features = [
+    "test-util",
+    "macros",
+    "rt",
+    "net",
+    "io-util",
+], default-features = false }

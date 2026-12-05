@@ -4,3 +4,7 @@ pub use bytes;
 pub mod download;
 pub mod remote;
 mod utils;
+
+#[cfg(any(test, feature = "__test-server"))]
+#[doc(hidden)]
+pub mod test_server;

@@ -27,8 +27,14 @@ pub use certificate::Certificate;
 mod dns_resolver;
 pub use dns_resolver::{DnsResolver, HickoryDnsError};
 
+mod client_builder;
+pub use client_builder::ClientBuilder;
+
+mod mirror;
+use mirror::Mirrors;
+pub use mirror::{Mirror, MirrorError};
+
 mod proxy;
-pub use proxy::ClientBuilderExt;
 
 mod request_builder;
 pub use request_builder::{Body, GetResponse, RequestBuilder, Response};
@@ -76,6 +82,18 @@ pub enum Error {
     #[cfg(feature = "json")]
     #[error("Failed to parse http response body as Json: {0}")]
     Json(#[from] JsonError),
+
+    /// A [`Mirror`] answered 401 Unauthorized.
+    #[error(
+        "the mirror answered 401 Unauthorized for {url}: {}",
+        if *.sent_credentials { "it rejected the credentials sent to it" } else { "it needs credentials" }
+    )]
+    MirrorUnauthorized {
+        /// Where the request was sent, without credentials.
+        url: Box<url::Url>,
+        /// Whether credentials were sent to the mirror.
+        sent_credentials: bool,
+    },
 }
 
 #[derive(Debug, ThisError)]
@@ -104,6 +122,7 @@ impl HttpError {
 struct Inner {
     client: reqwest::Client,
     service: DelayRequest,
+    mirrors: Mirrors,
 }
 
 #[derive(Clone, Debug)]
@@ -160,7 +179,7 @@ impl Client {
         )
     }
 
-    /// Constructs a default [`reqwest::ClientBuilder`].
+    /// Constructs a default [`ClientBuilder`].
     ///
     /// This may be used alongside [`Client::from_builder`] to start from reasonable
     /// defaults, but still be able to customise the reqwest instance. Arguments are
@@ -171,7 +190,7 @@ impl Client {
         allow_insecure_http: bool,
         dns: DnsResolver,
         certificates: &mut dyn Iterator<Item = Certificate>,
-    ) -> reqwest::ClientBuilder {
+    ) -> ClientBuilder {
         let mut builder = reqwest::ClientBuilder::new()
             .user_agent(user_agent)
             .https_only(!allow_insecure_http)
@@ -197,18 +216,27 @@ impl Client {
             builder = builder.http3_congestion_bbr().tls_early_data(true);
         }
 
-        builder
+        builder.into()
     }
 
-    /// Construct a custom client from a [`reqwest::ClientBuilder`].
+    /// Construct a custom client from a [`ClientBuilder`], or a
+    /// [`reqwest::ClientBuilder`].
     ///
     /// You may want to also use [`Client::default_builder`].
     pub fn from_builder(
-        builder: reqwest::ClientBuilder,
+        builder: impl Into<ClientBuilder>,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
     ) -> Result<Self, Error> {
-        let client = builder.build()?;
+        Self::from_client_builder(builder.into(), per_millis, num_request)
+    }
+
+    fn from_client_builder(
+        ClientBuilder { inner, mirrors }: ClientBuilder,
+        per_millis: NonZeroU16,
+        num_request: NonZeroU64,
+    ) -> Result<Self, Error> {
+        let client = inner.build()?;
 
         Ok(Client(Arc::new(Inner {
             client: client.clone(),
@@ -217,7 +245,16 @@ impl Client {
                 Duration::from_millis(per_millis.get() as u64),
                 client,
             ),
+            mirrors: mirrors.into(),
         })))
+    }
+
+    /// Whether requests for `url` are sent to a [`Mirror`].
+    ///
+    /// What a mirror answers for a host's own pages and APIs can't be
+    /// relied on, e.g. a 404 may only mean that it doesn't proxy them.
+    pub fn is_mirrored(&self, url: &Url) -> bool {
+        self.0.mirrors.is_mirrored(url)
     }
 
     /// Return inner reqwest client.
@@ -349,25 +386,27 @@ impl Client {
         &self,
         request: &Request,
         error_for_status: bool,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<Response, Error> {
         debug!("Downloading from: '{}'", request.url());
 
-        self.send_request_inner(request)
-            .await
-            .and_then(|response| {
-                if error_for_status {
-                    response.error_for_status()
-                } else {
-                    Ok(response)
-                }
+        let response = self
+            .0
+            .mirrors
+            .send(request, |to_send| async move {
+                self.send_request_inner(&to_send).await.map_err(|err| {
+                    Error::Http(Box::new(HttpError {
+                        method: request.method().clone(),
+                        url: request.url().clone(),
+                        err,
+                    }))
+                })
             })
-            .map_err(|err| {
-                Error::Http(Box::new(HttpError {
-                    method: request.method().clone(),
-                    url: request.url().clone(),
-                    err,
-                }))
-            })
+            .await?;
+        if error_for_status {
+            response.error_for_status()
+        } else {
+            Ok(response)
+        }
     }
 
     /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
@@ -377,7 +416,7 @@ impl Client {
         url: Url,
         error_for_status: bool,
         get_after_404: bool,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<Response, Error> {
         let mut request = Request::new(Method::HEAD, url);
         let res = self.send_request(&request, error_for_status).await;
 
@@ -561,14 +600,28 @@ fn parse_header_ratelimit_reset_with_current_time(
 mod tests {
     use super::*;
 
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        thread,
-    };
+    use crate::test_server::{TestServer, empty_response};
 
     fn epoch(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    /// A client allowing plaintext HTTP, with `mirrors`.
+    fn test_client_with_mirrors(mirrors: impl IntoIterator<Item = Mirror>) -> Client {
+        let builder = Client::default_builder(
+            "cargo-binstall-test",
+            None,
+            true,
+            DnsResolver::default(),
+            &mut std::iter::empty(),
+        )
+        .mirrors(mirrors);
+        Client::from_builder(
+            builder,
+            NonZeroU16::new(10).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap()
     }
 
     fn test_client(allow_insecure_http: bool) -> Client {
@@ -682,20 +735,10 @@ mod tests {
 
     #[tokio::test]
     async fn allow_insecure_http_permits_plaintext_http() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([OK]);
 
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf).unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .unwrap();
-            stream.flush().unwrap();
-        });
-
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let body = test_client(true)
             .get(url)
             .send(true)
@@ -706,47 +749,172 @@ mod tests {
             .unwrap();
         assert_eq!(&body[..], b"ok");
 
-        server.join().unwrap();
+        assert_eq!(server.requests().await.len(), 1);
     }
 
-    /// Serve each of `responses` to one connection, in order, returning how
-    /// many requests were answered.
-    fn serve_responses(
-        listener: TcpListener,
-        responses: &'static [&'static [u8]],
-    ) -> thread::JoinHandle<usize> {
-        thread::spawn(move || {
-            for (i, response) in responses.iter().enumerate() {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return i;
-                };
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).unwrap();
-                stream.write_all(response).unwrap();
-                stream.flush().unwrap();
-            }
-            responses.len()
-        })
+    /// A 200 with `ok` in it.
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    #[tokio::test]
+    async fn sends_requests_to_mirror() {
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        // Like a mirror passing on a redirect of a renamed GitHub repo.
+        let server = server.serve([
+            &b"HTTP/1.1 301 Moved Permanently\r\nLocation: /m/New/Repo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            OK,
+        ]);
+
+        let client =
+            test_client_with_mirrors([format!("https://github.com/=http://user:pass@{addr}/m/")
+                .parse()
+                .unwrap()]);
+        assert!(client.is_mirrored(&Url::parse("https://github.com/o/r").unwrap()));
+        assert!(!client.is_mirrored(&Url::parse("https://gitlab.com/o/r").unwrap()));
+        let response = client
+            .get(Url::parse("https://github.com/old/repo?x=1").unwrap())
+            .bearer_auth(&"gh-token")
+            .send(true)
+            .await
+            .unwrap();
+        // The url asked for, not where the mirror redirected to.
+        assert_eq!(response.url().as_str(), "https://github.com/old/repo?x=1");
+        assert_eq!(&response.bytes().await.unwrap()[..], b"ok");
+
+        let heads = server
+            .requests()
+            .await
+            .into_iter()
+            .map(|head| head.to_lowercase())
+            .collect::<Vec<_>>();
+        assert!(
+            heads[0].starts_with("get /m/old/repo?x=1 http/1.1"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[1].starts_with("get /m/new/repo http/1.1"),
+            "{}",
+            heads[1]
+        );
+        // The mirror gets its own credentials, never the GitHub token.
+        assert!(
+            heads[0].contains("authorization: basic dxnlcjpwyxnz"),
+            "{}",
+            heads[0]
+        );
+        assert!(!heads.iter().any(|head| head.contains("gh-token")));
+    }
+
+    /// A 401 from a mirror is an error, not a missing file, and isn't asked
+    /// again with `GET` after a `HEAD`.
+    #[tokio::test]
+    async fn mirror_401_is_an_error() {
+        for (to, sent_credentials) in [("", false), ("user:pass@", true)] {
+            let server = TestServer::bind().await;
+            let addr = server.addr();
+            let server = server.serve(vec![empty_response("401 Unauthorized"); 2]);
+
+            let client =
+                test_client_with_mirrors([format!("https://github.com/=http://{to}{addr}/m/")
+                    .parse()
+                    .unwrap()]);
+            let url = Url::parse("https://github.com/o/r/releases/download/v1/a.tgz").unwrap();
+            let err = client.get_if_exists(url.clone()).await.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    Error::MirrorUnauthorized { url, sent_credentials: sent }
+                        if url.as_str() == format!("http://{addr}/m/o/r/releases/download/v1/a.tgz")
+                            && *sent == sent_credentials
+                ),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains("pass"), "{err}");
+            let err = client
+                .get_redirected_final_url(url, true)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::MirrorUnauthorized { .. }), "{err:?}");
+
+            assert_eq!(server.requests().await.len(), 2);
+        }
+    }
+
+    /// A 401 after a redirect on the mirror's own host is the mirror's, with
+    /// the url the request was sent to, not the one that answered.
+    #[tokio::test]
+    async fn mirror_redirect_to_its_own_401() {
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        let server = server.serve([
+            b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            empty_response("401 Unauthorized"),
+        ]);
+
+        let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
+            .parse()
+            .unwrap()]);
+        let url = Url::parse("https://github.com/o/r/releases/download/v1/a.tgz").unwrap();
+        let err = client.get_if_exists(url).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::MirrorUnauthorized { url, .. }
+                    if url.as_str() == format!("http://{addr}/m/o/r/releases/download/v1/a.tgz")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(server.requests().await.len(), 2);
+    }
+
+    /// A 401 from where the mirror redirected to is not the mirror's.
+    #[tokio::test]
+    async fn mirror_redirect_to_401_is_not_the_mirrors() {
+        let elsewhere = TestServer::bind().await;
+        let elsewhere_url = elsewhere.url("/a.tgz");
+        let elsewhere = elsewhere.serve([empty_response("401 Unauthorized")]);
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        let server = server.serve([format!(
+            "HTTP/1.1 302 Found\r\nLocation: {elsewhere_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )]);
+
+        let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
+            .parse()
+            .unwrap()]);
+        let url = Url::parse("https://github.com/o/r/releases/download/v1/a.tgz").unwrap();
+        assert!(client.get_if_exists(url).await.unwrap().is_none());
+
+        assert_eq!(server.requests().await.len(), 1);
+        assert_eq!(elsewhere.requests().await.len(), 1);
+    }
+
+    /// A request for the mirror's own url is not mirrored, so its response
+    /// keeps its url.
+    #[tokio::test]
+    async fn requests_to_the_mirror_itself_are_not_mapped_back() {
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        let url = server.url("/m/o/r");
+        let server = server.serve([empty_response("200 OK")]);
+
+        let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
+            .parse()
+            .unwrap()]);
+        let response = client.get(url.clone()).send(true).await.unwrap();
+        assert_eq!(response.url(), &url);
+
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[tokio::test]
     async fn retries_transient_server_errors() {
         for status in ["500 Internal Server Error", "502 Bad Gateway"] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            let server = server.serve([empty_response(status), OK.to_vec()]);
 
-            let error: &'static [u8] =
-                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .into_bytes()
-                    .leak();
-            let responses: &'static [&'static [u8]] = vec![
-                error,
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            ]
-            .leak();
-            let server = serve_responses(listener, responses);
-
-            let url = Url::parse(&format!("http://{addr}/")).unwrap();
             let body = test_client(true)
                 .get(url)
                 .send(true)
@@ -756,7 +924,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(&body[..], b"ok", "after a {status}");
-            assert_eq!(server.join().unwrap(), 2, "after a {status}");
+            assert_eq!(server.requests().await.len(), 2, "after a {status}");
         }
     }
 
@@ -774,16 +942,13 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_retry_long_rate_limits() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // Like GitHub's REST API once the hourly limit is used up.
-        let server = serve_responses(
-            listener,
-            &[b"HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
-        );
+        let server = server.serve([
+            b"HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let start = std::time::Instant::now();
         let response = test_client(true).get(url).send(false).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -792,21 +957,18 @@ mod tests {
             Some(Duration::from_secs(3600))
         );
         assert!(start.elapsed() < Duration::from_secs(10));
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[tokio::test]
     async fn keeps_successful_response_with_rate_limit_headers() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // The last request allowed before the limit resets.
-        let server = serve_responses(
-            listener,
-            &[b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"],
-        );
+        let server = server.serve([
+            b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let body = test_client(true)
             .get(url)
             .send(true)
@@ -816,37 +978,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"ok");
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
-
-    /// A 404 for the `HEAD`, then a 200 for a `GET` asking again.
-    const NOT_FOUND_THEN_OK: &[&[u8]] = &[
-        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    ];
 
     #[tokio::test]
     async fn get_redirected_final_url_asks_again_with_get_after_head_404() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve_responses(listener, NOT_FOUND_THEN_OK);
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        // A 404 for the `HEAD`, then a 200 for a `GET` asking again.
+        let server = server.serve([empty_response("404 Not Found"), empty_response("200 OK")]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         test_client(true)
             .get_redirected_final_url(url, true)
             .await
             .unwrap();
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 
     #[tokio::test]
     async fn get_redirected_final_url_without_get_after_404_does_not_ask_again() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // Only the 404: a GET asking again finds nobody listening.
-        let server = serve_responses(listener, &NOT_FOUND_THEN_OK[..1]);
+        let server = server.serve([empty_response("404 Not Found")]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let err = test_client(true)
             .get_redirected_final_url(url, false)
             .await
@@ -856,69 +1011,53 @@ mod tests {
         };
         assert_eq!(err.method, Method::HEAD);
         assert_eq!(err.err.status(), Some(StatusCode::NOT_FOUND));
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[tokio::test]
     async fn get_redirected_final_url_without_get_after_404_still_gets_after_405() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
         // Like a proxy that rejects HEAD.
-        let server = serve_responses(
-            listener,
-            &[
-                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ],
-        );
+        let server = server.serve([
+            empty_response("405 Method Not Allowed"),
+            empty_response("200 OK"),
+        ]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         test_client(true)
             .get_redirected_final_url(url, false)
             .await
             .unwrap();
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 
     #[tokio::test]
     async fn get_redirected_final_url_without_get_after_404_follows_redirects() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let redirect: &'static [u8] = format!(
-            "HTTP/1.1 301 Moved Permanently\r\nLocation: http://{addr}/new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .into_bytes()
-        .leak();
-        let responses: &'static [&'static [u8]] = vec![
-            redirect,
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ]
-        .leak();
-        let server = serve_responses(listener, responses);
+        let server = TestServer::bind().await;
+        let url = server.url("/old");
+        let redirect = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            server.url("/new"),
+        );
+        let server = server.serve([redirect.into_bytes(), empty_response("200 OK")]);
 
-        let url = Url::parse(&format!("http://{addr}/old")).unwrap();
         let final_url = test_client(true)
             .get_redirected_final_url(url, false)
             .await
             .unwrap();
         assert_eq!(final_url.path(), "/new");
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 
     #[tokio::test]
     async fn retries_short_rate_limits() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([
+            &b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            OK,
+        ]);
 
-        let server = serve_responses(
-            listener,
-            &[
-                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            ],
-        );
-
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let body = test_client(true)
             .get(url)
             .send(true)
@@ -928,6 +1067,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"ok");
-        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(server.requests().await.len(), 2);
     }
 }

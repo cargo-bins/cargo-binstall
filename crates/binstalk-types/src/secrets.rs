@@ -1,9 +1,10 @@
 use std::{
-    fmt,
+    fmt, mem,
     ops::{Deref, DerefMut, Range},
 };
 
-use zeroize::Zeroizing;
+use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[repr(transparent)]
 #[derive(Clone, Default)]
@@ -46,6 +47,44 @@ impl<T> fmt::Debug for Redacted<T> {
 }
 
 pub type SecretString = Redacted<Zeroizing<String>>;
+
+/// A [`Url`], zeroed when dropped, like [`Zeroizing`] does for a `String`.
+#[derive(Clone)]
+pub struct ZeroizingUrl(Url);
+
+impl ZeroizingUrl {
+    pub fn new(url: Url) -> Self {
+        Self(url)
+    }
+}
+
+impl Deref for ZeroizingUrl {
+    type Target = Url;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Zeroize for ZeroizingUrl {
+    /// Zeroes its serialization, the only place it keeps the url, and
+    /// leaves `data:,` in its place.
+    fn zeroize(&mut self) {
+        let empty = Url::parse("data:,").expect("a valid url");
+        String::from(mem::replace(&mut self.0, empty)).zeroize();
+    }
+}
+
+impl Drop for ZeroizingUrl {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ZeroizingUrl {}
+
+/// A url with credentials, such as `https://user:password@host/`.
+pub type SecretUrl = Redacted<ZeroizingUrl>;
 
 /// `url` with the user name and password it may hold replaced, for logs and
 /// error messages.
@@ -91,6 +130,16 @@ fn userinfo_range(url: &str) -> Option<Range<usize>> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn zeroizing_url() {
+        let url = Url::parse("https://user:secret@example.com/a/").unwrap();
+        let mut url = Redacted::new(ZeroizingUrl::new(url));
+        assert_eq!(url.password(), Some("secret"));
+        assert_eq!(format!("{url:?}"), "<redacted>");
+        url.zeroize();
+        assert_eq!(url.as_str(), "data:,");
+    }
 
     #[test]
     fn test_redact_url_userinfo() {

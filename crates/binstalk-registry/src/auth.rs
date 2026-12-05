@@ -23,8 +23,8 @@ impl RegistryAuth {
         }
     }
 
-    pub fn token(&self) -> &str {
-        &self.token[..]
+    pub fn token(&self) -> &SecretString {
+        &self.token
     }
 
     pub fn registry_name(&self) -> Option<&str> {

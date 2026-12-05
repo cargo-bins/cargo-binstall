@@ -319,7 +319,7 @@ impl Probe {
     ///    see [`Probe::check_listed`].
     /// 4. With a token, get the assets of the GitHub releases github.com
     ///    could not tell about in one GraphQL query.
-    /// 5. Check the rest at once.
+    /// 5. Check the rest at once, stopping at a mirror's 401.
     pub(super) async fn resolve(mut self) -> Result<Option<Resolved>, FetchError> {
         if let Some(resolved) = self.check_only_candidate().await? {
             return Ok(resolved);
@@ -357,7 +357,8 @@ impl Probe {
             let shared = Arc::clone(&shared);
             async move { shared.check(candidate).await }
         }));
-        Ok(resolver.resolve().await)
+        // A mirror that answers 401 refuses the rest too: stop at the first.
+        resolver.resolve(FetchError::is_mirror_unauthorized).await
     }
 
     /// Check the only candidate left of a public repository with GET, e.g.
@@ -413,9 +414,9 @@ impl Probe {
             .collect::<BTreeSet<_>>();
 
         let mut missing = HashSet::new();
-        for (repo, tags) in repos {
-            let is_private = tags.iter().any(|(_, is_private)| *is_private);
-            let tags = || tags.iter().map(|(tag, _)| *tag);
+        for (repo, tags_and_flags) in repos {
+            let is_private = tags_and_flags.iter().any(|(_, is_private)| *is_private);
+            let tags = || tags_and_flags.iter().map(|(tag, _)| *tag);
 
             let known = shared.data.context.repo_tags(repo);
             let mut known = known.lock().await;
@@ -576,6 +577,7 @@ impl Probe {
         let releases = self
             .candidates
             .iter()
+            .filter(|candidate| !self.shared.client.is_mirrored(&candidate.url))
             .filter_map(|candidate| candidate.gh_artifact.as_ref())
             .map(|artifact| (&artifact.release.repo, &artifact.release.tag))
             .into_grouping_map()
@@ -641,8 +643,15 @@ impl Shared {
 
     /// Check `candidate` with the API if it is a GitHub release asset, with
     /// GET otherwise or if the API can't tell.
+    ///
+    /// A candidate sent to a mirror is checked with GET: the API may not be
+    /// mirrored, and the GitHub token is not sent to a mirror.
     async fn check(&self, candidate: Candidate) -> Result<Option<Resolved>, FetchError> {
-        let Some(artifact) = &candidate.gh_artifact else {
+        let Some(artifact) = candidate
+            .gh_artifact
+            .as_ref()
+            .filter(|_| !self.client.is_mirrored(&candidate.url))
+        else {
             return self.check_with_get(candidate).await;
         };
 

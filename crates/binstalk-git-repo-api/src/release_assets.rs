@@ -232,7 +232,8 @@ impl AssetList {
             .and_then(check_http_status_and_header);
         let body = match response {
             Ok(response) => response.bytes().await,
-            Err(GhApiError::NotFound) => {
+            // A mirror may 404 a page it doesn't serve.
+            Err(GhApiError::NotFound) if !client.is_mirrored(url) => {
                 return Self(match kind {
                     Kind::Forgejo {
                         trust_not_found: false,
@@ -387,6 +388,8 @@ fn unescape_xml(s: &str) -> String {
 #[cfg(test)]
 mod test {
     use std::num::{NonZeroU16, NonZeroU64};
+
+    use binstalk_downloader::test_server::client_with_404_mirror;
 
     use super::*;
 
@@ -797,5 +800,19 @@ mod test {
         )
         .await;
         assert_eq!(list.exists(), Some(false));
+    }
+
+    /// A 404 from a mirror doesn't mean the release is missing.
+    #[tokio::test]
+    async fn test_mirror_404_is_unknown() {
+        let asset = locate(
+            Forge::GitLab,
+            "https://gitlab.com/o/r",
+            &Url::parse("https://gitlab.com/o/r/-/releases/v1/downloads/a.tgz").unwrap(),
+        )
+        .unwrap();
+        let client = client_with_404_mirror(&["https://gitlab.com/"]).await;
+        let list = AssetList::fetch(&client, &asset.listing).await;
+        assert_eq!(list.lists(&asset.name), None);
     }
 }

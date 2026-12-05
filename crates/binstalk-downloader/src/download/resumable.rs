@@ -245,15 +245,9 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 mod tests {
     use super::*;
 
-    use std::{
-        io::{self, Read, Write},
-        net::{TcpListener, TcpStream},
-        num::NonZeroU16,
-        thread::{self, JoinHandle},
-        time::Instant,
-    };
+    use std::num::NonZeroU16;
 
-    use crate::download::Download;
+    use crate::{download::Download, test_server::TestServer};
 
     fn header(value: &str) -> HeaderValue {
         HeaderValue::from_str(value).unwrap()
@@ -294,76 +288,12 @@ mod tests {
         Connection: close\r\n\r\n\
         ABCDEFGHIJKLMNOPQRST";
 
-    /// How long to keep waiting for a request that may never come, once the
-    /// client has been given a body it could ask to have continued. Longer than
-    /// [`RESUME_DELAY`], so a client that does ask is not missed.
-    const QUIET_FOR: Duration = Duration::from_millis(2000);
-
-    /// Answer each canned response with one request, and report the requests
-    /// that arrived.
-    ///
-    /// Stops waiting once nothing more comes, so a client that asks for fewer
-    /// requests than there are responses leaves a test that can still be joined.
-    fn serve(
-        listener: TcpListener,
-        responses: &'static [&'static [u8]],
-    ) -> JoinHandle<Vec<String>> {
-        thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            let mut requests = Vec::new();
-
-            for response in responses {
-                let mut stream = match accept_before(&listener, Instant::now() + QUIET_FOR) {
-                    Some(stream) => stream,
-                    None => break,
-                };
-                requests.push(read_request(&mut stream));
-                stream.write_all(response).unwrap();
-                stream.flush().unwrap();
-            }
-
-            requests
-        })
-    }
-
-    fn accept_before(listener: &TcpListener, deadline: Instant) -> Option<TcpStream> {
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    return Some(stream);
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("accept failed: {err}"),
-            }
-        }
-    }
-
-    /// Read one request off the wire, up to the end of its headers.
-    fn read_request(stream: &mut TcpStream) -> String {
-        let mut request = Vec::new();
-        let mut byte = [0u8; 1];
-        while !request.ends_with(b"\r\n\r\n") {
-            if stream.read(&mut byte).unwrap() == 0 {
-                break;
-            }
-            request.push(byte[0]);
-        }
-        String::from_utf8_lossy(&request).into_owned()
-    }
-
     #[tokio::test]
     async fn a_body_cut_short_is_continued_from_where_it_stopped() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve(listener, &[CUT_SHORT, THE_REST]);
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([CUT_SHORT, THE_REST]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let bytes = Download::new(test_client(), url)
             .into_bytes()
             .await
@@ -372,7 +302,7 @@ mod tests {
         // The caller sees one unbroken body, and each byte once.
         assert_eq!(&bytes[..], b"0123456789abcdefghij");
 
-        let requests = server.join().unwrap();
+        let requests = server.requests().await;
         assert_eq!(requests.len(), 2);
         let asked_again = requests[1].to_ascii_lowercase();
         assert!(
@@ -392,49 +322,46 @@ mod tests {
         // Joining that to the ten bytes already handed over would produce a
         // file that is neither the old artefact nor the new one, so the
         // transfer fails instead.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve(listener, &[CUT_SHORT, THE_WHOLE_THING_AGAIN]);
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([CUT_SHORT, THE_WHOLE_THING_AGAIN]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let res = Download::new(test_client(), url).into_bytes().await;
 
         assert!(res.is_err(), "expected a failure, got {res:?}");
-        server.join().unwrap();
+        server.requests().await;
     }
 
     #[tokio::test]
     async fn without_resume_the_body_is_read_in_one_request() {
         // The same server that completes the download above: the difference is
         // that nothing asks it for the rest.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve(listener, &[CUT_SHORT, THE_REST]);
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([CUT_SHORT, THE_REST]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let res = Download::new(test_client(), url)
             .without_resume()
             .into_bytes()
             .await;
 
         assert!(res.is_err(), "expected a failure, got {res:?}");
-        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[tokio::test]
     async fn a_found_response_is_downloaded_without_asking_again() {
         // The check's GET is the download, and it is continued like one
         // `Download::new` issues: the only other request is for the rest.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve(listener, &[CUT_SHORT, THE_REST]);
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([CUT_SHORT, THE_REST]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let response = test_client().get_if_exists(url).await.unwrap().unwrap();
         let bytes = Download::from(response).into_bytes().await.unwrap();
 
         assert_eq!(&bytes[..], b"0123456789abcdefghij");
-        let requests = server.join().unwrap();
+        let requests = server.requests().await;
         assert_eq!(requests.len(), 2);
         assert!(
             requests[1]
@@ -451,15 +378,14 @@ mod tests {
             Content-Length: 0\r\n\
             Connection: close\r\n\r\n";
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = serve(listener, &[NOT_FOUND]);
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([NOT_FOUND]);
 
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let response = test_client().get_if_exists(url).await.unwrap();
 
         assert!(response.is_none(), "expected none, got {response:?}");
-        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     #[test]

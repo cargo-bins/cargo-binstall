@@ -102,6 +102,18 @@ pub enum FetchError {
     TaskJoinError(#[from] JoinError),
 }
 
+impl FetchError {
+    /// Whether a mirror answered 401, as it then does for every other request.
+    pub(crate) fn is_mirror_unauthorized(&self) -> bool {
+        matches!(
+            self,
+            Self::Download(DownloadError::Remote(
+                RemoteError::MirrorUnauthorized { .. }
+            ))
+        )
+    }
+}
+
 impl From<RemoteError> for FetchError {
     fn from(e: RemoteError) -> Self {
         DownloadError::from(e).into()
@@ -376,15 +388,18 @@ fn strip_github_dot_git(url: &mut Url) {
     }
 }
 
-/// Where `url` redirects to.
-fn redirected_final_url(
-    client: &GhApiClient,
-    url: Url,
-) -> impl Future<Output = Result<Url, RemoteError>> + '_ {
+/// Where `url` redirects to, `url` itself if it is mirrored.
+///
+/// A mirror follows redirects itself, and one such as a generic remote of
+/// Artifactory stores the page of a repository asked for as a file, after
+/// which nothing under it, i.e. its releases, can be fetched through it.
+async fn redirected_final_url(client: &GhApiClient, url: Url) -> Result<Url, RemoteError> {
+    let client = client.remote_client();
+    if client.is_mirrored(&url) {
+        return Ok(url);
+    }
     let get_after_404 = !trusts_head(&url);
-    client
-        .remote_client()
-        .get_redirected_final_url(url, get_after_404)
+    client.get_redirected_final_url(url, get_after_404).await
 }
 
 impl RepoInfo {
@@ -423,7 +438,9 @@ impl RepoInfo {
             let redirected = redirected_final_url(client, repo.clone()).await;
             // github.com shows a private repository only to its members
             // signed in with a browser, so one whose page loads is public:
-            // no need to spend the API on it.
+            // no need to spend the API on it. A mirrored one is never asked
+            // for, see `redirected_final_url`: the GitHub token is not sent
+            // to a mirror, and the API may not be mirrored.
             let has_public_page = redirected.is_ok();
             // github.com answers HEAD like GET, see `trusts_head`.
             let is_hidden = !client.has_gh_token()
@@ -599,6 +616,8 @@ pub type TargetDataErased = TargetData<dyn leon::Values + Send + Sync + 'static>
 #[cfg(test)]
 mod test {
     use std::num::{NonZeroU16, NonZeroU64};
+
+    use binstalk_downloader::test_server::client_with_404_mirror;
 
     use super::*;
 
@@ -836,6 +855,27 @@ mod test {
         assert_eq!(
             info.repo.as_str(),
             "https://github.com/cargo-bins/private-repo-for-testing"
+        );
+    }
+
+    /// A mirrored repository's page is not asked for, and the repository is
+    /// not taken as hidden.
+    #[tokio::test]
+    async fn test_repo_behind_mirror_not_hidden() {
+        let gh_client =
+            GhApiClient::new(client_with_404_mirror(&["https://github.com/"]).await, None);
+        let data = Data::new(
+            Default::default(),
+            "cargo-binstall".into(),
+            "1.0.0".into(),
+            Some("https://github.com/cargo-bins/cargo-binstall".into()),
+        );
+        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        assert!(!info.is_hidden);
+        assert!(!info.is_private);
+        assert_eq!(
+            info.repo.as_str(),
+            "https://github.com/cargo-bins/cargo-binstall"
         );
     }
 

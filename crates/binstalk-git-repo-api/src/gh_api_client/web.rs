@@ -198,7 +198,8 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
         .and_then(check_http_status_and_header)
     {
         Ok(response) => response.bytes().await,
-        Err(GhApiError::NotFound) => return Page::NotFound,
+        // A mirror may 404 a page it doesn't serve.
+        Err(GhApiError::NotFound) if !client.is_mirrored(&url) => return Page::NotFound,
         Err(err) => {
             debug!("Failed to get release assets from {url}: {err}");
             return Page::Unknown;
@@ -227,6 +228,7 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
 
 #[cfg(test)]
 mod test {
+    use binstalk_downloader::test_server::client_with_404_mirror;
     use compact_str::CompactString;
 
     use super::*;
@@ -504,5 +506,23 @@ mod test {
             )
             .is_none()
         );
+    }
+
+    /// A 404 from a mirror doesn't mean the release is missing.
+    #[tokio::test]
+    async fn test_mirror_404_is_unknown() {
+        let release = GhRelease {
+            repo: GhRepo {
+                owner: CompactString::const_new("o"),
+                repo: CompactString::const_new("r"),
+            },
+            tag: CompactString::const_new("v1"),
+        };
+        let page = ReleaseAssetsPage::fetch(
+            &client_with_404_mirror(&["https://github.com/"]).await,
+            &release,
+        )
+        .await;
+        assert_eq!(page.lists(["a.tgz"]), ReleaseAssets::Unknown);
     }
 }
