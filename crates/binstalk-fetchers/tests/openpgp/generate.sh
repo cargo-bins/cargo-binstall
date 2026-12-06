@@ -73,11 +73,12 @@ sign revoked revoked.sig
 sed -n '/BEGIN/,$p' "$GNUPGHOME/openpgp-revocs.d/$(fpr revoked).rev" | sed 's/^://' |
     "${gpg[@]}" --import
 "${gpg[@]}" --armor --export binstall-test-revoked >revoked.asc
-# Signatures with a critical notation, which GnuPG reports as BAD, and with a
-# non-critical one.
+# Signatures with a critical notation, which GnuPG reports as BAD, with a
+# non-critical one, and with a critical policy URL, which GnuPG accepts.
 gen notation ed25519 sign
 sign notation notation-critical.sig --sig-notation '!foo@example.com=bar'
 sign notation notation.sig --sig-notation 'foo@example.com=bar'
+sign notation policy-critical.sig --sig-policy-url '!https://example.com/policy'
 sign ed25519 ed25519.sig.asc --armor
 sign nistp256 nistp256-sha512.sig --digest-algo SHA512
 sign ed25519 ed25519-sha1.sig --digest-algo SHA1

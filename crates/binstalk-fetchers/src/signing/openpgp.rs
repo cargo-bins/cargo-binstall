@@ -49,22 +49,18 @@ impl OpenPgpVerifier {
         })?;
         // `pubkey` is trusted, so a revocation in it is enough.
         certs.retain(|cert| {
-            let revoked = !cert.details.revocation_signatures.is_empty();
-            if revoked {
+            if !cert.details.revocation_signatures.is_empty() {
                 warn!("Package public key {:X} is revoked", cert.fingerprint());
+                return false;
             }
-            !revoked
+            for subkey in cert.public_subkeys.iter().filter(|k| is_revoked(k)) {
+                warn!(
+                    "Package public subkey {:X} is revoked",
+                    subkey.fingerprint()
+                );
+            }
+            true
         });
-        for subkey in certs
-            .iter()
-            .flat_map(|cert| &cert.public_subkeys)
-            .filter(|subkey| is_revoked(subkey))
-        {
-            warn!(
-                "Package public subkey {:X} is revoked",
-                subkey.fingerprint()
-            );
-        }
         if certs.is_empty() {
             error!("All of the package's public keys are revoked");
             return Err(FetchError::InvalidSignature);
@@ -184,8 +180,11 @@ fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String>
     {
         return Err(format!("salt length {} is invalid", salt.len()));
     }
-    if let (Some(created), Some(expires_after)) =
-        (signature.created(), signature.signature_expiration_time())
+    // RFC 9580 requires it, and expiry is relative to it.
+    let created = signature
+        .created()
+        .ok_or("signature has no creation time")?;
+    if let Some(expires_after) = signature.signature_expiration_time()
         // Zero means it never expires.
         && expires_after.as_secs() != 0
         && SystemTime::from(created) + Duration::from(expires_after) < now
