@@ -57,25 +57,29 @@ pub enum MirrorError {
         err: url::ParseError,
     },
 
-    #[error("`{0}` must be an http(s) url without query or fragment")]
-    NotAPrefix(Box<str>),
+    /// The url is left out: one without `://`, e.g.
+    /// `user:token@mirror.example.com/`, has its credentials where they
+    /// can't be told apart, and the query may hold some.
+    #[error("`{which}` must be an http(s) url without query or fragment")]
+    NotAPrefix { which: &'static str },
 
-    #[error("`{0}` must not contain credentials, only the mirror may")]
-    CredentialsInFrom(Box<str>),
+    /// The url is left out: it has credentials.
+    #[error("`FROM` must not contain credentials, only the mirror may")]
+    CredentialsInFrom,
 }
 
 impl Mirror {
     pub fn new(mut from: Url, to: Url) -> Result<Self, MirrorError> {
-        for url in [&from, &to] {
+        for (url, which) in [(&from, "FROM"), (&to, "TO")] {
             if !matches!(url.scheme(), "http" | "https")
                 || url.query().is_some()
                 || url.fragment().is_some()
             {
-                return Err(MirrorError::NotAPrefix(redact(url)));
+                return Err(MirrorError::NotAPrefix { which });
             }
         }
         if !from.username().is_empty() || from.password().is_some() {
-            return Err(MirrorError::CredentialsInFrom(redact(&from)));
+            return Err(MirrorError::CredentialsInFrom);
         }
 
         let auth = basic_auth(&to);
@@ -205,10 +209,6 @@ impl FromStr for Mirror {
         let (from, to) = s.split_once('=').ok_or(MirrorError::MissingEquals)?;
         Self::parse(from, to)
     }
-}
-
-fn redact(url: &Url) -> Box<str> {
-    redact_url_userinfo(url.as_str()).to_string().into()
 }
 
 /// The basic auth header for the credentials in `url`, if it has any.
@@ -446,6 +446,30 @@ mod tests {
             "https://u:p@github.com/=https://mirror.example.com/",
         ] {
             assert!(invalid.parse::<Mirror>().is_err(), "{invalid}");
+        }
+
+        // The error doesn't hold the credentials, even where they can't be
+        // told apart from the rest of the url.
+        for (invalid, secret) in [
+            (
+                "https://github.com/=user:token@mirror.example.com/github/",
+                "token",
+            ),
+            (
+                "user:token@github.com/=https://mirror.example.com/",
+                "token",
+            ),
+            (
+                "https://github.com/=https://mirror.example.com/?apiKey=key",
+                "key",
+            ),
+            (
+                "https://u:pass@github.com/=https://mirror.example.com/",
+                "pass",
+            ),
+        ] {
+            let err = invalid.parse::<Mirror>().unwrap_err().to_string();
+            assert!(!err.contains(secret), "{err}");
         }
     }
 
