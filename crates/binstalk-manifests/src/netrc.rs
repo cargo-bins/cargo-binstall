@@ -270,7 +270,8 @@ impl Netrc {
             (line_start, gap),
             repeat(0.., terminated(item, gap)).fold(HashMap::new, |mut machines, item| {
                 if let Some((name, login)) = item {
-                    // The first one of a name wins, as for curl.
+                    // The first one of a name with both a `login` and a
+                    // `password` wins.
                     machines.entry(name).or_insert(login);
                 }
                 machines
@@ -287,8 +288,8 @@ impl Netrc {
                     StrContext::Label(reason) => Some(*reason),
                     _ => None,
                 })
-                // Only the end of the file can be expected and not found,
-                // and it always is.
+                // Never reached: an item fails with a reason or takes a
+                // token, so the end of the file is always found.
                 .unwrap_or("syntax error"),
         })
     }
@@ -373,8 +374,8 @@ mod test {
         );
         // Within it, the last `login` and `password` win.
         assert_eq!(
-            netrc_login("machine a login a password a login b", "a"),
-            some("b", "a")
+            netrc_login("machine a login a password a login b password b", "a"),
+            some("b", "b")
         );
         // A macro runs until an empty or blank line, even if it reads like
         // keywords, and its name is optional.
