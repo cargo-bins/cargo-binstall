@@ -1,4 +1,4 @@
-use std::{mem, path::Path};
+use std::path::Path;
 
 use binstalk::helpers::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
@@ -22,10 +22,26 @@ pub(crate) fn load(error_if_inaccessible: bool, path: &Path) -> Result<Settings>
     }
 }
 
-/// `settings` with what `args` overrides. The mirrors of `--mirror` or
-/// `BINSTALL_MIRRORS` are taken out of `args`, and replace those of the
-/// settings.
-pub(crate) fn merge_args(mut settings: Settings, args: &mut Args) -> Result<Settings> {
+/// The mirrors of `--mirror` or `BINSTALL_MIRRORS`, taken out of `args`.
+pub(crate) fn take_mirrors(args: &mut Args) -> Result<Option<Vec<Mirror>>> {
+    if args.mirrors.is_empty() {
+        return Ok(None);
+    }
+    args.mirrors
+        .drain(..)
+        .map(|mirror| mirror.parse())
+        .collect::<Result<_, MirrorError>>()
+        .map(Some)
+        .map_err(|err| miette!("invalid `--mirror` or `BINSTALL_MIRRORS`: {err}"))
+}
+
+/// `settings` with what `args` overrides, and `mirrors`, from
+/// [`take_mirrors`], replacing those of the settings.
+pub(crate) fn merge_args(
+    mut settings: Settings,
+    args: &Args,
+    mirrors: Option<Vec<Mirror>>,
+) -> Settings {
     if let Some(path) = &args.install_path {
         settings.install_path = Some(path.clone());
     }
@@ -47,17 +63,13 @@ pub(crate) fn merge_args(mut settings: Settings, args: &mut Args) -> Result<Sett
     if !args.strategies.is_empty() {
         settings.strategies = args.strategies.iter().map(|strategy| strategy.0).collect();
     }
-    if !args.mirrors.is_empty() {
-        settings.mirrors = mem::take(&mut args.mirrors)
-            .iter()
-            .map(|mirror| mirror.parse())
-            .collect::<Result<_, MirrorError>>()
-            .map_err(|err| miette!("invalid `--mirror` or `BINSTALL_MIRRORS`: {err}"))?;
+    if let Some(mirrors) = mirrors {
+        settings.mirrors = mirrors;
     }
     if !settings.telemetry.consent_asked {
         settings.telemetry.enabled = false;
     }
-    Ok(settings)
+    settings
 }
 
 #[cfg(test)]
@@ -79,7 +91,8 @@ mod test {
         .unwrap();
         let settings = Settings::load_from_path(&path).unwrap();
         let mut args = Args::try_parse_from(["cargo-binstall", "ripgrep"]).unwrap();
-        let settings = merge_args(settings, &mut args).unwrap();
+        let mirrors = take_mirrors(&mut args).unwrap();
+        let settings = merge_args(settings, &args, mirrors);
         assert_eq!(settings.mirrors.len(), 1);
         assert!(settings.mirrors[0].has_credentials());
 
@@ -91,7 +104,8 @@ mod test {
             "ripgrep",
         ])
         .unwrap();
-        let settings = merge_args(settings, &mut args).unwrap();
+        let mirrors = take_mirrors(&mut args).unwrap();
+        let settings = merge_args(settings, &args, mirrors);
         assert_eq!(settings.mirrors.len(), 1);
         assert!(!settings.mirrors[0].has_credentials());
         assert!(args.mirrors.is_empty());
@@ -104,12 +118,7 @@ mod test {
             "ripgrep",
         ])
         .unwrap();
-        let err = merge_args(Settings::default(), &mut args).unwrap_err();
-        let err = err
-            .chain()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(": ");
+        let err = take_mirrors(&mut args).unwrap_err().to_string();
         assert!(
             err.contains("invalid `--mirror` or `BINSTALL_MIRRORS`: `https://<redacted>@m.example.com/?<redacted>` must be an http(s) url"),
             "{err}"

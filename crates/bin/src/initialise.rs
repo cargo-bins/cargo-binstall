@@ -29,6 +29,9 @@ pub(crate) struct Init {
 }
 
 pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
+    // Before anything else, e.g. the telemetry prompt of a first run.
+    let mirrors = crate::settings::take_mirrors(args)?;
+
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
         (
             Some(CargoConfig::load_from_path(home.join("config.toml"))?),
@@ -136,7 +139,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         bail!("Could not determine installation path. Provide one with --install-path");
     };
 
-    let settings = crate::settings::merge_args(settings, args)?;
+    let settings = crate::settings::merge_args(settings, args, mirrors);
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;
     fs::create_dir_all(&install_path).map_err(BinstallError::Io)?;

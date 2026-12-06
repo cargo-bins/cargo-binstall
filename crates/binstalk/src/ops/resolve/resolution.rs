@@ -491,18 +491,16 @@ fn format_cmd(cmd: &Command) -> impl fmt::Display + '_ {
     let program = Either::Left(Path::new(cmd.get_program()).display());
 
     // Only the url after `--index` or `--git` may hold a token.
-    let program_args = iter::once(None)
-        .chain(cmd.get_args().map(Some))
+    let program_args = iter::once(OsStr::new(""))
+        .chain(cmd.get_args())
         .zip(cmd.get_args())
         .map(|(prev, arg)| {
             let arg = arg.to_string_lossy();
-            Either::Right(
-                if prev.is_some_and(|prev| prev == "--index" || prev == "--git") {
-                    Either::Left(redact_url(arg))
-                } else {
-                    Either::Right(arg)
-                },
-            )
+            Either::Right(if prev == "--index" || prev == "--git" {
+                Either::Left(redact_url(arg))
+            } else {
+                Either::Right(arg)
+            })
         });
 
     iter::once(program).chain(program_args).format(" ")

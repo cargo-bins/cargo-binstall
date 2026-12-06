@@ -597,7 +597,7 @@ pub struct Args {
         hide_env_values = true,
         value_name = "FROM=TO",
         value_delimiter = ' ',
-        // Parsed in `merge_args`: clap's error would print the value, and
+        // Parsed by `take_mirrors`: clap's error would print the value, and
         // `TO` may hold credentials.
         value_parser = secret_string
     )]

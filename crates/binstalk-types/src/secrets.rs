@@ -128,11 +128,11 @@ impl<S: AsRef<str>> fmt::Display for RedactUrl<S> {
 
 /// Where the user name and password are in `url`.
 ///
-/// After a valid `scheme://`, they end at the last `@` before the authority ends at
-/// a `/`, `?` or `#`, which [`Url`] percent-encodes in them. Without one, they
-/// are kept as written, e.g. by `Url` for `user:to/ken@host/` (where `user` is
-/// the scheme), so they end at the last `@` anywhere: redacting too much is
-/// better than leaking.
+/// After a valid `scheme://`, they end at the last `@` before the authority
+/// ends at a `/`, `?` or `#`, which [`Url`] percent-encodes in them. Without
+/// one, they are kept as written, e.g. by `Url` for `user:to/ken@host/` (where
+/// `user` is the scheme), so they end at the last `@` anywhere: redacting too
+/// much is better than leaking.
 fn userinfo_range(url: &str) -> Option<Range<usize>> {
     match url.find("://") {
         Some(i)
