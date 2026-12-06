@@ -24,12 +24,14 @@ use zeroize::Zeroizing;
 /// `None`, as for anything else at the top of a netrc file.
 fn item(input: &mut &str) -> ModalResult<Option<(CompactString, NetrcLogin)>> {
     match keyword(input)? {
-        Some("machine") => machine(input),
-        Some("macdef") => skip_macro(input).map(|()| None),
+        Some(Keyword::Machine) => machine(input),
+        Some(Keyword::Macdef) => skip_macro(input).map(|()| None),
         // It comes after every `machine`, so the rest of the file is skipped
         // without being parsed.
-        Some("default") => rest.map(|_| None).parse_next(input),
-        Some("login" | "password" | "account") => cut_error("outside a `machine`"),
+        Some(Keyword::Default) => rest.map(|_| None).parse_next(input),
+        Some(Keyword::Login | Keyword::Password | Keyword::Account) => {
+            cut_error("outside a `machine`")
+        }
         _ => cut_error("unknown keyword"),
     }
 }
@@ -68,9 +70,11 @@ enum Field {
 /// `machine`.
 fn field(input: &mut &str) -> ModalResult<Field> {
     match keyword(input)? {
-        Some("login") => value(input).map(|login| Field::Login(login.secret())),
-        Some("password") => value(input).map(|password| Field::Password(password.secret())),
-        Some("account") => value(input).map(|_| Field::Account),
+        Some(Keyword::Login) => value(input).map(|login| Field::Login(login.to_secret())),
+        Some(Keyword::Password) => {
+            value(input).map(|password| Field::Password(password.to_secret()))
+        }
+        Some(Keyword::Account) => value(input).map(|_| Field::Account),
         _ => fail(input),
     }
 }
@@ -90,19 +94,35 @@ fn skip_macro(input: &mut &str) -> ModalResult<()> {
         .parse_next(input)
 }
 
+#[derive(Clone, Copy)]
+enum Keyword {
+    Machine,
+    Login,
+    Password,
+    Account,
+    Macdef,
+    Default,
+}
+
 /// The keyword a token is, case-insensitively, if any.
-fn keyword(input: &mut &str) -> ModalResult<Option<&'static str>> {
+fn keyword(input: &mut &str) -> ModalResult<Option<Keyword>> {
     let token = token(input)?;
     Ok([
-        "machine", "login", "password", "account", "macdef", "default",
+        ("machine", Keyword::Machine),
+        ("login", Keyword::Login),
+        ("password", Keyword::Password),
+        ("account", Keyword::Account),
+        ("macdef", Keyword::Macdef),
+        ("default", Keyword::Default),
     ]
     .into_iter()
-    .find(|keyword| {
+    .find(|(name, _)| {
         token
             .chars()
             .map(|c| c.to_ascii_lowercase())
-            .eq(keyword.chars())
-    }))
+            .eq(name.chars())
+    })
+    .map(|(_, keyword)| keyword))
 }
 
 /// The token after a keyword. If there is none, it fails on the keyword's
@@ -133,7 +153,7 @@ impl Token<'_> {
     }
 
     /// The token as a secret, for a value that may be one.
-    fn secret(self) -> SecretString {
+    fn to_secret(self) -> SecretString {
         // Large enough not to grow, which would leave a copy of a secret
         // behind.
         let mut secret = SecretString::from_string(String::with_capacity(self.text.len()));
@@ -321,8 +341,13 @@ impl Netrc {
         })
     }
 
-    /// The login of the first `machine` `host`, whatever its case.
+    /// The login of the first `machine` `host`, whatever its case. An IPv6
+    /// address is looked up without its brackets, as for curl.
     pub fn login(&self, host: &str) -> Option<&NetrcLogin> {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
         self.0.get(host.to_ascii_lowercase().as_str())
     }
 }
@@ -358,6 +383,10 @@ mod test {
         );
         assert_eq!(netrc_login(netrc, "github.com"), some("gh", "ghp_x"));
         assert_eq!(netrc_login(netrc, "GitHub.com"), some("gh", "ghp_x"));
+        assert_eq!(
+            netrc_login("machine ::1 login l password p", "[::1]"),
+            some("l", "p")
+        );
         // Not `default`.
         assert_eq!(netrc_login(netrc, "other.example.com"), None);
         assert_eq!(
