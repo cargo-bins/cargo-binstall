@@ -7,9 +7,7 @@ use std::{
 
 use binstalk::errors::BinstallError;
 use binstalk::helpers::remote::Mirror;
-use binstalk_manifests::{
-    binstall_settings::Settings, cargo_config::Config as CargoConfig, crates_manifests::Manifests,
-};
+use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::Manifests};
 use home::cargo_home;
 use miette::{Result, WrapErr, bail};
 use tempfile::TempDir;
@@ -17,6 +15,7 @@ use tracing::{debug, info};
 
 use crate::{
     args::Args,
+    settings::Settings,
     ui::{TimeInPrompts, confirm_sync},
 };
 
@@ -139,7 +138,7 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
         bail!("Could not determine installation path. Provide one with --install-path");
     };
 
-    let mirrors = crate::settings::mirrors(&mut settings, args)?;
+    let mirrors = crate::settings::mirrors(&mut settings, args);
     let settings = crate::settings::merge_args(settings, args);
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;

@@ -1,7 +1,8 @@
 //! binstall's settings, `binstall.toml` in the cargo home by default.
 
 use std::{
-    collections::BTreeMap,
+    convert::Infallible,
+    fmt,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -17,9 +18,10 @@ use thiserror::Error;
 use tracing::debug;
 use zeroize::Zeroizing;
 
+/// The settings, with the mirrors of `[mirrors]` as `M`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Settings {
+#[serde(default, bound = "M: SettingsMirror")]
+pub struct Settings<M = RawMirror> {
     pub confirm: bool,
     pub install_path: Option<PathBuf>,
     pub track_installs: bool,
@@ -27,13 +29,13 @@ pub struct Settings {
     pub targets: Option<Vec<String>>,
     pub strategies: Vec<Strategy>,
     pub telemetry: Telemetry,
-    /// A `[mirrors]` table of `FROM = TO`, see `--mirror`, as written: `TO`
-    /// may hold credentials.
-    #[serde(with = "mirrors_table", skip_serializing_if = "BTreeMap::is_empty")]
-    pub mirrors: BTreeMap<CompactString, SecretString>,
+    /// A `[mirrors]` table of `FROM = TO`, see `--mirror`, in the order
+    /// written.
+    #[serde(with = "mirrors_table", skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<M>,
 }
 
-impl Default for Settings {
+impl<M> Default for Settings<M> {
     fn default() -> Self {
         Self {
             confirm: true,
@@ -43,39 +45,76 @@ impl Default for Settings {
             targets: None,
             strategies: vec![],
             telemetry: Telemetry::default(),
-            mirrors: BTreeMap::new(),
+            mirrors: vec![],
         }
     }
 }
 
-/// The `TO`s of the mirrors, as secrets.
+/// A mirror of `[mirrors]`, parsed from its `FROM = TO` as the user of the
+/// settings needs it, e.g. into a `binstalk_downloader::remote::Mirror`.
+pub trait SettingsMirror: Sized + fmt::Debug {
+    /// Why `FROM = TO` is invalid. It must not hold `TO`, which may have
+    /// credentials.
+    type Error: fmt::Display;
+
+    fn parse(from: &str, to: SecretString) -> Result<Self, Self::Error>;
+
+    /// `FROM` and `TO` as they were written, `TO` with its credentials, to
+    /// write them back.
+    fn entry(&self) -> (&str, &str);
+}
+
+/// A mirror as written.
+#[derive(Clone, Debug)]
+pub struct RawMirror {
+    pub from: CompactString,
+    /// It may hold credentials.
+    pub to: SecretString,
+}
+
+impl SettingsMirror for RawMirror {
+    type Error = Infallible;
+
+    fn parse(from: &str, to: SecretString) -> Result<Self, Self::Error> {
+        Ok(Self {
+            from: from.into(),
+            to,
+        })
+    }
+
+    fn entry(&self) -> (&str, &str) {
+        (&self.from, &self.to)
+    }
+}
+
 mod mirrors_table {
-    use std::{collections::BTreeMap, fmt};
+    use std::{fmt, marker::PhantomData};
 
     use binstalk_types::SecretString;
-    use compact_str::CompactString;
     use serde::{
         Deserializer, Serializer,
         de::{self, MapAccess, Unexpected, Visitor},
     };
 
-    pub(super) fn serialize<S: Serializer>(
-        mirrors: &BTreeMap<CompactString, SecretString>,
+    use super::SettingsMirror;
+
+    pub(super) fn serialize<M: SettingsMirror, S: Serializer>(
+        mirrors: &[M],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(mirrors.iter().map(|(from, to)| (from, to.as_str())))
+        serializer.collect_map(mirrors.iter().map(M::entry))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(super) fn deserialize<'de, M: SettingsMirror, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<CompactString, SecretString>, D::Error> {
-        deserializer.deserialize_map(Table)
+    ) -> Result<Vec<M>, D::Error> {
+        deserializer.deserialize_map(Table(PhantomData))
     }
 
-    struct Table;
+    struct Table<M>(PhantomData<M>);
 
-    impl<'de> Visitor<'de> for Table {
-        type Value = BTreeMap<CompactString, SecretString>;
+    impl<'de, M: SettingsMirror> Visitor<'de> for Table<M> {
+        type Value = Vec<M>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a table of `FROM = TO`")
@@ -88,9 +127,11 @@ mod mirrors_table {
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut mirrors = BTreeMap::new();
-            while let Some((from, to)) = map.next_entry::<_, String>()? {
-                mirrors.insert(from, SecretString::from_string(to));
+            let mut mirrors = Vec::with_capacity(map.size_hint().unwrap_or_default());
+            while let Some((from, to)) = map.next_entry::<String, String>()? {
+                let mirror =
+                    M::parse(&from, SecretString::from_string(to)).map_err(de::Error::custom)?;
+                mirrors.push(mirror);
             }
             Ok(mirrors)
         }
@@ -144,7 +185,7 @@ impl SettingsError {
     }
 }
 
-impl Settings {
+impl<M: SettingsMirror> Settings<M> {
     pub fn telemetry_consent(&mut self, enable: bool) {
         self.telemetry.consent_asked = true;
         self.telemetry.enabled = enable;
@@ -269,7 +310,7 @@ mod test {
         let path = dir.path().join("binstall.toml");
 
         // Created with the defaults.
-        let mut settings = Settings::load_from_path(&path).unwrap();
+        let mut settings = Settings::<RawMirror>::load_from_path(&path).unwrap();
         assert!(settings.confirm);
         assert!(!settings.telemetry.consent_asked);
 
@@ -281,23 +322,27 @@ mod test {
         settings.telemetry_consent(true);
         settings.save_to_path(&path).unwrap();
 
-        let settings = Settings::load_from_path(&path).unwrap();
+        let settings = Settings::<RawMirror>::load_from_path(&path).unwrap();
         assert!(settings.confirm);
         assert!(settings.telemetry.enabled && settings.telemetry.consent_asked);
         assert_eq!(
-            settings.mirrors["https://github.com/"].as_str(),
-            "https://m.example.com/"
+            settings.mirrors[0].entry(),
+            ("https://github.com/", "https://m.example.com/")
         );
 
         // The error has the line, not the text there.
         fs::write(&path, "confirm = true\n[mirrors]\n\"a\" = 1\n").unwrap();
-        let err = Settings::load_from_path(&path).unwrap_err().to_string();
+        let err = Settings::<RawMirror>::load_from_path(&path)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("on line 3"), "{err}");
         assert!(!err.contains("\"a\""), "{err}");
 
         // Nor a `TO` written as a string, like `BINSTALL_MIRRORS`.
         fs::write(&path, "mirrors = \"https://u:secret-p@m.example.com/\"\n").unwrap();
-        let err = Settings::load_from_path(&path).unwrap_err().to_string();
+        let err = Settings::<RawMirror>::load_from_path(&path)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("on line 1"), "{err}");
         assert!(!err.contains("secret-p"), "{err}");
     }

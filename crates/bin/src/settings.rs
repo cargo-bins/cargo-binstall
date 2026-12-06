@@ -1,11 +1,34 @@
 use std::{mem, path::Path};
 
-use binstalk::helpers::remote::Mirror;
-use binstalk_manifests::binstall_settings::Settings;
-use miette::{IntoDiagnostic, Result, WrapErr};
+use binstalk::helpers::remote::{Mirror, MirrorError};
+use binstalk_manifests::binstall_settings::{self, SettingsMirror};
+use binstalk_types::SecretString;
+use miette::Result;
 use tracing::warn;
 
 use crate::args::Args;
+
+pub(crate) type Settings = binstall_settings::Settings<FileMirror>;
+
+/// A [`Mirror`] of the settings' `[mirrors]`.
+#[derive(Clone, Debug)]
+pub(crate) struct FileMirror(Mirror);
+
+impl SettingsMirror for FileMirror {
+    type Error = MirrorError;
+
+    fn parse(from: &str, to: SecretString) -> Result<Self, Self::Error> {
+        Mirror::parse(from, &to).map(Self)
+    }
+
+    fn entry(&self) -> (&str, &str) {
+        let to = self
+            .0
+            .to_with_credentials()
+            .map_or(self.0.to().as_str(), |to| to.as_str());
+        (self.0.from().as_str(), to)
+    }
+}
 
 /// The settings at `path`, or the defaults if they can't be loaded and
 /// `error_if_inaccessible` is false.
@@ -51,43 +74,47 @@ pub(crate) fn merge_args(mut settings: Settings, args: &Args) -> Settings {
 
 /// The mirrors of `--mirror` or `BINSTALL_MIRRORS`, which replace those of
 /// the settings.
-pub(crate) fn mirrors(settings: &mut Settings, args: &Args) -> Result<Vec<Mirror>> {
+pub(crate) fn mirrors(settings: &mut Settings, args: &Args) -> Vec<Mirror> {
     // Taken out so that nothing reads it as the mirrors in use.
     let table = mem::take(&mut settings.mirrors);
     if !args.mirrors.is_empty() {
-        return Ok(args.mirrors.clone());
+        return args.mirrors.clone();
     }
-    table
-        .iter()
-        .map(|(from, to)| Mirror::parse(from, to))
-        .collect::<Result<_, _>>()
-        .into_diagnostic()
-        .wrap_err("Invalid `[mirrors]` in the settings file")
+    table.into_iter().map(|mirror| mirror.0).collect()
 }
 
 #[cfg(test)]
 mod test {
-    use binstalk_types::SecretString;
+    use std::fs;
+
     use clap::Parser;
 
     use super::*;
 
     #[test]
     fn mirrors_from_settings() {
-        let mut settings = Settings::default();
-        settings.mirrors.insert(
-            "https://github.com/".into(),
-            SecretString::from_string("https://user:p%40ss@artifactory.example.com/github/".into()),
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("binstall.toml");
+        fs::write(
+            &path,
+            "[mirrors]\n\"https://github.com/\" = \"https://user:p%40ss@artifactory.example.com/github/\"\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load_from_path(&path).unwrap();
         let args = Args::try_parse_from(["cargo-binstall", "ripgrep"]).unwrap();
-        let parsed = mirrors(&mut settings.clone(), &args).unwrap();
+        let parsed = mirrors(&mut settings, &args);
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].has_credentials());
 
-        settings
-            .mirrors
-            .insert("github.com".into(), SecretString::from_string("x".into()));
-        let err = format!("{:?}", mirrors(&mut settings, &args).unwrap_err());
-        assert!(err.contains("Invalid `[mirrors]`"), "{err}");
+        // Rejected with the line of the table, and without the credentials.
+        fs::write(
+            &path,
+            "[mirrors]\n\"https://github.com/\" = \"https://user:p%40ss@m.example.com/?q\"\n",
+        )
+        .unwrap();
+        let err = Settings::load_from_path(&path).unwrap_err().to_string();
+        assert!(err.contains("on line 1"), "{err}");
+        assert!(err.contains("without query or fragment"), "{err}");
+        assert!(!err.contains("p%40ss"), "{err}");
     }
 }
