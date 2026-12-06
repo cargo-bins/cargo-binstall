@@ -17,8 +17,10 @@ cp signing/signing-test.tar "$serve_dir/unsigned.tar"
 
 start_https_server "$serve_dir"
 
+manifest=manifests/signing-Cargo.toml
+
 install() {
-    "$1" binstall --force --manifest-path manifests/signing-Cargo.toml --no-confirm \
+    "$1" binstall --force --manifest-path "$manifest" --no-confirm \
         --strategies crate-meta-data \
         --pkg-url "$HTTPS_SERVER_URL/$2" "${@:3}" signing-test
 }
@@ -53,6 +55,24 @@ install "$1" tampered.tar --skip-signatures
 expect_failure "$1" "unsigned.tar.sig: HTTP status client error (404" unsigned.tar
 expect_failure "$1" "unsigned.tar.sig: HTTP status client error (404" unsigned.tar --only-signed
 install "$1" unsigned.tar --skip-signatures
+
+# Signed with an algorithm this Binstall doesn't know: skipped with a
+# warning, refused with --only-signed, and neither asks for a signature.
+manifest=manifests/signing-unknown-Cargo.toml
+: >"$HTTPS_SERVER_LOG"
+install "$1" unsigned.tar 2>&1 | tee "$log"
+grep -F "skipping signature verification" "$log"
+if grep -F ".sig" "$HTTPS_SERVER_LOG"; then
+    echo "No signature should be requested for an unknown algorithm"
+    exit 1
+fi
+: >"$HTTPS_SERVER_LOG"
+expect_failure "$1" "algorithm from a newer Binstall" unsigned.tar --only-signed
+if [ -s "$HTTPS_SERVER_LOG" ]; then
+    echo "--only-signed should refuse an unknown algorithm before any request"
+    cat "$HTTPS_SERVER_LOG"
+    exit 1
+fi
 
 # from quick-install
 #"$1" binstall --force --strategies quick-install --no-confirm --only-signed --target x86_64-unknown-linux-musl zellij@0.38.2

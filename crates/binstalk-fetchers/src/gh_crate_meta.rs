@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 use binstalk_downloader::download::DownloadError;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
-    cargo_toml_binstall::Strategy,
+    cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::{PkgUrlHint, RenderedWith},
 };
 use compact_str::{CompactString, ToCompactString};
@@ -11,7 +11,7 @@ use either::Either;
 use itertools::Itertools;
 use leon::Template;
 use strum::IntoEnumIterator;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::{
@@ -184,6 +184,16 @@ impl super::Fetcher for GhCrateMeta {
 
     async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>, FetchError> {
         let meta = &self.target_data.meta;
+        // Signed with an algorithm from a newer Binstall: refuse before any
+        // request.
+        if self.signature_policy == SignaturePolicy::Require
+            && meta
+                .signing
+                .as_ref()
+                .is_some_and(|signing| signing.algorithm == SigningAlgorithm::Unknown)
+        {
+            return Err(FetchError::UnknownSigningAlgorithm);
+        }
         let pkg_url = meta.pkg_url.as_deref().map(Template::parse).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
@@ -544,7 +554,17 @@ impl GhCrateMetaFound {
         // The same verifier as `download_and_extract`.
         let signing = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => None,
-            (SignaturePolicy::Require, None) => return Err(FetchError::MissingSignature),
+            (SignaturePolicy::Require, None) => {
+                if !SignatureVerifier::has_github_attestations(&resolved.url) {
+                    return Err(FetchError::MissingSignature);
+                }
+                Some((SigningAlgorithm::GithubAttestations, "".into()))
+            }
+            (SignaturePolicy::IfPresent, Some(config))
+                if config.algorithm == SigningAlgorithm::Unknown =>
+            {
+                None
+            }
             (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
         Ok(PackageId {
@@ -562,8 +582,38 @@ impl GhCrateMetaFound {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => {
                 SignatureVerifier::Noop
             }
+            // Without a signing section, a GitHub release asset can still be
+            // attested by its repository.
             (SignaturePolicy::Require, None) => {
-                return Err(FetchError::MissingSignature);
+                match SignatureVerifier::github_attestations(&resolved.url) {
+                    Some(verifier) => verifier,
+                    None => return Err(FetchError::MissingSignature),
+                }
+            }
+            // Signed with an algorithm from a newer Binstall; `find` refuses
+            // it under `Require`.
+            (SignaturePolicy::IfPresent, Some(config))
+                if config.algorithm == SigningAlgorithm::Unknown =>
+            {
+                warn!(
+                    "Package is signed with an algorithm this version of Binstall doesn't know, skipping signature verification"
+                );
+                SignatureVerifier::Noop
+            }
+            #[cfg(not(feature = "github-attestations"))]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
+                error!("Built without the `github-attestations` feature");
+                return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
+            }
+            #[cfg(feature = "github-attestations")]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
+                SignatureVerifier::github_attestations(&resolved.url).ok_or_else(|| {
+                    error!(
+                        url=%resolved.url,
+                        "Only GitHub release assets can have GitHub attestations"
+                    );
+                    FetchError::MissingSignature
+                })?
             }
             (_, Some(config)) => {
                 let template = match config.file.as_deref() {
@@ -619,23 +669,24 @@ impl GhCrateMetaFound {
         .and_extract(resolved.pkg_fmt, dst)
         .await?;
         trace!("validating signature (if any)");
-        if data_verifier.validate() {
-            if let Some(info) = verifier.info() {
-                match &resolved.bin {
-                    Some(bin) => info!(
-                        "Verified signature for package of '{}' bin '{bin}': {info}",
-                        fetcher.data.name
-                    ),
-                    None => info!(
-                        "Verified signature for package '{}': {info}",
-                        fetcher.data.name
-                    ),
-                }
-            }
-            Ok(files)
-        } else {
-            Err(FetchError::InvalidSignature)
+        if !data_verifier.validate() {
+            return Err(FetchError::InvalidSignature);
         }
+        drop(data_verifier);
+
+        if let Some(info) = verifier.verify(&fetcher.gh_api_client).await? {
+            match &resolved.bin {
+                Some(bin) => info!(
+                    "Verified signature for package of '{}' bin '{bin}': {info}",
+                    fetcher.data.name
+                ),
+                None => info!(
+                    "Verified signature for package '{}': {info}",
+                    fetcher.data.name
+                ),
+            }
+        }
+        Ok(files)
     }
 }
 
