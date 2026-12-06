@@ -117,7 +117,7 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
             time_in_prompts,
         ));
         settings
-            .save(&settings_path)
+            .save_to_path(&settings_path)
             .wrap_err("Saving the settings failed.")?;
         info!(path=?settings_path, "Settings saved");
     }
@@ -139,7 +139,7 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
         bail!("Could not determine installation path. Provide one with --install-path");
     };
 
-    let mirrors = crate::settings::mirrors(&settings, args)?;
+    let mirrors = crate::settings::mirrors(&mut settings, args)?;
     let settings = crate::settings::merge_args(settings, args);
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;

@@ -50,32 +50,50 @@ impl Default for Settings {
 
 /// The `TO`s of the mirrors, as secrets.
 mod mirrors_table {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, fmt};
 
     use binstalk_types::SecretString;
     use compact_str::CompactString;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{
+        Deserializer, Serializer,
+        de::{self, MapAccess, Unexpected, Visitor},
+    };
 
     pub(super) fn serialize<S: Serializer>(
         mirrors: &BTreeMap<CompactString, SecretString>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        mirrors
-            .iter()
-            .map(|(from, to)| (from, to.as_str()))
-            .collect::<BTreeMap<_, _>>()
-            .serialize(serializer)
+        serializer.collect_map(mirrors.iter().map(|(from, to)| (from, to.as_str())))
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<BTreeMap<CompactString, SecretString>, D::Error> {
-        Ok(
-            BTreeMap::<CompactString, String>::deserialize(deserializer)?
-                .into_iter()
-                .map(|(from, to)| (from, SecretString::from_string(to)))
-                .collect(),
-        )
+        deserializer.deserialize_map(Table)
+    }
+
+    struct Table;
+
+    impl<'de> Visitor<'de> for Table {
+        type Value = BTreeMap<CompactString, SecretString>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a table of `FROM = TO`")
+        }
+
+        /// Not [`Unexpected::Str`], which puts the string, maybe a `TO`
+        /// with credentials, in the error.
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Err(E::invalid_type(Unexpected::Other("string"), &self))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut mirrors = BTreeMap::new();
+            while let Some((from, to)) = map.next_entry::<_, String>()? {
+                mirrors.insert(from, SecretString::from_string(to));
+            }
+            Ok(mirrors)
+        }
     }
 }
 
@@ -117,6 +135,15 @@ pub enum SettingsError {
     Serialize(#[from] toml_edit::ser::Error),
 }
 
+impl SettingsError {
+    fn io(path: &Path) -> impl FnOnce(io::Error) -> Self {
+        move |source| Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}
+
 impl Settings {
     pub fn telemetry_consent(&mut self, enable: bool) {
         self.telemetry.consent_asked = true;
@@ -125,21 +152,27 @@ impl Settings {
 
     /// Loads the settings at `path`, creating the file with the default
     /// settings if there is none.
-    pub fn load(path: &Path) -> Result<Self, SettingsError> {
-        let io_error = |source| SettingsError::Io {
-            path: path.into(),
-            source,
-        };
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
+        Self::load(path.as_ref())
+    }
+
+    /// Saves the telemetry settings to the file at `path`, keeping the rest
+    /// of the file's settings as they are.
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), SettingsError> {
+        self.save(path.as_ref())
+    }
+
+    fn load(path: &Path) -> Result<Self, SettingsError> {
         let parent = path
             .parent()
             .ok_or_else(|| SettingsError::NoParent { path: path.into() })?;
-        fs::create_dir_all(parent).map_err(io_error)?;
+        fs::create_dir_all(parent).map_err(SettingsError::io(path))?;
 
         debug!(?path, "checking if settings file exists");
         if !path.exists() {
             debug!(?path, "trying to create new settings file");
 
-            let mut tempfile = NamedTempFile::new_in(parent).map_err(io_error)?;
+            let mut tempfile = NamedTempFile::new_in(parent).map_err(SettingsError::io(path))?;
             let settings = Self::default();
             settings.write(tempfile.as_file_mut(), path)?;
 
@@ -151,57 +184,45 @@ impl Settings {
         debug!(?path, "loading binstall settings");
         let mut file = File::open(path)
             .and_then(FileLock::new_shared)
-            .map_err(io_error)?;
+            .map_err(SettingsError::io(path))?;
         let settings = Self::read_from_file(&mut file, path)?;
 
         debug!(?settings, "loaded binstall settings");
         Ok(settings)
     }
 
-    /// Saves the telemetry settings to the file at `path`, keeping the rest
-    /// of the file's settings as they are.
-    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
+    fn save(&self, path: &Path) -> Result<(), SettingsError> {
         let mut file = File::options()
             .read(true)
             .write(true)
             .append(false)
             .open(path)
             .and_then(FileLock::new_exclusive)
-            .map_err(|source| SettingsError::Io {
-                path: path.into(),
-                source,
-            })?;
+            .map_err(SettingsError::io(path))?;
         let mut settings = Self::read_from_file(&mut file, path)?;
         settings.telemetry = self.telemetry.clone();
-        file.rewind().map_err(|source| SettingsError::Io {
-            path: path.into(),
-            source,
-        })?;
+        file.rewind().map_err(SettingsError::io(path))?;
         settings.write(&mut file, path)
     }
 
     fn write(&self, file: &mut File, path: &Path) -> Result<(), SettingsError> {
-        // It may hold a mirror's credentials.
+        // It may hold a mirror's credentials. Best effort: toml_edit's own
+        // copies while serializing aren't zeroed.
         let settings = Zeroizing::new(toml_edit::ser::to_string_pretty(self)?);
         file.write_all(settings.as_bytes())
             .and_then(|()| file.set_len(settings.len().try_into().unwrap()))
-            .map_err(|source| SettingsError::Io {
-                path: path.into(),
-                source,
-            })
+            .map_err(SettingsError::io(path))
     }
 
     fn read_from_file(file: &mut File, path: &Path) -> Result<Self, SettingsError> {
-        let io_error = |source| SettingsError::Io {
-            path: path.into(),
-            source,
-        };
         // It may hold a mirror's credentials, so it's zeroed. Sized for the
-        // file so that it doesn't grow, which would leave copies behind.
-        let len = file.metadata().map_err(io_error)?.len();
+        // file so that it doesn't grow, which would leave copies behind. Best
+        // effort: toml_edit copies the whole file into its errors.
+        let len = file.metadata().map_err(SettingsError::io(path))?.len();
         let mut settings =
             Zeroizing::new(String::with_capacity(len.try_into().unwrap_or_default()));
-        file.read_to_string(&mut settings).map_err(io_error)?;
+        file.read_to_string(&mut settings)
+            .map_err(SettingsError::io(path))?;
 
         toml_edit::de::from_str(&settings).map_err(|err| SettingsError::Invalid {
             path: path.into(),
@@ -247,7 +268,7 @@ mod test {
         let path = dir.path().join("binstall.toml");
 
         // Created with the defaults.
-        let mut settings = Settings::load(&path).unwrap();
+        let mut settings = Settings::load_from_path(&path).unwrap();
         assert!(settings.confirm);
         assert!(!settings.telemetry.consent_asked);
 
@@ -257,9 +278,9 @@ mod test {
         fs::write(&path, contents).unwrap();
         settings.confirm = false;
         settings.telemetry_consent(true);
-        settings.save(&path).unwrap();
+        settings.save_to_path(&path).unwrap();
 
-        let settings = Settings::load(&path).unwrap();
+        let settings = Settings::load_from_path(&path).unwrap();
         assert!(settings.confirm);
         assert!(settings.telemetry.enabled && settings.telemetry.consent_asked);
         assert_eq!(
@@ -269,8 +290,14 @@ mod test {
 
         // The error has the line, not the text there.
         fs::write(&path, "confirm = true\n[mirrors]\n\"a\" = 1\n").unwrap();
-        let err = Settings::load(&path).unwrap_err().to_string();
+        let err = Settings::load_from_path(&path).unwrap_err().to_string();
         assert!(err.contains("on line 3"), "{err}");
         assert!(!err.contains("\"a\""), "{err}");
+
+        // Nor a `TO` written as a string, like `BINSTALL_MIRRORS`.
+        fs::write(&path, "mirrors = \"https://u:secret-p@m.example.com/\"\n").unwrap();
+        let err = Settings::load_from_path(&path).unwrap_err().to_string();
+        assert!(err.contains("on line 1"), "{err}");
+        assert!(!err.contains("secret-p"), "{err}");
     }
 }
