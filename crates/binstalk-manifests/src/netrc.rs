@@ -69,14 +69,13 @@ enum Field {
 /// A keyword of a `machine` with its value. Any other keyword ends the
 /// `machine`.
 fn field(input: &mut &str) -> ModalResult<Field> {
-    match keyword(input)? {
-        Some(Keyword::Login) => value(input).map(|login| Field::Login(login.to_secret())),
-        Some(Keyword::Password) => {
-            value(input).map(|password| Field::Password(password.to_secret()))
-        }
-        Some(Keyword::Account) => value(input).map(|_| Field::Account),
-        _ => fail(input),
-    }
+    let field: fn(Token<'_>) -> Field = match keyword(input)? {
+        Some(Keyword::Login) => |login| Field::Login(login.to_secret()),
+        Some(Keyword::Password) => |password| Field::Password(password.to_secret()),
+        Some(Keyword::Account) => |_| Field::Account,
+        _ => return fail(input),
+    };
+    value(input).map(field)
 }
 
 /// A macro, for ftp, after `macdef`: the rest of the line, and the lines up
@@ -125,13 +124,11 @@ fn keyword(input: &mut &str) -> ModalResult<Option<Keyword>> {
     .map(|(_, keyword)| keyword))
 }
 
-/// The token after a keyword. If there is none, it fails on the keyword's
-/// line.
+/// The token after a keyword, which only the end of the file can lack.
 fn value<'a>(input: &mut &'a str) -> ModalResult<Token<'a>> {
-    match opt(preceded(gap, token)).parse_next(input)? {
-        Some(value) => Ok(value),
-        None => cut_error("missing value"),
-    }
+    cut_err(preceded(gap, token))
+        .context(StrContext::Label("missing value"))
+        .parse_next(input)
 }
 
 /// A token as written in the file: up to whitespace, or in double quotes, in
@@ -154,6 +151,9 @@ impl Token<'_> {
 
     /// The token as a secret, for a value that may be one.
     fn to_secret(self) -> SecretString {
+        if !self.quoted || !self.text.contains('\\') {
+            return SecretString::from_string(self.text.into());
+        }
         // Large enough not to grow, which would leave a copy of a secret
         // behind.
         let mut secret = SecretString::from_string(String::with_capacity(self.text.len()));
