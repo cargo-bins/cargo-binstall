@@ -132,6 +132,7 @@ impl Entries<'_> {
         key.make_ascii_lowercase();
         let entry: fn(SecretString) -> Entry = match key.as_str() {
             "default" => {
+                // Nothing after it is read, on a later call either.
                 self.0 = Tokens::new("");
                 return Ok(None);
             }
@@ -440,6 +441,17 @@ mod test {
         assert_eq!(
             err,
             format!("{} is invalid: unknown keyword on line 1", path.display())
+        );
+
+        // Only where it fails, not the bytes.
+        fs::write(&path, b"machine a password \xff").unwrap();
+        let err = Netrc::load_from_path(&path).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!(
+                "{} is not UTF-8: invalid utf-8 sequence of 1 bytes from index 19",
+                path.display()
+            )
         );
     }
 }
