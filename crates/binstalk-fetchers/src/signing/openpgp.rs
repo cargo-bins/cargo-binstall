@@ -325,6 +325,11 @@ fn parse_material(
         ALGO_RSA | ALGO_RSA_SIGN_ONLY => {
             let n = reader.mpi()?.to_vec();
             let e = reader.mpi()?.to_vec();
+            // RSA_PKCS1_2048_8192_* only verify 2048 to 8192 bit keys, so
+            // other sizes are unsupported, and fail before the download.
+            if !(2048..=8192).contains(&bit_len(&n)) {
+                return Ok(None);
+            }
             KeyMaterial::Rsa { n, e }
         }
         ALGO_ECDSA => {
@@ -362,7 +367,7 @@ fn parse_material(
 struct PublicKeys {
     /// Fingerprint of the primary key.
     primary: Vec<u8>,
-    /// The primary key and subkeys of a supported version and algorithm.
+    /// The primary key and subkeys of a supported version, algorithm and size.
     keys: Vec<Key>,
     /// The first user ID.
     user_id: Option<String>,
@@ -404,7 +409,7 @@ fn parse_keys(armored: &str) -> Result<PublicKeys, String> {
 
     let primary = primary.ok_or("no public key found")?;
     if keys.is_empty() {
-        return Err("no key or subkey uses a supported version and algorithm".into());
+        return Err("no key or subkey uses a supported version, algorithm and size".into());
     }
     Ok(PublicKeys {
         primary,
@@ -663,6 +668,14 @@ fn dearmor(data: &[u8], kind: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Left-pad `bytes` with zeros to `len` bytes.
+/// The number of bits of the big-endian integer `bytes`.
+fn bit_len(bytes: &[u8]) -> usize {
+    match bytes.iter().position(|&byte| byte != 0) {
+        Some(first) => (bytes.len() - first) * 8 - bytes[first].leading_zeros() as usize,
+        None => 0,
+    }
+}
+
 fn left_pad(bytes: &[u8], len: usize) -> Option<Vec<u8>> {
     let pad = len.checked_sub(bytes.len())?;
     let mut padded = vec![0; pad];

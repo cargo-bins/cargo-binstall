@@ -107,6 +107,26 @@ fn malformed() {
 }
 
 #[test]
+fn rsa_key_size() {
+    let rsa = |n: &[u8]| {
+        let mut material = u16::try_from(bit_len(n)).unwrap().to_be_bytes().to_vec();
+        material.extend_from_slice(&n[n.len() - bit_len(n).div_ceil(8)..]);
+        material.extend_from_slice(&[0, 17, 1, 0, 1]);
+        parse_material(4, ALGO_RSA, &material).unwrap().is_some()
+    };
+    assert!(!rsa(&[0xFF; 128]));
+    // 2047 bits.
+    assert!(!rsa(&[&[0x7F][..], &[0xFF; 255]].concat()));
+    assert!(rsa(&[0xFF; 256]));
+    assert!(rsa(&[0xFF; 1024]));
+    assert!(!rsa(&[&[1][..], &[0; 1024]].concat()));
+
+    assert_eq!(bit_len(&[0, 0, 1]), 1);
+    assert_eq!(bit_len(&[0x80, 0]), 16);
+    assert_eq!(bit_len(&[]), 0);
+}
+
+#[test]
 fn der() {
     assert_eq!(
         der_signature(&[1], &[0x80]).unwrap(),
