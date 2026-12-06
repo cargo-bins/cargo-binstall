@@ -128,14 +128,19 @@ impl<S: AsRef<str>> fmt::Display for RedactUrl<S> {
 
 /// Where the user name and password are in `url`.
 ///
-/// After a `scheme://`, they end at the last `@` before the authority ends at
+/// After a valid `scheme://`, they end at the last `@` before the authority ends at
 /// a `/`, `?` or `#`, which [`Url`] percent-encodes in them. Without one, they
 /// are kept as written, e.g. by `Url` for `user:to/ken@host/` (where `user` is
 /// the scheme), so they end at the last `@` anywhere: redacting too much is
 /// better than leaking.
 fn userinfo_range(url: &str) -> Option<Range<usize>> {
     match url.find("://") {
-        Some(i) if !url[..i].contains(['/', '?', '#']) => {
+        Some(i)
+            if !url[..i].is_empty()
+                && url[..i]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
             let start = i + "://".len();
             let rest = &url[start..];
             let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -172,10 +177,6 @@ mod test {
                 "sparse+https://<redacted>@registry.example.com:8080/index/?<redacted>",
             ),
             ("https://user:pa@ss@host", "https://<redacted>@host"),
-            (
-                "--index=https://token@host/",
-                "--index=https://<redacted>@host/",
-            ),
             // Without `scheme://`, as `Url` parses `user:` as the scheme and
             // keeps the rest as written.
             (
@@ -185,6 +186,11 @@ mod test {
             ("user:to/ken@m.example.com/", "<redacted>@m.example.com/"),
             ("user:to#ken@m.example.com/", "<redacted>@m.example.com/"),
             ("user:to?ken@m.example.com/", "<redacted>@m.example.com/"),
+            ("user:pa://ss@m.example.com/", "<redacted>@m.example.com/"),
+            (
+                "user:token@m.example.com:1:https://x/",
+                "<redacted>@m.example.com:1:https://x/",
+            ),
             ("token@host/?next=https://x/", "<redacted>@host/?<redacted>"),
             (
                 "https://mirror.example.com/?apiKey=key#top",

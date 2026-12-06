@@ -467,6 +467,16 @@ mod tests {
                 "abc",
             ),
             (
+                "https://github.com/=user:pa://ss@mirror.example.com/",
+                "`<redacted>@mirror.example.com/`",
+                "ss",
+            ),
+            (
+                "https://github.com/=user:token@m.example.com:1:https://x/",
+                "`<redacted>@m.example.com:1:https://x/`",
+                "token",
+            ),
+            (
                 "user:token@github.com/=https://mirror.example.com/",
                 "`<redacted>@github.com/`",
                 "token",
