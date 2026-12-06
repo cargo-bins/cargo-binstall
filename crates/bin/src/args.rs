@@ -1113,7 +1113,10 @@ mod test {
         ])
         .unwrap_err()
         .to_string();
-        assert!(err.contains("`TO` must be an http(s) url"), "{err}");
+        assert!(
+            err.contains("`https://<redacted>@m.example.com/?<redacted>` must be an http(s) url"),
+            "{err}"
+        );
         assert!(!err.contains("secret-p"), "{err}");
 
         let args = Args::try_parse_from([
