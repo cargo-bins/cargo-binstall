@@ -961,8 +961,7 @@ mod tests {
     async fn rejects_unknown_non_success_status() {
         let server = TestServer::bind().await;
         let url = server.url("/");
-        let server = server
-            .serve([b"HTTP/1.1 618 Unknown\r\nContent-Length: 4\r\nConnection: close\r\n\r\njunk"]);
+        let server = server.serve([empty_response("618 Unknown")]);
 
         let err = test_client(true).get(url).send(true).await.unwrap_err();
         let Error::Http(err) = err else {
