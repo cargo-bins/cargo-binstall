@@ -135,7 +135,8 @@ fn from_registry(
     })
 }
 
-/// The netrc file, parsed: empty if there is none, `None` if it can't be read.
+/// The netrc file, parsed: empty if there is none, `None` if it can't be found
+/// or read.
 fn read_netrc() -> Option<Netrc> {
     let path = Netrc::default_path()?;
     Netrc::load_from_path(&path)
