@@ -21,7 +21,7 @@ impl RegistryAuth {
         if token.is_empty() {
             return None;
         }
-        match sensitive_header_value(&token) {
+        match sensitive_header_value(token) {
             Ok(header) => Some(Self {
                 registry_name,
                 header,

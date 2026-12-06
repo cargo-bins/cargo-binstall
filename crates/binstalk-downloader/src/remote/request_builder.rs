@@ -1,5 +1,5 @@
 use std::{
-    fmt,
+    fmt, mem,
     ops::{Deref, DerefMut},
 };
 
@@ -22,10 +22,10 @@ pub use serde_json::Error as JsonError;
 /// A header value for a secret, such as a token, to pass to
 /// [`RequestBuilder::sensitive_header`] for each request.
 ///
-/// It is copied once, here: its clones share it, and it is zeroed once the
-/// last one is dropped. It is also left out of `Debug` output.
-pub fn sensitive_header_value(value: &SecretString) -> Result<HeaderValue, InvalidHeaderValue> {
-    sensitive_header(Zeroizing::new(value.as_bytes().to_vec()))
+/// It isn't copied: its clones share the buffer of `value`, which is zeroed
+/// once the last one is dropped. It is also left out of `Debug` output.
+pub fn sensitive_header_value(mut value: SecretString) -> Result<HeaderValue, InvalidHeaderValue> {
+    sensitive_header(Zeroizing::new(mem::take(&mut **value).into_bytes()))
 }
 
 /// A sensitive header value, which keeps `value` without copying it and
@@ -66,13 +66,15 @@ impl RequestBuilder {
         }
     }
 
-    /// Set a header whose value is a secret, such as a token, made with
-    /// [`sensitive_header_value`].
+    /// Set a header whose value is a secret, such as a token, best made
+    /// with [`sensitive_header_value`].
     ///
-    /// Unlike with [`RequestBuilder::header`], the value is left out of the
-    /// `Debug` output of the request, so that it does not end up in logs,
-    /// and it isn't copied.
-    pub fn sensitive_header(self, key: impl AsRef<str>, value: HeaderValue) -> Self {
+    /// Unlike with [`RequestBuilder::header`], the value is marked
+    /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
+    /// `Debug` output of the request and does not end up in logs, and it
+    /// isn't copied.
+    pub fn sensitive_header(self, key: impl AsRef<str>, mut value: HeaderValue) -> Self {
+        value.set_sensitive(true);
         Self {
             client: self.client,
             inner: self.inner.header(key.as_ref(), value),

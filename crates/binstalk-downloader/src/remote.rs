@@ -647,10 +647,7 @@ mod tests {
         let request = test_client(false)
             .get(url)
             .header("Accept", "text/plain")
-            .sensitive_header(
-                "Authorization",
-                sensitive_header_value(&SecretString::from_string("secret-token".into())).unwrap(),
-            );
+            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -659,6 +656,9 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
+
+        let value = sensitive_header_value(SecretString::from_string("secret-token".into()));
+        assert!(value.unwrap().is_sensitive());
     }
 
     #[cfg(feature = "hickory-dns")]

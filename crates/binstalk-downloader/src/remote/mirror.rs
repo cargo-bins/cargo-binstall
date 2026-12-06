@@ -140,8 +140,10 @@ impl Mirror {
 
     /// Sends `value` as the `Authorization` header to the mirror, e.g. a
     /// cargo registry token, which cargo sends as is, made with
-    /// [`sensitive_header_value`](super::sensitive_header_value).
-    pub fn with_authorization(mut self, value: HeaderValue) -> Self {
+    /// [`sensitive_header_value`](super::sensitive_header_value). It is
+    /// marked [sensitive](HeaderValue::set_sensitive).
+    pub fn with_authorization(mut self, mut value: HeaderValue) -> Self {
+        value.set_sensitive(true);
         self.auth = Some(value);
         self
     }
@@ -545,7 +547,7 @@ mod tests {
         let secret = |s: &str| SecretString::from_string(s.into());
         let token = mirror
             .clone()
-            .with_authorization(sensitive_header_value(&secret("Bearer secret")).unwrap());
+            .with_authorization(sensitive_header_value(secret("Bearer secret")).unwrap());
         assert!(token.has_credentials());
         assert_eq!(header(&token), "Bearer secret");
         assert!(header(&token).is_sensitive());
