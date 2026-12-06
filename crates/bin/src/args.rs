@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     env,
     ffi::OsString,
     fmt, mem,
@@ -16,6 +17,7 @@ use binstalk::{
     registry::Registry,
 };
 use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgOverride, Strategy};
+use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use clap_complete::Shell;
 use compact_str::CompactString;
@@ -591,10 +593,15 @@ pub struct Args {
         help_heading = "Options",
         long = "mirror",
         env = "BINSTALL_MIRRORS",
+        // Otherwise `--help` prints the credentials in `TO`.
+        hide_env_values = true,
         value_name = "FROM=TO",
-        value_delimiter = ' '
+        value_delimiter = ' ',
+        // Parsed by `take_mirrors`: clap's error would print the value, and
+        // `TO` may hold credentials.
+        value_parser = secret_string
     )]
-    pub(crate) mirrors: Vec<remote::Mirror>,
+    pub(crate) mirrors: Vec<SecretString>,
 
     /// Print logs in json format to be parsable.
     #[clap(help_heading = "Options", long)]
@@ -819,6 +826,10 @@ impl Default for RateLimit {
             request_count: NonZeroU64::new(1).unwrap(),
         }
     }
+}
+
+fn secret_string(value: &str) -> Result<SecretString, Infallible> {
+    Ok(SecretString::from_string(value.to_owned()))
 }
 
 /// Strategy for installing the package
@@ -1072,6 +1083,28 @@ mod test {
     use strum::VariantArray;
 
     use super::*;
+
+    #[test]
+    fn mirror_value_is_not_printed() {
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "mirrors")
+            .unwrap();
+        assert!(arg.is_hide_env_values_set());
+        assert!(
+            !format!(
+                "{:?}",
+                Args::parse_from([
+                    "cargo-binstall",
+                    "--mirror",
+                    "a=https://u:secret-p@m/",
+                    "ripgrep"
+                ])
+            )
+            .contains("secret-p")
+        );
+    }
 
     #[test]
     fn verify_cli() {
