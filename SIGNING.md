@@ -61,6 +61,8 @@ For just-in-time or "keyless" schemes, securely generating and passing the ephem
 ## Reference
 
 - `algorithm`: required, see below.
+  Binstall 1.29 and older can't read the `[package.metadata.binstall]` of a crate using an algorithm added later (anything but `"minisign"`) and fail to install it.
+  Newer versions skip the signature of an algorithm they don't know, or refuse the package with `--only-signed`.
 - `pubkey`: required, must be the public key.
 - `file`: optional, a template to specify the URL of the signature file. Defaults to `{ url }.sig` where `{ url }` is the download URL of the package.
 
@@ -86,7 +88,7 @@ Only packages downloaded from a GitHub release can be verified this way.
 After downloading a package, Binstall looks up the [attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) that the repository hosting the release has for its SHA-256 digest, with one GitHub API request, and accepts the package if one of them verifies and is either:
 
 - the release attestation GitHub makes for every asset of an [immutable release](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases), for this repository and release tag, or
-- provenance signed by a GitHub Actions workflow of this repository, for example with [`actions/attest`](https://github.com/actions/attest).
+- [SLSA provenance](https://slsa.dev/provenance/v1) signed by a GitHub Actions workflow of this repository, for example with [`actions/attest`](https://github.com/actions/attest) (`actions/attest-build-provenance`). Other attestations, such as SBOMs, are not accepted, as `gh attestation verify` does by default.
 
 Bundles are verified against the Sigstore public-good and GitHub trusted roots built into Binstall; no other request is made.
 For private repositories, a GitHub token is needed, as for downloading the package itself.

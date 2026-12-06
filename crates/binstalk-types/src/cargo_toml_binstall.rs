@@ -323,6 +323,11 @@ pub enum SigningAlgorithm {
     /// [GitHub artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
     /// of the release asset, made by the repository hosting the release
     GithubAttestations,
+
+    /// An algorithm added in a newer Binstall: its signatures are not
+    /// verified, and a package that must be signed is refused.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]

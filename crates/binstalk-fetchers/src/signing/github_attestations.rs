@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 
 use aws_lc_rs::digest;
 use binstalk_downloader::download::DataVerifier;
-use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhRelease};
+use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiError, GhRelease};
 use bytes::Bytes;
 use serde_json::Value;
 use sigstore_verify::{
@@ -28,9 +28,10 @@ use sigstore_verify::{
     trust_root::{SigstoreInstance, TrustedRoot},
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
+use tokio::time::sleep;
 use tracing::{debug, error};
 
-use crate::FetchError;
+use crate::{FetchError, gh_api_rate_limit_wait};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
 const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -39,6 +40,10 @@ const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const RELEASES_IDENTITY: &str = "https://dotcom.releases.github.com";
 
 const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
+
+/// The only predicate accepted from GitHub Actions workflows, as
+/// `gh attestation verify` does by default: not an SBOM, say.
+const SLSA_PROVENANCE: &str = "https://slsa.dev/provenance/v1";
 
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
@@ -69,13 +74,27 @@ impl GithubAttestationsVerifier {
             .expect("the data verifier must be validated before verify()");
         let repo = &self.release.repo;
 
-        let bundles: Vec<Value> = gh_api_client
-            .get_attestations(repo, &digest.to_hex())
-            .await?;
+        let bundles: Vec<Value> = loop {
+            match gh_api_client.get_attestations(repo, &digest.to_hex()).await {
+                Err(GhApiError::RateLimit { retry_after }) => {
+                    match gh_api_rate_limit_wait(retry_after) {
+                        Some(wait) => sleep(wait).await,
+                        None => return Err(GhApiError::RateLimit { retry_after }.into()),
+                    }
+                }
+                res => break res?,
+            }
+        };
         if bundles.is_empty() {
             error!(
-                "{}/{} has no GitHub attestation for this package",
-                repo.owner, repo.repo
+                "{}/{} has no GitHub attestation for this package{}",
+                repo.owner,
+                repo.repo,
+                if gh_api_client.has_gh_token() {
+                    ""
+                } else {
+                    " (or is private: that needs a GitHub token)"
+                }
             );
             return Err(FetchError::MissingSignature);
         }
@@ -108,25 +127,43 @@ impl GithubAttestationsVerifier {
         let bundle: Bundle =
             serde_json::from_value(bundle).map_err(|err| format!("malformed bundle: {err}"))?;
         let (instance, result) = verify_bundle(&bundle, digest)?;
+        // Both kinds are in-toto statements, which sigstore-verify checked
+        // name the digest.
+        let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
+            return Err("attestation has no in-toto statement".into());
+        };
+        let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
+            .map_err(|err| format!("malformed in-toto statement: {err}"))?;
+        self.attester(
+            instance,
+            result.identity().map(SubjectAltName::as_str),
+            result.issuer(),
+            result
+                .certificate()
+                .and_then(|cert| cert.ci_claims.source_repository_uri.as_deref()),
+            &statement,
+        )
+    }
 
+    /// Who made the verified `statement`, if they may attest this release:
+    /// GitHub itself for a release attestation, or a GitHub Actions workflow
+    /// of the repository for SLSA provenance.
+    fn attester(
+        &self,
+        instance: SigstoreInstance,
+        identity: Option<&str>,
+        issuer: Option<&str>,
+        source_repository: Option<&str>,
+        statement: &Statement,
+    ) -> Result<String, String> {
         let GhRelease { repo, tag } = &self.release;
         let full_name = format!("{}/{}", repo.owner, repo.repo);
-        let identity = result.identity().map(SubjectAltName::as_str);
+        let predicate_type = &statement.predicate_type;
 
-        // GitHub's own release attestation.
         if instance == SigstoreInstance::GitHub && identity == Some(RELEASES_IDENTITY) {
-            let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
-                return Err("release attestation has no in-toto statement".into());
-            };
-            let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
-                .map_err(|err| format!("malformed in-toto statement: {err}"))?;
-            if !statement
-                .predicate_type
-                .starts_with(RELEASE_PREDICATE_PREFIX)
-            {
+            if !predicate_type.starts_with(RELEASE_PREDICATE_PREFIX) {
                 return Err(format!(
-                    "release attestation has unexpected predicate type {:?}",
-                    statement.predicate_type
+                    "release attestation has unexpected predicate type {predicate_type:?}"
                 ));
             }
             let attested_repo = statement.predicate["repository"]
@@ -142,68 +179,61 @@ impl GithubAttestationsVerifier {
             return Ok(format!("GitHub release attestation of {full_name}@{tag}"));
         }
 
-        // Provenance signed by a GitHub Actions workflow of the repository.
-        if result.issuer() == Some(ACTIONS_ISSUER)
-            && let Some(certificate) = result.certificate()
-        {
-            let claims = &certificate.ci_claims;
-            let source = claims.source_repository_uri.as_deref().unwrap_or_default();
+        if issuer == Some(ACTIONS_ISSUER) {
             let expected = format!("https://github.com/{full_name}");
+            let source = source_repository.unwrap_or_default();
             if !source.eq_ignore_ascii_case(&expected) {
                 return Err(format!(
                     "attestation was made for {source:?}, not {expected}"
                 ));
             }
-            let workflow = claims
-                .build_signer_uri
-                .as_deref()
-                .or(identity)
-                .unwrap_or(&expected);
+            if predicate_type != SLSA_PROVENANCE {
+                return Err(format!(
+                    "attestation by {expected} is a {predicate_type:?}, not SLSA provenance"
+                ));
+            }
+            // The signing workflow, e.g. `https://github.com/o/r/.github/workflows/release.yml@refs/tags/v1`.
+            let workflow = identity.unwrap_or(&expected);
             return Ok(format!("GitHub attestation by {workflow}"));
         }
 
         Err(format!(
             "attestation was signed by {}, issued by {}, neither GitHub releases nor GitHub Actions",
             identity.unwrap_or("an unknown identity"),
-            result.issuer().unwrap_or("an unknown issuer"),
+            issuer.unwrap_or("an unknown issuer"),
         ))
     }
 }
 
-/// Verify `bundle` over `digest` with the trusted roots of Sigstore's
-/// public-good instance and of GitHub's, returning the instance it verifies
-/// with. Who signed it is left for the caller to check.
+/// Verify `bundle` over `digest`, returning the Sigstore instance it was
+/// made with. Who signed it is left for the caller to check.
 fn verify_bundle(
     bundle: &Bundle,
     digest: &Sha256Hash,
 ) -> Result<(SigstoreInstance, VerificationResult), String> {
-    let mut errors = Vec::new();
-    for instance in [SigstoreInstance::PublicGood, SigstoreInstance::GitHub] {
-        let policy = match instance {
-            // GitHub's instance has neither a transparency log nor
-            // certificate transparency: its bundles carry RFC 3161 timestamps
-            // instead, which are still verified, as `gh attestation verify`
-            // does.
-            SigstoreInstance::GitHub => VerificationPolicy::any_identity()
-                .skip_tlog_unsafe()
-                .skip_sct(),
-            _ => VerificationPolicy::any_identity(),
-        };
-        let result = TrustedRoot::from_embedded(instance)
-            .map_err(|err| err.to_string())
-            .and_then(|root| {
-                sigstore_verify::verify(digest, bundle, &policy, &root)
-                    .map_err(|err| err.to_string())
-            });
-        match result {
-            Ok(result) => return Ok((instance, result)),
-            Err(err) => {
-                debug!(?instance, "bundle does not verify: {err}");
-                errors.push(format!("{instance:?} instance: {err}"));
-            }
-        }
-    }
-    Err(errors.join("; "))
+    // Bundles of Sigstore's public-good instance always carry transparency
+    // log entries, GitHub's never do: its instance has neither a transparency
+    // log nor certificate transparency, and its bundles carry RFC 3161
+    // timestamps instead, which are still verified, as
+    // `gh attestation verify` does. Both roots are trusted either way.
+    let (instance, policy) = if bundle.verification_material.tlog_entries.is_empty() {
+        let policy = VerificationPolicy::any_identity()
+            .skip_tlog_unsafe()
+            .skip_sct();
+        (SigstoreInstance::GitHub, policy)
+    } else {
+        (
+            SigstoreInstance::PublicGood,
+            VerificationPolicy::any_identity(),
+        )
+    };
+    TrustedRoot::from_embedded(instance)
+        .map_err(|err| err.to_string())
+        .and_then(|root| {
+            sigstore_verify::verify(digest, bundle, &policy, &root).map_err(|err| err.to_string())
+        })
+        .map(|result| (instance, result))
+        .map_err(|err| format!("{instance:?} instance: {err}"))
 }
 
 struct DigestRecorder<'a> {
@@ -303,6 +333,31 @@ mod tests {
         verifier("cargo-bins", "cargo-binstall", "v1.27.0")
             .attested_by(release, &digest())
             .unwrap_err();
+    }
+
+    /// Only SLSA provenance is accepted from a workflow of the repository.
+    #[test]
+    fn provenance_predicate_type() {
+        let statement = |predicate_type: &str| -> Statement {
+            serde_json::from_value(serde_json::json!({
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{"name": "x", "digest": {"sha256": DIGEST}}],
+                "predicateType": predicate_type,
+            }))
+            .unwrap()
+        };
+        let attester = |predicate_type| {
+            verifier("cargo-bins", "cargo-binstall", "v1.28.0").attester(
+                SigstoreInstance::PublicGood,
+                Some("https://github.com/cargo-bins/cargo-binstall/.github/workflows/release-cli.yml@refs/heads/main"),
+                Some(ACTIONS_ISSUER),
+                Some("https://github.com/cargo-bins/cargo-binstall"),
+                &statement(predicate_type),
+            )
+        };
+        attester(SLSA_PROVENANCE).unwrap();
+        attester("https://spdx.dev/Document/v2.3").unwrap_err();
+        attester("https://in-toto.io/attestation/release/v0.2").unwrap_err();
     }
 
     #[test]

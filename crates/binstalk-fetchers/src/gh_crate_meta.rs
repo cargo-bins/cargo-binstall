@@ -545,10 +545,15 @@ impl GhCrateMetaFound {
         let signing = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => None,
             (SignaturePolicy::Require, None) => {
-                match SignatureVerifier::github_attestations(&resolved.url) {
-                    Some(_) => Some((SigningAlgorithm::GithubAttestations, "".into())),
-                    None => return Err(FetchError::MissingSignature),
+                if !SignatureVerifier::has_github_attestations(&resolved.url) {
+                    return Err(FetchError::MissingSignature);
                 }
+                Some((SigningAlgorithm::GithubAttestations, "".into()))
+            }
+            (SignaturePolicy::IfPresent, Some(config))
+                if config.algorithm == SigningAlgorithm::Unknown =>
+            {
+                None
             }
             (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
@@ -574,6 +579,15 @@ impl GhCrateMetaFound {
                     Some(verifier) => verifier,
                     None => return Err(FetchError::MissingSignature),
                 }
+            }
+            // Signed with an algorithm from a newer Binstall.
+            (SignaturePolicy::IfPresent, Some(config))
+                if config.algorithm == SigningAlgorithm::Unknown =>
+            {
+                warn!(
+                    "Package is signed with an algorithm this version of Binstall doesn't know, skipping signature verification"
+                );
+                SignatureVerifier::Noop
             }
             #[cfg(not(feature = "github-attestations"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
