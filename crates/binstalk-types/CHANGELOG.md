@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.12.0...binstalk-types-v0.13.0) - 2026-12-06
+
+### Added
+
+- `--mirror FROM=TO` to send requests for a url prefix to a mirror ([#2894](https://github.com/cargo-bins/cargo-binstall/pull/2894))
+- Add `cfg(binstall_version_at_least = "MAJOR.MINOR")` for overrides ([#2889](https://github.com/cargo-bins/cargo-binstall/pull/2889))
+
 ## [0.12.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.11.0...binstalk-types-v0.12.0) - 2026-11-28
 
 ### Fixed
