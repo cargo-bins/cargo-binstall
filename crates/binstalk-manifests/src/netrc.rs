@@ -213,12 +213,12 @@ fn line_start(input: &mut &str) -> ModalResult<()> {
 }
 
 /// What separates tokens, as for curl: any other character, such as a
-/// no-break space, is part of one.
+/// no-break space, is part of one. `\n` is last, for [`blanks`].
 const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
 
 /// The blanks up to the end of the line.
 fn blanks<'a>(input: &mut &'a str) -> ModalResult<&'a str> {
-    take_while(0.., [' ', '\t', '\r']).parse_next(input)
+    take_while(0.., &BLANKS[..3]).parse_next(input)
 }
 
 /// The `machine`s of a netrc file that have a `login` and a `password`, by
