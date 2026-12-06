@@ -24,13 +24,14 @@ use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiError, GhRelease};
 use bytes::Bytes;
 use serde_json::Value;
 use sigstore_verify::{
-    SubjectAltName, VerificationPolicy, VerificationResult,
-    trust_root::{SigstoreInstance, TrustedRoot},
+    SubjectAltName, VerificationPolicy,
+    trust_root::SigstoreInstance,
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
 use tokio::time::sleep;
 use tracing::{debug, error};
 
+use super::sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle};
 use crate::{FetchError, gh_api_rate_limit_wait};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
@@ -40,10 +41,6 @@ const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const RELEASES_IDENTITY: &str = "https://dotcom.releases.github.com";
 
 const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
-
-/// The only predicate accepted from GitHub Actions workflows, as
-/// `gh attestation verify` does by default: not an SBOM, say.
-const SLSA_PROVENANCE: &str = "https://slsa.dev/provenance/v1";
 
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
@@ -126,7 +123,9 @@ impl GithubAttestationsVerifier {
     fn attested_by(&self, bundle: Value, digest: &Sha256Hash) -> Result<String, String> {
         let bundle: Bundle =
             serde_json::from_value(bundle).map_err(|err| format!("malformed bundle: {err}"))?;
-        let (instance, result) = verify_bundle(&bundle, digest)?;
+        // Who signed it is checked by `attester`.
+        let (instance, result) =
+            verify_bundle(&bundle, digest, VerificationPolicy::any_identity())?;
         // Both kinds are in-toto statements, which sigstore-verify checked
         // name the digest.
         let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
@@ -205,37 +204,6 @@ impl GithubAttestationsVerifier {
     }
 }
 
-/// Verify `bundle` over `digest`, returning the Sigstore instance it was
-/// made with. Who signed it is left for the caller to check.
-fn verify_bundle(
-    bundle: &Bundle,
-    digest: &Sha256Hash,
-) -> Result<(SigstoreInstance, VerificationResult), String> {
-    // Bundles of Sigstore's public-good instance always carry transparency
-    // log entries, GitHub's never do: its instance has neither a transparency
-    // log nor certificate transparency, and its bundles carry RFC 3161
-    // timestamps instead, which are still verified, as
-    // `gh attestation verify` does. Both roots are trusted either way.
-    let (instance, policy) = if bundle.verification_material.tlog_entries.is_empty() {
-        let policy = VerificationPolicy::any_identity()
-            .skip_tlog_unsafe()
-            .skip_sct();
-        (SigstoreInstance::GitHub, policy)
-    } else {
-        (
-            SigstoreInstance::PublicGood,
-            VerificationPolicy::any_identity(),
-        )
-    };
-    TrustedRoot::from_embedded(instance)
-        .map_err(|err| err.to_string())
-        .and_then(|root| {
-            sigstore_verify::verify(digest, bundle, &policy, &root).map_err(|err| err.to_string())
-        })
-        .map(|result| (instance, result))
-        .map_err(|err| format!("{instance:?} instance: {err}"))
-}
-
 struct DigestRecorder<'a> {
     digest: &'a OnceLock<Sha256Hash>,
     context: Option<digest::Context>,
@@ -251,10 +219,7 @@ impl DataVerifier for DigestRecorder<'_> {
     /// The digest is checked by [`GithubAttestationsVerifier::verify`].
     fn validate(&mut self) -> bool {
         if let Some(context) = self.context.take() {
-            let digest = context.finish().as_ref().try_into();
-            let _ = self.digest.set(Sha256Hash::new(
-                digest.expect("SHA-256 digests are 32 bytes"),
-            ));
+            let _ = self.digest.set(sha256(context));
         }
         true
     }
