@@ -37,7 +37,7 @@ pub use mirror::{Mirror, MirrorError};
 mod proxy;
 
 mod request_builder;
-pub use request_builder::{Body, GetResponse, RequestBuilder, Response};
+pub use request_builder::{Body, GetResponse, RequestBuilder, Response, sensitive_header_value};
 
 mod tls_version;
 pub use tls_version::TLSVersion;
@@ -629,6 +629,8 @@ fn parse_header_ratelimit_reset_with_current_time(
 mod tests {
     use super::*;
 
+    use binstalk_types::SecretString;
+
     use crate::test_server::{TestServer, empty_response};
 
     fn epoch(secs: u64) -> Duration {
@@ -673,7 +675,7 @@ mod tests {
         let request = test_client(false)
             .get(url)
             .header("Accept", "text/plain")
-            .sensitive_header("Authorization", "secret-token");
+            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -682,6 +684,13 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
+
+        let token = SecretString::from_string("secret-token".into());
+        let ptr = token.as_ptr();
+        let value = sensitive_header_value(token).unwrap();
+        assert!(value.is_sensitive());
+        // Moved, not copied.
+        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     #[cfg(feature = "hickory-dns")]

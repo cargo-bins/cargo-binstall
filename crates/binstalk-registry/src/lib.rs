@@ -368,6 +368,14 @@ mod test {
     }
 
     #[test]
+    fn registry_auth_needs_a_valid_header() {
+        let auth = |token: &str| RegistryAuth::new(None, SecretString::from_string(token.into()));
+        assert_eq!(auth("Bearer t").unwrap().header(), "Bearer t");
+        assert!(auth("").is_none());
+        assert!(auth("a\nb").is_none());
+    }
+
+    #[test]
     fn authentication_required_hides_credentials() {
         let url = Url::parse("https://user:fake-secret@example.com/index/config.json").unwrap();
         let err = RegistryError::AuthenticationRequired(Box::new(url));
