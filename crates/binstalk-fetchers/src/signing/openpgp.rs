@@ -22,13 +22,13 @@ use pgp::{
 };
 use rsa::traits::PublicKeyParts;
 use sync_wrapper::SyncWrapper;
-use tracing::{error, trace};
+use tracing::{error, trace, warn};
 
 use crate::FetchError;
 
 type Hasher = Box<dyn digest::DynDigest + Send>;
 
-/// Most signatures looked at in a signature file: each one is hashed over
+/// Most signatures read from a signature file: each one may be hashed over
 /// the whole package.
 const MAX_SIGNATURES: usize = 16;
 
@@ -43,23 +43,19 @@ pub struct OpenPgpVerifier {
 impl OpenPgpVerifier {
     pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
-        let certs = SignedPublicKey::from_string_many(pubkey)
-            .and_then(|(certs, _)| certs.collect::<Result<Vec<_>, _>>())
-            .map_err(|err| {
-                error!("Package public key is invalid: {err}");
-                FetchError::InvalidSignature
-            })?;
+        let certs = parse_certs(pubkey).map_err(|err| {
+            error!("Package public key is invalid: {err}");
+            FetchError::InvalidSignature
+        })?;
         // `pubkey` is trusted, so a revocation in it is enough.
         let (certs, revoked): (Vec<_>, Vec<_>) = certs
             .into_iter()
             .partition(|cert| cert.details.revocation_signatures.is_empty());
+        for cert in &revoked {
+            warn!("Package public key {:X} is revoked", cert.fingerprint());
+        }
         if certs.is_empty() {
-            error!(
-                "Package public key {} is revoked",
-                revoked
-                    .first()
-                    .map_or_else(String::new, |cert| format!("{:X}", cert.fingerprint()))
-            );
+            error!("All of the package's public keys are revoked");
             return Err(FetchError::InvalidSignature);
         }
 
@@ -85,12 +81,10 @@ impl OpenPgpVerifier {
                     false
                 }
             })
-            .take(MAX_SIGNATURES)
             .collect();
         if signatures.is_empty() {
             error!(
-                "Signature was not made by the package's public key {:X}{}{}",
-                certs[0].fingerprint(),
+                "Signature was not made by any of the package's public keys{}{}",
                 if rejected.is_empty() { "" } else { ": " },
                 rejected.join("; "),
             );
@@ -156,7 +150,16 @@ fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String>
     }
     if let Some(subpacket) = config
         .hashed_subpackets()
-        .find(|p| p.is_critical && matches!(p.typ(), SubpacketType::Other(_)))
+        // No notation is known, so a critical one can't be honoured.
+        .find(|p| {
+            p.is_critical
+                && matches!(
+                    p.typ(),
+                    SubpacketType::Notation
+                        | SubpacketType::Experimental(_)
+                        | SubpacketType::Other(_)
+                )
+        })
     {
         return Err(format!("unknown critical subpacket {:?}", subpacket.typ()));
     }
@@ -212,10 +215,30 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     }
 }
 
-/// The signatures in `data`, armored or not.
+/// The certificates in `pubkey`, which must be exactly one armored block:
+/// rPGP only reads the first one.
+fn parse_certs(pubkey: &str) -> Result<Vec<SignedPublicKey>, String> {
+    let blocks = pubkey
+        .lines()
+        .filter(|line| line.trim_start().starts_with("-----BEGIN "))
+        .count();
+    if blocks != 1 {
+        return Err(format!("expected one armored block, found {blocks}"));
+    }
+    let certs = SignedPublicKey::from_string_many(pubkey)
+        .and_then(|(certs, _)| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|err| err.to_string())?;
+    if certs.is_empty() {
+        return Err("no certificate in it".into());
+    }
+    Ok(certs)
+}
+
+/// The first [`MAX_SIGNATURES`] signatures in `data`, armored or not.
 fn parse_signatures(data: &[u8]) -> pgp::errors::Result<Vec<Signature>> {
     DetachedSignature::from_reader_many_buf(data)?
         .0
+        .take(MAX_SIGNATURES)
         .map(|s| s.map(|s| s.signature))
         .collect()
 }

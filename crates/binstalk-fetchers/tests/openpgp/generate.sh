@@ -73,6 +73,11 @@ sign revoked revoked.sig
 sed -n '/BEGIN/,$p' "$GNUPGHOME/openpgp-revocs.d/$(fpr revoked).rev" | sed 's/^://' |
     "${gpg[@]}" --import
 "${gpg[@]}" --armor --export binstall-test-revoked >revoked.asc
+# Signatures with a critical notation, which GnuPG reports as BAD, and with a
+# non-critical one.
+gen notation ed25519 sign
+sign notation notation-critical.sig --sig-notation '!foo@example.com=bar'
+sign notation notation.sig --sig-notation 'foo@example.com=bar'
 sign ed25519 ed25519.sig.asc --armor
 sign nistp256 nistp256-sha512.sig --digest-algo SHA512
 sign ed25519 ed25519-sha1.sig --digest-algo SHA1
@@ -80,7 +85,7 @@ sign ed25519 ed25519-text.sig --textmode
 # Signed by two keys, of which the package only trusts one.
 "${gpg[@]}" -u binstall-test-rsa3072 -u binstall-test-ed25519 --detach-sign -o two-signers.sig message
 
-for key in ed25519 rsa3072 nistp256 nistp384 nistp521 subkey dsa-primary; do
+for key in ed25519 rsa3072 nistp256 nistp384 nistp521 subkey dsa-primary notation; do
     "${gpg[@]}" --verify "$key.sig" message
 done
 

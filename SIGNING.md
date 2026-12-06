@@ -101,8 +101,8 @@ This writes the binary `package-name.tar.zst.sig`, the default signature file na
 A signature from any key or subkey in `pubkey` is accepted, and when the signature file holds several signatures, one valid signature among the first 16 is enough.
 
 Supported are v4 and v6 (RFC 9580) keys using RSA (2048 to 8192 bits), DSA (2048 bits or more), ECDSA over NIST P-256/384/521, Ed25519 or Ed448, and signatures over SHA-256 or stronger.
-Text-mode (`--textmode`), cleartext and inline signatures are not supported.
-`pubkey` may hold several certificates (`gpg --armor --export A B`), for example while rotating keys.
+Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical notations (`--sig-notation '!...'`), are not supported.
+`pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
 The keys are trusted as written in the Cargo.toml: Binstall doesn't check their self-signatures or expiry, but skips a key or subkey that carries a revocation signature, so export the key again after revoking it.
 An expired signature is rejected.
 

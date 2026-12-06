@@ -40,6 +40,7 @@ const VALID: &[(&str, &[u8])] = &[
     (key!("v6"), fixture!("v6.sig")),
     (key!("two-certs"), fixture!("ed25519.sig")),
     (key!("two-certs"), fixture!("rsa3072.sig")),
+    (key!("notation"), fixture!("notation.sig")),
 ];
 
 #[test]
@@ -108,6 +109,8 @@ fn rejected_signatures() {
     // Revoked keys and subkeys.
     assert!(OpenPgpVerifier::new(key!("revoked"), fixture!("revoked.sig")).is_err());
     assert!(OpenPgpVerifier::new(key!("revoked-subkey"), fixture!("revoked-subkey.sig")).is_err());
+    // A critical notation, which can't be honoured.
+    assert!(OpenPgpVerifier::new(key!("notation"), fixture!("notation-critical.sig")).is_err());
     // rPGP can't verify Brainpool curves.
     assert!(!verify(key!("brainpool"), fixture!("brainpool.sig"), MESSAGE).unwrap());
 }
@@ -122,4 +125,30 @@ fn malformed() {
     assert!(OpenPgpVerifier::new(&key.replace("PUBLIC KEY", "PRIVATE KEY"), sig).is_err());
     // A minisign signature.
     assert!(OpenPgpVerifier::new(key, b"untrusted comment: x\nRUQ=\n").is_err());
+}
+
+#[test]
+fn one_armored_block() {
+    let sig = fixture!("ed25519.sig");
+    // rPGP would only read the first block.
+    let two = format!("{}{}", key!("ed25519"), key!("rsa3072"));
+    assert!(OpenPgpVerifier::new(&two, sig).is_err());
+    // As when GnuPG's revocation certificate is appended to the key.
+    let revocation = format!(
+        "{}\n-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: This is a revocation certificate\n\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        key!("ed25519")
+    );
+    assert!(OpenPgpVerifier::new(&revocation, sig).is_err());
+}
+
+#[test]
+fn signature_limit() {
+    // Only the first MAX_SIGNATURES signatures are read.
+    let signatures = |others: usize| {
+        let mut signatures = fixture!("rsa3072.sig").repeat(others);
+        signatures.extend_from_slice(fixture!("ed25519.sig"));
+        signatures
+    };
+    assert!(verify(key!("ed25519"), &signatures(MAX_SIGNATURES - 1), MESSAGE).unwrap());
+    assert!(OpenPgpVerifier::new(key!("ed25519"), &signatures(MAX_SIGNATURES)).is_err());
 }
