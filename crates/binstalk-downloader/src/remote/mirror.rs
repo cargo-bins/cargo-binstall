@@ -1,7 +1,7 @@
 use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use binstalk_types::{MirrorEntry, SecretString, SecretUrl, redact_url_userinfo};
+use binstalk_types::{SecretString, SecretUrl, redact_url_userinfo};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
@@ -183,19 +183,22 @@ impl Mirror {
     }
 }
 
-/// As in binstall.toml's `[mirrors]`.
-impl MirrorEntry for Mirror {
+/// From binstall.toml's `[mirrors]` `FROM = TO`.
+impl TryFrom<(String, SecretString)> for Mirror {
     type Error = MirrorError;
 
-    fn from_entry(from: &str, to: SecretString) -> Result<Self, Self::Error> {
-        Self::parse(from, &to)
+    fn try_from((from, to): (String, SecretString)) -> Result<Self, Self::Error> {
+        Self::parse(&from, &to)
     }
+}
 
-    fn entry(&self) -> (&str, &str) {
-        let to = self
+/// Back to binstall.toml's `FROM = TO`, `TO` with its credentials.
+impl<'a> From<&'a Mirror> for (&'a str, &'a str) {
+    fn from(mirror: &'a Mirror) -> Self {
+        let to = mirror
             .to_with_credentials()
-            .map_or(self.to.as_str(), |to| to.as_str());
-        (self.from.as_str(), to)
+            .map_or(mirror.to.as_str(), |to| to.as_str());
+        (mirror.from.as_str(), to)
     }
 }
 

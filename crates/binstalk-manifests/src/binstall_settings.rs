@@ -1,13 +1,13 @@
 //! binstall's settings, `binstall.toml` in the cargo home by default.
 
 use std::{
-    convert::Infallible,
+    fmt,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
-use binstalk_types::{MirrorEntry, SecretString, cargo_toml_binstall::Strategy};
+use binstalk_types::{SecretString, cargo_toml_binstall::Strategy};
 use compact_str::CompactString;
 use fs_lock::FileLock;
 use miette::Diagnostic;
@@ -18,8 +18,19 @@ use tracing::debug;
 use zeroize::Zeroizing;
 
 /// The settings, with the mirrors of `[mirrors]` as `M`.
+///
+/// `M` is made from a `FROM = TO` entry with `TryFrom`, whose error must not
+/// hold `TO`, which may have credentials, and turned back into one with
+/// `From<&M>`, `TO` with its credentials. Its `Debug` must not show them: the
+/// settings are logged.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, bound = "M: MirrorEntry")]
+#[serde(
+    default,
+    bound(
+        serialize = "for<'a> &'a M: Into<(&'a str, &'a str)>",
+        deserialize = "M: TryFrom<(String, SecretString), Error: fmt::Display>"
+    )
+)]
 pub struct Settings<M = RawMirror> {
     pub confirm: bool,
     pub install_path: Option<PathBuf>,
@@ -57,46 +68,55 @@ pub struct RawMirror {
     pub to: SecretString,
 }
 
-impl MirrorEntry for RawMirror {
-    type Error = Infallible;
-
-    fn from_entry(from: &str, to: SecretString) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<(String, SecretString)> for RawMirror {
+    fn from((from, to): (String, SecretString)) -> Self {
+        Self {
             from: from.into(),
             to,
-        })
+        }
     }
+}
 
-    fn entry(&self) -> (&str, &str) {
-        (&self.from, &self.to)
+impl<'a> From<&'a RawMirror> for (&'a str, &'a str) {
+    fn from(mirror: &'a RawMirror) -> Self {
+        (&mirror.from, &mirror.to)
     }
 }
 
 mod mirrors_table {
     use std::{fmt, marker::PhantomData};
 
-    use binstalk_types::{MirrorEntry, SecretString};
+    use binstalk_types::SecretString;
     use serde::{
         Deserializer, Serializer,
         de::{self, MapAccess, Unexpected, Visitor},
     };
 
-    pub(super) fn serialize<M: MirrorEntry, S: Serializer>(
+    pub(super) fn serialize<M, S: Serializer>(
         mirrors: &[M],
         serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(mirrors.iter().map(M::entry))
+    ) -> Result<S::Ok, S::Error>
+    where
+        for<'a> &'a M: Into<(&'a str, &'a str)>,
+    {
+        serializer.collect_map(mirrors.iter().map(Into::into))
     }
 
-    pub(super) fn deserialize<'de, M: MirrorEntry, D: Deserializer<'de>>(
+    pub(super) fn deserialize<'de, M, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Vec<M>, D::Error> {
+    ) -> Result<Vec<M>, D::Error>
+    where
+        M: TryFrom<(String, SecretString), Error: fmt::Display>,
+    {
         deserializer.deserialize_map(Table(PhantomData))
     }
 
     struct Table<M>(PhantomData<M>);
 
-    impl<'de, M: MirrorEntry> Visitor<'de> for Table<M> {
+    impl<'de, M> Visitor<'de> for Table<M>
+    where
+        M: TryFrom<(String, SecretString), Error: fmt::Display>,
+    {
         type Value = Vec<M>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -112,7 +132,7 @@ mod mirrors_table {
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut mirrors = Vec::with_capacity(map.size_hint().unwrap_or_default());
             while let Some((from, to)) = map.next_entry::<String, String>()? {
-                let mirror = M::from_entry(&from, SecretString::from_string(to))
+                let mirror = M::try_from((from, SecretString::from_string(to)))
                     .map_err(de::Error::custom)?;
                 mirrors.push(mirror);
             }
@@ -168,7 +188,11 @@ impl SettingsError {
     }
 }
 
-impl<M: MirrorEntry> Settings<M> {
+impl<M> Settings<M>
+where
+    M: TryFrom<(String, SecretString), Error: fmt::Display> + fmt::Debug,
+    for<'a> &'a M: Into<(&'a str, &'a str)>,
+{
     pub fn telemetry_consent(&mut self, enable: bool) {
         self.telemetry.consent_asked = true;
         self.telemetry.enabled = enable;
@@ -309,7 +333,7 @@ mod test {
         assert!(settings.confirm);
         assert!(settings.telemetry.enabled && settings.telemetry.consent_asked);
         assert_eq!(
-            settings.mirrors[0].entry(),
+            <(&str, &str)>::from(&settings.mirrors[0]),
             ("https://github.com/", "https://m.example.com/")
         );
 
