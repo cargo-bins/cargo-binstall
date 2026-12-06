@@ -16,7 +16,7 @@
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 
 use aws_lc_rs::digest;
 use binstalk_downloader::download::DataVerifier;
@@ -24,9 +24,9 @@ use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhRelease};
 use bytes::Bytes;
 use serde_json::Value;
 use sigstore_verify::{
-    SubjectAltName, VerificationPolicy, VerificationResult, Verifier,
+    SubjectAltName, VerificationPolicy, VerificationResult,
     trust_root::{SigstoreInstance, TrustedRoot},
-    types::{Bundle, Sha256Hash, SignatureContent},
+    types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
 use tracing::{debug, error};
 
@@ -80,12 +80,11 @@ impl GithubAttestationsVerifier {
             return Err(FetchError::MissingSignature);
         }
 
-        let count = bundles.len();
         // Only reported if no bundle is accepted: a repository can have other
         // attestations of the package, an SBOM say, next to its provenance.
         let mut reasons = Vec::new();
         for bundle in bundles {
-            match self.verify_bundle(bundle, digest) {
+            match self.attested_by(bundle, digest) {
                 Ok(attested_by) => return Ok(attested_by),
                 Err(reason) => {
                     debug!("Rejected a GitHub attestation of the package: {reason}");
@@ -95,7 +94,8 @@ impl GithubAttestationsVerifier {
         }
 
         error!(
-            "None of the {count} GitHub attestations of the package is valid and made by {}/{}: {}",
+            "None of the {} GitHub attestations of the package is valid and made by {}/{}: {}",
+            reasons.len(),
             repo.owner,
             repo.repo,
             reasons.join("; ")
@@ -103,51 +103,36 @@ impl GithubAttestationsVerifier {
         Err(FetchError::InvalidSignature)
     }
 
-    fn verify_bundle(&self, bundle: Value, digest: &Sha256Hash) -> Result<String, String> {
+    /// Verify `bundle` and check that it was made for this release.
+    fn attested_by(&self, bundle: Value, digest: &Sha256Hash) -> Result<String, String> {
         let bundle: Bundle =
             serde_json::from_value(bundle).map_err(|err| format!("malformed bundle: {err}"))?;
+        let (instance, result) = verify_bundle(&bundle, digest)?;
 
-        let mut last_err = None;
-        for instance in [SigstoreInstance::PublicGood, SigstoreInstance::GitHub] {
-            let (verifier, policy) = verifier(instance)?;
-            match verifier.verify(digest, &bundle, policy) {
-                Ok(result) => return self.check_signer(instance, &result, &bundle),
-                Err(err) => {
-                    debug!(?instance, "bundle does not verify: {err}");
-                    last_err = Some(err);
-                }
-            }
-        }
-        Err(format!(
-            "invalid bundle: {}",
-            last_err.expect("tried at least one instance")
-        ))
-    }
-
-    /// Check that the verified `bundle` was made for this release.
-    fn check_signer(
-        &self,
-        instance: SigstoreInstance,
-        result: &VerificationResult,
-        bundle: &Bundle,
-    ) -> Result<String, String> {
         let GhRelease { repo, tag } = &self.release;
         let full_name = format!("{}/{}", repo.owner, repo.repo);
-
         let identity = result.identity().map(SubjectAltName::as_str);
 
         // GitHub's own release attestation.
         if instance == SigstoreInstance::GitHub && identity == Some(RELEASES_IDENTITY) {
-            let statement = statement(bundle)?;
-            let predicate_type = statement["predicateType"].as_str().unwrap_or_default();
-            if !predicate_type.starts_with(RELEASE_PREDICATE_PREFIX) {
+            let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
+                return Err("release attestation has no in-toto statement".into());
+            };
+            let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
+                .map_err(|err| format!("malformed in-toto statement: {err}"))?;
+            if !statement
+                .predicate_type
+                .starts_with(RELEASE_PREDICATE_PREFIX)
+            {
                 return Err(format!(
-                    "release attestation has unexpected predicate type {predicate_type:?}"
+                    "release attestation has unexpected predicate type {:?}",
+                    statement.predicate_type
                 ));
             }
-            let predicate = &statement["predicate"];
-            let attested_repo = predicate["repository"].as_str().unwrap_or_default();
-            let attested_tag = predicate["tag"].as_str().unwrap_or_default();
+            let attested_repo = statement.predicate["repository"]
+                .as_str()
+                .unwrap_or_default();
+            let attested_tag = statement.predicate["tag"].as_str().unwrap_or_default();
             // Owner and repository names are case-insensitive on GitHub.
             if !attested_repo.eq_ignore_ascii_case(&full_name) || attested_tag != tag {
                 return Err(format!(
@@ -158,11 +143,10 @@ impl GithubAttestationsVerifier {
         }
 
         // Provenance signed by a GitHub Actions workflow of the repository.
-        if result.issuer() == Some(ACTIONS_ISSUER) {
-            let claims = &result
-                .certificate()
-                .ok_or("verified bundle has no certificate")?
-                .ci_claims;
+        if result.issuer() == Some(ACTIONS_ISSUER)
+            && let Some(certificate) = result.certificate()
+        {
+            let claims = &certificate.ci_claims;
             let source = claims.source_repository_uri.as_deref().unwrap_or_default();
             let expected = format!("https://github.com/{full_name}");
             if !source.eq_ignore_ascii_case(&expected) {
@@ -186,56 +170,40 @@ impl GithubAttestationsVerifier {
     }
 }
 
-/// The in-toto statement a DSSE bundle signs.
-fn statement(bundle: &Bundle) -> Result<Value, String> {
-    match &bundle.content {
-        SignatureContent::DsseEnvelope(envelope) => {
-            serde_json::from_slice(envelope.payload.as_bytes())
-                .map_err(|err| format!("malformed in-toto statement: {err}"))
-        }
-        _ => Err("bundle has no in-toto statement".into()),
-    }
-}
-
-/// The verifier and policy for bundles of `instance`, built once.
-fn verifier(instance: SigstoreInstance) -> Result<&'static (Verifier, VerificationPolicy), String> {
-    static PUBLIC_GOOD: LazyLock<Result<(Verifier, VerificationPolicy), String>> =
-        LazyLock::new(|| {
-            // Who signed is checked by `check_signer`.
-            build(
-                SigstoreInstance::PublicGood,
-                VerificationPolicy::any_identity(),
-            )
-        });
-    static GITHUB: LazyLock<Result<(Verifier, VerificationPolicy), String>> = LazyLock::new(|| {
-        // GitHub's instance has neither a transparency log nor certificate
-        // transparency: its bundles carry RFC 3161 timestamps instead, which
-        // are still verified, as `gh attestation verify` does.
-        build(
-            SigstoreInstance::GitHub,
-            VerificationPolicy::any_identity()
+/// Verify `bundle` over `digest` with the trusted roots of Sigstore's
+/// public-good instance and of GitHub's, returning the instance it verifies
+/// with. Who signed it is left for the caller to check.
+fn verify_bundle(
+    bundle: &Bundle,
+    digest: &Sha256Hash,
+) -> Result<(SigstoreInstance, VerificationResult), String> {
+    let mut errors = Vec::new();
+    for instance in [SigstoreInstance::PublicGood, SigstoreInstance::GitHub] {
+        let policy = match instance {
+            // GitHub's instance has neither a transparency log nor
+            // certificate transparency: its bundles carry RFC 3161 timestamps
+            // instead, which are still verified, as `gh attestation verify`
+            // does.
+            SigstoreInstance::GitHub => VerificationPolicy::any_identity()
                 .skip_tlog_unsafe()
                 .skip_sct(),
-        )
-    });
-
-    fn build(
-        instance: SigstoreInstance,
-        policy: VerificationPolicy,
-    ) -> Result<(Verifier, VerificationPolicy), String> {
-        TrustedRoot::from_embedded(instance)
+            _ => VerificationPolicy::any_identity(),
+        };
+        let result = TrustedRoot::from_embedded(instance)
             .map_err(|err| err.to_string())
-            .and_then(|root| Verifier::new(&root).map_err(|err| err.to_string()))
-            .map(|verifier| (verifier, policy))
-            .map_err(|err| format!("failed to load the {instance:?} trusted root: {err}"))
+            .and_then(|root| {
+                sigstore_verify::verify(digest, bundle, &policy, &root)
+                    .map_err(|err| err.to_string())
+            });
+        match result {
+            Ok(result) => return Ok((instance, result)),
+            Err(err) => {
+                debug!(?instance, "bundle does not verify: {err}");
+                errors.push(format!("{instance:?} instance: {err}"));
+            }
+        }
     }
-
-    match instance {
-        SigstoreInstance::GitHub => &*GITHUB,
-        _ => &*PUBLIC_GOOD,
-    }
-    .as_ref()
-    .map_err(Clone::clone)
+    Err(errors.join("; "))
 }
 
 struct DigestRecorder<'a> {
@@ -253,12 +221,10 @@ impl DataVerifier for DigestRecorder<'_> {
     /// The digest is checked by [`GithubAttestationsVerifier::verify`].
     fn validate(&mut self) -> bool {
         if let Some(context) = self.context.take() {
-            let digest = context.finish();
-            let digest = digest
-                .as_ref()
-                .try_into()
-                .expect("SHA-256 digests are 32 bytes");
-            let _ = self.digest.set(Sha256Hash::new(digest));
+            let digest = context.finish().as_ref().try_into();
+            let _ = self.digest.set(Sha256Hash::new(
+                digest.expect("SHA-256 digests are 32 bytes"),
+            ));
         }
         true
     }
@@ -305,7 +271,7 @@ mod tests {
         let [release, _] = bundles().try_into().unwrap();
         assert_eq!(
             verifier("cargo-bins", "Cargo-Binstall", "v1.28.0")
-                .verify_bundle(release, &digest())
+                .attested_by(release, &digest())
                 .unwrap(),
             "GitHub release attestation of cargo-bins/Cargo-Binstall@v1.28.0"
         );
@@ -316,7 +282,7 @@ mod tests {
         let [_, provenance] = bundles().try_into().unwrap();
         assert_eq!(
             verifier("cargo-bins", "cargo-binstall", "v1.28.0")
-                .verify_bundle(provenance, &digest())
+                .attested_by(provenance, &digest())
                 .unwrap(),
             "GitHub attestation by https://github.com/cargo-bins/cargo-binstall/.github/workflows/release-cli.yml@refs/heads/main"
         );
@@ -326,7 +292,7 @@ mod tests {
     fn other_repo() {
         for bundle in bundles() {
             verifier("cargo-bins", "cargo-quickinstall", "v1.28.0")
-                .verify_bundle(bundle, &digest())
+                .attested_by(bundle, &digest())
                 .unwrap_err();
         }
     }
@@ -335,7 +301,7 @@ mod tests {
     fn other_tag() {
         let [release, _] = bundles().try_into().unwrap();
         verifier("cargo-bins", "cargo-binstall", "v1.27.0")
-            .verify_bundle(release, &digest())
+            .attested_by(release, &digest())
             .unwrap_err();
     }
 
@@ -344,7 +310,7 @@ mod tests {
         let digest = Sha256Hash::new([0; 32]);
         for bundle in bundles() {
             verifier("cargo-bins", "cargo-binstall", "v1.28.0")
-                .verify_bundle(bundle, &digest)
+                .attested_by(bundle, &digest)
                 .unwrap_err();
         }
     }
