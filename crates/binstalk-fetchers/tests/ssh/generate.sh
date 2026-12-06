@@ -24,8 +24,10 @@ gen ecdsa256 ecdsa -b 256
 gen ecdsa384 ecdsa -b 384
 gen ecdsa521 ecdsa -b 521
 gen rsa rsa -b 3072
+# Too short to be trusted.
+gen rsa1024 rsa -b 1024
 
-for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa; do
+for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa1024; do
     sign "$key" "$key" -n file
 done
 # The default message hash is sha512; cover sha256 too.
