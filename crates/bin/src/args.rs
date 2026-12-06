@@ -591,6 +591,8 @@ pub struct Args {
         help_heading = "Options",
         long = "mirror",
         env = "BINSTALL_MIRRORS",
+        // Otherwise `--help` prints the credentials in `TO`.
+        hide_env_values = true,
         value_name = "FROM=TO",
         value_delimiter = ' ',
         value_parser = MirrorParser
@@ -1122,6 +1124,13 @@ mod test {
         ])
         .unwrap();
         assert!(args.mirrors[0].has_credentials());
+
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "mirrors")
+            .unwrap();
+        assert!(arg.is_hide_env_values_set());
     }
 
     #[test]
