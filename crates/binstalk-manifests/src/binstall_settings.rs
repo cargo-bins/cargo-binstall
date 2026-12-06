@@ -88,8 +88,8 @@ mod mirrors_table {
 
     use binstalk_types::SecretString;
     use serde::{
-        Deserializer, Serializer,
-        de::{self, MapAccess, Unexpected, Visitor},
+        Deserialize, Deserializer, Serializer,
+        de::{self, DeserializeSeed, MapAccess, Unexpected, Visitor},
     };
 
     pub(super) fn serialize<M, S: Serializer>(
@@ -131,12 +131,26 @@ mod mirrors_table {
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut mirrors = Vec::with_capacity(map.size_hint().unwrap_or_default());
-            while let Some((from, to)) = map.next_entry::<String, String>()? {
-                let mirror = M::try_from((from, SecretString::from_string(to)))
-                    .map_err(de::Error::custom)?;
-                mirrors.push(mirror);
+            while let Some(from) = map.next_key::<String>()? {
+                mirrors.push(map.next_value_seed(Entry(from, PhantomData))?);
             }
             Ok(mirrors)
+        }
+    }
+
+    /// `TO`, parsed with its `FROM` while the value is deserialized, so that
+    /// an error has the entry's line, not the table's.
+    struct Entry<M>(String, PhantomData<M>);
+
+    impl<'de, M> DeserializeSeed<'de> for Entry<M>
+    where
+        M: TryFrom<(String, SecretString), Error: fmt::Display>,
+    {
+        type Value = M;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<M, D::Error> {
+            let to = String::deserialize(deserializer)?;
+            M::try_from((self.0, SecretString::from_string(to))).map_err(de::Error::custom)
         }
     }
 }

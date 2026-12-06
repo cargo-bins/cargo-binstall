@@ -92,14 +92,15 @@ mod test {
         assert!(!settings.mirrors[0].has_credentials());
         assert!(args.mirrors.is_empty());
 
-        // Rejected with the line of the table, and without the credentials.
+        // Rejected with the entry's line, and without the credentials.
         fs::write(
             &path,
-            "[mirrors]\n\"https://github.com/\" = \"https://user:p%40ss@m.example.com/?q\"\n",
+            "[mirrors]\n\"https://a.example.com/\" = \"https://m.example.com/a/\"\n\
+             \"https://github.com/\" = \"https://user:p%40ss@m.example.com/?q\"\n",
         )
         .unwrap();
         let err = Settings::load_from_path(&path).unwrap_err().to_string();
-        assert!(err.contains("on line 1"), "{err}");
+        assert!(err.contains("on line 3"), "{err}");
         assert!(err.contains("without query or fragment"), "{err}");
         assert!(!err.contains("p%40ss"), "{err}");
     }
