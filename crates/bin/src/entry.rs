@@ -14,8 +14,9 @@ use binstalk::{
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client},
+        remote::{Certificate, Client, UnpackLimit},
         tasks::AutoAbortJoinHandle,
+        temp_dir::TempDir,
     },
     ops::{
         self, CargoTomlFetchOverride, Options, Resolver,
@@ -151,12 +152,14 @@ pub fn install_crates(
     });
 
     let client = Client::from_builder(
-        client_builder.mirrors(mirror_credentials::fill(
-            settings.mirrors,
-            &cargo_config,
-            cargo_home,
-            registry_name.as_deref(),
-        )),
+        client_builder
+            .mirrors(mirror_credentials::fill(
+                settings.mirrors,
+                &cargo_config,
+                cargo_home,
+                registry_name.as_deref(),
+            ))
+            .unpack_limit(UnpackLimit::new(args.max_unpack_size)),
         rate_limit.duration,
         rate_limit.request_count,
     )
@@ -588,7 +591,7 @@ fn do_install_fetches(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
@@ -619,7 +622,7 @@ fn do_install_fetches_continue_on_failure(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     errors: &mut Vec<Box<CrateContextError>>,
 ) -> Result<()> {
@@ -658,7 +661,7 @@ fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
 
 fn update_manifest(
     manifests: Option<Manifests>,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     metadata_vec: Vec<CrateInfo>,
 ) -> Result<()> {
