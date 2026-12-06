@@ -37,7 +37,7 @@ pub use mirror::{Mirror, MirrorError};
 mod proxy;
 
 mod request_builder;
-pub use request_builder::{Body, GetResponse, RequestBuilder, Response};
+pub use request_builder::{Body, GetResponse, RequestBuilder, Response, sensitive_header_value};
 
 mod tls_version;
 pub use tls_version::TLSVersion;
@@ -601,6 +601,8 @@ fn parse_header_ratelimit_reset_with_current_time(
 mod tests {
     use super::*;
 
+    use binstalk_types::SecretString;
+
     use crate::test_server::{TestServer, empty_response};
 
     fn epoch(secs: u64) -> Duration {
@@ -645,7 +647,10 @@ mod tests {
         let request = test_client(false)
             .get(url)
             .header("Accept", "text/plain")
-            .sensitive_header("Authorization", "secret-token");
+            .sensitive_header(
+                "Authorization",
+                sensitive_header_value(&SecretString::from_string("secret-token".into())).unwrap(),
+            );
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");

@@ -120,16 +120,8 @@ fn from_registry(
 
         let registry: Registry = index.parse().ok()?;
         let auth = resolve_registry_auth(cargo_config, cargo_home, Some(name), &registry)?;
-        match mirror.clone().with_authorization(auth.token()) {
-            Ok(mirror) => {
-                debug!(registry = %name, "Using the token of the registry for the mirror on its host");
-                Some(mirror)
-            }
-            Err(err) => {
-                warn!(registry = %name, "Not using the token of the registry for the mirror: {err}");
-                None
-            }
-        }
+        debug!(registry = %name, "Using the token of the registry for the mirror on its host");
+        Some(mirror.clone().with_authorization(auth.header().clone()))
     })
 }
 

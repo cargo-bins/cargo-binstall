@@ -3,9 +3,14 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+use binstalk_types::SecretString;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
-use reqwest::Method;
+use reqwest::{
+    Method,
+    header::{HeaderValue, InvalidHeaderValue},
+};
+use zeroize::Zeroizing;
 
 use super::{Client, Error, HttpError, StatusCode, Url, header};
 
@@ -13,6 +18,25 @@ pub use reqwest::Body;
 
 #[cfg(feature = "json")]
 pub use serde_json::Error as JsonError;
+
+/// A header value for a secret, such as a token, to pass to
+/// [`RequestBuilder::sensitive_header`] for each request.
+///
+/// It is copied once, here: its clones share it, and it is zeroed once the
+/// last one is dropped. It is also left out of `Debug` output.
+pub fn sensitive_header_value(value: &SecretString) -> Result<HeaderValue, InvalidHeaderValue> {
+    sensitive_header(Zeroizing::new(value.as_bytes().to_vec()))
+}
+
+/// A sensitive header value, which keeps `value` without copying it and
+/// zeroes it once its last clone is dropped.
+pub(super) fn sensitive_header(
+    value: Zeroizing<Vec<u8>>,
+) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(value))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
 
 #[derive(Debug)]
 pub struct RequestBuilder {
@@ -42,29 +66,16 @@ impl RequestBuilder {
         }
     }
 
-    /// Set a header whose value is a secret, such as a token.
+    /// Set a header whose value is a secret, such as a token, made with
+    /// [`sensitive_header_value`].
     ///
     /// Unlike with [`RequestBuilder::header`], the value is left out of the
-    /// `Debug` output of the request, so that it does not end up in logs.
-    pub fn sensitive_header(self, key: impl AsRef<str>, value: &str) -> Self {
-        fn inner(
-            inner: reqwest::RequestBuilder,
-            key: &str,
-            value: &str,
-        ) -> reqwest::RequestBuilder {
-            match header::HeaderValue::from_str(value) {
-                Ok(mut value) => {
-                    value.set_sensitive(true);
-                    inner.header(key, value)
-                }
-                // Let reqwest record the error, which does not hold the value.
-                Err(_) => inner.header(key, value),
-            }
-        }
-
+    /// `Debug` output of the request, so that it does not end up in logs,
+    /// and it isn't copied.
+    pub fn sensitive_header(self, key: impl AsRef<str>, value: HeaderValue) -> Self {
         Self {
             client: self.client,
-            inner: inner(self.inner, key.as_ref(), value),
+            inner: self.inner.header(key.as_ref(), value),
         }
     }
 
