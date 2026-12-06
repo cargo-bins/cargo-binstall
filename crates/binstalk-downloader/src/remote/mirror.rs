@@ -360,7 +360,6 @@ impl Deref for ToSend<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::sensitive_header_value;
 
     use reqwest::Method;
 
@@ -547,7 +546,7 @@ mod tests {
         let secret = |s: &str| SecretString::from_string(s.into());
         let token = mirror
             .clone()
-            .with_authorization(sensitive_header_value(secret("Bearer secret")).unwrap());
+            .with_authorization(HeaderValue::from_static("Bearer secret"));
         assert!(token.has_credentials());
         assert_eq!(header(&token), "Bearer secret");
         assert!(header(&token).is_sensitive());

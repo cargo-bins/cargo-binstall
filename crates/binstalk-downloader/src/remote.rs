@@ -657,8 +657,12 @@ mod tests {
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
 
-        let value = sensitive_header_value(SecretString::from_string("secret-token".into()));
-        assert!(value.unwrap().is_sensitive());
+        let token = SecretString::from_string("secret-token".into());
+        let ptr = token.as_ptr();
+        let value = sensitive_header_value(token).unwrap();
+        assert!(value.is_sensitive());
+        // Moved, not copied.
+        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     #[cfg(feature = "hickory-dns")]
