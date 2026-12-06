@@ -57,8 +57,11 @@ with open(sys.argv[2], "w") as out:
     out.write("-----END SSH SIGNATURE-----\n")
 EOF
 
+# rsa-short.{pub,sig} come from generate_short_rsa.py: ssh-keygen always
+# pads RSA signatures to the modulus size.
+
 # Cross-check against OpenSSH itself.
-for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa-sha256; do
+for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa-sha256 rsa-short; do
     printf 'test %s\n' "$(cat "$key.pub")" >"$key_dir/allowed"
     ssh-keygen -Y verify -f "$key_dir/allowed" -I test -n file -s "$key.sig" <message
 done

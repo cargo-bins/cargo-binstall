@@ -7,7 +7,8 @@ use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
 use signature::Verifier;
 use ssh_key::{
-    HashAlg, PublicKey, SshSig,
+    HashAlg, PublicKey, Signature, SshSig,
+    public::KeyData,
     sha2::{Sha256, Sha512, digest::DynDigest},
 };
 use tracing::{error, trace};
@@ -21,7 +22,8 @@ const NAMESPACE: &str = "file";
 
 pub struct SshVerifier {
     key: PublicKey,
-    signature: SshSig,
+    hash_alg: HashAlg,
+    signature: Signature,
 }
 
 impl SshVerifier {
@@ -58,11 +60,43 @@ impl SshVerifier {
             return Err(FetchError::InvalidSignature);
         }
 
-        Ok(Self { key, signature })
+        let mut sig = signature.signature().clone();
+        match key.key_data() {
+            KeyData::Ed25519(_) | KeyData::Ecdsa(_) => (),
+            KeyData::Rsa(rsa) => {
+                let n = match rsa.n.as_positive_bytes() {
+                    Some(n @ [first, ..]) => n.len() * 8 - first.leading_zeros() as usize,
+                    _ => 0,
+                };
+                // The `rsa` crate verifies keys of at most 4096 bits.
+                if !(2048..=4096).contains(&n) {
+                    error!("RSA key has {n} bits, only 2048 to 4096 are supported");
+                    return Err(FetchError::InvalidSignature);
+                }
+                // Like OpenSSH, left-pad a signature shorter than the modulus.
+                let (len, data) = (n.div_ceil(8), sig.as_bytes());
+                if data.len() < len {
+                    let mut padded = vec![0; len - data.len()];
+                    padded.extend_from_slice(data);
+                    sig = Signature::new(sig.algorithm(), padded)
+                        .map_err(|_| FetchError::InvalidSignature)?;
+                }
+            }
+            _ => {
+                error!("Unsupported SSH key type {}", key.algorithm());
+                return Err(FetchError::InvalidSignature);
+            }
+        }
+
+        Ok(Self {
+            key,
+            hash_alg: signature.hash_alg(),
+            signature: sig,
+        })
     }
 
     pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
-        let hasher: Box<dyn DynDigest + Send + Sync> = match self.signature.hash_alg() {
+        let hasher: Box<dyn DynDigest + Send + Sync> = match self.hash_alg {
             HashAlg::Sha256 => Box::new(Sha256::default()),
             // `new` only accepts SHA-256 and SHA-512.
             _ => Box::new(Sha512::default()),
@@ -90,17 +124,14 @@ impl SshVerifier {
         for field in [
             NAMESPACE.as_bytes(),
             b"",
-            self.signature.hash_alg().as_str().as_bytes(),
+            self.hash_alg.as_str().as_bytes(),
             message_hash,
         ] {
             signed.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
             signed.extend_from_slice(field);
         }
 
-        let result = self
-            .key
-            .key_data()
-            .verify(&signed, self.signature.signature());
+        let result = self.key.key_data().verify(&signed, &self.signature);
         if let Err(err) = &result {
             error!("SSH signature does not match the package: {err}");
         }
@@ -161,6 +192,8 @@ mod tests {
         fixture!("ecdsa521"),
         fixture!("rsa"),
         fixture!("rsa-sha256"),
+        // An RSA signature one byte shorter than the modulus, left-padded.
+        fixture!("rsa-short"),
     ];
 
     #[test]
@@ -234,6 +267,6 @@ mod tests {
     #[test]
     fn rsa_key_size() {
         let (key, sig) = fixture!("rsa1024");
-        assert!(!verify(key, sig, MESSAGE).unwrap());
+        assert!(SshVerifier::new(key, sig).is_err());
     }
 }
