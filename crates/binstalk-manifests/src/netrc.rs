@@ -5,159 +5,164 @@ use std::{
     collections::HashMap,
     env, fs, io, iter,
     path::{Path, PathBuf},
-    str::{self, Lines, Utf8Error},
+    str::{self, Utf8Error},
 };
 
 use binstalk_types::SecretString;
 use compact_str::CompactString;
 use miette::Diagnostic;
 use thiserror::Error;
+use winnow::{
+    ModalResult, Parser,
+    combinator::{alt, cut_err, fail, opt, preceded, repeat, terminated},
+    error::{ContextError, ErrMode, StrContext},
+    token::{none_of, rest, take_till, take_while},
+};
 use zeroize::Zeroizing;
 
-/// The tokens of a netrc file with their line numbers, split at whitespace,
-/// skipping lines starting with `#`. One in double quotes may have
-/// whitespace in it, and `\` in it escapes the next character.
-///
-/// Each is a secret, since any of them may be a value.
-struct Tokens<'a> {
-    lines: iter::Enumerate<Lines<'a>>,
-    /// The number of the line being read.
-    line: usize,
-    /// What is left of that line.
-    rest: &'a str,
-}
-
-impl<'a> Tokens<'a> {
-    fn new(netrc: &'a str) -> Self {
-        Self {
-            lines: netrc.lines().enumerate(),
-            line: 0,
-            rest: "",
-        }
-    }
-
-    /// Skips a macro: the rest of the line, and the lines up to a blank
-    /// one.
-    fn skip_macro(&mut self) {
-        self.rest = "";
-        self.lines.find(|(_, text)| text.trim().is_empty());
+/// A `machine` with its login, if it has a `login` and a `password`, else
+/// `None`, as for anything else at the top of a netrc file.
+fn item(input: &mut &str) -> ModalResult<Option<(CompactString, NetrcLogin)>> {
+    match keyword(input)?.as_str() {
+        "machine" => machine(input),
+        "macdef" => macro_(input).map(|()| None),
+        // It comes after every `machine`.
+        "default" => rest.map(|_| None).parse_next(input),
+        "login" | "password" | "account" => error("outside a `machine`"),
+        _ => error("unknown keyword"),
     }
 }
 
-impl Iterator for Tokens<'_> {
-    type Item = Result<(usize, SecretString), NetrcError>;
+/// A `machine`, from its name on. Within one, the last `login` and
+/// `password` win, as for curl.
+fn machine(input: &mut &str) -> ModalResult<Option<(CompactString, NetrcLogin)>> {
+    // Host names are case-insensitive.
+    let name = CompactString::from(value(input)?.to_ascii_lowercase());
+    let (login, password) = repeat(0.., preceded(gap, field))
+        .fold(
+            || (None, None),
+            |(login, password), field| match field {
+                Field::Login(login) => (Some(login), password),
+                Field::Password(password) => (login, Some(password)),
+                Field::Account => (login, password),
+            },
+        )
+        .parse_next(input)?;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some((token, rest)) = next_token(self.rest) {
-                self.rest = rest;
-                let line = self.line;
-                return Some(match token {
-                    Ok(token) => Ok((line, token)),
-                    Err(UnterminatedQuote) => Err(NetrcError {
-                        line,
-                        reason: "unterminated quote",
-                    }),
-                });
-            }
-            let (i, text) = self.lines.next()?;
-            self.line = i + 1;
-            self.rest = if text.trim_start().starts_with('#') {
-                ""
-            } else {
-                text
-            };
-        }
-    }
+    Ok(login
+        .zip(password)
+        .map(|(login, password)| (name, NetrcLogin { login, password })))
 }
 
-/// A quoted token without its closing quote.
-struct UnterminatedQuote;
-
-/// The first token of `line`, and the rest of the line after it.
-fn next_token(line: &str) -> Option<(Result<SecretString, UnterminatedQuote>, &str)> {
-    let line = line.trim_start();
-    if line.is_empty() {
-        return None;
-    }
-    let Some(quoted) = line.strip_prefix('"') else {
-        let (token, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        return Some((Ok(SecretString::from_string(token.into())), rest));
-    };
-
-    let Some((end, ..)) = unescape(quoted).find(|&(_, c, escaped)| c == '"' && !escaped) else {
-        // Nothing after it is read.
-        return Some((Err(UnterminatedQuote), ""));
-    };
-    // Large enough not to grow, which would leave a copy of a secret behind.
-    let mut token = SecretString::from_string(String::with_capacity(end));
-    token.extend(unescape(&quoted[..end]).map(|(_, c, _)| c));
-    Some((Ok(token), &quoted[end + 1..]))
-}
-
-/// The characters of a quoted token with their positions: each `\` is
-/// dropped, and the character after it is marked as escaped.
-fn unescape(quoted: &str) -> impl Iterator<Item = (usize, char, bool)> + '_ {
-    let mut chars = quoted.char_indices();
-    iter::from_fn(move || match chars.next()? {
-        (_, '\\') => chars.next().map(|(i, c)| (i, c, true)),
-        (i, c) => Some((i, c, false)),
-    })
-}
-
-/// A keyword of a netrc file with its value.
-enum Entry {
-    /// In lower case: host names are case-insensitive.
-    Machine(CompactString),
+enum Field {
     Login(SecretString),
     Password(SecretString),
     Account,
-    /// A macro, for ftp, which runs until a blank line and ends the
-    /// `machine` before it, as for curl.
-    Macdef,
 }
 
-/// The entries of a netrc file with their line numbers, up to `default`,
-/// which comes after every `machine`.
-struct Entries<'a>(Tokens<'a>);
-
-impl Entries<'_> {
-    fn next_entry(&mut self) -> Result<Option<(usize, Entry)>, NetrcError> {
-        let Some((line, mut key)) = self.0.next().transpose()? else {
-            return Ok(None);
-        };
-        let error = |reason| NetrcError { line, reason };
-
-        // In place, which leaves no copy of a value read as a key.
-        key.make_ascii_lowercase();
-        let entry: fn(SecretString) -> Entry = match key.as_str() {
-            "default" => {
-                // Nothing after it is read, on a later call either.
-                self.0 = Tokens::new("");
-                return Ok(None);
-            }
-            "macdef" => {
-                self.0.skip_macro();
-                return Ok(Some((line, Entry::Macdef)));
-            }
-            "machine" => |value| Entry::Machine(value.to_ascii_lowercase().into()),
-            "login" => Entry::Login,
-            "password" => Entry::Password,
-            "account" => |_| Entry::Account,
-            _ => return Err(error("unknown keyword")),
-        };
-        let (_, value) = self.0.next().transpose()?.ok_or(error("missing value"))?;
-
-        Ok(Some((line, entry(value))))
+/// A keyword of a `machine` with its value. Any other keyword ends the
+/// `machine`.
+fn field(input: &mut &str) -> ModalResult<Field> {
+    match keyword(input)?.as_str() {
+        "login" => value(input).map(Field::Login),
+        "password" => value(input).map(Field::Password),
+        "account" => value(input).map(|_| Field::Account),
+        _ => fail(input),
     }
 }
 
-impl Iterator for Entries<'_> {
-    type Item = Result<(usize, Entry), NetrcError>;
+/// A macro, for ftp, after `macdef`: the rest of the line, and the lines up
+/// to a blank one, as for curl.
+fn macro_(input: &mut &str) -> ModalResult<()> {
+    let line = || take_till(0.., '\n');
+    (
+        line(),
+        repeat::<_, _, (), _, _>(
+            0..,
+            preceded('\n', line()).verify(|line: &str| !line.trim().is_empty()),
+        ),
+    )
+        .void()
+        .parse_next(input)
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_entry().transpose()
+/// A token in lower case, where only a keyword may be.
+fn keyword(input: &mut &str) -> ModalResult<SecretString> {
+    let mut keyword = token(input)?;
+    // In place, which leaves no copy of a value read as a keyword.
+    keyword.make_ascii_lowercase();
+    Ok(keyword)
+}
+
+/// The token after a keyword. If there is none, it fails on the keyword's
+/// line.
+fn value(input: &mut &str) -> ModalResult<SecretString> {
+    match opt(preceded(gap, token)).parse_next(input)? {
+        Some(value) => Ok(value),
+        None => error("missing value"),
     }
+}
+
+/// A token, up to whitespace, or in double quotes, in which it may have
+/// whitespace, and `\` escapes the next character.
+///
+/// Each is a secret, since any of them may be a value.
+fn token(input: &mut &str) -> ModalResult<SecretString> {
+    let quoted = repeat::<_, _, (), _, _>(
+        0..,
+        alt((
+            none_of(['"', '\\', '\n']).void(),
+            ('\\', none_of('\n')).void(),
+        )),
+    )
+    .take()
+    .map(|quoted: &str| {
+        // Large enough not to grow, which would leave a copy of a secret
+        // behind.
+        let mut token = SecretString::from_string(String::with_capacity(quoted.len()));
+        let mut chars = quoted.chars();
+        token.extend(iter::from_fn(|| match chars.next()? {
+            '\\' => chars.next(),
+            c => Some(c),
+        }));
+        token
+    });
+
+    alt((
+        preceded(
+            '"',
+            cut_err(terminated(quoted, '"')).context(StrContext::Label("unterminated quote")),
+        ),
+        take_till(1.., char::is_whitespace)
+            .map(|token: &str| SecretString::from_string(token.into())),
+    ))
+    .parse_next(input)
+}
+
+/// Whitespace, with the lines starting with `#` in it, which are comments.
+fn gap(input: &mut &str) -> ModalResult<()> {
+    (blanks, repeat::<_, _, (), _, _>(0.., ('\n', line_start)))
+        .void()
+        .parse_next(input)
+}
+
+/// The whitespace at the start of a line, and the line if it is a comment.
+fn line_start(input: &mut &str) -> ModalResult<()> {
+    (blanks, opt(('#', take_till(0.., '\n'))))
+        .void()
+        .parse_next(input)
+}
+
+/// Whitespace up to the end of the line.
+fn blanks<'a>(input: &mut &'a str) -> ModalResult<&'a str> {
+    take_while(0.., |c: char| c != '\n' && c.is_whitespace()).parse_next(input)
+}
+
+/// Fails the parse here, with `reason`.
+fn error<T>(reason: &'static str) -> ModalResult<T> {
+    let mut err = ContextError::new();
+    err.push(StrContext::Label(reason));
+    Err(ErrMode::Cut(err))
 }
 
 /// The `machine`s of a netrc file that have a `login` and a `password`, by
@@ -254,43 +259,38 @@ impl Netrc {
     /// `login`, `password` or `account` outside a `machine` (before any, or
     /// after a `macdef`), and a quote without its end. A `#` after a value
     /// starts no comment, so it fails as an unknown keyword.
+    ///
+    /// ```text
+    /// netrc = line_start gap (item gap)*
+    /// item  = "machine" value (gap field)* | "macdef" macro | "default" rest
+    /// field = ("login" | "password" | "account") value
+    /// ```
     pub fn parse(netrc: &str) -> Result<Self, NetrcError> {
-        let mut machines = HashMap::new();
-        let mut machine = None;
-        let mut login = None;
-        let mut password = None;
-
-        for entry in Entries(Tokens::new(netrc)) {
-            let (line, entry) = entry?;
-            match (entry, &machine) {
-                (Entry::Machine(name), _) => {
-                    machine = Some(name);
-                    login = None;
-                    password = None;
+        preceded(
+            (line_start, gap),
+            repeat(0.., terminated(item, gap)).fold(HashMap::new, |mut machines, item| {
+                if let Some((name, login)) = item {
+                    // The first one of a name wins, as for curl.
+                    machines.entry(name).or_insert(login);
                 }
-                (Entry::Macdef, _) => machine = None,
-                (Entry::Login(value), Some(_)) => login = Some(value),
-                (Entry::Password(value), Some(_)) => password = Some(value),
-                (Entry::Account, Some(_)) => (),
-                (_, None) => {
-                    return Err(NetrcError {
-                        line,
-                        reason: "outside a `machine`",
-                    });
-                }
-            }
-
-            if let (Some(machine), Some(_), Some(_)) = (&machine, &login, &password)
-                && let (Some(login), Some(password)) = (login.take(), password.take())
-            {
-                // The first one of a name wins, as for curl.
                 machines
-                    .entry(machine.clone())
-                    .or_insert(NetrcLogin { login, password });
-            }
-        }
-
-        Ok(Self(machines))
+            }),
+        )
+        .parse(netrc)
+        .map(Self)
+        .map_err(|err| NetrcError {
+            line: netrc[..err.offset()].matches('\n').count() + 1,
+            reason: err
+                .inner()
+                .context()
+                .find_map(|context| match context {
+                    StrContext::Label(reason) => Some(*reason),
+                    _ => None,
+                })
+                // Only the end of the file can be expected and not found,
+                // and it always is.
+                .unwrap_or("syntax error"),
+        })
     }
 
     /// The login of the first `machine` `host`, in lower case as
@@ -370,6 +370,11 @@ mod test {
                 "a.example.com"
             ),
             some("a", "a")
+        );
+        // Within it, the last `login` and `password` win.
+        assert_eq!(
+            netrc_login("machine a login a password a login b", "a"),
+            some("b", "a")
         );
         // A macro runs until an empty or blank line, even if it reads like
         // keywords, and its name is optional.
