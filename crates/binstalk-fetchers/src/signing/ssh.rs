@@ -35,7 +35,8 @@ impl SshVerifier {
         })?;
 
         trace!(?signature, "parsing ssh signature");
-        let signature = SshSig::from_pem(signature).map_err(|err| {
+        let pem = rewrap(signature);
+        let signature = SshSig::from_pem(pem.as_deref().unwrap_or(signature)).map_err(|err| {
             error!("Signature file is not a valid SSH signature: {err}");
             FetchError::InvalidSignature
         })?;
@@ -64,17 +65,17 @@ impl SshVerifier {
         match key.key_data() {
             KeyData::Ed25519(_) | KeyData::Ecdsa(_) => (),
             KeyData::Rsa(rsa) => {
-                let n = match rsa.n.as_positive_bytes() {
+                let bits = match rsa.n.as_positive_bytes() {
                     Some(n @ [first, ..]) => n.len() * 8 - first.leading_zeros() as usize,
                     _ => 0,
                 };
                 // The `rsa` crate verifies keys of at most 4096 bits.
-                if !(2048..=4096).contains(&n) {
-                    error!("RSA key has {n} bits, only 2048 to 4096 are supported");
+                if !(2048..=4096).contains(&bits) {
+                    error!("RSA key has {bits} bits, only 2048 to 4096 are supported");
                     return Err(FetchError::InvalidSignature);
                 }
                 // Like OpenSSH, left-pad a signature shorter than the modulus.
-                let (len, data) = (n.div_ceil(8), sig.as_bytes());
+                let (len, data) = (bits.div_ceil(8), sig.as_bytes());
                 if data.len() < len {
                     let mut padded = vec![0; len - data.len()];
                     padded.extend_from_slice(data);
@@ -137,6 +138,30 @@ impl SshVerifier {
         }
         result.is_ok()
     }
+}
+
+/// OpenSSH reads any line wrapping, `ssh-key` only the 70 columns that
+/// `ssh-keygen` writes (Go's `encoding/pem` writes 64), so re-wrap the armor.
+fn rewrap(signature: &[u8]) -> Option<Vec<u8>> {
+    const BEGIN: &[u8] = b"-----BEGIN SSH SIGNATURE-----";
+    const END: &[u8] = b"-----END SSH SIGNATURE-----";
+    let body = signature
+        .trim_ascii()
+        .strip_prefix(BEGIN)?
+        .strip_suffix(END)?;
+    let body: Vec<u8> = body
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let mut pem = BEGIN.to_vec();
+    for line in body.chunks(70) {
+        pem.push(b'\n');
+        pem.extend_from_slice(line);
+    }
+    pem.push(b'\n');
+    pem.extend_from_slice(END);
+    Some(pem)
 }
 
 struct SshDataVerifier<'a> {
@@ -262,6 +287,36 @@ mod tests {
         let (key, _) = fixture!("ed25519");
         let sig = include_bytes!("../../tests/ssh/ed25519-reserved.sig");
         assert!(verify(key, sig, MESSAGE).unwrap());
+    }
+
+    /// Any line wrapping is read, as OpenSSH does.
+    #[test]
+    fn rewrapped() {
+        let (key, sig) = fixture!("ed25519");
+        let sig = std::str::from_utf8(sig).unwrap();
+        let body: String = sig.lines().filter(|l| !l.starts_with("-----")).collect();
+        for width in [64, 76] {
+            let lines: Vec<_> = body
+                .as_bytes()
+                .chunks(width)
+                .map(|l| std::str::from_utf8(l).unwrap())
+                .collect();
+            let sig = format!(
+                "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
+                lines.join("\n")
+            );
+            assert!(verify(key, sig.as_bytes(), MESSAGE).unwrap(), "{width}");
+        }
+        let crlf = sig.replace('\n', "\r\n");
+        assert!(verify(key, crlf.as_bytes(), MESSAGE).unwrap());
+    }
+
+    /// Security keys are refused before the package is downloaded.
+    #[test]
+    fn security_key() {
+        let (key, sig) = fixture!("sk-ed25519");
+        assert!(SshSig::from_pem(sig).is_ok());
+        assert!(SshVerifier::new(key, sig).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Makes an sshsig (namespace "file", sha512, rsa-sha2-512) whose RSA signature
 # is one byte shorter than the 2048-bit modulus (leading zero stripped), as some
 # agents produce. OpenSSH left-pads and accepts it, and so does binstall.
-# Usage, from this directory: python3 -I generate_short_rsa.py message
+# Run by generate.sh.
 import base64, hashlib, struct, sys
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes

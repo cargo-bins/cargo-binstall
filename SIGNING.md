@@ -80,7 +80,6 @@ It may or may not include the untrusted comment; it's ignored by Binstall so we 
 The `pubkey` is the public key line of a `.pub` file (an `authorized_keys` line without options), for example `"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... comment"`.
 `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa` (2048 to 4096 bits) keys are supported.
 Security keys (`sk-*`) and SSH certificates are not.
-The signature file must be armored as `ssh-keygen -Y sign` writes it (70-column lines).
 
 Sign each package with the `file` namespace:
 

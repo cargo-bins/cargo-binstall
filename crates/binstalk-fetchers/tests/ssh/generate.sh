@@ -57,8 +57,27 @@ with open(sys.argv[2], "w") as out:
     out.write("-----END SSH SIGNATURE-----\n")
 EOF
 
-# rsa-short.{pub,sig} come from generate_short_rsa.py: ssh-keygen always
-# pads RSA signatures to the modulus size.
+# ssh-keygen always pads RSA signatures to the modulus size.
+python3 -I generate_short_rsa.py message
+
+# A security key signature, crafted since it needs no real key: it is refused
+# before verification.
+python3 -I - sk-ed25519 <<'EOF'
+import base64, os, struct, sys
+
+s = lambda b: struct.pack(">I", len(b)) + b
+algo = b"sk-ssh-ed25519@openssh.com"
+key = s(algo) + s(os.urandom(32)) + s(b"ssh:")
+sig = s(algo) + s(os.urandom(64)) + b"\x01" + struct.pack(">I", 1)
+blob = b"SSHSIG" + struct.pack(">I", 1) + s(key) + s(b"file") + s(b"") + s(b"sha512") + s(sig)
+b64 = base64.b64encode(blob).decode()
+with open(sys.argv[1] + ".sig", "w") as out:
+    out.write("-----BEGIN SSH SIGNATURE-----\n")
+    out.writelines(b64[i : i + 70] + "\n" for i in range(0, len(b64), 70))
+    out.write("-----END SSH SIGNATURE-----\n")
+with open(sys.argv[1] + ".pub", "w") as out:
+    out.write(f"{algo.decode()} {base64.b64encode(key).decode()} binstall-test-{sys.argv[1]}\n")
+EOF
 
 # Cross-check against OpenSSH itself.
 for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa-sha256 rsa-short; do
