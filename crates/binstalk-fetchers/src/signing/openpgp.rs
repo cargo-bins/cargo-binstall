@@ -16,7 +16,7 @@ use std::{
 use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
 use pgp::{
-    composed::{Deserializable, DetachedSignature, SignedPublicKey},
+    composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
     packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
     types::{KeyDetails, KeyVersion, PublicParams, VerifyingKey},
 };
@@ -43,16 +43,27 @@ pub struct OpenPgpVerifier {
 impl OpenPgpVerifier {
     pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
-        let certs = parse_certs(pubkey).map_err(|err| {
+        let mut certs = parse_certs(pubkey).map_err(|err| {
             error!("Package public key is invalid: {err}");
             FetchError::InvalidSignature
         })?;
         // `pubkey` is trusted, so a revocation in it is enough.
-        let (certs, revoked): (Vec<_>, Vec<_>) = certs
-            .into_iter()
-            .partition(|cert| cert.details.revocation_signatures.is_empty());
-        for cert in &revoked {
-            warn!("Package public key {:X} is revoked", cert.fingerprint());
+        certs.retain(|cert| {
+            let revoked = !cert.details.revocation_signatures.is_empty();
+            if revoked {
+                warn!("Package public key {:X} is revoked", cert.fingerprint());
+            }
+            !revoked
+        });
+        for subkey in certs
+            .iter()
+            .flat_map(|cert| &cert.public_subkeys)
+            .filter(|subkey| is_revoked(subkey))
+        {
+            warn!(
+                "Package public subkey {:X} is revoked",
+                subkey.fingerprint()
+            );
         }
         if certs.is_empty() {
             error!("All of the package's public keys are revoked");
@@ -84,7 +95,7 @@ impl OpenPgpVerifier {
             .collect();
         if signatures.is_empty() {
             error!(
-                "Signature was not made by any of the package's public keys{}{}",
+                "No usable signature by the package's public keys{}{}",
                 if rejected.is_empty() { "" } else { ": " },
                 rejected.join("; "),
             );
@@ -150,18 +161,23 @@ fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String>
     }
     if let Some(subpacket) = config
         .hashed_subpackets()
-        // No notation is known, so a critical one can't be honoured.
+        // Only these are read: a critical subpacket that isn't must not be
+        // ignored.
         .find(|p| {
             p.is_critical
-                && matches!(
+                && !matches!(
                     p.typ(),
-                    SubpacketType::Notation
-                        | SubpacketType::Experimental(_)
-                        | SubpacketType::Other(_)
+                    SubpacketType::SignatureCreationTime
+                        | SubpacketType::SignatureExpirationTime
+                        | SubpacketType::IssuerKeyId
+                        | SubpacketType::IssuerFingerprint
                 )
         })
     {
-        return Err(format!("unknown critical subpacket {:?}", subpacket.typ()));
+        return Err(format!(
+            "critical subpacket {:?} is not supported",
+            subpacket.typ()
+        ));
     }
     if let SignatureVersionSpecific::V6 { salt } = &config.version_specific
         && config.hash_alg.salt_len() != Some(salt.len())
@@ -181,12 +197,15 @@ fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String>
 
 /// The primary key and the subkeys that aren't revoked.
 fn signing_keys(cert: &SignedPublicKey) -> impl Iterator<Item = &dyn Key> {
-    let subkeys = cert.public_subkeys.iter().filter(|k| {
-        !k.signatures
-            .iter()
-            .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
-    });
+    let subkeys = cert.public_subkeys.iter().filter(|k| !is_revoked(k));
     std::iter::once(cert as &dyn Key).chain(subkeys.map(|k| k as &dyn Key))
+}
+
+fn is_revoked(subkey: &SignedPublicSubKey) -> bool {
+    subkey
+        .signatures
+        .iter()
+        .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
 }
 
 trait Key: KeyDetails + VerifyingKey {}
@@ -215,13 +234,16 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     }
 }
 
-/// The certificates in `pubkey`, which must be exactly one armored block:
-/// rPGP only reads the first one.
+/// How many armored blocks `data` has. rPGP only reads the first one.
+fn armored_blocks(data: &[u8]) -> usize {
+    data.split(|&b| b == b'\n')
+        .filter(|line| line.trim_ascii_start().starts_with(b"-----BEGIN "))
+        .count()
+}
+
+/// The certificates in `pubkey`, which must be exactly one armored block.
 fn parse_certs(pubkey: &str) -> Result<Vec<SignedPublicKey>, String> {
-    let blocks = pubkey
-        .lines()
-        .filter(|line| line.trim_start().starts_with("-----BEGIN "))
-        .count();
+    let blocks = armored_blocks(pubkey.as_bytes());
     if blocks != 1 {
         return Err(format!("expected one armored block, found {blocks}"));
     }
@@ -234,13 +256,21 @@ fn parse_certs(pubkey: &str) -> Result<Vec<SignedPublicKey>, String> {
     Ok(certs)
 }
 
-/// The first [`MAX_SIGNATURES`] signatures in `data`, armored or not.
-fn parse_signatures(data: &[u8]) -> pgp::errors::Result<Vec<Signature>> {
-    DetachedSignature::from_reader_many_buf(data)?
-        .0
-        .take(MAX_SIGNATURES)
-        .map(|s| s.map(|s| s.signature))
-        .collect()
+/// The first [`MAX_SIGNATURES`] signatures in `data`, binary or one
+/// armored block.
+fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
+    let blocks = armored_blocks(data);
+    if blocks > 1 {
+        return Err(format!("expected one armored block, found {blocks}"));
+    }
+    DetachedSignature::from_reader_many_buf(data)
+        .and_then(|(signatures, _)| {
+            signatures
+                .take(MAX_SIGNATURES)
+                .map(|s| s.map(|s| s.signature))
+                .collect()
+        })
+        .map_err(|err| err.to_string())
 }
 
 struct OpenPgpDataVerifier<'a> {

@@ -139,6 +139,10 @@ fn one_armored_block() {
         key!("ed25519")
     );
     assert!(OpenPgpVerifier::new(&revocation, sig).is_err());
+    // rPGP would only read the first signature.
+    let sig = fixture!("ed25519.sig.asc");
+    let two = [sig, sig].concat();
+    assert!(OpenPgpVerifier::new(key!("ed25519"), &two).is_err());
 }
 
 #[test]
