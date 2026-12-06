@@ -667,7 +667,6 @@ fn dearmor(data: &[u8], kind: &str) -> Result<Option<Vec<u8>>, String> {
         .map_err(|err| format!("invalid armor: {err}"))
 }
 
-/// Left-pad `bytes` with zeros to `len` bytes.
 /// The number of bits of the big-endian integer `bytes`.
 fn bit_len(bytes: &[u8]) -> usize {
     match bytes.iter().position(|&byte| byte != 0) {
@@ -676,6 +675,7 @@ fn bit_len(bytes: &[u8]) -> usize {
     }
 }
 
+/// Left-pad `bytes` with zeros to `len` bytes.
 fn left_pad(bytes: &[u8], len: usize) -> Option<Vec<u8>> {
     let pad = len.checked_sub(bytes.len())?;
     let mut padded = vec![0; pad];
