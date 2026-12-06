@@ -138,7 +138,7 @@ impl OpenPgpVerifier {
 }
 
 /// Reject signatures that aren't binary-document ones over SHA-256 or
-/// stronger, or that have expired.
+/// stronger, that have no creation time, or that have expired.
 fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String> {
     let config = signature.config().ok_or("unsupported signature version")?;
     if config.typ != SignatureType::Binary {

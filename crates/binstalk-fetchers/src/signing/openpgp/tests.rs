@@ -111,6 +111,8 @@ fn rejected_signatures() {
     assert!(OpenPgpVerifier::new(key!("revoked-subkey"), fixture!("revoked-subkey.sig")).is_err());
     // A critical notation, which can't be honoured.
     assert!(OpenPgpVerifier::new(key!("notation"), fixture!("notation-critical.sig")).is_err());
+    // No creation time.
+    assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("no-creation-time.sig")).is_err());
     // A critical policy URL, which GnuPG accepts but isn't read here.
     assert!(OpenPgpVerifier::new(key!("notation"), fixture!("policy-critical.sig")).is_err());
     // rPGP can't verify Brainpool curves.
