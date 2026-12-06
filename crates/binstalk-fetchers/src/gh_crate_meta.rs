@@ -184,6 +184,16 @@ impl super::Fetcher for GhCrateMeta {
 
     async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>, FetchError> {
         let meta = &self.target_data.meta;
+        // Signed with an algorithm from a newer Binstall: refuse before any
+        // request.
+        if self.signature_policy == SignaturePolicy::Require
+            && meta
+                .signing
+                .as_ref()
+                .is_some_and(|signing| signing.algorithm == SigningAlgorithm::Unknown)
+        {
+            return Err(FetchError::UnknownSigningAlgorithm);
+        }
         let pkg_url = meta.pkg_url.as_deref().map(Template::parse).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
@@ -580,14 +590,11 @@ impl GhCrateMetaFound {
                     None => return Err(FetchError::MissingSignature),
                 }
             }
-            // Signed with an algorithm from a newer Binstall.
-            (policy, Some(config)) if config.algorithm == SigningAlgorithm::Unknown => {
-                if matches!(policy, SignaturePolicy::Require) {
-                    error!(
-                        "Package is signed with an algorithm this version of Binstall doesn't know, please upgrade Binstall"
-                    );
-                    return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
-                }
+            // Signed with an algorithm from a newer Binstall; `find` refuses
+            // it under `Require`.
+            (SignaturePolicy::IfPresent, Some(config))
+                if config.algorithm == SigningAlgorithm::Unknown =>
+            {
                 warn!(
                     "Package is signed with an algorithm this version of Binstall doesn't know, skipping signature verification"
                 );

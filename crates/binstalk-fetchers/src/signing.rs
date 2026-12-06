@@ -25,6 +25,7 @@ impl SignatureVerifier {
             SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)
                 .map(Box::new)
                 .map(Self::Minisign),
+            SigningAlgorithm::Unknown => Err(FetchError::UnknownSigningAlgorithm),
             algorithm => Err(FetchError::UnsupportedSigningAlgorithm(algorithm)),
         }
     }

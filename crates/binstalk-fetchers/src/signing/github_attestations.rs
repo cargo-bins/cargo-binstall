@@ -370,10 +370,11 @@ mod tests {
             serde_json::json!([]),
         );
         release["verificationMaterial"]["tlogEntries"] = tlog;
-        for bundle in [release, provenance] {
-            verifier("cargo-bins", "cargo-binstall", "v1.28.0")
+        for (bundle, instance) in [(release, "PublicGood"), (provenance, "GitHub")] {
+            let err = verifier("cargo-bins", "cargo-binstall", "v1.28.0")
                 .attested_by(bundle, &digest())
                 .unwrap_err();
+            assert!(err.starts_with(&format!("{instance} instance: ")), "{err}");
         }
     }
 
