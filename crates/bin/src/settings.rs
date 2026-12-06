@@ -1,47 +1,79 @@
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use binstalk::helpers::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
-use miette::{Result, miette};
-use tracing::warn;
+use miette::{Result, WrapErr, miette};
+use tracing::{info, warn};
 
-use crate::args::Args;
+use crate::{
+    args::Args,
+    ui::{TimeInPrompts, confirm_sync},
+};
 
 pub(crate) type Settings = binstall_settings::Settings<Mirror>;
 
-/// The settings at `path`, or the defaults if they can't be loaded and
-/// `error_if_inaccessible` is false.
-pub(crate) fn load(error_if_inaccessible: bool, path: &Path) -> Result<Settings> {
-    let settings = Settings::load_from_path(path);
-    if error_if_inaccessible {
-        Ok(settings?)
+/// The settings at `--settings`, else `binstall.toml` in `dir` or the
+/// defaults if it can't be loaded, with what `args` overrides.
+///
+/// Asks for the telemetry consent on the first run, saving the answer to
+/// the file. `--mirror` and `BINSTALL_MIRRORS` are taken out of `args` and
+/// parsed before that, so an invalid one fails without asking first.
+pub(crate) fn load(
+    args: &mut Args,
+    dir: &Path,
+    time_in_prompts: &TimeInPrompts,
+) -> Result<Settings> {
+    let mirrors = (!args.mirrors.is_empty())
+        .then(|| {
+            args.mirrors
+                .drain(..)
+                .map(|mirror| mirror.parse())
+                .collect::<Result<_, MirrorError>>()
+        })
+        .transpose()
+        .map_err(|err| miette!("invalid `--mirror` or `BINSTALL_MIRRORS`: {err}"))?;
+
+    let path = args
+        .settings
+        .as_deref()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(dir.join("binstall.toml")));
+    let settings = Settings::load_from_path(&path);
+    let mut settings = if args.settings.is_some() {
+        settings?
     } else {
-        Ok(settings
+        settings
             .inspect_err(|err| warn!("{err}"))
-            .unwrap_or_default())
-    }
-}
+            .unwrap_or_default()
+    };
 
-/// The mirrors of `--mirror` or `BINSTALL_MIRRORS`, taken out of `args`.
-pub(crate) fn take_mirrors(args: &mut Args) -> Result<Option<Vec<Mirror>>> {
-    if args.mirrors.is_empty() {
-        return Ok(None);
+    #[allow(clippy::print_literal)]
+    if !args.self_install
+        && !args.list
+        && !args.prune
+        && !args.disable_telemetry
+        && !args.no_confirm
+        && !settings.telemetry.consent_asked
+    {
+        info!(url=?binstalk::QUICKINSTALL_STATS_URL, "the current QuickInstall statistics endpoint");
+        eprintln!(
+            "\n{}\n{}\n{}\n{}",
+            "Binstall would like to collect install statistics for the QuickInstall project",
+            "to help inform which packages should be included in its index in the future.",
+            "If you agree, please type 'yes'. If you disagree, telemetry will not be sent.",
+            "You can change this at any time by editing the binstall settings file.",
+        );
+        settings.telemetry_consent(confirm_sync(
+            "Opt in to telemetry? yes/[no] ",
+            false,
+            time_in_prompts,
+        ));
+        settings
+            .save_to_path(&path)
+            .wrap_err("Saving the settings failed.")?;
+        info!(path=?path, "Settings saved");
     }
-    args.mirrors
-        .drain(..)
-        .map(|mirror| mirror.parse())
-        .collect::<Result<_, MirrorError>>()
-        .map(Some)
-        .map_err(|err| miette!("invalid `--mirror` or `BINSTALL_MIRRORS`: {err}"))
-}
 
-/// `settings` with what `args` overrides, and `mirrors`, from
-/// [`take_mirrors`], replacing those of the settings.
-pub(crate) fn merge_args(
-    mut settings: Settings,
-    args: &Args,
-    mirrors: Option<Vec<Mirror>>,
-) -> Settings {
     if let Some(path) = &args.install_path {
         settings.install_path = Some(path.clone());
     }
@@ -69,7 +101,7 @@ pub(crate) fn merge_args(
     if !settings.telemetry.consent_asked {
         settings.telemetry.enabled = false;
     }
-    settings
+    Ok(settings)
 }
 
 #[cfg(test)]
@@ -89,36 +121,35 @@ mod test {
             "[mirrors]\n\"https://github.com/\" = \"https://user:p%40ss@artifactory.example.com/github/\"\n",
         )
         .unwrap();
-        let settings = Settings::load_from_path(&path).unwrap();
-        let mut args = Args::try_parse_from(["cargo-binstall", "ripgrep"]).unwrap();
-        let mirrors = take_mirrors(&mut args).unwrap();
-        let settings = merge_args(settings, &args, mirrors);
+        let load = |args: &[&str]| {
+            let mut args = Args::try_parse_from(
+                ["cargo-binstall", "--disable-telemetry"]
+                    .iter()
+                    .chain(args)
+                    .chain(&["ripgrep"]),
+            )
+            .unwrap();
+            let settings = super::load(&mut args, dir.path(), &TimeInPrompts::default());
+            assert!(args.mirrors.is_empty());
+            settings
+        };
+        let settings = load(&[]).unwrap();
         assert_eq!(settings.mirrors.len(), 1);
         assert!(settings.mirrors[0].has_credentials());
 
         // Replaced by `--mirror`.
-        let mut args = Args::try_parse_from([
-            "cargo-binstall",
-            "--mirror",
-            "https://github.com/=https://other.example.com/",
-            "ripgrep",
-        ])
-        .unwrap();
-        let mirrors = take_mirrors(&mut args).unwrap();
-        let settings = merge_args(settings, &args, mirrors);
+        let settings =
+            load(&["--mirror", "https://github.com/=https://other.example.com/"]).unwrap();
         assert_eq!(settings.mirrors.len(), 1);
         assert!(!settings.mirrors[0].has_credentials());
-        assert!(args.mirrors.is_empty());
 
         // An invalid `--mirror` names the url, without the credentials.
-        let mut args = Args::try_parse_from([
-            "cargo-binstall",
+        let err = load(&[
             "--mirror",
             "https://github.com/=https://u:secret-p@m.example.com/?q",
-            "ripgrep",
         ])
-        .unwrap();
-        let err = take_mirrors(&mut args).unwrap_err().to_string();
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("invalid `--mirror` or `BINSTALL_MIRRORS`: `https://<redacted>@m.example.com/?<redacted>` must be an http(s) url"),
             "{err}"
