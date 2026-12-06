@@ -1,0 +1,330 @@
+//! Detached [OpenPGP] signatures, as made by `gpg --detach-sign`, verified
+//! with [rPGP](https://github.com/rpgp/rpgp).
+//!
+//! The public keys come from the crate's own `Cargo.toml`, so every key and
+//! subkey in it is trusted as is, unless it carries a revocation signature:
+//! binding signatures and key expiry are not checked. Only binary-document
+//! signatures over SHA-256 or stronger are accepted.
+//!
+//! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
+
+use std::{
+    sync::OnceLock,
+    time::{Duration, SystemTime},
+};
+
+use binstalk_downloader::download::DataVerifier;
+use bytes::Bytes;
+use pgp::{
+    composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
+    packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
+    types::{KeyDetails, KeyVersion, PublicParams, VerifyingKey},
+};
+use rsa::traits::PublicKeyParts;
+use sync_wrapper::SyncWrapper;
+use tracing::{error, trace, warn};
+
+use crate::FetchError;
+
+type Hasher = Box<dyn digest::DynDigest + Send>;
+
+/// Most signatures read from a signature file: each one may be hashed over
+/// the whole package.
+const MAX_SIGNATURES: usize = 16;
+
+pub struct OpenPgpVerifier {
+    /// The certificates in the package's `pubkey` that aren't revoked.
+    certs: Vec<SignedPublicKey>,
+    signatures: Vec<Signature>,
+    /// Index in `certs` of the certificate that verified the package.
+    verified_by: OnceLock<usize>,
+}
+
+impl OpenPgpVerifier {
+    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
+        trace!(key=?pubkey, "parsing OpenPGP public key");
+        let mut certs = parse_certs(pubkey).map_err(|err| {
+            error!("Package public key is invalid: {err}");
+            FetchError::InvalidSignature
+        })?;
+        // `pubkey` is trusted, so a revocation in it is enough.
+        certs.retain(|cert| {
+            if !cert.details.revocation_signatures.is_empty() {
+                warn!("Package public key {:X} is revoked", cert.fingerprint());
+                return false;
+            }
+            for subkey in cert.public_subkeys.iter().filter(|k| is_revoked(k)) {
+                warn!(
+                    "Package public subkey {:X} is revoked",
+                    subkey.fingerprint()
+                );
+            }
+            true
+        });
+        if certs.is_empty() {
+            error!("All of the package's public keys are revoked");
+            return Err(FetchError::InvalidSignature);
+        }
+
+        trace!(?signature, "parsing OpenPGP signature");
+        let signatures = parse_signatures(signature).map_err(|err| {
+            error!("Signature file is invalid: {err}");
+            FetchError::InvalidSignature
+        })?;
+
+        let now = SystemTime::now();
+        let mut rejected = Vec::new();
+        // Only keep the signatures one of the keys could have made, so that
+        // nothing is hashed for the others.
+        let signatures: Vec<_> = signatures
+            .into_iter()
+            .filter(|signature| match check_signature(signature, now) {
+                Ok(()) => certs
+                    .iter()
+                    .flat_map(signing_keys)
+                    .any(|k| may_be_made_by(signature, k)),
+                Err(reason) => {
+                    rejected.push(reason);
+                    false
+                }
+            })
+            .collect();
+        if signatures.is_empty() {
+            error!(
+                "No usable signature by the package's public keys{}{}",
+                if rejected.is_empty() { "" } else { ": " },
+                rejected.join("; "),
+            );
+            return Err(FetchError::InvalidSignature);
+        }
+
+        Ok(Self {
+            certs,
+            signatures,
+            verified_by: OnceLock::new(),
+        })
+    }
+
+    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
+        Box::new(OpenPgpDataVerifier {
+            verifier: self,
+            hashers: self
+                .signatures
+                .iter()
+                .map(|signature| {
+                    let config = signature.config().expect("checked in new()");
+                    let mut hasher = config.hash_alg.new_hasher().expect("checked in new()");
+                    // v6 signatures hash their salt first.
+                    if let SignatureVersionSpecific::V6 { salt } = &config.version_specific {
+                        hasher.update(salt);
+                    }
+                    SyncWrapper::new(hasher)
+                })
+                .collect(),
+        })
+    }
+
+    pub fn info(&self) -> String {
+        let cert = &self.certs[self.verified_by.get().copied().unwrap_or_default()];
+        let fingerprint = cert.fingerprint();
+        match cert.details.users.first() {
+            Some(user) => format!(
+                "OpenPGP key {fingerprint:X} ({})",
+                String::from_utf8_lossy(user.id.id())
+            ),
+            None => format!("OpenPGP key {fingerprint:X}"),
+        }
+    }
+}
+
+/// Reject signatures that aren't binary-document ones over SHA-256 or
+/// stronger, that have no creation time, or that have expired.
+fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String> {
+    let config = signature.config().ok_or("unsupported signature version")?;
+    if config.typ != SignatureType::Binary {
+        return Err(format!(
+            "signature type {:?} is not a binary document signature",
+            config.typ
+        ));
+    }
+    if config.hash_alg.digest_size().is_none_or(|size| size < 32)
+        || config.hash_alg.new_hasher().is_err()
+    {
+        return Err(format!(
+            "hash algorithm {:?} is not accepted",
+            config.hash_alg
+        ));
+    }
+    if let Some(subpacket) = config
+        .hashed_subpackets()
+        // Only these are read: a critical subpacket that isn't must not be
+        // ignored.
+        .find(|p| {
+            p.is_critical
+                && !matches!(
+                    p.typ(),
+                    SubpacketType::SignatureCreationTime
+                        | SubpacketType::SignatureExpirationTime
+                        | SubpacketType::IssuerKeyId
+                        | SubpacketType::IssuerFingerprint
+                )
+        })
+    {
+        return Err(format!(
+            "critical subpacket {:?} is not supported",
+            subpacket.typ()
+        ));
+    }
+    if let SignatureVersionSpecific::V6 { salt } = &config.version_specific
+        && config.hash_alg.salt_len() != Some(salt.len())
+    {
+        return Err(format!("salt length {} is invalid", salt.len()));
+    }
+    // RFC 9580 requires it, and expiry is relative to it.
+    let created = signature
+        .created()
+        .ok_or("signature has no creation time")?;
+    if let Some(expires_after) = signature.signature_expiration_time()
+        // Zero means it never expires.
+        && expires_after.as_secs() != 0
+        && SystemTime::from(created) + Duration::from(expires_after) < now
+    {
+        return Err("signature has expired".into());
+    }
+    Ok(())
+}
+
+/// The primary key and the subkeys that aren't revoked.
+fn signing_keys(cert: &SignedPublicKey) -> impl Iterator<Item = &dyn Key> {
+    let subkeys = cert.public_subkeys.iter().filter(|k| !is_revoked(k));
+    std::iter::once(cert as &dyn Key).chain(subkeys.map(|k| k as &dyn Key))
+}
+
+fn is_revoked(subkey: &SignedPublicSubKey) -> bool {
+    subkey
+        .signatures
+        .iter()
+        .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
+}
+
+trait Key: KeyDetails + VerifyingKey {}
+impl<K: KeyDetails + VerifyingKey> Key for K {}
+
+/// Whether `key` could have made `signature`: the algorithms and versions
+/// (v6 or not) match, and so does the issuer named in it, if any. RSA and DSA
+/// keys under 2048 bits are never trusted.
+fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
+    match key.public_params() {
+        PublicParams::RSA(params) if params.key.n().bits() < 2048 => return false,
+        PublicParams::DSA(params) if params.key.components().p().bits() < 2048 => return false,
+        _ => {}
+    }
+    let fingerprints = signature.issuer_fingerprint();
+    let key_ids = signature.issuer_key_id();
+    signature.config().is_some_and(|c| {
+        c.pub_alg == key.algorithm()
+            && (c.version() == SignatureVersion::V6) == (key.version() == KeyVersion::V6)
+    }) && if !fingerprints.is_empty() {
+        fingerprints.contains(&&key.fingerprint())
+    } else if !key_ids.is_empty() {
+        key_ids.contains(&&key.legacy_key_id())
+    } else {
+        true
+    }
+}
+
+/// How many armored blocks `data` has. rPGP only reads the first one.
+fn armored_blocks(data: &[u8]) -> usize {
+    data.split(|&b| b == b'\n')
+        .filter(|line| line.trim_ascii_start().starts_with(b"-----BEGIN "))
+        .count()
+}
+
+/// The certificates in `pubkey`, which must be exactly one armored block.
+fn parse_certs(pubkey: &str) -> Result<Vec<SignedPublicKey>, String> {
+    let blocks = armored_blocks(pubkey.as_bytes());
+    if blocks != 1 {
+        return Err(format!("expected one armored block, found {blocks}"));
+    }
+    let certs = SignedPublicKey::from_string_many(pubkey)
+        .and_then(|(certs, _)| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|err| err.to_string())?;
+    if certs.is_empty() {
+        return Err("no certificate in it".into());
+    }
+    Ok(certs)
+}
+
+/// The first [`MAX_SIGNATURES`] signatures in `data`, binary or one
+/// armored block.
+fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
+    let blocks = armored_blocks(data);
+    if blocks > 1 {
+        return Err(format!("expected one armored block, found {blocks}"));
+    }
+    DetachedSignature::from_reader_many_buf(data)
+        .and_then(|(signatures, _)| {
+            signatures
+                .take(MAX_SIGNATURES)
+                .map(|s| s.map(|s| s.signature))
+                .collect()
+        })
+        .map_err(|err| err.to_string())
+}
+
+struct OpenPgpDataVerifier<'a> {
+    verifier: &'a OpenPgpVerifier,
+    /// One per signature, empty once validated. The hashers aren't `Sync`,
+    /// but are only ever used through `&mut self`.
+    hashers: Vec<SyncWrapper<Hasher>>,
+}
+
+impl DataVerifier for OpenPgpDataVerifier<'_> {
+    fn update(&mut self, data: &Bytes) {
+        for hasher in &mut self.hashers {
+            hasher.get_mut().update(data);
+        }
+    }
+
+    fn validate(&mut self) -> bool {
+        let hashers = std::mem::take(&mut self.hashers);
+        let OpenPgpVerifier {
+            certs,
+            signatures,
+            verified_by,
+        } = self.verifier;
+        for (signature, hasher) in signatures.iter().zip(hashers) {
+            let (Some(config), Some(bytes)) = (signature.config(), signature.signature()) else {
+                continue;
+            };
+            let Some(hash) = finish_hash(signature, hasher.into_inner()) else {
+                continue;
+            };
+            if let Some(i) = certs.iter().position(|cert| {
+                signing_keys(cert).any(|k| {
+                    may_be_made_by(signature, k) && k.verify(config.hash_alg, &hash, bytes).is_ok()
+                })
+            }) {
+                let _ = verified_by.set(i);
+                return true;
+            }
+        }
+
+        error!("OpenPGP signature does not match the package");
+        false
+    }
+}
+
+/// Finish hashing the data as [`Signature::verify`] does, and check the
+/// hash against the two bytes of it in the signature.
+fn finish_hash(signature: &Signature, mut hasher: Hasher) -> Option<Box<[u8]>> {
+    let config = signature.config()?;
+    let len = config.hash_signature_data(&mut hasher).ok()?;
+    hasher.update(&config.trailer(len).ok()?);
+    let hash = hasher.finalize();
+    hash.starts_with(&signature.signed_hash_value()?)
+        .then_some(hash)
+}
+
+#[cfg(test)]
+mod tests;

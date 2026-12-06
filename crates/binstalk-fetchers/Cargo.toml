@@ -17,13 +17,17 @@ binstalk-git-repo-api = { version = "0.6.0", path = "../binstalk-git-repo-api" }
 binstalk-types = { version = "0.12.0", path = "../binstalk-types" }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
+digest = { version = "0.10.7", optional = true }
 either = "1.11.0"
 itertools = "0.15.0"
 leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
 minisign-verify = "0.3.0"
+pgp = { version = "0.21.1", optional = true, default-features = false }
+rsa = { version = "0.9.10", optional = true, default-features = false }
 strum = "0.28.0"
+sync_wrapper = { version = "1.0.2", optional = true }
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
     "rt",
@@ -39,7 +43,12 @@ binstalk-downloader = { version = "0.15.0", path = "../binstalk-downloader", fea
 ] }
 
 [features]
+default = ["openpgp-signing"]
+
 quickinstall = []
+
+# Verify OpenPGP (GnuPG) signatures of packages.
+openpgp-signing = ["dep:pgp", "dep:digest", "dep:rsa", "dep:sync_wrapper"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
