@@ -69,13 +69,13 @@ enum Field {
 /// A keyword of a `machine` with its value. Any other keyword ends the
 /// `machine`.
 fn field(input: &mut &str) -> ModalResult<Field> {
-    let field: fn(Token<'_>) -> Field = match keyword(input)? {
+    let to_field: fn(Token<'_>) -> Field = match keyword(input)? {
         Some(Keyword::Login) => |login| Field::Login(login.to_secret()),
         Some(Keyword::Password) => |password| Field::Password(password.to_secret()),
         Some(Keyword::Account) => |_| Field::Account,
         _ => return fail(input),
     };
-    value(input).map(field)
+    value(input).map(to_field)
 }
 
 /// A macro, for ftp, after `macdef`: the rest of the line, and the lines up
@@ -471,6 +471,8 @@ mod test {
                 "unterminated quote on line 1",
             ),
             ("machine a login a password", "missing value on line 1"),
+            // At the end of the file, after its last newline.
+            ("machine a login a password\n", "missing value on line 2"),
             ("login a password a", "outside a `machine` on line 1"),
             // A macro ends the `machine` before it.
             (
