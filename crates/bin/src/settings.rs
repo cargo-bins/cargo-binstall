@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tracing::{debug, warn};
 
+use binstalk::helpers::remote::Mirror;
+
 use crate::args::{Args, StrategyWrapped};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -22,6 +24,9 @@ pub struct Settings {
     pub targets: Option<Vec<String>>,
     pub strategies: Vec<StrategyWrapped>,
     pub telemetry: Telemetry,
+    /// A `[mirrors]` table of `FROM = TO`, see `--mirror`.
+    #[serde(with = "mirrors_table", skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<Mirror>,
 }
 
 impl Default for Settings {
@@ -34,7 +39,43 @@ impl Default for Settings {
             targets: None,
             strategies: vec![],
             telemetry: Telemetry::default(),
+            mirrors: vec![],
         }
+    }
+}
+
+/// [`Mirror`]s as a table of `FROM = TO`, written back as they were read:
+/// [`Settings::save`] rewrites the whole file.
+mod mirrors_table {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+    use super::Mirror;
+
+    pub(super) fn serialize<S: Serializer>(
+        mirrors: &[Mirror],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        mirrors
+            .iter()
+            .map(|mirror| {
+                let to = mirror
+                    .to_with_credentials()
+                    .map_or(mirror.to().as_str(), |to| to.as_str());
+                (mirror.from().as_str(), to)
+            })
+            .collect::<BTreeMap<_, _>>()
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Mirror>, D::Error> {
+        BTreeMap::<String, String>::deserialize(deserializer)?
+            .iter()
+            .map(|(from, to)| Mirror::parse(from, to).map_err(D::Error::custom))
+            .collect()
     }
 }
 
@@ -79,7 +120,10 @@ impl Settings {
             self.targets = Some(targets.clone());
         }
         if !args.strategies.is_empty() {
-            self.strategies = args.strategies.clone();
+            self.strategies.clone_from(&args.strategies);
+        }
+        if !args.mirrors.is_empty() {
+            self.mirrors.clone_from(&args.mirrors);
         }
         if !self.telemetry.consent_asked {
             self.telemetry.enabled = false;
@@ -180,5 +224,32 @@ pub fn load(error_if_inaccessible: bool, path: &Path) -> Result<Settings> {
                 warn!("{err:?}");
             })
             .unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn mirrors_round_trip() {
+        let toml = r#"
+[mirrors]
+"https://github.com/" = "https://user:p%40ss@artifactory.example.com/github/"
+"#;
+        let settings: Settings = toml::from_str(toml).unwrap();
+        assert_eq!(settings.mirrors.len(), 1);
+        // Logged without the password.
+        assert!(!format!("{settings:?}").contains("p%40ss"));
+        // `Settings::save` writes it back as it was.
+        assert!(toml::to_string(&settings).unwrap().contains(
+            r#""https://github.com/" = "https://user:p%40ss@artifactory.example.com/github/""#
+        ));
+
+        // Not written when there are none.
+        let settings: Settings = toml::from_str("").unwrap();
+        assert!(!toml::to_string(&settings).unwrap().contains("mirrors"));
+
+        assert!(toml::from_str::<Settings>("[mirrors]\n\"github.com\" = \"x\"").is_err());
     }
 }

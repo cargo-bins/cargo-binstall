@@ -14,7 +14,7 @@ use binstalk::{
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client, ClientBuilderExt},
+        remote::{Certificate, Client},
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -37,11 +37,12 @@ use terminal_size::{Width, terminal_size};
 use tokio::task::block_in_place;
 use tracing::{debug, info, warn};
 
-use crate::registry_auth::{get_registry_env_var, resolve_registry_auth};
 use crate::{
     args::Args,
     gh_token, git_credentials,
     initialise::Init,
+    mirror_credentials,
+    registry_auth::{get_registry_env_var, resolve_registry_auth},
     ui::{TimeInPrompts, confirm},
 };
 
@@ -52,7 +53,7 @@ pub fn install_crates(
     time_in_prompts: TimeInPrompts,
 ) -> Result<Option<AutoAbortJoinHandle<Result<()>>>> {
     let Init {
-        mut cargo_config,
+        cargo_config,
         cargo_home,
         settings,
         cargo_root,
@@ -60,6 +61,7 @@ pub fn install_crates(
         manifests,
         temp_dir,
     } = crate::initialise::initialise(&args, &time_in_prompts)?;
+    let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
     let mut cargo_install_fallback = false;
     let resolvers: Vec<_> = settings
@@ -137,13 +139,24 @@ pub fn install_crates(
         .unwrap_or(30);
     if timeout != 0 {
         let timeout = Duration::from_secs(timeout);
-        client_builder = client_builder
-            .connect_timeout(timeout)
-            .read_timeout(timeout);
+        client_builder =
+            client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
     }
 
+    let registry_name = args.registry.clone().or_else(|| {
+        cargo_config
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.default.clone())
+    });
+
     let client = Client::from_builder(
-        client_builder,
+        client_builder.mirrors(mirror_credentials::fill(
+            settings.mirrors,
+            &cargo_config,
+            cargo_home,
+            registry_name.as_deref(),
+        )),
         rate_limit.duration,
         rate_limit.request_count,
     )
@@ -180,8 +193,6 @@ pub fn install_crates(
         });
 
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
-        let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
-
         if let Some(index) = args.index.clone() {
             let resolved_registry =
                 binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(cargo_home), None);
@@ -189,13 +200,6 @@ pub fn install_crates(
 
             (resolved_registry, None, Some(cargo_install_index))
         } else {
-            let registry_name = args.registry.clone().or_else(|| {
-                cargo_config
-                    .registry
-                    .take()
-                    .and_then(|registry| registry.default)
-            });
-
             let registry = if let Some(registry_name) = registry_name.as_deref() {
                 let index = get_registry_env_var(registry_name, "INDEX");
 
@@ -214,12 +218,12 @@ pub fn install_crates(
                 Default::default()
             };
 
-            let registry_auth = resolve_registry_auth(
-                &cargo_config,
-                cargo_home,
-                registry_name.as_deref(),
-                &registry,
-            );
+            // Only for a named registry, as before: a global
+            // `cargo:token-from-stdout` would otherwise run for crates.io too,
+            // whose token is never sent.
+            let registry_auth = registry_name.as_deref().and_then(|registry_name| {
+                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
+            });
 
             (
                 binstalk::registry::ResolvedRegistry::new(

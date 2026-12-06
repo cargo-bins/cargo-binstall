@@ -298,6 +298,7 @@ dependencies = [
  "astral-tokio-tar",
  "async-compression",
  "async-trait",
+ "base64",
  "binstalk-types",
  "binstall-tar",
  "bytes",
@@ -312,6 +313,7 @@ dependencies = [
  "netdev",
  "normalize-path",
  "once_cell",
+ "percent-encoding",
  "rc-zip-sync",
  "reqwest",
  "resolv-conf",
@@ -323,6 +325,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "zeroize",
  "zstd 0.14.5",
 ]
 
@@ -390,6 +393,8 @@ dependencies = [
  "toml_edit",
  "tracing",
  "url",
+ "winnow 1.0.5",
+ "zeroize",
 ]
 
 [[package]]

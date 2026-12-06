@@ -243,6 +243,46 @@ authority, pass its certificate with `--root-certificates` (or
 To install from a private registry instead of crates.io, pass `--registry` or
 `--index`, as with `cargo install`.
 
+### Can I use it without access to GitHub?
+
+Yes, with a mirror of it, such as an Artifactory remote repository:
+`--mirror FROM=TO` sends the requests for urls under `FROM` to `TO` instead.
+
+```sh
+cargo binstall \
+  --mirror https://github.com/=https://artifactory.example.com/artifactory/github/ \
+  ripgrep
+```
+
+`BINSTALL_MIRRORS` takes space separated mirrors, and binstall.toml (in
+`$CARGO_HOME`) a `[mirrors]` table:
+
+```toml
+[mirrors]
+"https://github.com/" = "https://user:token@artifactory.example.com/artifactory/github/"
+```
+
+Tokens for GitHub are not sent to a mirror, and its API is not used for
+packages behind one: credentials in the mirror's url, percent-encoded, are sent
+to it instead. A mirror whose url has none gets them from where they already
+are, so they need not be written into binstall.toml:
+
+- the token of a cargo registry on the same host (scheme, host and port), found
+  as cargo finds it (`CARGO_REGISTRIES_<NAME>_TOKEN`, `credentials.toml` or
+  `cargo:token-from-stdout`), e.g. when Artifactory serves both the registry
+  and the mirror; the `--registry` or default one first, if several share it;
+- otherwise the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
+  (`~/_netrc` on Windows), as basic auth.
+
+The mirror must follow the redirects of the host it mirrors, e.g. of a renamed
+repository, and serve the content itself rather than redirect to that host. A
+mirror's 404 for a release's asset list, on GitHub or
+another forge, is not taken to mean that the release is missing, since the
+mirror may not serve it, so more possible package names may be tried. Any other
+host works the same way, e.g.
+`https://raw.githubusercontent.com/` for QuickInstall, and crates.io itself can
+be replaced with `--registry`.
+
 ### What if a server stops answering?
 
 As with Cargo, a request is given up on when connecting, or waiting for more of

@@ -11,6 +11,7 @@ mod git_credentials;
 mod initialise;
 mod logging;
 mod main_impl;
+mod mirror_credentials;
 mod registry_auth;
 mod settings;
 mod signal;

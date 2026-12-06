@@ -18,6 +18,7 @@ pub mod cargo_crates_v2;
 pub mod cargo_credentials;
 /// Contains [`binstall_crates_v1`], [`cargo_crates_v1`] and [`cargo_crates_v2`].
 pub mod crates_manifests;
+pub mod netrc;
 
 pub use binstalk_types::{cargo_toml_binstall, crate_info};
 pub use compact_str::CompactString;
