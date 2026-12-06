@@ -63,6 +63,7 @@ For just-in-time or "keyless" schemes, securely generating and passing the ephem
 - `algorithm`: required, see below.
   Binstall 1.29 and older can't read the `[package.metadata.binstall]` of a crate using an algorithm added later (anything but `"minisign"`) and fail to install it.
   Binstall 1.30 and newer skip the signature of an algorithm they don't know, or refuse the package with `--only-signed`.
+  A misspelled algorithm is unknown too, so after adding the section, install the package once with `--only-signed` to check that the signature is verified.
 - `pubkey`: required, must be the public key.
 - `file`: optional, a template to specify the URL of the signature file. Defaults to `{ url }.sig` where `{ url }` is the download URL of the package.
 

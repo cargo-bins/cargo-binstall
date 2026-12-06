@@ -62,9 +62,15 @@ manifest=manifests/signing-unknown-Cargo.toml
 : >"$HTTPS_SERVER_LOG"
 install "$1" unsigned.tar 2>&1 | tee "$log"
 grep -F "skipping signature verification" "$log"
-expect_failure "$1" "algorithm from a newer Binstall" unsigned.tar --only-signed
 if grep -F ".sig" "$HTTPS_SERVER_LOG"; then
     echo "No signature should be requested for an unknown algorithm"
+    exit 1
+fi
+: >"$HTTPS_SERVER_LOG"
+expect_failure "$1" "algorithm from a newer Binstall" unsigned.tar --only-signed
+if [ -s "$HTTPS_SERVER_LOG" ]; then
+    echo "--only-signed should refuse an unknown algorithm before any request"
+    cat "$HTTPS_SERVER_LOG"
     exit 1
 fi
 
