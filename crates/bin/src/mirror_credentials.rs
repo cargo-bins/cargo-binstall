@@ -12,18 +12,16 @@
 //!
 //! They are only ever sent to that host, as with cargo and curl.
 
-use std::{
-    cell::LazyCell,
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{cell::LazyCell, env, io, path::Path};
 
 use binstalk::{
     helpers::remote::{Mirror, Url},
     registry::Registry,
 };
-use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
-use binstalk_types::SecretString;
+use binstalk_manifests::{
+    cargo_config::Config as CargoConfig,
+    netrc::{Netrc, NetrcLoadError},
+};
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
@@ -140,36 +138,14 @@ fn from_registry(
     })
 }
 
-fn netrc_path() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("NETRC") {
-        return Some(path.into());
-    }
-
-    let home = env::home_dir()?;
-    let netrc = home.join(".netrc");
-    if cfg!(windows) && !netrc.exists() {
-        Some(home.join("_netrc"))
-    } else {
-        Some(netrc)
-    }
-}
-
 /// The netrc file, parsed, if there is one.
 fn read_netrc() -> Option<Netrc> {
-    let path = netrc_path()?;
-    match fs::read_to_string(&path) {
-        // It holds the passwords of other hosts too.
-        Ok(netrc) => match Netrc::parse(&SecretString::from_string(netrc)) {
-            Ok(netrc) => Some(netrc),
-            Err(err) => {
-                warn!(path = %path.display(), "Ignoring the netrc file: {err}");
-                None
-            }
-        },
+    let path = Netrc::default_path()?;
+    match Netrc::load_from_path(&path) {
+        Ok(netrc) => Some(netrc),
+        Err(NetrcLoadError::Io(err)) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                warn!(path = %path.display(), "Failed to read the netrc file: {err}");
-            }
+            warn!(path = %path.display(), "Not using the netrc file: {err}");
             None
         }
     }
@@ -177,6 +153,8 @@ fn read_netrc() -> Option<Netrc> {
 
 #[cfg(test)]
 mod test {
+    use std::fs;
+
     use super::*;
 
     fn mirror(to: &str) -> Mirror {

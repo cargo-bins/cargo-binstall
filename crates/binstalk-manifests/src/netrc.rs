@@ -1,20 +1,72 @@
 //! A parser for netrc files (`~/.netrc`), which hold the login and password
 //! of hosts for curl, git and other tools. It follows curl's.
 
-use std::{cell::Cell, collections::HashMap, iter};
+use std::{
+    collections::HashMap,
+    env, fs, io, iter,
+    path::{Path, PathBuf},
+    str::Lines,
+};
 
 use binstalk_types::SecretString;
 use compact_str::CompactString;
 use miette::Diagnostic;
 use thiserror::Error;
 
-/// The tokens of a line of a netrc file, split at whitespace. One in double
-/// quotes may have whitespace in it, and `\` in it escapes the next
-/// character.
+/// The tokens of a netrc file with their line numbers, split at whitespace,
+/// skipping lines starting with `#`. One in double quotes may have
+/// whitespace in it, and `\` in it escapes the next character.
 ///
 /// Each is a secret, since any of them may be a value.
-fn line_tokens(line: &str) -> impl Iterator<Item = Result<SecretString, UnterminatedQuote>> + '_ {
-    iter::successors(next_token(line), |(_, rest)| next_token(rest)).map(|(token, _)| token)
+struct Tokens<'a> {
+    lines: iter::Enumerate<Lines<'a>>,
+    /// The number of the line being read, and what is left of it.
+    line: usize,
+    rest: &'a str,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(netrc: &'a str) -> Self {
+        Self {
+            lines: netrc.lines().enumerate(),
+            line: 0,
+            rest: "",
+        }
+    }
+
+    /// Skips a macro: the rest of the line, and the lines up to a blank
+    /// one.
+    fn skip_macro(&mut self) {
+        self.rest = "";
+        self.lines.find(|(_, text)| text.trim().is_empty());
+    }
+}
+
+impl Iterator for Tokens<'_> {
+    type Item = Result<(usize, SecretString), NetrcError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((token, rest)) = next_token(self.rest) {
+                self.rest = rest;
+                let line = self.line;
+                return Some(match token {
+                    Ok(token) => Ok((line, token)),
+                    Err(UnterminatedQuote) => Err(NetrcError {
+                        line,
+                        reason: "unterminated quote",
+                    }),
+                });
+            }
+            let (i, text) = self.lines.next()?;
+            self.line = i + 1;
+            self.rest = if text.trim_start().starts_with('#') {
+                ""
+            } else {
+                text
+            };
+        }
+    }
 }
 
 /// A quoted token without its closing quote.
@@ -74,7 +126,41 @@ pub struct NetrcError {
     reason: &'static str,
 }
 
+/// Why a netrc file could not be loaded.
+#[derive(Debug, Diagnostic, Error)]
+#[non_exhaustive]
+pub enum NetrcLoadError {
+    #[error("I/O Error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error(transparent)]
+    Invalid(#[from] NetrcError),
+}
+
 impl Netrc {
+    /// Where curl looks for the netrc file: `$NETRC`, or else `~/.netrc`
+    /// (`~/_netrc` on Windows if there is no `~/.netrc`).
+    pub fn default_path() -> Option<PathBuf> {
+        if let Some(path) = env::var_os("NETRC") {
+            return Some(path.into());
+        }
+
+        let home = env::home_dir()?;
+        let netrc = home.join(".netrc");
+        if cfg!(windows) && !netrc.exists() {
+            Some(home.join("_netrc"))
+        } else {
+            Some(netrc)
+        }
+    }
+
+    /// Reads and parses the netrc file at `path`.
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, NetrcLoadError> {
+        // It holds the passwords of other hosts too.
+        let netrc = SecretString::from_string(fs::read_to_string(path)?);
+        Ok(Self::parse(&netrc)?)
+    }
+
     /// Lines starting with `#` are comments, a value may be quoted and
     /// keywords are case-insensitive, as for curl, but no escape is mapped.
     ///
@@ -83,26 +169,7 @@ impl Netrc {
     /// after a `macdef`), and a quote without its end. A `#` after a value
     /// starts no comment, so it fails as an unknown keyword.
     pub fn parse(netrc: &str) -> Result<Self, NetrcError> {
-        // The line where the macro being skipped ends, if any.
-        let macro_end = &Cell::new(0);
-        let mut tokens = netrc
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim_start().starts_with('#'))
-            .flat_map(|(i, text)| {
-                let line = i + 1;
-                // Stops within a line too: a macro starts after `macdef`.
-                line_tokens(text)
-                    .take_while(move |_| i >= macro_end.get())
-                    .map(move |token| {
-                        token
-                            .map(|token| (line, token))
-                            .map_err(|UnterminatedQuote| NetrcError {
-                                line,
-                                reason: "unterminated quote",
-                            })
-                    })
-            });
+        let mut tokens = Tokens::new(netrc);
 
         let mut machines = HashMap::new();
         let mut machine = None;
@@ -119,13 +186,7 @@ impl Netrc {
                 // A macro, for ftp, runs until a blank line, and ends the
                 // `machine` before it, as for curl.
                 "macdef" => {
-                    macro_end.set(
-                        netrc
-                            .lines()
-                            .skip(line)
-                            .position(|text| text.trim().is_empty())
-                            .map_or(usize::MAX, |n| line + n),
-                    );
+                    tokens.skip_macro();
                     machine = None;
                     continue;
                 }
@@ -146,14 +207,13 @@ impl Netrc {
                 _ => return Err(error("outside a `machine`")),
             }
 
-            if let (Some(machine), Some(login), Some(password)) = (&machine, &login, &password) {
+            if let (Some(machine), Some(_), Some(_)) = (&machine, &login, &password)
+                && let (Some(login), Some(password)) = (login.take(), password.take())
+            {
                 // The first one of a name wins, as for curl.
                 machines
                     .entry(machine.clone())
-                    .or_insert_with(|| NetrcLogin {
-                        login: login.clone(),
-                        password: password.clone(),
-                    });
+                    .or_insert(NetrcLogin { login, password });
             }
         }
 
