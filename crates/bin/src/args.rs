@@ -21,7 +21,6 @@ use clap_complete::Shell;
 use compact_str::CompactString;
 use log::LevelFilter;
 use semver::VersionReq;
-use serde::{Deserialize, Serialize};
 use strum::EnumCount;
 use zeroize::Zeroizing;
 
@@ -823,8 +822,7 @@ impl Default for RateLimit {
 }
 
 /// Strategy for installing the package
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct StrategyWrapped(pub(crate) Strategy);
 
 impl StrategyWrapped {

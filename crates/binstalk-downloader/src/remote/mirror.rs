@@ -178,6 +178,25 @@ impl Mirror {
     }
 }
 
+/// From binstall.toml's `[mirrors]` `FROM = TO`.
+impl TryFrom<(String, SecretString)> for Mirror {
+    type Error = MirrorError;
+
+    fn try_from((from, to): (String, SecretString)) -> Result<Self, Self::Error> {
+        Self::parse(&from, &to)
+    }
+}
+
+/// Back to binstall.toml's `FROM = TO`, `TO` with its credentials.
+impl<'a> From<&'a Mirror> for (&'a str, &'a str) {
+    fn from(mirror: &'a Mirror) -> Self {
+        let to = mirror
+            .to_with_credentials()
+            .map_or(mirror.to.as_str(), |to| to.as_str());
+        (mirror.from.as_str(), to)
+    }
+}
+
 impl FromStr for Mirror {
     type Err = MirrorError;
 

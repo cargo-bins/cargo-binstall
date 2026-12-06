@@ -14,20 +14,21 @@ use tracing::{debug, info};
 
 use crate::{
     args::Args,
+    settings::Settings,
     ui::{TimeInPrompts, confirm_sync},
 };
 
 pub(crate) struct Init {
     pub(crate) cargo_config: CargoConfig,
     pub(crate) cargo_home: Option<PathBuf>,
-    pub(crate) settings: crate::settings::Settings,
+    pub(crate) settings: Settings,
     pub(crate) cargo_root: PathBuf,
     pub(crate) install_path: PathBuf,
     pub(crate) manifests: Option<Manifests>,
     pub(crate) temp_dir: TempDir,
 }
 
-pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
+pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
         (
             Some(CargoConfig::load_from_path(home.join("config.toml"))?),
@@ -112,7 +113,9 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
             false,
             time_in_prompts,
         ));
-        settings.save(&settings_path)?;
+        settings
+            .save_to_path(&settings_path)
+            .wrap_err("Saving the settings failed.")?;
         info!(path=?settings_path, "Settings saved");
     }
 
@@ -133,7 +136,7 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
         bail!("Could not determine installation path. Provide one with --install-path");
     };
 
-    let settings = settings.merge_args(args);
+    let settings = crate::settings::merge_args(settings, args);
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;
     fs::create_dir_all(&install_path).map_err(BinstallError::Io)?;
