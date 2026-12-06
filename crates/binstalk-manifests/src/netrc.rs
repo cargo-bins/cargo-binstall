@@ -105,6 +105,60 @@ fn unescape(quoted: &str) -> impl Iterator<Item = (usize, char, bool)> + '_ {
     })
 }
 
+/// A keyword of a netrc file with its value.
+enum Entry {
+    /// In lower case: host names are case-insensitive.
+    Machine(CompactString),
+    Login(SecretString),
+    Password(SecretString),
+    Account,
+    /// A macro, for ftp, which runs until a blank line and ends the
+    /// `machine` before it, as for curl.
+    Macdef,
+}
+
+/// The entries of a netrc file with their line numbers, up to `default`,
+/// which comes after every `machine`.
+struct Entries<'a>(Tokens<'a>);
+
+impl Entries<'_> {
+    fn next_entry(&mut self) -> Result<Option<(usize, Entry)>, NetrcError> {
+        let Some((line, mut key)) = self.0.next().transpose()? else {
+            return Ok(None);
+        };
+        let error = |reason| NetrcError { line, reason };
+
+        // In place, which leaves no copy of a value read as a key.
+        key.make_ascii_lowercase();
+        let entry: fn(SecretString) -> Entry = match key.as_str() {
+            "default" => {
+                self.0 = Tokens::new("");
+                return Ok(None);
+            }
+            "macdef" => {
+                self.0.skip_macro();
+                return Ok(Some((line, Entry::Macdef)));
+            }
+            "machine" => |value| Entry::Machine(value.to_ascii_lowercase().into()),
+            "login" => Entry::Login,
+            "password" => Entry::Password,
+            "account" => |_| Entry::Account,
+            _ => return Err(error("unknown keyword")),
+        };
+        let (_, value) = self.0.next().transpose()?.ok_or(error("missing value"))?;
+
+        Ok(Some((line, entry(value))))
+    }
+}
+
+impl Iterator for Entries<'_> {
+    type Item = Result<(usize, Entry), NetrcError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_entry().transpose()
+    }
+}
+
 /// The `machine`s of a netrc file that have a `login` and a `password`, by
 /// their name in lower case: host names are case-insensitive.
 ///
@@ -132,18 +186,24 @@ pub struct NetrcError {
 #[derive(Debug, Diagnostic, Error)]
 #[non_exhaustive]
 pub enum NetrcLoadError {
-    #[error("I/O Error: {0}")]
-    Io(#[from] io::Error),
+    #[error("Failed to read {}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
 
     /// Only where it is: the text may be a secret.
-    #[error(transparent)]
-    Utf8(#[from] Utf8Error),
+    #[error("{} is not UTF-8: {source}", path.display())]
+    Utf8 { path: PathBuf, source: Utf8Error },
 
-    #[error(transparent)]
-    Invalid(#[from] NetrcError),
+    #[error("{} is invalid: {source}", path.display())]
+    Invalid { path: PathBuf, source: NetrcError },
 }
 
 impl Netrc {
+    /// Reads and parses the netrc file where curl looks for it, empty if
+    /// there is none.
+    pub fn load() -> Result<Self, NetrcLoadError> {
+        Self::default_path().map_or_else(|| Ok(Self::default()), Self::load_from_path)
+    }
+
     /// Where curl looks for the netrc file: `$NETRC`, or else `~/.netrc`
     /// (`~/_netrc` on Windows if there is no `~/.netrc`).
     pub fn default_path() -> Option<PathBuf> {
@@ -162,15 +222,28 @@ impl Netrc {
 
     /// Reads and parses the netrc file at `path`, empty if there is none.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, NetrcLoadError> {
+        let path = path.as_ref();
         // It holds the passwords of other hosts too, so it is read as bytes
         // that are zeroed even if they are not UTF-8. Best effort: one of
         // unknown size, such as a pipe, grows and leaves copies behind.
         let netrc = match fs::read(path) {
             Ok(netrc) => Zeroizing::new(netrc),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err.into()),
+            Err(source) => {
+                return Err(NetrcLoadError::Io {
+                    path: path.into(),
+                    source,
+                });
+            }
         };
-        Ok(Self::parse(str::from_utf8(&netrc)?)?)
+        let netrc = str::from_utf8(&netrc).map_err(|source| NetrcLoadError::Utf8 {
+            path: path.into(),
+            source,
+        })?;
+        Self::parse(netrc).map_err(|source| NetrcLoadError::Invalid {
+            path: path.into(),
+            source,
+        })
     }
 
     /// Lines starting with `#` are comments, a value may be quoted and
@@ -181,42 +254,29 @@ impl Netrc {
     /// after a `macdef`), and a quote without its end. A `#` after a value
     /// starts no comment, so it fails as an unknown keyword.
     pub fn parse(netrc: &str) -> Result<Self, NetrcError> {
-        let mut tokens = Tokens::new(netrc);
-
         let mut machines = HashMap::new();
         let mut machine = None;
         let mut login = None;
         let mut password = None;
 
-        while let Some((line, mut key)) = tokens.next().transpose()? {
-            let error = |reason| NetrcError { line, reason };
-            // In place, which leaves no copy of a value read as a key.
-            key.make_ascii_lowercase();
-            match key.as_str() {
-                // It comes after every `machine`.
-                "default" => break,
-                // A macro, for ftp, runs until a blank line, and ends the
-                // `machine` before it, as for curl.
-                "macdef" => {
-                    tokens.skip_macro();
-                    machine = None;
-                    continue;
-                }
-                "machine" | "login" | "password" | "account" => (),
-                _ => return Err(error("unknown keyword")),
-            }
-            let (_, value) = tokens.next().transpose()?.ok_or(error("missing value"))?;
-
-            match (key.as_str(), &machine) {
-                ("machine", _) => {
-                    machine = Some(CompactString::from(value.to_ascii_lowercase()));
+        for entry in Entries(Tokens::new(netrc)) {
+            let (line, entry) = entry?;
+            match (entry, &machine) {
+                (Entry::Machine(name), _) => {
+                    machine = Some(name);
                     login = None;
                     password = None;
                 }
-                ("login", Some(_)) => login = Some(value),
-                ("password", Some(_)) => password = Some(value),
-                ("account", Some(_)) => (),
-                _ => return Err(error("outside a `machine`")),
+                (Entry::Macdef, _) => machine = None,
+                (Entry::Login(value), Some(_)) => login = Some(value),
+                (Entry::Password(value), Some(_)) => password = Some(value),
+                (Entry::Account, Some(_)) => (),
+                (_, None) => {
+                    return Err(NetrcError {
+                        line,
+                        reason: "outside a `machine`",
+                    });
+                }
             }
 
             if let (Some(machine), Some(_), Some(_)) = (&machine, &login, &password)
@@ -367,5 +427,19 @@ mod test {
             let err = Netrc::parse(netrc).unwrap_err().to_string();
             assert_eq!(err, expected, "{netrc}");
         }
+    }
+
+    #[test]
+    fn load_from_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".netrc");
+        assert!(Netrc::load_from_path(&path).unwrap().0.is_empty());
+
+        fs::write(&path, "machine a login a password secret-p junk").unwrap();
+        let err = Netrc::load_from_path(&path).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!("{} is invalid: unknown keyword on line 1", path.display())
+        );
     }
 }

@@ -33,13 +33,11 @@ pub(crate) fn fill(
     cargo_home: &Path,
     default_registry: Option<&str>,
 ) -> Vec<Mirror> {
-    fill_with(
-        mirrors,
-        cargo_config,
-        cargo_home,
-        default_registry,
-        read_netrc,
-    )
+    fill_with(mirrors, cargo_config, cargo_home, default_registry, || {
+        Netrc::load()
+            .inspect_err(|err| warn!("Not using the netrc file: {err}"))
+            .ok()
+    })
 }
 
 fn fill_with(
@@ -133,15 +131,6 @@ fn from_registry(
             }
         }
     })
-}
-
-/// The netrc file, parsed: empty if there is none, `None` if it can't be found
-/// or read.
-fn read_netrc() -> Option<Netrc> {
-    let path = Netrc::default_path()?;
-    Netrc::load_from_path(&path)
-        .inspect_err(|err| warn!(path = %path.display(), "Not using the netrc file: {err}"))
-        .ok()
 }
 
 #[cfg(test)]
