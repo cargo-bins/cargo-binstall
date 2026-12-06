@@ -1,8 +1,8 @@
 use std::{mem, path::Path};
 
-use binstalk::helpers::remote::Mirror;
+use binstalk::helpers::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
-use miette::Result;
+use miette::{Result, miette};
 use tracing::warn;
 
 use crate::args::Args;
@@ -25,7 +25,7 @@ pub(crate) fn load(error_if_inaccessible: bool, path: &Path) -> Result<Settings>
 /// `settings` with what `args` overrides. The mirrors of `--mirror` or
 /// `BINSTALL_MIRRORS` are taken out of `args`, and replace those of the
 /// settings.
-pub(crate) fn merge_args(mut settings: Settings, args: &mut Args) -> Settings {
+pub(crate) fn merge_args(mut settings: Settings, args: &mut Args) -> Result<Settings> {
     if let Some(path) = &args.install_path {
         settings.install_path = Some(path.clone());
     }
@@ -48,12 +48,16 @@ pub(crate) fn merge_args(mut settings: Settings, args: &mut Args) -> Settings {
         settings.strategies = args.strategies.iter().map(|strategy| strategy.0).collect();
     }
     if !args.mirrors.is_empty() {
-        settings.mirrors = mem::take(&mut args.mirrors);
+        settings.mirrors = mem::take(&mut args.mirrors)
+            .iter()
+            .map(|mirror| mirror.parse())
+            .collect::<Result<_, MirrorError>>()
+            .map_err(|err| miette!("invalid `--mirror` or `BINSTALL_MIRRORS`: {err}"))?;
     }
     if !settings.telemetry.consent_asked {
         settings.telemetry.enabled = false;
     }
-    settings
+    Ok(settings)
 }
 
 #[cfg(test)]
@@ -75,7 +79,7 @@ mod test {
         .unwrap();
         let settings = Settings::load_from_path(&path).unwrap();
         let mut args = Args::try_parse_from(["cargo-binstall", "ripgrep"]).unwrap();
-        let settings = merge_args(settings, &mut args);
+        let settings = merge_args(settings, &mut args).unwrap();
         assert_eq!(settings.mirrors.len(), 1);
         assert!(settings.mirrors[0].has_credentials());
 
@@ -87,10 +91,30 @@ mod test {
             "ripgrep",
         ])
         .unwrap();
-        let settings = merge_args(settings, &mut args);
+        let settings = merge_args(settings, &mut args).unwrap();
         assert_eq!(settings.mirrors.len(), 1);
         assert!(!settings.mirrors[0].has_credentials());
         assert!(args.mirrors.is_empty());
+
+        // An invalid `--mirror` names the url, without the credentials.
+        let mut args = Args::try_parse_from([
+            "cargo-binstall",
+            "--mirror",
+            "https://github.com/=https://u:secret-p@m.example.com/?q",
+            "ripgrep",
+        ])
+        .unwrap();
+        let err = merge_args(Settings::default(), &mut args).unwrap_err();
+        let err = err
+            .chain()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ");
+        assert!(
+            err.contains("invalid `--mirror` or `BINSTALL_MIRRORS`: `https://<redacted>@m.example.com/?<redacted>` must be an http(s) url"),
+            "{err}"
+        );
+        assert!(!err.contains("secret-p"), "{err}");
 
         // Rejected with the entry's line, and without the credentials.
         fs::write(

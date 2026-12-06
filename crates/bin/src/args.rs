@@ -1,7 +1,8 @@
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fmt, mem,
     num::{NonZeroU16, NonZeroU64, ParseIntError},
     path::PathBuf,
@@ -16,6 +17,7 @@ use binstalk::{
     registry::Registry,
 };
 use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgOverride, Strategy};
+use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use clap_complete::Shell;
 use compact_str::CompactString;
@@ -595,9 +597,11 @@ pub struct Args {
         hide_env_values = true,
         value_name = "FROM=TO",
         value_delimiter = ' ',
-        value_parser = MirrorParser
+        // Parsed in `merge_args`: clap's error would print the value, and
+        // `TO` may hold credentials.
+        value_parser = secret_string
     )]
-    pub(crate) mirrors: Vec<remote::Mirror>,
+    pub(crate) mirrors: Vec<SecretString>,
 
     /// Print logs in json format to be parsable.
     #[clap(help_heading = "Options", long)]
@@ -824,31 +828,8 @@ impl Default for RateLimit {
     }
 }
 
-/// Parses `--mirror` like its `FromStr`, but without the value in the
-/// error, which clap would print: `TO` may hold credentials.
-#[derive(Clone)]
-struct MirrorParser;
-
-impl clap::builder::TypedValueParser for MirrorParser {
-    type Value = remote::Mirror;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        arg: Option<&clap::Arg>,
-        value: &OsStr,
-    ) -> Result<Self::Value, clap::Error> {
-        let arg = arg.map_or_else(|| "--mirror".into(), ToString::to_string);
-        value
-            .to_str()
-            .ok_or_else(|| format!("invalid value for '{arg}': not UTF-8\n"))
-            .and_then(|value| {
-                value
-                    .parse()
-                    .map_err(|err| format!("invalid value for '{arg}': {err}\n"))
-            })
-            .map_err(|message| clap::Error::raw(ErrorKind::ValueValidation, message).with_cmd(cmd))
-    }
+fn secret_string(value: &str) -> Result<SecretString, Infallible> {
+    Ok(SecretString::from_string(value.to_owned()))
 }
 
 /// Strategy for installing the package
@@ -1104,36 +1085,25 @@ mod test {
     use super::*;
 
     #[test]
-    fn mirror_error_without_the_value() {
-        let err = Args::try_parse_from([
-            "cargo-binstall",
-            "--mirror",
-            "https://github.com/=https://u:secret-p@m.example.com/?q",
-            "ripgrep",
-        ])
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("`https://<redacted>@m.example.com/?<redacted>` must be an http(s) url"),
-            "{err}"
-        );
-        assert!(!err.contains("secret-p"), "{err}");
-
-        let args = Args::try_parse_from([
-            "cargo-binstall",
-            "--mirror",
-            "https://github.com/=https://u:p@m.example.com/",
-            "ripgrep",
-        ])
-        .unwrap();
-        assert!(args.mirrors[0].has_credentials());
-
+    fn mirror_value_is_not_printed() {
         let command = Args::command();
         let arg = command
             .get_arguments()
             .find(|arg| arg.get_id() == "mirrors")
             .unwrap();
         assert!(arg.is_hide_env_values_set());
+        assert!(
+            !format!(
+                "{:?}",
+                Args::parse_from([
+                    "cargo-binstall",
+                    "--mirror",
+                    "a=https://u:secret-p@m/",
+                    "ripgrep"
+                ])
+            )
+            .contains("secret-p")
+        );
     }
 
     #[test]

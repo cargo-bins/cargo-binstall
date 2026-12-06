@@ -136,7 +136,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         bail!("Could not determine installation path. Provide one with --install-path");
     };
 
-    let settings = crate::settings::merge_args(settings, args);
+    let settings = crate::settings::merge_args(settings, args)?;
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;
     fs::create_dir_all(&install_path).map_err(BinstallError::Io)?;
