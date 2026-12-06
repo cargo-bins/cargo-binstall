@@ -23,13 +23,14 @@ use zeroize::Zeroizing;
 /// A `machine` with its login, if it has a `login` and a `password`, else
 /// `None`, as for anything else at the top of a netrc file.
 fn item(input: &mut &str) -> ModalResult<Option<(CompactString, NetrcLogin)>> {
-    match keyword(input)?.as_str() {
-        "machine" => machine(input),
-        "macdef" => macro_(input).map(|()| None),
-        // It comes after every `machine`.
-        "default" => rest.map(|_| None).parse_next(input),
-        "login" | "password" | "account" => error("outside a `machine`"),
-        _ => error("unknown keyword"),
+    match keyword(input)? {
+        Some("machine") => machine(input),
+        Some("macdef") => skip_macro(input).map(|()| None),
+        // It comes after every `machine`, so the rest of the file is skipped
+        // without being parsed.
+        Some("default") => rest.map(|_| None).parse_next(input),
+        Some("login" | "password" | "account") => cut_error("outside a `machine`"),
+        _ => cut_error("unknown keyword"),
     }
 }
 
@@ -37,7 +38,10 @@ fn item(input: &mut &str) -> ModalResult<Option<(CompactString, NetrcLogin)>> {
 /// `password` win, as for curl.
 fn machine(input: &mut &str) -> ModalResult<Option<(CompactString, NetrcLogin)>> {
     // Host names are case-insensitive.
-    let name = CompactString::from(value(input)?.to_ascii_lowercase());
+    let name = value(input)?
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect::<CompactString>();
     let (login, password) = repeat(0.., preceded(gap, field))
         .fold(
             || (None, None),
@@ -63,17 +67,17 @@ enum Field {
 /// A keyword of a `machine` with its value. Any other keyword ends the
 /// `machine`.
 fn field(input: &mut &str) -> ModalResult<Field> {
-    match keyword(input)?.as_str() {
-        "login" => value(input).map(Field::Login),
-        "password" => value(input).map(Field::Password),
-        "account" => value(input).map(|_| Field::Account),
+    match keyword(input)? {
+        Some("login") => value(input).map(|login| Field::Login(login.secret())),
+        Some("password") => value(input).map(|password| Field::Password(password.secret())),
+        Some("account") => value(input).map(|_| Field::Account),
         _ => fail(input),
     }
 }
 
 /// A macro, for ftp, after `macdef`: the rest of the line, and the lines up
 /// to a blank one, as for curl.
-fn macro_(input: &mut &str) -> ModalResult<()> {
+fn skip_macro(input: &mut &str) -> ModalResult<()> {
     let line = || take_till(0.., '\n');
     (
         line(),
@@ -86,28 +90,59 @@ fn macro_(input: &mut &str) -> ModalResult<()> {
         .parse_next(input)
 }
 
-/// A token in lower case, where only a keyword may be.
-fn keyword(input: &mut &str) -> ModalResult<SecretString> {
-    let mut keyword = token(input)?;
-    // In place, which leaves no copy of a value read as a keyword.
-    keyword.make_ascii_lowercase();
-    Ok(keyword)
+/// The keyword a token is, case-insensitively, if any.
+fn keyword(input: &mut &str) -> ModalResult<Option<&'static str>> {
+    let token = token(input)?;
+    Ok([
+        "machine", "login", "password", "account", "macdef", "default",
+    ]
+    .into_iter()
+    .find(|keyword| {
+        token
+            .chars()
+            .map(|c| c.to_ascii_lowercase())
+            .eq(keyword.chars())
+    }))
 }
 
 /// The token after a keyword. If there is none, it fails on the keyword's
 /// line.
-fn value(input: &mut &str) -> ModalResult<SecretString> {
+fn value<'a>(input: &mut &'a str) -> ModalResult<Token<'a>> {
     match opt(preceded(gap, token)).parse_next(input)? {
         Some(value) => Ok(value),
-        None => error("missing value"),
+        None => cut_error("missing value"),
     }
 }
 
-/// A token, up to whitespace, or in double quotes, in which it may have
-/// whitespace, and `\` escapes the next character.
-///
-/// Each is a secret, since any of them may be a value.
-fn token(input: &mut &str) -> ModalResult<SecretString> {
+/// A token as written in the file: up to whitespace, or in double quotes, in
+/// which it may have whitespace, and `\` escapes the next character.
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    text: &'a str,
+    quoted: bool,
+}
+
+impl Token<'_> {
+    /// Its characters, with the escapes of a quoted one taken out.
+    fn chars(self) -> impl Iterator<Item = char> {
+        let mut chars = self.text.chars();
+        iter::from_fn(move || match chars.next()? {
+            '\\' if self.quoted => chars.next(),
+            c => Some(c),
+        })
+    }
+
+    /// The token as a secret, for a value that may be one.
+    fn secret(self) -> SecretString {
+        // Large enough not to grow, which would leave a copy of a secret
+        // behind.
+        let mut secret = SecretString::from_string(String::with_capacity(self.text.len()));
+        secret.extend(self.chars());
+        secret
+    }
+}
+
+fn token<'a>(input: &mut &'a str) -> ModalResult<Token<'a>> {
     let quoted = repeat::<_, _, (), _, _>(
         0..,
         alt((
@@ -115,26 +150,18 @@ fn token(input: &mut &str) -> ModalResult<SecretString> {
             ('\\', none_of('\n')).void(),
         )),
     )
-    .take()
-    .map(|quoted: &str| {
-        // Large enough not to grow, which would leave a copy of a secret
-        // behind.
-        let mut token = SecretString::from_string(String::with_capacity(quoted.len()));
-        let mut chars = quoted.chars();
-        token.extend(iter::from_fn(|| match chars.next()? {
-            '\\' => chars.next(),
-            c => Some(c),
-        }));
-        token
-    });
+    .take();
 
     alt((
         preceded(
             '"',
             cut_err(terminated(quoted, '"')).context(StrContext::Label("unterminated quote")),
-        ),
-        take_till(1.., char::is_whitespace)
-            .map(|token: &str| SecretString::from_string(token.into())),
+        )
+        .map(|text| Token { text, quoted: true }),
+        take_till(1.., char::is_whitespace).map(|text| Token {
+            text,
+            quoted: false,
+        }),
     ))
     .parse_next(input)
 }
@@ -158,8 +185,8 @@ fn blanks<'a>(input: &mut &'a str) -> ModalResult<&'a str> {
     take_while(0.., |c: char| c != '\n' && c.is_whitespace()).parse_next(input)
 }
 
-/// Fails the parse here, with `reason`.
-fn error<T>(reason: &'static str) -> ModalResult<T> {
+/// Fails the whole parse here, with `reason`.
+fn cut_error<T>(reason: &'static str) -> ModalResult<T> {
     let mut err = ContextError::new();
     err.push(StrContext::Label(reason));
     Err(ErrMode::Cut(err))
@@ -294,10 +321,9 @@ impl Netrc {
         })
     }
 
-    /// The login of the first `machine` `host`, in lower case as
-    /// `Url::host_str` gives it.
+    /// The login of the first `machine` `host`, whatever its case.
     pub fn login(&self, host: &str) -> Option<&NetrcLogin> {
-        self.0.get(host)
+        self.0.get(host.to_ascii_lowercase().as_str())
     }
 }
 
@@ -331,6 +357,7 @@ mod test {
             some("user", "p@ss")
         );
         assert_eq!(netrc_login(netrc, "github.com"), some("gh", "ghp_x"));
+        assert_eq!(netrc_login(netrc, "GitHub.com"), some("gh", "ghp_x"));
         // Not `default`.
         assert_eq!(netrc_login(netrc, "other.example.com"), None);
         assert_eq!(
