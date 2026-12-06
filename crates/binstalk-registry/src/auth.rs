@@ -27,7 +27,7 @@ impl RegistryAuth {
                 header,
             }),
             Err(_) => {
-                // Not the token: it's a secret.
+                // Without the token, which is a secret.
                 warn!(
                     registry = registry_name.as_deref(),
                     "Not using the token of the registry: it isn't a valid header value"
@@ -41,6 +41,11 @@ impl RegistryAuth {
     /// [sensitive](HeaderValue::is_sensitive).
     pub fn header(&self) -> &HeaderValue {
         &self.header
+    }
+
+    /// [`RegistryAuth::header`], without cloning it.
+    pub fn into_header(self) -> HeaderValue {
+        self.header
     }
 
     pub fn registry_name(&self) -> Option<&str> {
