@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::OsStr,
     fmt, fs, iter,
-    mem::DropGuard,
+    mem::{self, DropGuard},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -490,11 +490,17 @@ fn format_cmd(cmd: &Command) -> impl fmt::Display + '_ {
 
     let program = Either::Left(Path::new(cmd.get_program()).display());
 
-    // An index passed to cargo may hold a token.
-    let program_args = cmd
-        .get_args()
-        .map(|arg| redact_url(arg.to_string_lossy()))
-        .map(Either::Right);
+    // Only the url after `--index` or `--git` may hold a token.
+    let mut is_url = false;
+    let program_args = cmd.get_args().map(move |arg| {
+        let arg = arg.to_string_lossy();
+        let redact = mem::replace(&mut is_url, arg == "--index" || arg == "--git");
+        Either::Right(if redact {
+            Either::Left(redact_url(arg))
+        } else {
+            Either::Right(arg)
+        })
+    });
 
     iter::once(program).chain(program_args).format(" ")
 }
@@ -532,6 +538,21 @@ mod tests {
         assert_eq!(
             format_cmd(&cmd).to_string(),
             "cargo install a --index sparse+https://<redacted>@registry.example.com/index/"
+        );
+
+        // Other args are not urls, and are kept as they are.
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "install",
+            "a",
+            "--tag",
+            "a@1.2.3",
+            "--root",
+            "C:\\me@corp\\x?y",
+        ]);
+        assert_eq!(
+            format_cmd(&cmd).to_string(),
+            "cargo install a --tag a@1.2.3 --root C:\\me@corp\\x?y"
         );
     }
 

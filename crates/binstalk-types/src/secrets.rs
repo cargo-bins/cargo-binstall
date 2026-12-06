@@ -92,7 +92,8 @@ impl Redacted<Zeroizing<ZeroizableUrl>> {
 ///   `https://<token>@github.com/owner/repo` or
 ///   `sparse+https://user:<token>@registry.example.com/index/`, also without a
 ///   `scheme://`, as in `user:<token>@mirror.example.com/`;
-/// - the query, e.g. `?apiKey=<token>`.
+/// - the query and the fragment, e.g. `?apiKey=<token>` or
+///   `#access_token=<token>`.
 ///
 /// Takes a string (a `&str`, `Url::as_str`, `Cow<str>`, ...) and writes the
 /// parts around them, without allocating.
@@ -108,40 +109,41 @@ impl<S: AsRef<str>> fmt::Display for RedactUrl<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let url = self.0.as_ref();
         let mut written = 0;
-        for secret in [userinfo_range(url), query_range(url)]
-            .into_iter()
-            .flatten()
-        {
-            f.write_str(&url[written..secret.start])?;
+        if let Some(userinfo) = userinfo_range(url) {
+            f.write_str(&url[..userinfo.start])?;
             f.write_str("<redacted>")?;
-            written = secret.end;
+            written = userinfo.end;
         }
-        f.write_str(&url[written..])
+        let rest = &url[written..];
+        match rest.find(['?', '#']) {
+            // Keep the `?` or `#`, and an empty query or fragment.
+            Some(i) if i + 1 < rest.len() => {
+                f.write_str(&rest[..=i])?;
+                f.write_str("<redacted>")
+            }
+            _ => f.write_str(rest),
+        }
     }
 }
 
-/// Where the user name and password are in `url`: from after a `scheme://`,
-/// or from the start without one, to the last `@` before the authority ends
-/// at a `/`, `?` or `#`.
+/// Where the user name and password are in `url`.
+///
+/// After a `scheme://`, they end at the last `@` before the authority ends at
+/// a `/`, `?` or `#`, which [`Url`] percent-encodes in them. Without one, they
+/// are kept as written, e.g. by `Url` for `user:to/ken@host/` (where `user` is
+/// the scheme), so they end at the last `@` anywhere: redacting too much is
+/// better than leaking.
 fn userinfo_range(url: &str) -> Option<Range<usize>> {
-    let start = match url.find("://") {
-        Some(i) if !url[..i].contains(['/', '?', '#']) => i + "://".len(),
-        _ => 0,
-    };
-    let rest = &url[start..];
-    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let at = rest[..authority_len].rfind('@')?;
-    Some(start..start + at)
-}
-
-/// Where the query is in `url`, without its `?`, if it isn't empty.
-fn query_range(url: &str) -> Option<Range<usize>> {
-    let start = url
-        .find(['?', '#'])
-        .filter(|&i| url[i..].starts_with('?'))?
-        + 1;
-    let end = url[start..].find('#').map_or(url.len(), |len| start + len);
-    (start < end).then_some(start..end)
+    match url.find("://") {
+        Some(i) if !url[..i].contains(['/', '?', '#']) => {
+            let start = i + "://".len();
+            let rest = &url[start..];
+            let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let at = rest[..authority_len].rfind('@')?;
+            Some(start..start + at)
+        }
+        _ => url.rfind('@').map(|at| 0..at),
+    }
 }
 
 #[cfg(test)]
@@ -174,23 +176,27 @@ mod test {
                 "--index=https://token@host/",
                 "--index=https://<redacted>@host/",
             ),
-            // Without `scheme://`, as `Url` parses `user:` as the scheme.
+            // Without `scheme://`, as `Url` parses `user:` as the scheme and
+            // keeps the rest as written.
             (
                 "user:token@mirror.example.com/github/",
                 "<redacted>@mirror.example.com/github/",
             ),
+            ("user:to/ken@m.example.com/", "<redacted>@m.example.com/"),
+            ("user:to#ken@m.example.com/", "<redacted>@m.example.com/"),
+            ("user:to?ken@m.example.com/", "<redacted>@m.example.com/"),
             ("token@host/?next=https://x/", "<redacted>@host/?<redacted>"),
             (
-                "git@github.com:owner/repo.git",
-                "<redacted>@github.com:owner/repo.git",
+                "https://mirror.example.com/?apiKey=key#top",
+                "https://mirror.example.com/?<redacted>",
             ),
             (
-                "https://mirror.example.com/?apiKey=key#top",
-                "https://mirror.example.com/?<redacted>#top",
+                "https://mirror.example.com/#access_token=abc",
+                "https://mirror.example.com/#<redacted>",
             ),
             (
                 "https://example.com/a@b?c=d@e#f@g",
-                "https://example.com/a@b?<redacted>#f@g",
+                "https://example.com/a@b?<redacted>",
             ),
         ] {
             assert_eq!(redact_url(url).to_string(), expected);
@@ -199,8 +205,9 @@ mod test {
         // Nothing to redact.
         for url in [
             "https://github.com/owner/repo",
-            "https://example.com/a@b#f?g",
+            "https://example.com/a@b/c",
             "https://example.com/?",
+            "https://example.com/#",
             "cargo-binstall",
             "",
         ] {

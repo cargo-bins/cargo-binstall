@@ -457,6 +457,16 @@ mod tests {
                 "token",
             ),
             (
+                "https://github.com/=user:to/ken@mirror.example.com/",
+                "`<redacted>@mirror.example.com/`",
+                "ken",
+            ),
+            (
+                "https://github.com/=https://mirror.example.com/#access_token=abc",
+                "`https://mirror.example.com/#<redacted>`",
+                "abc",
+            ),
+            (
                 "user:token@github.com/=https://mirror.example.com/",
                 "`<redacted>@github.com/`",
                 "token",
