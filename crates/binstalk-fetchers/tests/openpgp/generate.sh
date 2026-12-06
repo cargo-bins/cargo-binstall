@@ -30,6 +30,8 @@ sign() {
 
 gen ed25519 ed25519 sign
 gen rsa3072 rsa3072 sign
+# Too short to be trusted.
+gen rsa1024 rsa1024 sign
 gen nistp256 nistp256 sign
 gen nistp384 nistp384 sign
 gen nistp521 nistp521 sign
@@ -39,13 +41,13 @@ gen brainpool brainpoolP256r1 sign
 "${gpg[@]}" --quick-gen-key "binstall-test-subkey <subkey@example.com>" ed25519 cert never
 "${gpg[@]}" --quick-add-key "$(fpr subkey)" ed25519 sign never
 "${gpg[@]}" --armor --export binstall-test-subkey >subkey.asc
-# An unsupported (DSA) primary key with a supported signing subkey.
+# A DSA primary key with an Ed25519 signing subkey.
 "${gpg[@]}" --quick-gen-key "binstall-test-dsa-primary <dsa-primary@example.com>" dsa2048 cert never
 "${gpg[@]}" --quick-add-key "$(fpr dsa-primary)" ed25519 sign never
 "${gpg[@]}" --armor --export binstall-test-dsa-primary >dsa-primary.asc
 fpr dsa-primary >dsa-primary.fingerprint
 
-for key in ed25519 rsa3072 nistp256 nistp384 nistp521 brainpool subkey dsa-primary; do
+for key in ed25519 rsa3072 rsa1024 nistp256 nistp384 nistp521 brainpool subkey dsa-primary; do
     sign "$key" "$key.sig"
 done
 sign ed25519 ed25519.sig.asc --armor

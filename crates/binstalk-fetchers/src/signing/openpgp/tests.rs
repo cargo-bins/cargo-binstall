@@ -60,23 +60,20 @@ fn tampered_message() {
 fn info() {
     let verifier = OpenPgpVerifier::new(key!("subkey"), fixture!("subkey.sig")).unwrap();
     let info = verifier.info();
-    assert!(
-        info.starts_with("OpenPGP key ")
-            && info.ends_with(" (binstall-test-subkey <subkey@example.com>)"),
-        "{info}"
-    );
     // The primary key's fingerprint, not the signing subkey's.
-    assert_eq!(hex_upper(&verifier.primary).len(), 40);
-    assert!(info.contains(&hex_upper(&verifier.primary)));
+    let fingerprint = format!("{:X}", verifier.key.fingerprint());
+    assert_eq!(fingerprint.len(), 40);
+    assert_eq!(
+        info,
+        format!("OpenPGP key {fingerprint} (binstall-test-subkey <subkey@example.com>)")
+    );
 
     let verifier = OpenPgpVerifier::new(key!("v6"), fixture!("v6.sig")).unwrap();
-    assert_eq!(verifier.primary.len(), 32);
+    assert_eq!(format!("{:X}", verifier.key.fingerprint()).len(), 64);
 
-    // Even if the primary key's algorithm isn't supported.
     let verifier = OpenPgpVerifier::new(key!("dsa-primary"), fixture!("dsa-primary.sig")).unwrap();
     let primary = include_str!("../../../tests/openpgp/dsa-primary.fingerprint").trim();
-    assert_eq!(hex_upper(&verifier.primary), primary);
-    assert_ne!(hex_upper(&verifier.keys[0].fingerprint), primary);
+    assert!(verifier.info().contains(primary), "{}", verifier.info());
 }
 
 #[test]
@@ -88,10 +85,13 @@ fn wrong_key() {
 
 #[test]
 fn rejected_signatures() {
-    // SHA-1, text mode, and an unsupported curve.
+    // SHA-1 and text mode.
     assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("ed25519-sha1.sig")).is_err());
     assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("ed25519-text.sig")).is_err());
-    assert!(OpenPgpVerifier::new(key!("brainpool"), fixture!("brainpool.sig")).is_err());
+    // RSA under 2048 bits.
+    assert!(OpenPgpVerifier::new(key!("rsa1024"), fixture!("rsa1024.sig")).is_err());
+    // rPGP can't verify Brainpool curves.
+    assert!(!verify(key!("brainpool"), fixture!("brainpool.sig"), MESSAGE).unwrap());
 }
 
 #[test]
@@ -104,39 +104,4 @@ fn malformed() {
     assert!(OpenPgpVerifier::new(&key.replace("PUBLIC KEY", "PRIVATE KEY"), sig).is_err());
     // A minisign signature.
     assert!(OpenPgpVerifier::new(key, b"untrusted comment: x\nRUQ=\n").is_err());
-}
-
-#[test]
-fn rsa_key_size() {
-    let rsa = |n: &[u8]| {
-        let mut material = u16::try_from(bit_len(n)).unwrap().to_be_bytes().to_vec();
-        material.extend_from_slice(&n[n.len() - bit_len(n).div_ceil(8)..]);
-        material.extend_from_slice(&[0, 17, 1, 0, 1]);
-        parse_material(4, ALGO_RSA, &material).unwrap().is_some()
-    };
-    assert!(!rsa(&[0xFF; 128]));
-    // 2047 bits.
-    assert!(!rsa(&[&[0x7F][..], &[0xFF; 255]].concat()));
-    assert!(rsa(&[0xFF; 256]));
-    assert!(rsa(&[0xFF; 1024]));
-    assert!(!rsa(&[&[1][..], &[0; 1024]].concat()));
-
-    assert_eq!(bit_len(&[0, 0, 1]), 1);
-    assert_eq!(bit_len(&[0x80, 0]), 16);
-    assert_eq!(bit_len(&[]), 0);
-}
-
-#[test]
-fn der() {
-    assert_eq!(
-        der_signature(&[1], &[0x80]).unwrap(),
-        [0x30, 7, 2, 1, 1, 2, 2, 0, 0x80]
-    );
-    assert_eq!(
-        der_signature(&[0, 0, 1], &[]).unwrap(),
-        [0x30, 6, 2, 1, 1, 2, 1, 0]
-    );
-    let long = der_signature(&[0x7F; 66], &[0xFF; 66]).unwrap();
-    assert_eq!(&long[..3], [0x30, 0x81, 137]);
-    assert!(der_signature(&[1; 67], &[1]).is_none());
 }
