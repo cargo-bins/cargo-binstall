@@ -136,7 +136,7 @@ pub enum NetrcLoadError {
     Io(#[from] io::Error),
 
     /// Only where it is: the text may be a secret.
-    #[error("invalid UTF-8: {0}")]
+    #[error(transparent)]
     Utf8(#[from] Utf8Error),
 
     #[error(transparent)]
