@@ -149,15 +149,13 @@ fn rewrap(signature: &[u8]) -> Option<Vec<u8>> {
         .trim_ascii()
         .strip_prefix(BEGIN)?
         .strip_suffix(END)?;
-    let body: Vec<u8> = body
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    let mut pem = BEGIN.to_vec();
-    for line in body.chunks(70) {
-        pem.push(b'\n');
-        pem.extend_from_slice(line);
+    let mut pem = Vec::with_capacity(signature.len() + body.len() / 70 + 2);
+    pem.extend_from_slice(BEGIN);
+    for (i, &b) in body.iter().filter(|b| !b.is_ascii_whitespace()).enumerate() {
+        if i % 70 == 0 {
+            pem.push(b'\n');
+        }
+        pem.push(b);
     }
     pem.push(b'\n');
     pem.extend_from_slice(END);
