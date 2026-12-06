@@ -6,7 +6,6 @@ use std::{
 };
 
 use binstalk::errors::BinstallError;
-use binstalk::helpers::remote::Mirror;
 use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::Manifests};
 use home::cargo_home;
 use miette::{Result, WrapErr, bail};
@@ -23,14 +22,13 @@ pub(crate) struct Init {
     pub(crate) cargo_config: CargoConfig,
     pub(crate) cargo_home: Option<PathBuf>,
     pub(crate) settings: Settings,
-    pub(crate) mirrors: Vec<Mirror>,
     pub(crate) cargo_root: PathBuf,
     pub(crate) install_path: PathBuf,
     pub(crate) manifests: Option<Manifests>,
     pub(crate) temp_dir: TempDir,
 }
 
-pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
+pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
         (
             Some(CargoConfig::load_from_path(home.join("config.toml"))?),
@@ -138,7 +136,6 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
         bail!("Could not determine installation path. Provide one with --install-path");
     };
 
-    let mirrors = crate::settings::mirrors(&mut settings, args);
     let settings = crate::settings::merge_args(settings, args);
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;
@@ -165,7 +162,6 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
         cargo_config,
         cargo_home,
         settings,
-        mirrors,
         cargo_root,
         install_path,
         manifests,

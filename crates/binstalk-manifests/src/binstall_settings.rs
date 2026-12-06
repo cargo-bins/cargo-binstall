@@ -2,13 +2,12 @@
 
 use std::{
     convert::Infallible,
-    fmt,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
-use binstalk_types::{SecretString, cargo_toml_binstall::Strategy};
+use binstalk_types::{MirrorEntry, SecretString, cargo_toml_binstall::Strategy};
 use compact_str::CompactString;
 use fs_lock::FileLock;
 use miette::Diagnostic;
@@ -20,7 +19,7 @@ use zeroize::Zeroizing;
 
 /// The settings, with the mirrors of `[mirrors]` as `M`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, bound = "M: SettingsMirror")]
+#[serde(default, bound = "M: MirrorEntry")]
 pub struct Settings<M = RawMirror> {
     pub confirm: bool,
     pub install_path: Option<PathBuf>,
@@ -50,20 +49,6 @@ impl<M> Default for Settings<M> {
     }
 }
 
-/// A mirror of `[mirrors]`, parsed from its `FROM = TO` as the user of the
-/// settings needs it, e.g. into a `binstalk_downloader::remote::Mirror`.
-/// Its `Debug` must not show `TO`'s credentials: the settings are logged.
-pub trait SettingsMirror: Sized + fmt::Debug {
-    /// Why `FROM = TO` is invalid. It must not hold `TO`, which may have
-    /// credentials.
-    type Error: fmt::Display;
-
-    fn parse(from: &str, to: SecretString) -> Result<Self, Self::Error>;
-
-    /// `FROM` and `TO` to write back, `TO` with its credentials.
-    fn entry(&self) -> (&str, &str);
-}
-
 /// A mirror as written.
 #[derive(Clone, Debug)]
 pub struct RawMirror {
@@ -72,10 +57,10 @@ pub struct RawMirror {
     pub to: SecretString,
 }
 
-impl SettingsMirror for RawMirror {
+impl MirrorEntry for RawMirror {
     type Error = Infallible;
 
-    fn parse(from: &str, to: SecretString) -> Result<Self, Self::Error> {
+    fn from_entry(from: &str, to: SecretString) -> Result<Self, Self::Error> {
         Ok(Self {
             from: from.into(),
             to,
@@ -90,22 +75,20 @@ impl SettingsMirror for RawMirror {
 mod mirrors_table {
     use std::{fmt, marker::PhantomData};
 
-    use binstalk_types::SecretString;
+    use binstalk_types::{MirrorEntry, SecretString};
     use serde::{
         Deserializer, Serializer,
         de::{self, MapAccess, Unexpected, Visitor},
     };
 
-    use super::SettingsMirror;
-
-    pub(super) fn serialize<M: SettingsMirror, S: Serializer>(
+    pub(super) fn serialize<M: MirrorEntry, S: Serializer>(
         mirrors: &[M],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.collect_map(mirrors.iter().map(M::entry))
     }
 
-    pub(super) fn deserialize<'de, M: SettingsMirror, D: Deserializer<'de>>(
+    pub(super) fn deserialize<'de, M: MirrorEntry, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<M>, D::Error> {
         deserializer.deserialize_map(Table(PhantomData))
@@ -113,7 +96,7 @@ mod mirrors_table {
 
     struct Table<M>(PhantomData<M>);
 
-    impl<'de, M: SettingsMirror> Visitor<'de> for Table<M> {
+    impl<'de, M: MirrorEntry> Visitor<'de> for Table<M> {
         type Value = Vec<M>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -129,8 +112,8 @@ mod mirrors_table {
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut mirrors = Vec::with_capacity(map.size_hint().unwrap_or_default());
             while let Some((from, to)) = map.next_entry::<String, String>()? {
-                let mirror =
-                    M::parse(&from, SecretString::from_string(to)).map_err(de::Error::custom)?;
+                let mirror = M::from_entry(&from, SecretString::from_string(to))
+                    .map_err(de::Error::custom)?;
                 mirrors.push(mirror);
             }
             Ok(mirrors)
@@ -185,7 +168,7 @@ impl SettingsError {
     }
 }
 
-impl<M: SettingsMirror> Settings<M> {
+impl<M: MirrorEntry> Settings<M> {
     pub fn telemetry_consent(&mut self, enable: bool) {
         self.telemetry.consent_asked = true;
         self.telemetry.enabled = enable;

@@ -1,7 +1,7 @@
 use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use binstalk_types::{SecretString, SecretUrl, redact_url_userinfo};
+use binstalk_types::{MirrorEntry, SecretString, SecretUrl, redact_url_userinfo};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
@@ -180,6 +180,22 @@ impl Mirror {
         new.set_query(url.query());
         new.set_fragment(url.fragment());
         new
+    }
+}
+
+/// As in binstall.toml's `[mirrors]`.
+impl MirrorEntry for Mirror {
+    type Error = MirrorError;
+
+    fn from_entry(from: &str, to: SecretString) -> Result<Self, Self::Error> {
+        Self::parse(from, &to)
+    }
+
+    fn entry(&self) -> (&str, &str) {
+        let to = self
+            .to_with_credentials()
+            .map_or(self.to.as_str(), |to| to.as_str());
+        (self.from.as_str(), to)
     }
 }
 

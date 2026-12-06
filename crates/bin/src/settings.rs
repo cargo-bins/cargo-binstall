@@ -1,34 +1,13 @@
 use std::{mem, path::Path};
 
-use binstalk::helpers::remote::{Mirror, MirrorError};
-use binstalk_manifests::binstall_settings::{self, SettingsMirror};
-use binstalk_types::SecretString;
+use binstalk::helpers::remote::Mirror;
+use binstalk_manifests::binstall_settings;
 use miette::Result;
 use tracing::warn;
 
 use crate::args::Args;
 
-pub(crate) type Settings = binstall_settings::Settings<FileMirror>;
-
-/// A [`Mirror`] of the settings' `[mirrors]`.
-#[derive(Clone, Debug)]
-pub(crate) struct FileMirror(Mirror);
-
-impl SettingsMirror for FileMirror {
-    type Error = MirrorError;
-
-    fn parse(from: &str, to: SecretString) -> Result<Self, Self::Error> {
-        Mirror::parse(from, &to).map(Self)
-    }
-
-    fn entry(&self) -> (&str, &str) {
-        let to = self
-            .0
-            .to_with_credentials()
-            .map_or(self.0.to().as_str(), |to| to.as_str());
-        (self.0.from().as_str(), to)
-    }
-}
+pub(crate) type Settings = binstall_settings::Settings<Mirror>;
 
 /// The settings at `path`, or the defaults if they can't be loaded and
 /// `error_if_inaccessible` is false.
@@ -43,8 +22,10 @@ pub(crate) fn load(error_if_inaccessible: bool, path: &Path) -> Result<Settings>
     }
 }
 
-/// `settings` with what `args` overrides.
-pub(crate) fn merge_args(mut settings: Settings, args: &Args) -> Settings {
+/// `settings` with what `args` overrides. The mirrors of `--mirror` or
+/// `BINSTALL_MIRRORS` are taken out of `args`, and replace those of the
+/// settings.
+pub(crate) fn merge_args(mut settings: Settings, args: &mut Args) -> Settings {
     if let Some(path) = &args.install_path {
         settings.install_path = Some(path.clone());
     }
@@ -66,21 +47,13 @@ pub(crate) fn merge_args(mut settings: Settings, args: &Args) -> Settings {
     if !args.strategies.is_empty() {
         settings.strategies = args.strategies.iter().map(|strategy| strategy.0).collect();
     }
+    if !args.mirrors.is_empty() {
+        settings.mirrors = mem::take(&mut args.mirrors);
+    }
     if !settings.telemetry.consent_asked {
         settings.telemetry.enabled = false;
     }
     settings
-}
-
-/// The mirrors of `--mirror` or `BINSTALL_MIRRORS`, which replace those of
-/// the settings.
-pub(crate) fn mirrors(settings: &mut Settings, args: &Args) -> Vec<Mirror> {
-    // Taken out so that nothing reads it as the mirrors in use.
-    let table = mem::take(&mut settings.mirrors);
-    if !args.mirrors.is_empty() {
-        return args.mirrors.clone();
-    }
-    table.into_iter().map(|mirror| mirror.0).collect()
 }
 
 #[cfg(test)]
@@ -100,11 +73,24 @@ mod test {
             "[mirrors]\n\"https://github.com/\" = \"https://user:p%40ss@artifactory.example.com/github/\"\n",
         )
         .unwrap();
-        let mut settings = Settings::load_from_path(&path).unwrap();
-        let args = Args::try_parse_from(["cargo-binstall", "ripgrep"]).unwrap();
-        let parsed = mirrors(&mut settings, &args);
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed[0].has_credentials());
+        let settings = Settings::load_from_path(&path).unwrap();
+        let mut args = Args::try_parse_from(["cargo-binstall", "ripgrep"]).unwrap();
+        let settings = merge_args(settings, &mut args);
+        assert_eq!(settings.mirrors.len(), 1);
+        assert!(settings.mirrors[0].has_credentials());
+
+        // Replaced by `--mirror`.
+        let mut args = Args::try_parse_from([
+            "cargo-binstall",
+            "--mirror",
+            "https://github.com/=https://other.example.com/",
+            "ripgrep",
+        ])
+        .unwrap();
+        let settings = merge_args(settings, &mut args);
+        assert_eq!(settings.mirrors.len(), 1);
+        assert!(!settings.mirrors[0].has_credentials());
+        assert!(args.mirrors.is_empty());
 
         // Rejected with the line of the table, and without the credentials.
         fs::write(
