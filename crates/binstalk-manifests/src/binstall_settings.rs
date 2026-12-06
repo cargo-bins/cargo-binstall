@@ -52,6 +52,7 @@ impl<M> Default for Settings<M> {
 
 /// A mirror of `[mirrors]`, parsed from its `FROM = TO` as the user of the
 /// settings needs it, e.g. into a `binstalk_downloader::remote::Mirror`.
+/// Its `Debug` must not show `TO`'s credentials: the settings are logged.
 pub trait SettingsMirror: Sized + fmt::Debug {
     /// Why `FROM = TO` is invalid. It must not hold `TO`, which may have
     /// credentials.
@@ -59,8 +60,7 @@ pub trait SettingsMirror: Sized + fmt::Debug {
 
     fn parse(from: &str, to: SecretString) -> Result<Self, Self::Error>;
 
-    /// `FROM` and `TO` as they were written, `TO` with its credentials, to
-    /// write them back.
+    /// `FROM` and `TO` to write back, `TO` with its credentials.
     fn entry(&self) -> (&str, &str);
 }
 
