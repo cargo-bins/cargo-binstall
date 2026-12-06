@@ -38,6 +38,8 @@ const VALID: &[(&str, &[u8])] = &[
     (key!("ed25519"), fixture!("two-signers.sig")),
     (key!("rsa3072"), fixture!("two-signers.sig")),
     (key!("v6"), fixture!("v6.sig")),
+    (key!("two-certs"), fixture!("ed25519.sig")),
+    (key!("two-certs"), fixture!("rsa3072.sig")),
 ];
 
 #[test]
@@ -61,7 +63,7 @@ fn info() {
     let verifier = OpenPgpVerifier::new(key!("subkey"), fixture!("subkey.sig")).unwrap();
     let info = verifier.info();
     // The primary key's fingerprint, not the signing subkey's.
-    let fingerprint = format!("{:X}", verifier.key.fingerprint());
+    let fingerprint = format!("{:X}", verifier.certs[0].fingerprint());
     assert_eq!(fingerprint.len(), 40);
     assert_eq!(
         info,
@@ -69,11 +71,23 @@ fn info() {
     );
 
     let verifier = OpenPgpVerifier::new(key!("v6"), fixture!("v6.sig")).unwrap();
-    assert_eq!(format!("{:X}", verifier.key.fingerprint()).len(), 64);
+    assert_eq!(format!("{:X}", verifier.certs[0].fingerprint()).len(), 64);
 
     let verifier = OpenPgpVerifier::new(key!("dsa-primary"), fixture!("dsa-primary.sig")).unwrap();
     let primary = include_str!("../../../tests/openpgp/dsa-primary.fingerprint").trim();
     assert!(verifier.info().contains(primary), "{}", verifier.info());
+
+    // The certificate that verified the package.
+    let verifier = OpenPgpVerifier::new(key!("two-certs"), fixture!("rsa3072.sig")).unwrap();
+    let mut data_verifier = verifier.data_verifier();
+    data_verifier.update(&Bytes::from_static(MESSAGE));
+    assert!(data_verifier.validate());
+    drop(data_verifier);
+    assert!(
+        verifier
+            .info()
+            .ends_with("(binstall-test-rsa3072 <rsa3072@example.com>)")
+    );
 }
 
 #[test]
@@ -88,8 +102,12 @@ fn rejected_signatures() {
     // SHA-1 and text mode.
     assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("ed25519-sha1.sig")).is_err());
     assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("ed25519-text.sig")).is_err());
-    // RSA under 2048 bits.
+    // RSA and DSA under 2048 bits.
     assert!(OpenPgpVerifier::new(key!("rsa1024"), fixture!("rsa1024.sig")).is_err());
+    assert!(OpenPgpVerifier::new(key!("dsa1024"), fixture!("dsa1024.sig")).is_err());
+    // Revoked keys and subkeys.
+    assert!(OpenPgpVerifier::new(key!("revoked"), fixture!("revoked.sig")).is_err());
+    assert!(OpenPgpVerifier::new(key!("revoked-subkey"), fixture!("revoked-subkey.sig")).is_err());
     // rPGP can't verify Brainpool curves.
     assert!(!verify(key!("brainpool"), fixture!("brainpool.sig"), MESSAGE).unwrap());
 }

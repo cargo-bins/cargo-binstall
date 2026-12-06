@@ -47,9 +47,32 @@ gen brainpool brainpoolP256r1 sign
 "${gpg[@]}" --armor --export binstall-test-dsa-primary >dsa-primary.asc
 fpr dsa-primary >dsa-primary.fingerprint
 
+# Too short to be trusted, signed over SHA-256.
+gen dsa1024 dsa1024 sign
+
 for key in ed25519 rsa3072 rsa1024 nistp256 nistp384 nistp521 brainpool subkey dsa-primary; do
     sign "$key" "$key.sig"
 done
+sign dsa1024 dsa1024.sig --digest-algo SHA256
+
+# Two certificates in one block.
+"${gpg[@]}" --armor --export binstall-test-ed25519 binstall-test-rsa3072 >two-certs.asc
+
+# A signature by a subkey revoked afterwards.
+"${gpg[@]}" --quick-gen-key "binstall-test-revoked-subkey <revoked-subkey@example.com>" ed25519 cert never
+"${gpg[@]}" --quick-add-key "$(fpr revoked-subkey)" ed25519 sign never
+sign revoked-subkey revoked-subkey.sig
+printf 'key 1\nrevkey\ny\n1\n\ny\nsave\n' |
+    "${gpg[@]}" --command-fd 0 --edit-key "$(fpr revoked-subkey)"
+"${gpg[@]}" --armor --export binstall-test-revoked-subkey >revoked-subkey.asc
+
+# A signature by a key revoked afterwards, with the revocation certificate
+# GnuPG made when generating it.
+gen revoked ed25519 sign
+sign revoked revoked.sig
+sed -n '/BEGIN/,$p' "$GNUPGHOME/openpgp-revocs.d/$(fpr revoked).rev" | sed 's/^://' |
+    "${gpg[@]}" --import
+"${gpg[@]}" --armor --export binstall-test-revoked >revoked.asc
 sign ed25519 ed25519.sig.asc --armor
 sign nistp256 nistp256-sha512.sig --digest-algo SHA512
 sign ed25519 ed25519-sha1.sig --digest-algo SHA1
