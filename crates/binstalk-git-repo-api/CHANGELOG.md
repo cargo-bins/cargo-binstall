@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.6.0...binstalk-git-repo-api-v0.6.1) - 2026-12-06
+
+### Added
+
+- `--mirror FROM=TO` to send requests for a url prefix to a mirror ([#2894](https://github.com/cargo-bins/cargo-binstall/pull/2894))
+
+### Other
+
+- List release assets on GitLab, Codeberg, Bitbucket and SourceForge ([#2824](https://github.com/cargo-bins/cargo-binstall/pull/2824))
+
 ## [0.6.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.5.54...binstalk-git-repo-api-v0.6.0) - 2026-11-28
 
 ### Fixed

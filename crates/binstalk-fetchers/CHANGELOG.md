@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.11.0...binstalk-fetchers-v0.11.1) - 2026-12-06
+
+### Added
+
+- `--mirror FROM=TO` to send requests for a url prefix to a mirror ([#2894](https://github.com/cargo-bins/cargo-binstall/pull/2894))
+
+### Other
+
+- List release assets on GitLab, Codeberg, Bitbucket and SourceForge ([#2824](https://github.com/cargo-bins/cargo-binstall/pull/2824))
+
 ## [0.11.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.10.54...binstalk-fetchers-v0.11.0) - 2026-11-28
 
 ### Added
