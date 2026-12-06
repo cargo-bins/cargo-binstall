@@ -198,14 +198,14 @@ fn token<'a>(input: &mut &'a str) -> ModalResult<Token<'a>> {
     .parse_next(input)
 }
 
-/// Whitespace, with the lines starting with `#` in it, which are comments.
+/// Blanks, with the lines starting with `#` in them, which are comments.
 fn gap(input: &mut &str) -> ModalResult<()> {
     (blanks, repeat::<_, _, (), _, _>(0.., ('\n', line_start)))
         .void()
         .parse_next(input)
 }
 
-/// The whitespace at the start of a line, and the line if it is a comment.
+/// The blanks at the start of a line, and the line if it is a comment.
 fn line_start(input: &mut &str) -> ModalResult<()> {
     (blanks, opt(('#', take_till(0.., '\n'))))
         .void()
@@ -510,10 +510,14 @@ mod test {
             netrc_login("machine a login \"l\\tm\" password \"p\\n\\rq\\x\"", "a"),
             some("l\tm", "p\n\rqx")
         );
-        // Only blanks split tokens.
+        // Only blanks split tokens, CR too.
         assert_eq!(
             netrc_login("machine a login l password p\u{a0}w", "a"),
             some("l", "p\u{a0}w")
+        );
+        assert_eq!(
+            netrc_login("machine a\r\nlogin l\r\npassword p\r\n", "a"),
+            some("l", "p")
         );
     }
 
@@ -524,6 +528,11 @@ mod test {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "unterminated quote on line 1");
+        // Nor can `\` escape it.
+        let err = Netrc::parse("machine a\nlogin a password \"p\\\nw\"")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "unterminated quote on line 2");
     }
 
     #[test]
