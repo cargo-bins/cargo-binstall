@@ -163,7 +163,8 @@ impl Netrc {
     /// Reads and parses the netrc file at `path`, empty if there is none.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, NetrcLoadError> {
         // It holds the passwords of other hosts too, so it is read as bytes
-        // that are zeroed even if they are not UTF-8.
+        // that are zeroed even if they are not UTF-8. Best effort: one of
+        // unknown size, such as a pipe, grows and leaves copies behind.
         let netrc = match fs::read(path) {
             Ok(netrc) => Zeroizing::new(netrc),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
