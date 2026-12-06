@@ -217,7 +217,8 @@ impl Settings {
     fn read_from_file(file: &mut File, path: &Path) -> Result<Self, SettingsError> {
         // It may hold a mirror's credentials, so it's zeroed. Sized for the
         // file so that it doesn't grow, which would leave copies behind. Best
-        // effort: toml_edit copies the whole file into its errors.
+        // effort: toml_edit's parsed values, and the whole file in its errors,
+        // aren't zeroed.
         let len = file.metadata().map_err(SettingsError::io(path))?.len();
         let mut settings =
             Zeroizing::new(String::with_capacity(len.try_into().unwrap_or_default()));
