@@ -30,7 +30,7 @@ minisign-verify = "0.3.0"
 serde_json = { version = "1.0.149", optional = true }
 # Only verifies against the trusted roots embedded in sigstore-trust-root:
 # its `tuf` feature would fetch them with its own HTTP client.
-sigstore-verify = { version = "0.17.0", default-features = false, features = [
+sigstore-verify = { version = "0.18.0", default-features = false, features = [
     "aws-lc-rs",
 ], optional = true }
 strum = "0.28.0"
