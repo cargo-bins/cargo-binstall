@@ -5,7 +5,8 @@ use std::{cell::Cell, collections::HashMap, iter};
 
 use binstalk_types::SecretString;
 use compact_str::CompactString;
-use thiserror::Error as ThisError;
+use miette::Diagnostic;
+use thiserror::Error;
 
 /// The tokens of a line of a netrc file, split at whitespace. One in double
 /// quotes may have whitespace in it, and `\` in it escapes the next
@@ -66,7 +67,7 @@ pub struct NetrcLogin {
 
 /// Why a netrc file is invalid. Only the line is given, since the token
 /// may be a secret.
-#[derive(Debug, ThisError)]
+#[derive(Debug, Diagnostic, Error)]
 #[error("{reason} on line {line}")]
 pub struct NetrcError {
     line: usize,
