@@ -360,6 +360,23 @@ mod tests {
         attester("https://in-toto.io/attestation/release/v0.2").unwrap_err();
     }
 
+    /// A bundle can't pick the weaker policy of the other instance: the
+    /// embedded roots share no CA or timestamp authority.
+    #[test]
+    fn instance_swap() {
+        let [mut release, mut provenance] = bundles().try_into().unwrap();
+        let tlog = std::mem::replace(
+            &mut provenance["verificationMaterial"]["tlogEntries"],
+            serde_json::json!([]),
+        );
+        release["verificationMaterial"]["tlogEntries"] = tlog;
+        for bundle in [release, provenance] {
+            verifier("cargo-bins", "cargo-binstall", "v1.28.0")
+                .attested_by(bundle, &digest())
+                .unwrap_err();
+        }
+    }
+
     #[test]
     fn other_digest() {
         let digest = Sha256Hash::new([0; 32]);

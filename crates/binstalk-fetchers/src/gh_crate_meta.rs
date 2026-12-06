@@ -581,9 +581,13 @@ impl GhCrateMetaFound {
                 }
             }
             // Signed with an algorithm from a newer Binstall.
-            (SignaturePolicy::IfPresent, Some(config))
-                if config.algorithm == SigningAlgorithm::Unknown =>
-            {
+            (policy, Some(config)) if config.algorithm == SigningAlgorithm::Unknown => {
+                if matches!(policy, SignaturePolicy::Require) {
+                    error!(
+                        "Package is signed with an algorithm this version of Binstall doesn't know, please upgrade Binstall"
+                    );
+                    return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
+                }
                 warn!(
                     "Package is signed with an algorithm this version of Binstall doesn't know, skipping signature verification"
                 );

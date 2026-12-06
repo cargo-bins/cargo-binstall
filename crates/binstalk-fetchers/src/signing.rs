@@ -51,9 +51,7 @@ impl SignatureVerifier {
     /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
     /// the package at `url`.
     pub fn has_github_attestations(url: &url::Url) -> bool {
-        cfg!(feature = "github-attestations")
-            && binstalk_git_repo_api::gh_api_client::GhReleaseArtifact::try_extract_from_url(url)
-                .is_some()
+        Self::github_attestations(url).is_some()
     }
 
     pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
