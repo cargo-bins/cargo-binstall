@@ -23,14 +23,11 @@ pub(crate) fn load(
     dir: &Path,
     time_in_prompts: &TimeInPrompts,
 ) -> Result<Settings> {
-    let mirrors = (!args.mirrors.is_empty())
-        .then(|| {
-            args.mirrors
-                .drain(..)
-                .map(|mirror| mirror.parse())
-                .collect::<Result<_, MirrorError>>()
-        })
-        .transpose()
+    let mirrors = args
+        .mirrors
+        .drain(..)
+        .map(|mirror| mirror.parse())
+        .collect::<Result<Vec<_>, MirrorError>>()
         .map_err(|err| miette!("invalid `--mirror` or `BINSTALL_MIRRORS`: {err}"))?;
 
     let path = args
@@ -95,7 +92,7 @@ pub(crate) fn load(
     if !args.strategies.is_empty() {
         settings.strategies = args.strategies.iter().map(|strategy| strategy.0).collect();
     }
-    if let Some(mirrors) = mirrors {
+    if !mirrors.is_empty() {
         settings.mirrors = mirrors;
     }
     if !settings.telemetry.consent_asked {
