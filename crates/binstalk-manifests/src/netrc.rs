@@ -5,13 +5,14 @@ use std::{
     collections::HashMap,
     env, fs, io, iter,
     path::{Path, PathBuf},
-    str::Lines,
+    str::{self, Lines, Utf8Error},
 };
 
 use binstalk_types::SecretString;
 use compact_str::CompactString;
 use miette::Diagnostic;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// The tokens of a netrc file with their line numbers, split at whitespace,
 /// skipping lines starting with `#`. One in double quotes may have
@@ -20,8 +21,9 @@ use thiserror::Error;
 /// Each is a secret, since any of them may be a value.
 struct Tokens<'a> {
     lines: iter::Enumerate<Lines<'a>>,
-    /// The number of the line being read, and what is left of it.
+    /// The number of the line being read.
     line: usize,
+    /// What is left of that line.
     rest: &'a str,
 }
 
@@ -133,6 +135,10 @@ pub enum NetrcLoadError {
     #[error("I/O Error: {0}")]
     Io(#[from] io::Error),
 
+    /// Only where it is: the text may be a secret.
+    #[error("invalid UTF-8: {0}")]
+    Utf8(#[from] Utf8Error),
+
     #[error(transparent)]
     Invalid(#[from] NetrcError),
 }
@@ -154,11 +160,16 @@ impl Netrc {
         }
     }
 
-    /// Reads and parses the netrc file at `path`.
+    /// Reads and parses the netrc file at `path`, empty if there is none.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, NetrcLoadError> {
-        // It holds the passwords of other hosts too.
-        let netrc = SecretString::from_string(fs::read_to_string(path)?);
-        Ok(Self::parse(&netrc)?)
+        // It holds the passwords of other hosts too, so it is read as bytes
+        // that are zeroed even if they are not UTF-8.
+        let netrc = match fs::read(path) {
+            Ok(netrc) => Zeroizing::new(netrc),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(Self::parse(str::from_utf8(&netrc)?)?)
     }
 
     /// Lines starting with `#` are comments, a value may be quoted and
@@ -314,6 +325,11 @@ mod test {
         assert_eq!(netrc_login(macdef, "c.example.com"), None);
         assert_eq!(netrc_login(macdef, "d.example.com"), None);
         assert_eq!(netrc_login(macdef, "e.example.com"), None);
+        // Without a blank line, it runs to the end.
+        assert_eq!(
+            netrc_login("macdef\nmachine a login a password a", "a"),
+            None
+        );
         // A `machine` named like a keyword is still matched by name only.
         assert_eq!(
             netrc_login("machine login login x password y account z", "login"),

@@ -12,16 +12,13 @@
 //!
 //! They are only ever sent to that host, as with cargo and curl.
 
-use std::{cell::LazyCell, env, io, path::Path};
+use std::{cell::LazyCell, env, path::Path};
 
 use binstalk::{
     helpers::remote::{Mirror, Url},
     registry::Registry,
 };
-use binstalk_manifests::{
-    cargo_config::Config as CargoConfig,
-    netrc::{Netrc, NetrcLoadError},
-};
+use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
@@ -141,14 +138,9 @@ fn from_registry(
 /// The netrc file, parsed, if there is one.
 fn read_netrc() -> Option<Netrc> {
     let path = Netrc::default_path()?;
-    match Netrc::load_from_path(&path) {
-        Ok(netrc) => Some(netrc),
-        Err(NetrcLoadError::Io(err)) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            warn!(path = %path.display(), "Not using the netrc file: {err}");
-            None
-        }
-    }
+    Netrc::load_from_path(&path)
+        .inspect_err(|err| warn!(path = %path.display(), "Not using the netrc file: {err}"))
+        .ok()
 }
 
 #[cfg(test)]
