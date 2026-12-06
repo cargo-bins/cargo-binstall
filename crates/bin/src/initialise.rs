@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env::{self, var_os},
     fs,
     path::PathBuf,
@@ -9,9 +10,13 @@ use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::
 use home::cargo_home;
 use miette::{Result, WrapErr, bail};
 use tempfile::TempDir;
-use tracing::debug;
+use tracing::{debug, info};
 
-use crate::{args::Args, settings::Settings, ui::TimeInPrompts};
+use crate::{
+    args::Args,
+    settings::Settings,
+    ui::{TimeInPrompts, confirm_sync},
+};
 
 pub(crate) struct Init {
     pub(crate) cargo_config: CargoConfig,
@@ -24,6 +29,9 @@ pub(crate) struct Init {
 }
 
 pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
+    // Before anything else, e.g. the telemetry prompt of a first run.
+    let mirrors = crate::settings::take_mirrors(args)?;
+
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
         (
             Some(CargoConfig::load_from_path(home.join("config.toml"))?),
@@ -73,14 +81,52 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         )
     };
 
-    let settings = crate::settings::load(
-        args,
-        cargo_home.as_ref().unwrap_or(&cargo_root),
-        time_in_prompts,
-    )?;
+    let settings_path = args
+        .settings
+        .as_deref()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| {
+            Cow::Owned(
+                cargo_home
+                    .as_ref()
+                    .unwrap_or(&cargo_root)
+                    .join("binstall.toml"),
+            )
+        });
+    let mut settings = crate::settings::load(args.settings.is_some(), &settings_path)?;
 
-    let (install_path, custom_install_path) = if let Some(p) = &settings.install_path {
-        debug!(path=?p, "install path from --install-path or settings");
+    #[allow(clippy::print_literal)]
+    if !args.self_install
+        && !args.list
+        && !args.prune
+        && !args.disable_telemetry
+        && !args.no_confirm
+        && !settings.telemetry.consent_asked
+    {
+        info!(url=?binstalk::QUICKINSTALL_STATS_URL, "the current QuickInstall statistics endpoint");
+        eprintln!(
+            "\n{}\n{}\n{}\n{}",
+            "Binstall would like to collect install statistics for the QuickInstall project",
+            "to help inform which packages should be included in its index in the future.",
+            "If you agree, please type 'yes'. If you disagree, telemetry will not be sent.",
+            "You can change this at any time by editing the binstall settings file.",
+        );
+        settings.telemetry_consent(confirm_sync(
+            "Opt in to telemetry? yes/[no] ",
+            false,
+            time_in_prompts,
+        ));
+        settings
+            .save_to_path(&settings_path)
+            .wrap_err("Saving the settings failed.")?;
+        info!(path=?settings_path, "Settings saved");
+    }
+
+    let (install_path, custom_install_path) = if let Some(p) = &args.install_path {
+        debug!(path=?p, "install path from --install-path");
+        (p.into(), true)
+    } else if let Some(p) = &settings.install_path {
+        debug!(path=?p, "install path from settings");
         (p.into(), true)
     } else if cargo_home.is_some() {
         let p = cargo_root.join("bin");
@@ -92,6 +138,8 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     } else {
         bail!("Could not determine installation path. Provide one with --install-path");
     };
+
+    let settings = crate::settings::merge_args(settings, args, mirrors);
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;
     fs::create_dir_all(&install_path).map_err(BinstallError::Io)?;
