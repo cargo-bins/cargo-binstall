@@ -56,6 +56,7 @@ pub fn install_crates(
         cargo_config,
         cargo_home,
         settings,
+        mirrors,
         cargo_root,
         install_path,
         manifests,
@@ -67,7 +68,7 @@ pub fn install_crates(
     let resolvers: Vec<_> = settings
         .strategies
         .into_iter()
-        .filter_map(|strategy| match strategy.0 {
+        .filter_map(|strategy| match strategy {
             Strategy::CrateMetaData => Some(GhCrateMeta::new as Resolver),
             Strategy::QuickInstall => Some(QuickInstall::new as Resolver),
             Strategy::Compile => {
@@ -152,7 +153,7 @@ pub fn install_crates(
 
     let client = Client::from_builder(
         client_builder.mirrors(mirror_credentials::fill(
-            settings.mirrors,
+            mirrors,
             &cargo_config,
             cargo_home,
             registry_name.as_deref(),

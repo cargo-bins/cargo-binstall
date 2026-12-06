@@ -6,7 +6,10 @@ use std::{
 };
 
 use binstalk::errors::BinstallError;
-use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::Manifests};
+use binstalk::helpers::remote::Mirror;
+use binstalk_manifests::{
+    binstall_settings::Settings, cargo_config::Config as CargoConfig, crates_manifests::Manifests,
+};
 use home::cargo_home;
 use miette::{Result, WrapErr, bail};
 use tempfile::TempDir;
@@ -20,7 +23,8 @@ use crate::{
 pub(crate) struct Init {
     pub(crate) cargo_config: CargoConfig,
     pub(crate) cargo_home: Option<PathBuf>,
-    pub(crate) settings: crate::settings::Settings,
+    pub(crate) settings: Settings,
+    pub(crate) mirrors: Vec<Mirror>,
     pub(crate) cargo_root: PathBuf,
     pub(crate) install_path: PathBuf,
     pub(crate) manifests: Option<Manifests>,
@@ -112,7 +116,9 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
             false,
             time_in_prompts,
         ));
-        settings.save(&settings_path)?;
+        settings
+            .save(&settings_path)
+            .wrap_err("Saving the settings failed.")?;
         info!(path=?settings_path, "Settings saved");
     }
 
@@ -133,7 +139,8 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
         bail!("Could not determine installation path. Provide one with --install-path");
     };
 
-    let settings = settings.merge_args(args);
+    let mirrors = crate::settings::mirrors(&settings, args)?;
+    let settings = crate::settings::merge_args(settings, args);
 
     fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;
     fs::create_dir_all(&install_path).map_err(BinstallError::Io)?;
@@ -159,6 +166,7 @@ pub(crate) fn initialise(args: &Args, time_in_prompts: &TimeInPrompts) -> Result
         cargo_config,
         cargo_home,
         settings,
+        mirrors,
         cargo_root,
         install_path,
         manifests,
