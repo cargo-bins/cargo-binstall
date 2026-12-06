@@ -16,7 +16,7 @@ use winnow::{
     ModalResult, Parser,
     combinator::{alt, cut_err, fail, opt, preceded, repeat, terminated},
     error::StrContext,
-    token::{any, none_of, rest, take_till, take_while},
+    token::{none_of, rest, take_till, take_while},
 };
 use zeroize::Zeroizing;
 
@@ -91,7 +91,7 @@ fn skip_macro(input: &mut &str) -> ModalResult<()> {
         line(),
         repeat::<_, _, (), _, _>(
             0..,
-            preceded('\n', line()).verify(|line: &str| !line.trim().is_empty()),
+            preceded('\n', line()).verify(|line: &str| !line.trim_matches(BLANKS).is_empty()),
         ),
     )
         .void()
@@ -132,9 +132,12 @@ fn value<'a>(input: &mut &'a str) -> ModalResult<Option<Token<'a>>> {
     opt(preceded(gap, token)).parse_next(input)
 }
 
-/// A token as written in the file: up to whitespace, or in double quotes, in
-/// which it may have whitespace and newlines, and `\` escapes the next
-/// character.
+/// A token as written in the file: up to a blank, or in double quotes, in
+/// which it may have blanks, and `\` escapes the next character.
+///
+/// A quoted token ends on its line. curl lets one go on to the next lines,
+/// but without their comments and leading blanks, which it strips from the
+/// file first; such a file is rejected here.
 #[derive(Clone, Copy)]
 struct Token<'a> {
     text: &'a str,
@@ -172,9 +175,14 @@ impl Token<'_> {
 }
 
 fn token<'a>(input: &mut &'a str) -> ModalResult<Token<'a>> {
-    let quoted =
-        repeat::<_, _, (), _, _>(0.., alt((none_of(['"', '\\']).void(), ('\\', any).void())))
-            .take();
+    let quoted = repeat::<_, _, (), _, _>(
+        0..,
+        alt((
+            none_of(['"', '\\', '\n']).void(),
+            ('\\', none_of('\n')).void(),
+        )),
+    )
+    .take();
 
     alt((
         preceded(
@@ -182,7 +190,7 @@ fn token<'a>(input: &mut &'a str) -> ModalResult<Token<'a>> {
             cut_err(terminated(quoted, '"')).context(StrContext::Label("unterminated quote")),
         )
         .map(|text| Token { text, quoted: true }),
-        take_till(1.., char::is_whitespace).map(|text| Token {
+        take_till(1.., BLANKS).map(|text| Token {
             text,
             quoted: false,
         }),
@@ -204,9 +212,13 @@ fn line_start(input: &mut &str) -> ModalResult<()> {
         .parse_next(input)
 }
 
-/// Whitespace up to the end of the line.
+/// What separates tokens, as for curl: any other character, such as a
+/// no-break space, is part of one.
+const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// The blanks up to the end of the line.
 fn blanks<'a>(input: &mut &'a str) -> ModalResult<&'a str> {
-    take_while(0.., |c: char| c != '\n' && c.is_whitespace()).parse_next(input)
+    take_while(0.., [' ', '\t', '\r']).parse_next(input)
 }
 
 /// The `machine`s of a netrc file that have a `login` and a `password`, by
@@ -302,7 +314,7 @@ impl Netrc {
     /// `machine` (before any, or after a `macdef`). So an unquoted value with
     /// a space is cut at it, and the rest of it is skipped.
     ///
-    /// It fails only on a quote without its end.
+    /// It fails only on a quote without its end on its line.
     ///
     /// ```text
     /// netrc = line_start gap (item gap)*
@@ -493,23 +505,25 @@ mod test {
 
     #[test]
     fn quoted_values_as_curl() {
-        // `\n`, `\r` and `\t` are mapped, and a newline may be in quotes.
+        // `\n`, `\r` and `\t` are mapped.
         assert_eq!(
             netrc_login("machine a login \"l\\tm\" password \"p\\n\\rq\\x\"", "a"),
             some("l\tm", "p\n\rqx")
         );
+        // Only blanks split tokens.
         assert_eq!(
-            netrc_login("machine a login l password \"p\nq\"", "a"),
-            some("l", "p\nq")
+            netrc_login("machine a login l password p\u{a0}w", "a"),
+            some("l", "p\u{a0}w")
         );
     }
 
     #[test]
     fn unterminated_quote_is_rejected() {
+        // A newline ends it, so the error is on its line.
         let err = Netrc::parse("machine a login a password \"p w\nmachine b login b password b")
             .unwrap_err()
             .to_string();
-        assert_eq!(err, "unterminated quote on line 2");
+        assert_eq!(err, "unterminated quote on line 1");
     }
 
     #[test]
