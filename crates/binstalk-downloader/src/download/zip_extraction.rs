@@ -493,6 +493,19 @@ mod tests {
             assert!(sb.out().join("ok.txt").is_file());
         }
 
+        #[test]
+        fn symlink_entry_replaces_file_or_symlink() {
+            let sb = Sandbox::new();
+            sb.extract(&[
+                TestEntry::file("x", b"1"),
+                TestEntry::symlink("x", "y"),
+                TestEntry::symlink("x", "z"),
+            ])
+            .unwrap();
+
+            assert_eq!(fs::read_link(sb.out().join("x")).unwrap(), Path::new("z"));
+        }
+
         #[cfg(target_os = "linux")]
         #[test]
         fn non_utf8_target_is_supported() {

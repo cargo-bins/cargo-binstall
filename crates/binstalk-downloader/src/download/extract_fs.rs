@@ -4,7 +4,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -27,7 +27,8 @@ pub(super) trait ExtractFs {
     fn write_file(&mut self, path: &Path, content: &mut dyn Read) -> io::Result<()>;
 
     /// Create `path` as a symlink to `target`, which is relative to the
-    /// directory `path` is in.
+    /// directory `path` is in, replacing whatever file or symlink is already
+    /// there.
     #[cfg(any(unix, target_os = "wasi"))]
     fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()>;
 
@@ -100,6 +101,17 @@ fn entry_name(path: &Path) -> Option<PathBuf> {
     (name != Path::new(".")).then_some(name)
 }
 
+/// Run `create` on `path`, first removing a file or symlink already there.
+fn create_replacing<T>(path: &Path, create: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
+    create(path).or_else(|err| {
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+        fs::remove_file(path)?;
+        create(path)
+    })
+}
+
 fn create_parent_dir(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(parent) => fs::create_dir_all(parent),
@@ -128,14 +140,10 @@ impl ExtractFs for ExtractDir {
 
         // A later entry replaces an earlier one, as with tar, and a symlink
         // is replaced rather than written through.
-        let file = File::create_new(&path).or_else(|err| {
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(err);
-            }
-            fs::remove_file(&path)?;
-            File::create_new(&path)
-        })?;
-        io::copy(content, &mut self.budget.writer(file))?;
+        let file = create_replacing(&path, |path| File::create_new(path))?;
+        let mut file = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file));
+        io::copy(content, &mut file)?;
+        file.flush()?;
 
         self.extracted_files.add_file(&name);
 
@@ -176,7 +184,7 @@ impl ExtractFs for ExtractDir {
 
         let path = self.path_of(&name)?;
         create_parent_dir(&path)?;
-        symlink(target, path)?;
+        create_replacing(&path, |path| symlink(&target, path))?;
 
         self.extracted_files.add_file(&name);
 
@@ -186,9 +194,13 @@ impl ExtractFs for ExtractDir {
     fn spool(&mut self, content: &mut dyn Read) -> io::Result<File> {
         // The spool is written to disk too, and reqwest has already undone any
         // `Content-Encoding`, so it is counted like the files extracted from it.
-        let mut spool = self.budget.writer(tempfile::tempfile()?);
+        let mut spool =
+            io::BufWriter::with_capacity(64 << 10, self.budget.writer(tempfile::tempfile()?));
         io::copy(content, &mut spool)?;
-        Ok(spool.into_inner())
+        Ok(spool
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?
+            .into_inner())
     }
 }
 
