@@ -89,14 +89,15 @@ fn entry_name(path: &Path) -> Option<PathBuf> {
         .filter(|c| !matches!(c, Component::Prefix(_) | Component::RootDir))
         .collect();
 
-    let name = path.try_normalize().filter(|name| name != Path::new("."));
-    if name.is_none() {
+    let Some(name) = path.try_normalize() else {
         warn!(
             "Skip archive entry {} pointing outside, report to packager please",
             path.display()
         );
-    }
-    name
+        return None;
+    };
+    // Such as tar's `./`, which needs nothing done.
+    (name != Path::new(".")).then_some(name)
 }
 
 fn create_parent_dir(path: &Path) -> io::Result<()> {
