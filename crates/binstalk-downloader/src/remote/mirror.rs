@@ -1,7 +1,7 @@
 use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use binstalk_types::{SecretString, SecretUrl, redact_url_userinfo};
+use binstalk_types::{SecretString, SecretUrl, redact_url};
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
 use reqwest::{
@@ -208,7 +208,7 @@ impl FromStr for Mirror {
 }
 
 fn redact(url: &Url) -> Box<str> {
-    redact_url_userinfo(url.as_str()).to_string().into()
+    redact_url(url.as_str()).to_string().into()
 }
 
 /// The basic auth header for the credentials in `url`, if it has any.
@@ -253,7 +253,7 @@ fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
 impl fmt::Display for Mirror {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.to_with_credentials {
-            Some(to) => write!(f, "{}={}", self.from, redact_url_userinfo(to.as_str())),
+            Some(to) => write!(f, "{}={}", self.from, redact_url(to.as_str())),
             None => write!(f, "{}={}", self.from, self.to),
         }
     }
@@ -446,6 +446,55 @@ mod tests {
             "https://u:p@github.com/=https://mirror.example.com/",
         ] {
             assert!(invalid.parse::<Mirror>().is_err(), "{invalid}");
+        }
+
+        // The error shows which url is wrong, without the credentials, even
+        // where there is no `scheme://` to find them after.
+        for (invalid, expected, secret) in [
+            (
+                "https://github.com/=user:token@mirror.example.com/github/",
+                "`<redacted>@mirror.example.com/github/`",
+                "token",
+            ),
+            (
+                "https://github.com/=user:to/ken@mirror.example.com/",
+                "`<redacted>@mirror.example.com/`",
+                "ken",
+            ),
+            (
+                "https://github.com/=https://mirror.example.com/#access_token=abc",
+                "`https://mirror.example.com/#<redacted>`",
+                "abc",
+            ),
+            (
+                "https://github.com/=user:pa://ss@mirror.example.com/",
+                "`<redacted>@mirror.example.com/`",
+                "ss",
+            ),
+            (
+                "https://github.com/=user:token@m.example.com:1:https://x/",
+                "`<redacted>@m.example.com:1:https://x/`",
+                "token",
+            ),
+            (
+                "user:token@github.com/=https://mirror.example.com/",
+                "`<redacted>@github.com/`",
+                "token",
+            ),
+            (
+                "https://github.com/=https://mirror.example.com/?apiKey=key",
+                "`https://mirror.example.com/?<redacted>`",
+                "key",
+            ),
+            (
+                "https://u:pass@github.com/=https://mirror.example.com/",
+                "`https://<redacted>@github.com/`",
+                "pass",
+            ),
+        ] {
+            let err = invalid.parse::<Mirror>().unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+            assert!(!err.contains(secret), "{err}");
         }
     }
 

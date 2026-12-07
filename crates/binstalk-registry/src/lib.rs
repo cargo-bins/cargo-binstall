@@ -11,7 +11,7 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
     maybe_owned::MaybeOwned,
-    redact_url_userinfo,
+    redact_url,
 };
 use cargo_toml_workspace::cargo_toml::{Error as CargoTomlError, Manifest};
 use compact_str::CompactString;
@@ -119,7 +119,7 @@ pub enum RegistryError {
 
     #[error(
         "registry requires authentication: {}",
-        redact_url_userinfo(.0.as_str())
+        redact_url(.0.as_str())
     )]
     #[diagnostic(help(
         "Configure Cargo credentials for this registry, for example with `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN` when `cargo:token` is active."
