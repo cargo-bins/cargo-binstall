@@ -29,6 +29,9 @@ pub use extracted_files::{ExtractedFiles, ExtractedFilesEntry};
 
 mod zip_extraction;
 
+mod extract_fs;
+use extract_fs::ExtractDir;
+
 mod resumable;
 use resumable::resumable_stream;
 
@@ -385,16 +388,28 @@ impl Download<'_> {
 
             debug!("Downloading and extracting to: '{}'", path.display());
 
+            // A single binary is extracted as the file `path` itself.
+            let (bin_dir, bin_name) = (
+                path.parent().unwrap_or(Path::new("")),
+                Path::new(path.file_name().unwrap_or_default()),
+            );
+
             let res = match fmt.decompose() {
                 PkgFmtDecomposed::Tar(fmt) => {
-                    extract_tar_based_stream(&mut stream, path, fmt, budget).await
+                    extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
                 }
-                PkgFmtDecomposed::Bin => extract_bin(&mut stream, path, budget).await,
+                PkgFmtDecomposed::Bin => {
+                    extract_bin(&mut stream, ExtractDir::new(bin_dir, budget), bin_name).await
+                }
                 PkgFmtDecomposed::CompressedBin(fmt) => {
-                    extract_compressed_bin(&mut stream, path, fmt, budget).await
+                    let dir = ExtractDir::new(bin_dir, budget);
+                    extract_compressed_bin(&mut stream, dir, bin_name, fmt).await
                 }
-                PkgFmtDecomposed::Zip => extract_zip(&mut stream, path, budget).await,
-            };
+                PkgFmtDecomposed::Zip => {
+                    extract_zip(&mut stream, ExtractDir::new(path, budget)).await
+                }
+            }
+            .map(ExtractDir::into_extracted_files);
 
             if has_data_verifier {
                 consume_stream(&mut stream).await;
