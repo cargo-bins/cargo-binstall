@@ -359,4 +359,20 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn stream_error_waits_for_the_writer() {
+        let dir = binstalk_types::TempDir::new().unwrap();
+        let chunks = stream::iter([
+            Ok(Bytes::from(vec![1; 1 << 20])),
+            Ok(Bytes::from(vec![2; 1 << 20])),
+            Err(DownloadError::from(io::Error::other("connection reset"))),
+        ]);
+
+        let out = ExtractDir::new(dir.path(), UnpackBudget::new(UnpackLimit::DEFAULT));
+        extract_bin(chunks, out, Path::new("bin")).await.unwrap_err();
+
+        // Nothing writes to `bin` any more, so it can be removed.
+        assert_eq!(fs::metadata(dir.path().join("bin")).unwrap().len(), 2 << 20);
+    }
 }
