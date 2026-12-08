@@ -41,7 +41,7 @@ pub struct ResolutionFetch {
     pub name: CompactString,
     pub version_req: CompactString,
     pub bin_files: Vec<bins::BinFile>,
-    /// The packages `bin_files` are in, removed once dropped.
+    /// Keeps the packages `bin_files` are in until it is installed.
     pub extracted: Vec<Arc<Extracted>>,
     pub source: CrateSource,
 }

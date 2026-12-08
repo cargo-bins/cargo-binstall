@@ -24,8 +24,8 @@ impl Extracted {
     /// Extract it with `extract` to a new temporary directory next to `dst`,
     /// named after it: what a failed extraction wrote, which can be as much
     /// as the unpack limit for a decompression bomb, is removed before the
-    /// next fetcher is tried. One that extracted is removed once dropped,
-    /// unless `keep`.
+    /// next fetcher is tried. One that extracted is removed once dropped.
+    /// With `keep` (`--no-cleanup`), neither is removed.
     pub(crate) async fn extract_to(
         dst: &Path,
         keep: bool,
@@ -37,19 +37,22 @@ impl Extracted {
         let temp_dir = TempDir::with_prefix_in(name, parent).map_err(DownloadError::from)?;
         // A package of a single binary is extracted to the file `dir`.
         let dir = temp_dir.path().join(name);
+        let temp_dir = if keep {
+            temp_dir.keep();
+            None
+        } else {
+            Some(temp_dir)
+        };
         match extract(&dir).await {
             Ok(files) => Ok(Self {
                 dir,
                 files,
-                _temp_dir: if keep {
-                    temp_dir.keep();
-                    None
-                } else {
-                    Some(temp_dir)
-                },
+                _temp_dir: temp_dir,
             }),
             Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || temp_dir.close()).await;
+                if let Some(temp_dir) = temp_dir {
+                    let _ = tokio::task::spawn_blocking(move || temp_dir.close()).await;
+                }
                 Err(err)
             }
         }
