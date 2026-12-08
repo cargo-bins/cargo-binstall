@@ -51,7 +51,7 @@ pub struct FetchContext {
     /// download and extract it once.
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
     /// Keep the packages once dropped, for `--no-cleanup`.
-    keep_extracted: bool,
+    pub(crate) keep_extracted: bool,
 }
 
 impl fmt::Debug for FetchContext {
@@ -65,10 +65,6 @@ impl FetchContext {
     pub fn keep_extracted(mut self, keep: bool) -> Self {
         self.keep_extracted = keep;
         self
-    }
-
-    pub(crate) fn keeps_extracted(&self) -> bool {
-        self.keep_extracted
     }
 
     /// Where what is known about the repository `repo` is kept, `None` if
