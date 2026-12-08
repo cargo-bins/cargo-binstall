@@ -29,7 +29,7 @@ use url::Url;
 
 use binstalk_types::cargo_toml_binstall::{PkgFmt, SigningAlgorithm};
 
-use crate::{Extracted, FetchError, RepoInfo, remove_failed_extraction};
+use crate::{Extracted, FetchError, RepoInfo};
 
 /// Shared by the fetchers of all crates resolved together, through
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
@@ -93,13 +93,12 @@ impl FetchContext {
         self.asset_lists.get(listing)
     }
 
-    /// Extract the package `id` to `dst` with `extract`, unless it was
+    /// Extract the package `id` with `extract`, unless it was
     /// extracted for another crate already, or is being extracted: then
     /// that one is returned once ready.
     ///
-    /// If extracting it for another crate failed, it is tried again. What a
-    /// failed extraction wrote to `dst` is removed, see
-    /// [`remove_failed_extraction`].
+    /// If extracting it for another crate failed, it is tried again. See
+    /// [`Extracted::extract_to`] for where it is extracted to.
     pub(crate) async fn extract_once<F>(
         &self,
         id: PackageId,
@@ -107,17 +106,11 @@ impl FetchContext {
         extract: F,
     ) -> Result<Arc<Extracted>, FetchError>
     where
-        F: AsyncFnOnce() -> Result<ExtractedFiles, FetchError>,
+        F: AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     {
         self.packages
             .get(&id)
-            .get_or_try_init(async || match extract().await {
-                Ok(files) => Ok(Arc::new(Extracted::new(dst.to_path_buf(), files))),
-                Err(err) => {
-                    remove_failed_extraction(dst).await;
-                    Err(err)
-                }
-            })
+            .get_or_try_init(async || Extracted::extract_to(dst, extract).await.map(Arc::new))
             .await
             .cloned()
     }
@@ -251,24 +244,29 @@ mod test {
             signing: None,
         };
         let root = binstalk_types::TempDir::new().unwrap();
-        let a = root.path().join("a");
+        let dst = root.path().join("a");
+        let is_empty = || std::fs::read_dir(root.path()).unwrap().next().is_none();
 
         let err = context
-            .extract_once(id.clone(), &a, async || {
-                std::fs::create_dir(&a).unwrap();
-                std::fs::write(a.join("partial"), b"x").unwrap();
+            .extract_once(id.clone(), &dst, async |dir| {
+                std::fs::create_dir(dir).unwrap();
+                std::fs::write(dir.join("partial"), b"x").unwrap();
                 Err(FetchError::MissingSignature)
             })
             .await
             .unwrap_err();
         assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
-        assert!(!a.exists());
+        assert!(is_empty());
 
         // Not cached: the next crate tries again.
         let err = context
-            .extract_once(id, &a, async || Err(FetchError::InvalidSignature))
+            .extract_once(id, &dst, async |dir| {
+                assert!(!dir.exists());
+                Err(FetchError::InvalidSignature)
+            })
             .await
             .unwrap_err();
         assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
+        assert!(is_empty());
     }
 }

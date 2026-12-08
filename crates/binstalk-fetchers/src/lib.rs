@@ -35,7 +35,6 @@ mod fetch_context;
 pub use fetch_context::FetchContext;
 
 mod extracted;
-use extracted::remove_failed_extraction;
 pub use extracted::{Extracted, Fetched};
 
 use gh_crate_meta::hosting::RepositoryHost;

@@ -67,17 +67,19 @@ impl UnpackBudget {
 
     fn check(&self, n: u64) -> io::Result<()> {
         if self.written.saturating_add(n) > self.limit {
-            Err(io::Error::other(DownloadError::UnpackLimitExceeded {
-                limit: self.limit,
-            }))
+            Err(self.exceeded())
         } else {
             Ok(())
         }
     }
+
+    fn exceeded(&self) -> io::Error {
+        io::Error::other(DownloadError::UnpackLimitExceeded { limit: self.limit })
+    }
 }
 
-/// A writer of an extracted file that fails once its download's
-/// [`UnpackBudget`] runs out, before writing the bytes that would go over it.
+/// A writer of an extracted file that writes up to what is left of its
+/// download's [`UnpackBudget`], and fails once nothing is.
 #[derive(Debug)]
 pub(crate) struct LimitedWriter<'a, W> {
     inner: W,
@@ -86,8 +88,14 @@ pub(crate) struct LimitedWriter<'a, W> {
 
 impl<W: Write> Write for LimitedWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.budget.check(buf.len() as u64)?;
-        let n = self.inner.write(buf)?;
+        // Write what is left of the budget: the caller writes the rest with
+        // the next call, which fails if nothing is left.
+        let left = self.budget.limit - self.budget.written;
+        if left == 0 && !buf.is_empty() {
+            return Err(self.budget.exceeded());
+        }
+        let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = self.inner.write(&buf[..len])?;
         self.budget.written += n as u64;
         Ok(n)
     }
@@ -123,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn going_over_writes_nothing_and_is_shared_between_files() {
+    fn going_over_writes_up_to_the_limit_and_is_shared_between_files() {
         let mut budget = UnpackBudget::new(UnpackLimit::new(100));
 
         let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -132,7 +140,7 @@ mod tests {
         // The second file pushes the download as a whole past 100 bytes.
         let err = budget.writer(&mut b).write_all(&[0; 70]).unwrap_err();
         assert_eq!(limit_of(err), 100);
-        assert!(b.is_empty());
+        assert_eq!(b.len(), 30);
     }
 
     #[test]
@@ -153,7 +161,9 @@ mod tests {
 
         let mut budget = UnpackBudget::new(UnpackLimit::new(10));
         let mut writer = budget.writer(OneByte(Vec::new()));
-        writer.write_all(&[1; 10]).unwrap();
+        // A buffer over what is left is fine as long as what is written fits.
+        assert_eq!(writer.write(&[1; 100]).unwrap(), 1);
+        writer.write_all(&[1; 9]).unwrap();
         assert_eq!(writer.inner.0, [1; 10]);
         writer.write_all(&[1]).unwrap_err();
     }

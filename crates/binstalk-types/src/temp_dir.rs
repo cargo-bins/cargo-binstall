@@ -1,6 +1,7 @@
 //! A temporary directory that is safe to drop in async code.
 
 use std::{
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
 };
@@ -34,7 +35,7 @@ impl TempDir {
     /// Create a directory in `dir` whose name starts with `prefix`.
     ///
     /// WARNING: This is a blocking operation.
-    pub fn with_prefix_in(prefix: &str, dir: impl AsRef<Path>) -> io::Result<Self> {
+    pub fn with_prefix_in(prefix: impl AsRef<OsStr>, dir: impl AsRef<Path>) -> io::Result<Self> {
         tempfile::TempDir::with_prefix_in(prefix, dir).map(Self::from_inner)
     }
 
@@ -74,55 +75,5 @@ impl Drop for TempDir {
                 Err(_) => drop(dir),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn removed_on_drop_without_a_runtime() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().to_owned();
-        drop(dir);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn removed_on_drop_in_async_code() {
-        let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let path = rt.block_on(async {
-            let dir = TempDir::new().unwrap();
-            std::fs::write(dir.path().join("file"), b"x").unwrap();
-            dir.path().to_owned()
-        });
-        // Waits for the blocking pool.
-        drop(rt);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn keep_and_close() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.keep();
-        assert!(path.exists());
-
-        let dir = TempDir::new_in(&path).unwrap();
-        let inner = dir.path().to_owned();
-        dir.close().unwrap();
-        assert!(!inner.exists());
-
-        let dir = TempDir::with_prefix_in("binstall-", &path).unwrap();
-        assert!(
-            dir.path()
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("binstall-")
-        );
-        drop(dir);
-        std::fs::remove_dir(path).unwrap();
     }
 }

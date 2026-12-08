@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::{
     Data, Extracted, FetchError, Fetched, Found, SignaturePolicy, SignatureVerifier,
-    SigningAlgorithm, TargetDataErased, common::*, remove_failed_extraction,
+    SigningAlgorithm, TargetDataErased, common::*,
 };
 
 const BASE_URL: &str = "https://github.com/cargo-bins/cargo-quickinstall/releases/download";
@@ -177,6 +177,7 @@ impl QuickInstall {
             fetcher: self,
             verifier,
             response: Some(response),
+            extracted: None,
         }) as Box<dyn Found>))
     }
 
@@ -276,6 +277,10 @@ struct QuickInstallFound {
     /// The response to the GET that found the package, its body unread,
     /// which `fetch_and_extract` downloads instead of asking again.
     response: Option<GetResponse>,
+    /// Keeps the package until it is installed: unlike the other fetchers',
+    /// it is not kept in [`FetchContext`](crate::FetchContext), since its
+    /// URLs are per crate.
+    extracted: Option<Arc<Extracted>>,
 }
 
 impl QuickInstallFound {
@@ -313,18 +318,19 @@ impl QuickInstallFound {
 impl Found for QuickInstallFound {
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
         let response = self.response.take();
-        // Its URLs are per crate, so it is never shared with other crates.
-        let ret = match self.download_and_extract(response, dst).await {
-            Ok(files) => Ok(vec![Fetched {
+        let ret = Extracted::extract_to(dst, async |dir| {
+            self.download_and_extract(response, dir).await
+        })
+        .await
+        .map(|extracted| {
+            let extracted = Arc::new(extracted);
+            self.extracted = Some(Arc::clone(&extracted));
+            vec![Fetched {
                 bin: None,
                 meta: self.target_meta(),
-                extracted: Arc::new(Extracted::new(dst.to_path_buf(), files)),
-            }]),
-            Err(err) => {
-                remove_failed_extraction(dst).await;
-                Err(err)
-            }
-        };
+                extracted,
+            }]
+        });
 
         self.fetcher.clone().send_report(match &ret {
             Ok(_) => Status::InstalledFromTarball,

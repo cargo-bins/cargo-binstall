@@ -26,4 +26,3 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 serde_json = "1"
-tokio = { version = "1.52.3", features = ["rt-multi-thread"], default-features = false }
