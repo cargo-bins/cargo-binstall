@@ -640,7 +640,7 @@ impl GhCrateMetaFound {
 }
 
 impl GhCrateMetaFound {
-    /// Fetch and extract it to `dst`, unless it was for another crate.
+    /// Fetch and extract it next to `dst`, unless it was for another crate.
     async fn extract(&mut self, dst: &Path) -> Result<Arc<Extracted>, FetchError> {
         let id = self.package_id()?;
         let context = Arc::clone(&self.fetcher.data.context);
@@ -752,7 +752,8 @@ impl PerBinFound {
 
 #[async_trait::async_trait]
 impl Found for PerBinFound {
-    /// Each package is extracted to `dst/BIN`.
+    /// Each package is extracted next to `dst/BIN`, see
+    /// [`Extracted::extract_to`].
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
         std::fs::create_dir_all(dst).map_err(DownloadError::from)?;
 

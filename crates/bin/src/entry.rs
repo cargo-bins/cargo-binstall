@@ -9,7 +9,7 @@ use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
     errors::{BinstallError, CrateContextError},
-    fetchers::{Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
+    fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
@@ -312,7 +312,7 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Default::default(),
+        fetch_context: Arc::new(FetchContext::default().keep_extracted(args.no_cleanup)),
     });
 
     // Destruct args before any async function to reduce size of the future

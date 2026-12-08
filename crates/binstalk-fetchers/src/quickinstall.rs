@@ -177,7 +177,6 @@ impl QuickInstall {
             fetcher: self,
             verifier,
             response: Some(response),
-            extracted: None,
         }) as Box<dyn Found>))
     }
 
@@ -277,10 +276,6 @@ struct QuickInstallFound {
     /// The response to the GET that found the package, its body unread,
     /// which `fetch_and_extract` downloads instead of asking again.
     response: Option<GetResponse>,
-    /// Keeps the package until it is installed: unlike the other fetchers',
-    /// it is not kept in [`FetchContext`](crate::FetchContext), since its
-    /// URLs are per crate.
-    extracted: Option<Arc<Extracted>>,
 }
 
 impl QuickInstallFound {
@@ -318,17 +313,17 @@ impl QuickInstallFound {
 impl Found for QuickInstallFound {
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
         let response = self.response.take();
-        let ret = Extracted::extract_to(dst, async |dir| {
+        // Its URLs are per crate, so it is not kept in `FetchContext`.
+        let keep = self.fetcher.data.context.keeps_extracted();
+        let ret = Extracted::extract_to(dst, keep, async |dir| {
             self.download_and_extract(response, dir).await
         })
         .await
         .map(|extracted| {
-            let extracted = Arc::new(extracted);
-            self.extracted = Some(Arc::clone(&extracted));
             vec![Fetched {
                 bin: None,
                 meta: self.target_meta(),
-                extracted,
+                extracted: Arc::new(extracted),
             }]
         });
 

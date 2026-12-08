@@ -22,7 +22,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     bins,
     errors::BinstallError,
-    fetchers::Found,
+    fetchers::{Extracted, Found},
     manifests::crate_info::{CrateInfo, CrateSource},
     ops::Options,
 };
@@ -41,6 +41,8 @@ pub struct ResolutionFetch {
     pub name: CompactString,
     pub version_req: CompactString,
     pub bin_files: Vec<bins::BinFile>,
+    /// The packages `bin_files` are in, removed once dropped.
+    pub extracted: Vec<Arc<Extracted>>,
     pub source: CrateSource,
 }
 

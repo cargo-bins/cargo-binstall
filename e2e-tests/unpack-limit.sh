@@ -55,4 +55,9 @@ for ext in gz zip tgz; do
     install "$1" "bomb.$ext"
     ls "$root/bin/unpack-limit-test"*
     rm -rf "${root:?}"/*
+
+    # `--no-cleanup` keeps the extracted package.
+    install "$1" "bomb.$ext" --no-cleanup
+    find "$root"/cargo-binstall* -type f | grep .
+    rm -rf "${root:?}"/*
 done

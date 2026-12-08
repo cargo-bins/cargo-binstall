@@ -12,21 +12,23 @@ use crate::FetchError;
 /// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
 /// extracted, maybe for other crates in the same package too.
 ///
-/// It is removed once dropped.
+/// It is removed once dropped, unless it is kept for `--no-cleanup`.
 #[derive(Debug)]
 pub struct Extracted {
     dir: PathBuf,
     files: ExtractedFiles,
-    _temp_dir: TempDir,
+    _temp_dir: Option<TempDir>,
 }
 
 impl Extracted {
     /// Extract it with `extract` to a new temporary directory next to `dst`,
     /// named after it: what a failed extraction wrote, which can be as much
     /// as the unpack limit for a decompression bomb, is removed before the
-    /// next fetcher is tried.
+    /// next fetcher is tried. One that extracted is removed once dropped,
+    /// unless `keep`.
     pub(crate) async fn extract_to(
         dst: &Path,
+        keep: bool,
         extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     ) -> Result<Self, FetchError> {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
@@ -39,7 +41,12 @@ impl Extracted {
             Ok(files) => Ok(Self {
                 dir,
                 files,
-                _temp_dir: temp_dir,
+                _temp_dir: if keep {
+                    temp_dir.keep();
+                    None
+                } else {
+                    Some(temp_dir)
+                },
             }),
             Err(err) => {
                 let _ = tokio::task::spawn_blocking(move || temp_dir.close()).await;

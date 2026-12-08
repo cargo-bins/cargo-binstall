@@ -17,7 +17,7 @@ use url::Url;
 use crate::{
     DesiredTargets, bins,
     errors::{BinstallError, VersionParseError},
-    fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
+    fetchers::{BinInfo, Data, Extracted, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
         cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
         download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
@@ -203,7 +203,7 @@ async fn resolve_inner(
         .await;
 
         match ret {
-            Ok(bin_files) if !bin_files.is_empty() => {
+            Ok((bin_files, extracted)) if !bin_files.is_empty() => {
                 return Ok(Resolution::Fetch(Box::new(ResolutionFetch {
                     found,
                     new_version: package_info.version,
@@ -212,6 +212,7 @@ async fn resolve_inner(
                     version_req: version_req_str,
                     source: package_info.source,
                     bin_files,
+                    extracted,
                 })));
             }
             Ok(_) => warn!(
@@ -286,14 +287,14 @@ async fn download_extract_and_verify(
     no_symlinks: bool,
     bins: &Option<Vec<CompactString>>,
     desired_targets: &DesiredTargets,
-) -> Result<Vec<bins::BinFile>, BinstallError> {
-    // Download and extract it, unless another crate did already: then it is
-    // somewhere else than `bin_path`.
-    // If that fails, then ignore this fetcher.
+) -> Result<(Vec<bins::BinFile>, Vec<Arc<Extracted>>), BinstallError> {
+    // Download and extract it next to `bin_path`, unless another crate did
+    // already. If that fails, then ignore this fetcher.
     let packages = found.fetch_and_extract(bin_path).await?;
     debug!("packages = {packages:#?}");
 
     let mut bin_files = Vec::with_capacity(package_info.binaries.len());
+    let mut packages_extracted = Vec::with_capacity(packages.len());
 
     for package in packages {
         // The binaries in this package: all of them, or its own one.
@@ -322,6 +323,7 @@ async fn download_extract_and_verify(
             extracted.files(),
             bins,
         )?);
+        packages_extracted.push(package.extracted);
     }
 
     bins::check_aliases_unique(&bin_files)?;
@@ -336,7 +338,7 @@ async fn download_extract_and_verify(
         }
     }
 
-    Ok(bin_files)
+    Ok((bin_files, packages_extracted))
 }
 
 /// Whether the user asked for `bin`, with `--bin`.
