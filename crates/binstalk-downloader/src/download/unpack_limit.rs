@@ -65,14 +65,6 @@ impl UnpackBudget {
         }
     }
 
-    fn check(&self, n: u64) -> io::Result<()> {
-        if self.written.saturating_add(n) > self.limit {
-            Err(self.exceeded())
-        } else {
-            Ok(())
-        }
-    }
-
     fn exceeded(&self) -> io::Error {
         io::Error::other(DownloadError::UnpackLimitExceeded { limit: self.limit })
     }
