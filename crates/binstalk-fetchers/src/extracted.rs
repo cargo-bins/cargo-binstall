@@ -1,25 +1,51 @@
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use binstalk_downloader::download::ExtractedFiles;
-use binstalk_types::cargo_toml_binstall::PkgMeta;
+use binstalk_downloader::download::{DownloadError, ExtractedFiles};
+use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
 use compact_str::CompactString;
+
+use crate::FetchError;
 
 /// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
 /// extracted, maybe for other crates in the same package too.
+///
+/// It is removed once dropped.
 #[derive(Debug)]
 pub struct Extracted {
     dir: PathBuf,
     files: ExtractedFiles,
+    _temp_dir: TempDir,
 }
 
 impl Extracted {
-    /// `files`, extracted to `dir`.
-    pub fn new(dir: PathBuf, files: ExtractedFiles) -> Self {
-        Self { dir, files }
+    /// Extract it with `extract` to a new temporary directory next to `dst`,
+    /// named after it: what a failed extraction wrote, which can be as much
+    /// as the unpack limit for a decompression bomb, is removed before the
+    /// next fetcher is tried.
+    pub(crate) async fn extract_to(
+        dst: &Path,
+        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
+    ) -> Result<Self, FetchError> {
+        let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
+            panic!("{} is not a file name in a directory", dst.display());
+        };
+        let temp_dir = TempDir::with_prefix_in(name, parent).map_err(DownloadError::from)?;
+        // A package of a single binary is extracted to the file `dir`.
+        let dir = temp_dir.path().join(name);
+        match extract(&dir).await {
+            Ok(files) => Ok(Self {
+                dir,
+                files,
+                _temp_dir: temp_dir,
+            }),
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || temp_dir.close()).await;
+                Err(err)
+            }
+        }
     }
 
     /// Where it was extracted to.
@@ -30,18 +56,6 @@ impl Extracted {
     pub fn files(&self) -> &ExtractedFiles {
         &self.files
     }
-}
-
-/// Remove what a failed extraction wrote to `dst`, which can be as much as
-/// the unpack limit for a decompression bomb, before the next fetcher is
-/// tried.
-pub(crate) async fn remove_failed_extraction(dst: &Path) {
-    let dst = dst.to_owned();
-    // A package of a single binary is extracted to the file `dst`.
-    let _ = tokio::task::spawn_blocking(move || {
-        fs::remove_dir_all(&dst).or_else(|_| fs::remove_file(&dst))
-    })
-    .await;
 }
 
 /// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
