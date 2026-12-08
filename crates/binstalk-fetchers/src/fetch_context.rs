@@ -50,6 +50,8 @@ pub struct FetchContext {
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
+    /// Keep the packages once dropped, for `--no-cleanup`.
+    keep_extracted: bool,
 }
 
 impl fmt::Debug for FetchContext {
@@ -59,6 +61,16 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
+    /// Keep the packages extracted rather than removing them once dropped.
+    pub fn keep_extracted(mut self, keep: bool) -> Self {
+        self.keep_extracted = keep;
+        self
+    }
+
+    pub(crate) fn keeps_extracted(&self) -> bool {
+        self.keep_extracted
+    }
+
     /// Where what is known about the repository `repo` is kept, `None` if
     /// it is no repository the fetchers can use.
     pub(crate) fn repo_info(&self, repo: &str) -> Arc<OnceCell<Option<RepoInfo>>> {
@@ -110,7 +122,11 @@ impl FetchContext {
     {
         self.packages
             .get(&id)
-            .get_or_try_init(async || Extracted::extract_to(dst, extract).await.map(Arc::new))
+            .get_or_try_init(async || {
+                Extracted::extract_to(dst, self.keep_extracted, extract)
+                    .await
+                    .map(Arc::new)
+            })
             .await
             .cloned()
     }

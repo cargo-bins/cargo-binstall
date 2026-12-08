@@ -167,12 +167,13 @@ pub trait Fetcher: Send + Sync {
 /// A package [`Fetcher::find`] found.
 #[async_trait::async_trait]
 pub trait Found: Send + Sync {
-    /// Fetch the package and extract it to `dst`, unless it was extracted
-    /// for another crate already, see [`FetchContext`]: then that one is
-    /// returned, which is somewhere else.
+    /// Fetch the package and extract it to a new temporary directory next
+    /// to `dst`, named after it, unless it was extracted for another crate
+    /// already, see [`FetchContext`]: then that one is returned. See
+    /// [`Extracted::dir`] for where it is.
     ///
     /// Returns one package, or one per binary when `pkg-url` contains
-    /// `{ bin }`, each in its own dir under `dst`.
+    /// `{ bin }`, each next to `dst/BIN`.
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError>;
 
     /// Return the package format
