@@ -32,7 +32,7 @@ maybe-owned = "0.3.4"
 miette = "7.0.0"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 semver = { version = "1.0.28", features = ["serde"] }
-simple-git = { version = "0.3.0", optional = true }
+simple-git = { version = "0.3.2", optional = true }
 strum = "0.28.0"
 tempfile = "3.5.0"
 thiserror = "2.0.11"
