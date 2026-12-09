@@ -217,8 +217,8 @@ pub struct BinFile {
     ///
     /// They are created whether or not `link` is.
     pub aliases: Vec<PathBuf>,
-    /// Only held so that the extracted package `source` is in, which is
-    /// removed once nothing holds it, is kept until this is dropped.
+    /// Keeps the extracted package `source` is in, which is removed once
+    /// nothing holds it, until this is dropped.
     _package: Option<Arc<dyn Send + Sync>>,
 }
 
