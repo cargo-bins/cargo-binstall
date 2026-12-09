@@ -17,7 +17,8 @@ use crate::FetchError;
 pub struct Extracted {
     dir: PathBuf,
     files: ExtractedFiles,
-    _temp_dir: Option<TempDir>,
+    /// Only held so that it is removed once this is dropped.
+    _temp_dir: TempDir,
 }
 
 impl Extracted {
@@ -34,15 +35,10 @@ impl Extracted {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
-        let temp_dir = TempDir::with_prefix_in(name, parent).map_err(DownloadError::from)?;
+        let mut temp_dir = TempDir::with_prefix_in(name, parent).map_err(DownloadError::from)?;
+        temp_dir.disable_cleanup(keep);
         // A package of a single binary is extracted to the file `dir`.
         let dir = temp_dir.path().join(name);
-        let temp_dir = if keep {
-            temp_dir.keep();
-            None
-        } else {
-            Some(temp_dir)
-        };
         match extract(&dir).await {
             Ok(files) => Ok(Self {
                 dir,
@@ -50,7 +46,7 @@ impl Extracted {
                 _temp_dir: temp_dir,
             }),
             Err(err) => {
-                if let Some(temp_dir) = temp_dir {
+                if !keep {
                     let _ = tokio::task::spawn_blocking(move || temp_dir.close()).await;
                 }
                 Err(err)
