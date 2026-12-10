@@ -24,8 +24,8 @@ pub struct Extracted {
 impl Extracted {
     /// Extract it with `extract` to a new temporary directory next to `dst`,
     /// named after it: what a failed extraction wrote, which can be as much
-    /// as the unpack limit for a decompression bomb, is removed in the
-    /// background once it fails. One that extracted is removed once dropped.
+    /// as the unpack limit for a decompression bomb, is removed before this
+    /// returns. One that extracted is removed once dropped.
     /// With `keep` (`--no-cleanup`), neither is removed.
     pub(crate) async fn extract_to(
         dst: &Path,
@@ -39,12 +39,23 @@ impl Extracted {
         temp_dir.disable_cleanup(keep);
         // A package of a single binary is extracted to the file `dir`.
         let dir = temp_dir.path().join(name);
-        let files = extract(&dir).await?;
-        Ok(Self {
-            dir,
-            files,
-            _temp_dir: temp_dir,
-        })
+        match extract(&dir).await {
+            Ok(files) => Ok(Self {
+                dir,
+                files,
+                _temp_dir: temp_dir,
+            }),
+            Err(err) => {
+                // Wait for it to be gone rather than let the drop remove it
+                // in the background, where it can race with removing the
+                // install's temp dir it is in: on Windows that leaves the
+                // latter behind.
+                if !keep {
+                    let _ = tokio::task::spawn_blocking(move || temp_dir.close()).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Where it was extracted to.
