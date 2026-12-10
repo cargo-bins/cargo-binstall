@@ -4,6 +4,10 @@ use std::{
     ffi::OsStr,
     io,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use tokio::runtime::Handle;
@@ -14,33 +18,83 @@ use tokio::runtime::Handle;
 /// removing a tree of files is blocking I/O, and can take a while for a
 /// large one. The runtime waits for its blocking tasks when it shuts down,
 /// so it is still removed before the process exits.
+///
+/// One created inside another one is removed before it: the outer one is
+/// only removed once every one inside it is. Removing both at once would
+/// race, which on Windows leaves the outer one behind.
 #[derive(Debug)]
-pub struct TempDir(Option<tempfile::TempDir>);
+pub struct TempDir(Option<Arc<Inner>>);
+
+#[derive(Debug)]
+struct Inner {
+    dir: Option<tempfile::TempDir>,
+    keep: AtomicBool,
+    /// The one it is in, kept until it is removed.
+    _outer: Option<Arc<Inner>>,
+}
+
+impl Inner {
+    fn path(&self) -> &Path {
+        // Only taken by `TempDir::close` and drop.
+        self.dir.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take()
+            && *self.keep.get_mut()
+        {
+            let _ = dir.keep();
+        }
+    }
+}
+
+/// The temporary directories that are not removed yet, to find the one a
+/// new one is in.
+static LIVE: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 
 impl TempDir {
     /// Create a directory in the system's temporary directory.
     ///
     /// WARNING: This is a blocking operation.
     pub fn new() -> io::Result<Self> {
-        tempfile::TempDir::new().map(Self::from_inner)
+        Self::new_in(std::env::temp_dir())
     }
 
     /// Create a directory in `dir`.
     ///
     /// WARNING: This is a blocking operation.
     pub fn new_in(dir: impl AsRef<Path>) -> io::Result<Self> {
-        tempfile::TempDir::new_in(dir).map(Self::from_inner)
+        let dir = dir.as_ref();
+        Self::create(dir, tempfile::TempDir::new_in(dir))
     }
 
     /// Create a directory in `dir` whose name starts with `prefix`.
     ///
     /// WARNING: This is a blocking operation.
     pub fn with_prefix_in(prefix: impl AsRef<OsStr>, dir: impl AsRef<Path>) -> io::Result<Self> {
-        tempfile::TempDir::with_prefix_in(prefix, dir).map(Self::from_inner)
+        let dir = dir.as_ref();
+        Self::create(dir, tempfile::TempDir::with_prefix_in(prefix, dir))
     }
 
-    fn from_inner(dir: tempfile::TempDir) -> Self {
-        Self(Some(dir))
+    fn create(in_dir: &Path, dir: io::Result<tempfile::TempDir>) -> io::Result<Self> {
+        let dir = dir?;
+        let mut live = LIVE.lock().unwrap();
+        live.retain(|inner| inner.strong_count() > 0);
+        // The innermost one it is in.
+        let outer = live
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|inner| in_dir.starts_with(inner.path()))
+            .max_by_key(|inner| inner.path().components().count());
+        let inner = Arc::new(Inner {
+            dir: Some(dir),
+            keep: AtomicBool::new(false),
+            _outer: outer,
+        });
+        live.push(Arc::downgrade(&inner));
+        Ok(Self(Some(inner)))
     }
 
     pub fn path(&self) -> &Path {
@@ -49,15 +103,28 @@ impl TempDir {
     }
 
     /// Keep the directory, returning its path.
+    ///
+    /// Ones inside it are still removed when dropped.
     pub fn keep(mut self) -> PathBuf {
-        self.0.take().unwrap().keep()
+        let inner = self.0.take().unwrap();
+        inner.keep.store(true, Ordering::Relaxed);
+        inner.path().to_owned()
     }
 
     /// Remove the directory now, unlike on drop returning any error.
     ///
+    /// If ones inside it are not removed yet, it is removed once they are,
+    /// as on drop.
+    ///
     /// WARNING: This is a blocking operation.
     pub fn close(mut self) -> io::Result<()> {
-        self.0.take().unwrap().close()
+        match Arc::try_unwrap(self.0.take().unwrap()) {
+            Ok(mut inner) => inner.dir.take().unwrap().close(),
+            Err(inner) => {
+                drop(inner);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -69,11 +136,29 @@ impl AsRef<Path> for TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
+        if let Some(inner) = self.0.take() {
             match Handle::try_current() {
-                Ok(handle) => drop(handle.spawn_blocking(move || drop(dir))),
-                Err(_) => drop(dir),
+                Ok(handle) => drop(handle.spawn_blocking(move || drop(inner))),
+                Err(_) => drop(inner),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outer_is_removed_after_inner() {
+        let outer = TempDir::new().unwrap();
+        let outer_path = outer.path().to_owned();
+        let inner = TempDir::new_in(outer.path()).unwrap();
+
+        outer.close().unwrap();
+        assert!(inner.path().exists());
+
+        drop(inner);
+        assert!(!outer_path.exists());
     }
 }

@@ -101,12 +101,12 @@ impl FetchContext {
         self.asset_lists.get(listing)
     }
 
-    /// Extract the package `id` to `dst` with `extract`, unless it was
+    /// Extract the package `id` with `extract`, unless it was
     /// extracted for another crate already, or is being extracted: then
     /// that one is returned once ready.
     ///
     /// If extracting it for another crate failed, it is tried again. See
-    /// [`Extracted::extract_to`] for what is left of a failed one.
+    /// [`Extracted::extract_to`] for where it is extracted to.
     pub(crate) async fn extract_once<F>(
         &self,
         id: PackageId,
@@ -271,25 +271,21 @@ mod test {
                 .await
                 .unwrap_err();
             assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
-            // Removed before the error is returned.
-            assert!(!dst.exists());
 
-            // Not cached: the next crate tries again. A package of a single
-            // binary is the file `dst`.
+            // Not cached: the next crate tries again.
             let err = context
-                .extract_once(id, &dst, async |file| {
-                    std::fs::write(file, b"x").unwrap();
-                    Err(FetchError::InvalidSignature)
-                })
+                .extract_once(id, &dst, async |_| Err(FetchError::InvalidSignature))
                 .await
                 .unwrap_err();
             assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
-            assert!(!dst.exists());
         });
+        // Waits for the removals on the blocking pool.
+        drop(rt);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 
     #[test]
-    fn cancelled_extraction_is_left_to_the_install_temp_dir() {
+    fn cancelled_extraction_is_removed() {
         let context = Arc::new(FetchContext::default());
         let root = binstalk_types::TempDir::new().unwrap();
         let dst = root.path().join("a");
@@ -317,10 +313,8 @@ mod test {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
         });
-        // Waits for any removal on the blocking pool.
+        // Waits for the removal on the blocking pool.
         drop(rt);
-        // Nothing removes it but the install's temp dir: removing it too
-        // races with that, which on Windows leaves the latter behind.
-        assert!(std::fs::read_dir(root.path()).unwrap().next().is_some());
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }

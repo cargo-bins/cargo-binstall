@@ -3,8 +3,8 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_downloader::download::ExtractedFiles;
-use binstalk_types::cargo_toml_binstall::PkgMeta;
+use binstalk_downloader::download::{DownloadError, ExtractedFiles};
+use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
 use compact_str::CompactString;
 
 use crate::FetchError;
@@ -18,40 +18,28 @@ pub struct Extracted {
 }
 
 impl Extracted {
-    /// Extract it with `extract` to `dst`, in the install's temp dir: what a
-    /// failed extraction wrote, which can be as much as the unpack limit for
-    /// a decompression bomb, is removed before this returns, unless `keep`
-    /// (`--no-cleanup`). One that extracted, or was cancelled, is removed
-    /// with the install's temp dir.
+    /// Extract it with `extract` to a new temporary directory next to `dst`,
+    /// named after it: what a failed extraction wrote, which can be as much
+    /// as the unpack limit for a decompression bomb, is removed in the
+    /// background, unless `keep` (`--no-cleanup`), and so is a cancelled one.
+    /// One that extracted is removed with the install's temp dir.
     pub(crate) async fn extract_to(
         dst: &Path,
         keep: bool,
         extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     ) -> Result<Self, FetchError> {
-        // A package of a single binary is extracted to the file `dst`.
-        match extract(dst).await {
-            Ok(files) => Ok(Self {
-                dir: dst.to_path_buf(),
-                files,
-            }),
-            Err(err) => {
-                if !keep {
-                    let dst = dst.to_path_buf();
-                    // Awaited, so that nothing removes it in the background,
-                    // which races with removing the install's temp dir: on
-                    // Windows that leaves the latter behind.
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if dst.is_dir() {
-                            std::fs::remove_dir_all(dst)
-                        } else {
-                            std::fs::remove_file(dst)
-                        }
-                    })
-                    .await;
-                }
-                Err(err)
-            }
+        let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
+            panic!("{} is not a file name in a directory", dst.display());
+        };
+        // Removed before the install's temp dir it is in, see `TempDir`.
+        let temp_dir = TempDir::with_prefix_in(name, parent).map_err(DownloadError::from)?;
+        // A package of a single binary is extracted to the file `dir`.
+        let dir = temp_dir.path().join(name);
+        let res = extract(&dir).await;
+        if res.is_ok() || keep {
+            temp_dir.keep();
         }
+        res.map(|files| Self { dir, files })
     }
 
     /// Where it was extracted to.
