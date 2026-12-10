@@ -74,8 +74,8 @@ runs:
       if ! command -v unzip >/dev/null; then
         dir="$(cygpath -u "$RUNNER_TEMP")/unzip"
         mkdir -p "$dir"
-        # install-action only runs `unzip -q FILE`: extract the last argument.
-        printf '#!/bin/sh\nfor f; do :; done\nexec %s -xf "$f"\n' "$(cygpath -S)/tar.exe" >"$dir/unzip"
+        # install-action only runs `unzip -q FILE`: refuse anything else.
+        printf '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -q ] || { echo "unzip stand-in: only -q FILE is supported" >&2; exit 2; }\nexec %s -xf "$2"\n' "$(cygpath -S)/tar.exe" >"$dir/unzip"
         cygpath -w "$dir" >>"$GITHUB_PATH"
       fi
     shell: bash
