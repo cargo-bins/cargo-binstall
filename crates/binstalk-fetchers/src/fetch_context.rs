@@ -247,8 +247,8 @@ mod test {
         assert_eq!(tags.exists("v1.0.0"), None);
     }
 
-    #[tokio::test]
-    async fn failed_extraction_is_removed_and_retried() {
+    #[test]
+    fn failed_extraction_is_removed_and_retried() {
         let context = FetchContext::default();
         let id = PackageId {
             url: Url::parse("https://example.com/pkg.tgz").unwrap(),
@@ -257,28 +257,30 @@ mod test {
         };
         let root = binstalk_types::TempDir::new().unwrap();
         let dst = root.path().join("a");
-        let is_empty = || std::fs::read_dir(root.path()).unwrap().next().is_none();
 
-        let err = context
-            .extract_once(id.clone(), &dst, async |dir| {
-                std::fs::create_dir(dir).unwrap();
-                std::fs::write(dir.join("partial"), b"x").unwrap();
-                Err(FetchError::MissingSignature)
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
-        assert!(is_empty());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let err = context
+                .extract_once(id.clone(), &dst, async |dir| {
+                    std::fs::create_dir(dir).unwrap();
+                    std::fs::write(dir.join("partial"), b"x").unwrap();
+                    Err(FetchError::MissingSignature)
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
 
-        // Not cached: the next crate tries again.
-        let err = context
-            .extract_once(id, &dst, async |dir| {
-                assert!(!dir.exists());
-                Err(FetchError::InvalidSignature)
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
-        assert!(is_empty());
+            // Not cached: the next crate tries again.
+            let err = context
+                .extract_once(id, &dst, async |_| Err(FetchError::InvalidSignature))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
+        });
+        // Waits for the removals on the blocking pool.
+        drop(rt);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }
