@@ -18,8 +18,8 @@ Review (and write) changes for, in order:
 6. Security: no token/credential in logs, errors, `--help` or install records;
    no executing downloaded binaries; symlinks and paths handled safely.
 
-Tests: cover the behaviour, not the implementation. Remember e2e runs only in
-the merge queue ([e2e-tests.md](e2e-tests.md)).
+Tests: cover the behaviour, not the implementation. Remember PR CI doesn't run
+e2e ([e2e-tests.md](e2e-tests.md)).
 
 ## Tone
 
