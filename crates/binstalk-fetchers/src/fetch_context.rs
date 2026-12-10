@@ -114,7 +114,7 @@ impl FetchContext {
         extract: F,
     ) -> Result<Arc<Extracted>, FetchError>
     where
-        F: AsyncFnOnce() -> Result<ExtractedFiles, FetchError>,
+        F: AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     {
         self.packages
             .get(&id)
@@ -263,23 +263,28 @@ mod test {
             .unwrap();
         rt.block_on(async {
             let err = context
-                .extract_once(id.clone(), &dst, async || {
-                    std::fs::create_dir(&dst).unwrap();
-                    std::fs::write(dst.join("partial"), b"x").unwrap();
+                .extract_once(id.clone(), &dst, async |dir| {
+                    std::fs::create_dir(dir).unwrap();
+                    std::fs::write(dir.join("partial"), b"x").unwrap();
                     Err(FetchError::MissingSignature)
                 })
                 .await
                 .unwrap_err();
             assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
+            // Removed before the error is returned.
+            assert!(!dst.exists());
 
-            // Not cached: the next crate tries again.
+            // Not cached: the next crate tries again. A package of a single
+            // binary is the file `dst`.
             let err = context
-                .extract_once(id, &dst, async || Err(FetchError::InvalidSignature))
+                .extract_once(id, &dst, async |file| {
+                    std::fs::write(file, b"x").unwrap();
+                    Err(FetchError::InvalidSignature)
+                })
                 .await
                 .unwrap_err();
             assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
-            // Removed before the error is returned.
-            assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+            assert!(!dst.exists());
         });
     }
 
@@ -301,8 +306,8 @@ mod test {
                     signing: None,
                 };
                 context
-                    .extract_once(id, &dst, async || {
-                        std::fs::create_dir(&dst).unwrap();
+                    .extract_once(id, &dst, async |dir| {
+                        std::fs::create_dir(dir).unwrap();
                         tx.send(()).unwrap();
                         std::future::pending().await
                     })

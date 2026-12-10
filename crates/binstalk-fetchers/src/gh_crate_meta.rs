@@ -645,7 +645,7 @@ impl GhCrateMetaFound {
         let id = self.package_id()?;
         let context = Arc::clone(&self.fetcher.data.context);
         context
-            .extract_once(id, dst, async || self.download_and_extract(dst).await)
+            .extract_once(id, dst, async |dir| self.download_and_extract(dir).await)
             .await
     }
 }

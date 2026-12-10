@@ -26,28 +26,32 @@ impl Extracted {
     pub(crate) async fn extract_to(
         dst: &Path,
         keep: bool,
-        extract: impl AsyncFnOnce() -> Result<ExtractedFiles, FetchError>,
+        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     ) -> Result<Self, FetchError> {
         // A package of a single binary is extracted to the file `dst`.
-        let res = extract().await;
-        if res.is_err() && !keep {
-            let dst = dst.to_path_buf();
-            // Awaited, so that nothing removes it in the background, which
-            // races with removing the install's temp dir: on Windows that
-            // leaves the latter behind.
-            let _ = tokio::task::spawn_blocking(move || {
-                if dst.is_dir() {
-                    std::fs::remove_dir_all(dst)
-                } else {
-                    std::fs::remove_file(dst)
+        match extract(dst).await {
+            Ok(files) => Ok(Self {
+                dir: dst.to_path_buf(),
+                files,
+            }),
+            Err(err) => {
+                if !keep {
+                    let dst = dst.to_path_buf();
+                    // Awaited, so that nothing removes it in the background,
+                    // which races with removing the install's temp dir: on
+                    // Windows that leaves the latter behind.
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if dst.is_dir() {
+                            std::fs::remove_dir_all(dst)
+                        } else {
+                            std::fs::remove_file(dst)
+                        }
+                    })
+                    .await;
                 }
-            })
-            .await;
+                Err(err)
+            }
         }
-        res.map(|files| Self {
-            dir: dst.to_path_buf(),
-            files,
-        })
     }
 
     /// Where it was extracted to.
