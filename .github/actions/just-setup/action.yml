@@ -68,7 +68,8 @@ runs:
   # Windows' own tar.exe (bsdtar) extracts zip files, so it stands in.
   - name: Provide unzip on Windows
     if: runner.os == 'Windows'
-    run: |
+    # GITHUB_PATH only gets a fixed directory under RUNNER_TEMP.
+    run: | # zizmor: ignore[github-env]
       set -euxo pipefail
       if ! command -v unzip >/dev/null; then
         dir="$(cygpath -u "$RUNNER_TEMP")/unzip"
