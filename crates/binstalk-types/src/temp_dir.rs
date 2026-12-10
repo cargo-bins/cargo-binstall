@@ -21,7 +21,8 @@ use tokio::runtime::Handle;
 ///
 /// One created inside another one is removed before it: the outer one is
 /// only removed once every one inside it is. Removing both at once would
-/// race, which on Windows leaves the outer one behind.
+/// race, which on Windows leaves the outer one behind. The outer one is
+/// found by its `path()`, so only paths built from that are linked.
 #[derive(Debug)]
 pub struct TempDir(Option<Arc<Inner>>);
 
@@ -47,54 +48,54 @@ impl Drop for Inner {
         {
             let _ = dir.keep();
         }
+        // Otherwise `dir` was removed above, before `_outer` is released.
     }
 }
 
 /// The temporary directories that are not removed yet, to find the one a
 /// new one is in.
-static LIVE: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
+static LIVE: Mutex<Vec<(PathBuf, Weak<Inner>)>> = Mutex::new(Vec::new());
 
 impl TempDir {
     /// Create a directory in the system's temporary directory.
     ///
     /// WARNING: This is a blocking operation.
     pub fn new() -> io::Result<Self> {
-        Self::new_in(std::env::temp_dir())
+        tempfile::TempDir::new().map(Self::from_inner)
     }
 
     /// Create a directory in `dir`.
     ///
     /// WARNING: This is a blocking operation.
     pub fn new_in(dir: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = dir.as_ref();
-        Self::create(dir, tempfile::TempDir::new_in(dir))
+        tempfile::TempDir::new_in(dir).map(Self::from_inner)
     }
 
     /// Create a directory in `dir` whose name starts with `prefix`.
     ///
     /// WARNING: This is a blocking operation.
     pub fn with_prefix_in(prefix: impl AsRef<OsStr>, dir: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = dir.as_ref();
-        Self::create(dir, tempfile::TempDir::with_prefix_in(prefix, dir))
+        tempfile::TempDir::with_prefix_in(prefix, dir).map(Self::from_inner)
     }
 
-    fn create(in_dir: &Path, dir: io::Result<tempfile::TempDir>) -> io::Result<Self> {
-        let dir = dir?;
+    fn from_inner(dir: tempfile::TempDir) -> Self {
+        let path = dir.path().to_owned();
         let mut live = LIVE.lock().unwrap();
-        live.retain(|inner| inner.strong_count() > 0);
-        // The innermost one it is in.
+        live.retain(|(_, inner)| inner.strong_count() > 0);
+        // The innermost one it is in. Only that one is upgraded: dropping an
+        // `Arc` here could remove a whole tree under the lock.
         let outer = live
             .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|inner| in_dir.starts_with(inner.path()))
-            .max_by_key(|inner| inner.path().components().count());
+            .filter(|(outer, _)| path.starts_with(outer))
+            .max_by_key(|(outer, _)| outer.components().count())
+            .and_then(|(_, inner)| inner.upgrade());
         let inner = Arc::new(Inner {
             dir: Some(dir),
             keep: AtomicBool::new(false),
             _outer: outer,
         });
-        live.push(Arc::downgrade(&inner));
-        Ok(Self(Some(inner)))
+        live.push((path, Arc::downgrade(&inner)));
+        Self(Some(inner))
     }
 
     pub fn path(&self) -> &Path {
@@ -105,9 +106,10 @@ impl TempDir {
     /// Keep the directory, returning its path.
     ///
     /// Ones inside it are still removed when dropped.
-    pub fn keep(mut self) -> PathBuf {
-        let inner = self.0.take().unwrap();
+    pub fn keep(self) -> PathBuf {
+        let inner = self.0.as_ref().unwrap();
         inner.keep.store(true, Ordering::Relaxed);
+        // Dropped as usual: the one it is in may be removed with it.
         inner.path().to_owned()
     }
 
