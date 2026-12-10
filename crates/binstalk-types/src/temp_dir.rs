@@ -82,13 +82,14 @@ impl TempDir {
         let path = dir.path().to_owned();
         let mut live = LIVE.lock().unwrap();
         live.retain(|(_, inner)| inner.strong_count() > 0);
-        // The innermost one it is in. Only that one is upgraded: dropping an
-        // `Arc` here could remove a whole tree under the lock.
+        // The innermost live one it is in. It keeps the others upgraded here
+        // alive through `_outer`, so dropping them under the lock removes nothing.
         let outer = live
             .iter()
             .filter(|(outer, _)| path.starts_with(outer))
+            .filter_map(|(outer, inner)| Some((outer, inner.upgrade()?)))
             .max_by_key(|(outer, _)| outer.components().count())
-            .and_then(|(_, inner)| inner.upgrade());
+            .map(|(_, inner)| inner);
         let inner = Arc::new(Inner {
             dir: Some(dir),
             keep: AtomicBool::new(false),
@@ -105,11 +106,11 @@ impl TempDir {
 
     /// Keep the directory, returning its path.
     ///
-    /// Ones inside it are still removed when dropped.
+    /// Ones inside it are still removed when dropped, and it is still removed
+    /// with the one it is in.
     pub fn keep(self) -> PathBuf {
         let inner = self.0.as_ref().unwrap();
         inner.keep.store(true, Ordering::Relaxed);
-        // Dropped as usual: the one it is in may be removed with it.
         inner.path().to_owned()
     }
 
