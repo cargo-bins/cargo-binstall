@@ -6,10 +6,10 @@ parallel, some are OS-specific).
 
 ## When they run
 
-Only in the merge queue: `release-dry-run` in `.github/workflows/ci.yml` builds
+Not in PR CI: `release-dry-run` in `.github/workflows/ci.yml` builds
 the release packages and runs `just e2e-tests` on them (`if:
-github.event_name != 'pull_request'`). PR CI never runs them, so a PR that
-breaks one stays green and is dequeued with a CI failure later, which also
+github.event_name != 'pull_request'`). For a PR that means the merge queue,
+so a PR that breaks one stays green and is dequeued with a CI failure later, which also
 drops auto-merge.
 
 ## Running locally

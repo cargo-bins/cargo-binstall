@@ -18,13 +18,13 @@ SUPPORT.md (crate-author metadata), HELP.md (CLI, generated), SIGNING.md.
 
 `justfile` drives CI; the plain cargo equivalents:
 
-- Check: `cargo check --workspace`; lint: `cargo clippy --no-deps -- -D clippy::all`
-  and `cargo fmt --all -- --check`. CI sets `CARGO_BUILD_WARNINGS=deny`, so warnings fail.
+- Check: `cargo check --workspace`; lint: `cargo clippy --no-deps -- -D clippy::all`,
+  `cargo fmt --all -- --check`, `cargo doc --no-deps --workspace`. CI sets `CARGO_BUILD_WARNINGS=deny`, so warnings fail.
 - Unit tests: `cargo nextest run` (each test is its own process), `cargo test --doc`.
 - Docs derived from code: `just update-docs` (HELP.md, SUPPORT.md generated sections,
   README table), checked by CI.
 - e2e: `cargo build -p cargo-binstall && bash e2e-tests/run_tests.sh <name> target/debug/cargo-binstall`.
-  `crates/bin` needs Rust >= its `rust-version` (1.100): `rustup toolchain install stable`
+  `crates/bin` needs Rust >= its `rust-version`: `rustup toolchain install stable`
   if older. Details: [.claude/docs/e2e-tests.md](.claude/docs/e2e-tests.md).
 
 **e2e only runs in the merge queue**, so a green PR can still be dequeued. When a
