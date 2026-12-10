@@ -28,9 +28,10 @@ SUPPORT.md (crate-author metadata), HELP.md (CLI, generated), SIGNING.md.
   `crates/bin` needs Rust >= its `rust-version`: `rustup toolchain install stable`
   if older. Details: [.claude/docs/e2e-tests.md](.claude/docs/e2e-tests.md).
 
-**PR CI doesn't run e2e** (the merge queue does), so a green PR can still be dequeued. When a
-diff changes log text or how many/which HTTP requests an install makes, grep
-`e2e-tests/` for it and run the affected scripts locally before pushing.
+**PR CI doesn't run e2e** (the merge queue does), so a green PR can still be
+dequeued. When a diff changes log text or how many/which HTTP requests an
+install makes, grep `e2e-tests/` for it and run the affected scripts locally
+before pushing.
 
 ## Rules
 
