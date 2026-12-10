@@ -50,7 +50,7 @@ pub struct FetchContext {
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
-    /// Keep the packages once dropped, for `--no-cleanup`.
+    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub(crate) keep_extracted: bool,
 }
 
@@ -61,7 +61,7 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
-    /// Keep the packages extracted rather than removing them once dropped.
+    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub fn keep_extracted(mut self, keep: bool) -> Self {
         self.keep_extracted = keep;
         self
@@ -281,5 +281,41 @@ mod test {
             // Removed before the error is returned.
             assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
         });
+    }
+
+    #[test]
+    fn cancelled_extraction_is_left_to_the_install_temp_dir() {
+        let context = Arc::new(FetchContext::default());
+        let root = binstalk_types::TempDir::new().unwrap();
+        let dst = root.path().join("a");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let id = PackageId {
+                    url: Url::parse("https://example.com/pkg.tgz").unwrap(),
+                    pkg_fmt: PkgFmt::Tgz,
+                    signing: None,
+                };
+                context
+                    .extract_once(id, &dst, async |dir| {
+                        std::fs::create_dir(dir).unwrap();
+                        tx.send(()).unwrap();
+                        std::future::pending().await
+                    })
+                    .await
+            });
+            rx.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
+        // Waits for any removal on the blocking pool.
+        drop(rt);
+        // Nothing removes it but the install's temp dir: removing it too
+        // races with that, which on Windows leaves the latter behind.
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_some());
     }
 }
