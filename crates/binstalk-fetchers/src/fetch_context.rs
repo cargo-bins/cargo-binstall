@@ -278,9 +278,8 @@ mod test {
                 .await
                 .unwrap_err();
             assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
+            // Removed before the error is returned.
+            assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
         });
-        // Waits for the removals on the blocking pool.
-        drop(rt);
-        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }

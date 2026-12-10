@@ -53,11 +53,6 @@ impl TempDir {
         self.0.take().unwrap().keep()
     }
 
-    /// Keep the directory once dropped if `disable_cleanup`.
-    pub fn disable_cleanup(&mut self, disable_cleanup: bool) {
-        self.0.as_mut().unwrap().disable_cleanup(disable_cleanup)
-    }
-
     /// Remove the directory now, unlike on drop returning any error.
     ///
     /// WARNING: This is a blocking operation.

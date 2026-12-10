@@ -4,7 +4,6 @@ use std::{
     ffi::{OsStr, OsString},
     fmt, fs, io, iter,
     path::{self, Component, Path, PathBuf},
-    sync::Arc,
 };
 
 use atomic_file_install::{
@@ -217,9 +216,6 @@ pub struct BinFile {
     ///
     /// They are created whether or not `link` is.
     pub aliases: Vec<PathBuf>,
-    /// Keeps the extracted package `source` is in, which is removed once
-    /// nothing holds it, until this is dropped.
-    _package: Option<Arc<dyn Send + Sync>>,
 }
 
 impl BinFile {
@@ -325,16 +321,7 @@ impl BinFile {
             link,
             extracted_dir,
             aliases,
-            _package: None,
         })
-    }
-
-    /// Keep `package`, which `source` is in, until this is dropped.
-    pub fn in_package(self, package: Arc<dyn Send + Sync>) -> Self {
-        Self {
-            _package: Some(package),
-            ..self
-        }
     }
 
     pub fn preview_bin(&self) -> impl fmt::Display + '_ {
@@ -648,7 +635,6 @@ mod tests {
                 link: None,
                 extracted_dir: extracted.to_path_buf(),
                 aliases: Vec::new(),
-                _package: None,
             }
         }
 
