@@ -315,8 +315,8 @@ impl Found for QuickInstallFound {
         let response = self.response.take();
         // Its URLs are per crate, so it is not kept in `FetchContext`.
         let keep = self.fetcher.data.context.keep_extracted;
-        let ret = Extracted::extract_to(dst, keep, async |dir| {
-            self.download_and_extract(response, dir).await
+        let ret = Extracted::extract_to(dst, keep, async || {
+            self.download_and_extract(response, dst).await
         })
         .await
         .map(|extracted| {

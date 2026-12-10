@@ -287,8 +287,9 @@ async fn download_extract_and_verify(
     bins: &Option<Vec<CompactString>>,
     desired_targets: &DesiredTargets,
 ) -> Result<Vec<bins::BinFile>, BinstallError> {
-    // Download and extract it next to `bin_path`, unless another crate did
-    // already. If that fails, then ignore this fetcher.
+    // Download and extract it, unless another crate did already: then it is
+    // somewhere else than `bin_path`.
+    // If that fails, then ignore this fetcher.
     let packages = found.fetch_and_extract(bin_path).await?;
     debug!("packages = {packages:#?}");
 
