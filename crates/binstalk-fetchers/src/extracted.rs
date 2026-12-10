@@ -31,26 +31,19 @@ impl Extracted {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
-        let temp_dir = TempDir::with_prefix_in(name, parent).map_err(DownloadError::from)?;
+        // Left to the install's temp dir it is in, also when this is
+        // cancelled: removing it on its own as well races with removing
+        // that, which on Windows leaves the latter behind.
+        let temp_dir = TempDir::with_prefix_in(name, parent)
+            .map_err(DownloadError::from)?
+            .keep();
         // A package of a single binary is extracted to the file `dir`.
-        let dir = temp_dir.path().join(name);
-        match extract(&dir).await {
-            Ok(files) => {
-                // Removed along with the install's temp dir it is in: removing
-                // it on its own too races with that, which on Windows leaves
-                // the latter behind.
-                let _ = temp_dir.keep();
-                Ok(Self { dir, files })
-            }
-            Err(err) => {
-                if keep {
-                    let _ = temp_dir.keep();
-                } else {
-                    let _ = tokio::task::spawn_blocking(move || temp_dir.close()).await;
-                }
-                Err(err)
-            }
+        let dir = temp_dir.join(name);
+        let res = extract(&dir).await;
+        if res.is_err() && !keep {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(temp_dir)).await;
         }
+        res.map(|files| Self { dir, files })
     }
 
     /// Where it was extracted to.
