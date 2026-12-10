@@ -54,6 +54,10 @@ for ext in gz zip tgz; do
     # Under the default cap.
     install "$1" "bomb.$ext"
     ls "$root/bin/unpack-limit-test"*
+    if compgen -G "$root/cargo-binstall*"; then
+        echo "Installing $ext left files behind"
+        exit 1
+    fi
     rm -rf "${root:?}"/*
 
     # `--no-cleanup` keeps the extracted package.
