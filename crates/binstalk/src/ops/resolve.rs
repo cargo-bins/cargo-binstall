@@ -314,11 +314,13 @@ async fn download_extract_and_verify(
             extracted.files(),
         )?;
 
-        bin_files.extend(
-            verify_bin_files(package_info, &binaries, files, extracted.files(), bins)?
-                .into_iter()
-                .map(|file| file.in_package(extracted.clone())),
-        );
+        bin_files.extend(verify_bin_files(
+            package_info,
+            &binaries,
+            files,
+            extracted.files(),
+            bins,
+        )?);
     }
 
     bins::check_aliases_unique(&bin_files)?;
