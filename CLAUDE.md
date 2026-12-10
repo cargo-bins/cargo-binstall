@@ -1,0 +1,46 @@
+# cargo-binstall
+
+Installs Rust binaries from prebuilt release artifacts (the crate's own
+releases, then QuickInstall, then `cargo install`). User docs: README.md,
+SUPPORT.md (crate-author metadata), HELP.md (CLI, generated), SIGNING.md.
+
+## Layout
+
+- `crates/bin`: the `cargo-binstall` CLI (args, settings, tokens, logging).
+- `crates/binstalk`: library core, install ops in `src/ops/`.
+- `crates/binstalk-fetchers`: `GhCrateMeta` (pkg-url templates), `QuickInstall`, signing.
+- `crates/binstalk-downloader`: the shared HTTP client and the extractors.
+- `crates/binstalk-{registry,git-repo-api,manifests,bins,types}`, `atomic-file-install`,
+  `detect-targets`, `fs-lock`, `normalize-path`, ...: see each crate's Cargo.toml.
+- `e2e-tests/*.sh`: end-to-end tests against the built binary.
+
+## Commands
+
+`justfile` drives CI; the plain cargo equivalents:
+
+- Check: `cargo check --workspace`; lint: `cargo clippy --no-deps -- -D clippy::all`
+  and `cargo fmt --all -- --check`. CI sets `CARGO_BUILD_WARNINGS=deny`, so warnings fail.
+- Unit tests: `cargo nextest run` (each test is its own process), `cargo test --doc`.
+- Docs derived from code: `just update-docs` (HELP.md, SUPPORT.md generated sections,
+  README table), checked by CI.
+- e2e: `cargo build -p cargo-binstall && bash e2e-tests/run_tests.sh <name> target/debug/cargo-binstall`.
+  `crates/bin` needs Rust >= its `rust-version` (1.100): `rustup toolchain install stable`
+  if older. Details: [.claude/docs/e2e-tests.md](.claude/docs/e2e-tests.md).
+
+**e2e only runs in the merge queue**, so a green PR can still be dequeued. When a
+diff changes log text or how many/which HTTP requests an install makes, grep
+`e2e-tests/` for it and run the affected scripts locally before pushing.
+
+## Rules
+
+- Simplicity wins: small diffs that touch as few places as possible, no
+  speculative features or options, no hardcoded target lists or per-crate memory.
+- Never print, log or put in errors any token or credential (GitHub token,
+  registry token, netrc/mirror passwords, credentials in URLs). Redact URLs.
+- Keep one shared `reqwest` client; keep HTTP/3 support.
+- Extractors need not reproduce the archive's layout, but symlinks stay real symlinks.
+- Fewer HTTP requests is a goal; don't trade simplicity for micro-savings.
+- PR descriptions: `Closes #N` / `Fixes #N`, one keyword per issue, verify the issue exists.
+
+Code style: [.claude/docs/code-style.md](.claude/docs/code-style.md).
+Reviews (quality bar, tone, GitHub workflow): [.claude/docs/review.md](.claude/docs/review.md).
