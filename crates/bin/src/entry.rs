@@ -9,12 +9,12 @@ use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
     errors::{BinstallError, CrateContextError},
-    fetchers::{Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
+    fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client},
+        remote::{Certificate, Client, UnpackLimit},
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -27,6 +27,7 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::Manifests,
 };
+use binstalk_types::TempDir;
 use compact_str::{CompactString, format_compact};
 use file_format::FileFormat;
 use itertools::{Itertools, repeat_n};
@@ -151,12 +152,14 @@ pub fn install_crates(
     });
 
     let client = Client::from_builder(
-        client_builder.mirrors(mirror_credentials::fill(
-            settings.mirrors,
-            &cargo_config,
-            cargo_home,
-            registry_name.as_deref(),
-        )),
+        client_builder
+            .mirrors(mirror_credentials::fill(
+                settings.mirrors,
+                &cargo_config,
+                cargo_home,
+                registry_name.as_deref(),
+            ))
+            .unpack_limit(UnpackLimit::new(args.max_unpack_size)),
         rate_limit.duration,
         rate_limit.request_count,
     )
@@ -309,7 +312,7 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Default::default(),
+        fetch_context: Arc::new(FetchContext::default().keep_extracted(args.no_cleanup)),
     });
 
     // Destruct args before any async function to reduce size of the future
@@ -588,7 +591,7 @@ fn do_install_fetches(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
@@ -619,7 +622,7 @@ fn do_install_fetches_continue_on_failure(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     errors: &mut Vec<Box<CrateContextError>>,
 ) -> Result<()> {
@@ -658,7 +661,7 @@ fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
 
 fn update_manifest(
     manifests: Option<Manifests>,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     metadata_vec: Vec<CrateInfo>,
 ) -> Result<()> {
@@ -863,7 +866,7 @@ mod tests {
 
     #[test]
     fn installed_version_is_kept_if_it_satisfies_the_version_req() {
-        let root = tempfile::tempdir().unwrap();
+        let root = binstalk_types::TempDir::new().unwrap();
         fs::write(
             root.path().join(".crates.toml"),
             r#"[v1]

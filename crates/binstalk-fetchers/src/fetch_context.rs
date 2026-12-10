@@ -50,6 +50,8 @@ pub struct FetchContext {
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
+    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
+    pub(crate) keep_extracted: bool,
 }
 
 impl fmt::Debug for FetchContext {
@@ -59,6 +61,12 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
+    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
+    pub fn keep_extracted(mut self, keep: bool) -> Self {
+        self.keep_extracted = keep;
+        self
+    }
+
     /// Where what is known about the repository `repo` is kept, `None` if
     /// it is no repository the fetchers can use.
     pub(crate) fn repo_info(&self, repo: &str) -> Arc<OnceCell<Option<RepoInfo>>> {
@@ -93,11 +101,12 @@ impl FetchContext {
         self.asset_lists.get(listing)
     }
 
-    /// Extract the package `id` to `dst` with `extract`, unless it was
+    /// Extract the package `id` with `extract`, unless it was
     /// extracted for another crate already, or is being extracted: then
     /// that one is returned once ready.
     ///
-    /// If extracting it for another crate failed, it is tried again.
+    /// If extracting it for another crate failed, it is tried again. See
+    /// [`Extracted::extract_to`] for where it is extracted to.
     pub(crate) async fn extract_once<F>(
         &self,
         id: PackageId,
@@ -105,13 +114,14 @@ impl FetchContext {
         extract: F,
     ) -> Result<Arc<Extracted>, FetchError>
     where
-        F: AsyncFnOnce() -> Result<ExtractedFiles, FetchError>,
+        F: AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     {
         self.packages
             .get(&id)
             .get_or_try_init(async || {
-                let files = extract().await?;
-                Ok(Arc::new(Extracted::new(dst.to_path_buf(), files)))
+                Extracted::extract_to(dst, self.keep_extracted, extract)
+                    .await
+                    .map(Arc::new)
             })
             .await
             .cloned()
@@ -235,5 +245,77 @@ mod test {
         tags.add(None);
         assert!(tags.unasked(["v1.0.0", "v2.0.0"]).is_empty());
         assert_eq!(tags.exists("v1.0.0"), None);
+    }
+
+    #[test]
+    fn failed_extraction_is_removed_and_retried() {
+        let context = FetchContext::default();
+        let id = PackageId {
+            url: Url::parse("https://example.com/pkg.tgz").unwrap(),
+            pkg_fmt: PkgFmt::Tgz,
+            signing: None,
+        };
+        let root = binstalk_types::TempDir::new().unwrap();
+        let dst = root.path().join("a");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let err = context
+                .extract_once(id.clone(), &dst, async |dir| {
+                    std::fs::create_dir(dir).unwrap();
+                    std::fs::write(dir.join("partial"), b"x").unwrap();
+                    Err(FetchError::MissingSignature)
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
+
+            // Not cached: the next crate tries again.
+            let err = context
+                .extract_once(id, &dst, async |_| Err(FetchError::InvalidSignature))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
+            // Removed before the error is returned.
+            assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+        });
+    }
+
+    #[test]
+    fn cancelled_extraction_is_left_to_the_install_temp_dir() {
+        let context = Arc::new(FetchContext::default());
+        let root = binstalk_types::TempDir::new().unwrap();
+        let dst = root.path().join("a");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let id = PackageId {
+                    url: Url::parse("https://example.com/pkg.tgz").unwrap(),
+                    pkg_fmt: PkgFmt::Tgz,
+                    signing: None,
+                };
+                context
+                    .extract_once(id, &dst, async |dir| {
+                        std::fs::create_dir(dir).unwrap();
+                        tx.send(()).unwrap();
+                        std::future::pending().await
+                    })
+                    .await
+            });
+            rx.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
+        // Waits for any removal on the blocking pool.
+        drop(rt);
+        // Nothing removes it but the install's temp dir: removing it too
+        // races with that, which on Windows leaves the latter behind.
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_some());
     }
 }

@@ -1,4 +1,4 @@
-use super::{Error, Mirror, proxy::libcurl_proxy_url};
+use super::{Error, Mirror, UnpackLimit, proxy::libcurl_proxy_url};
 
 /// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
 /// it, see [`Client::default_builder`](super::Client::default_builder).
@@ -9,6 +9,7 @@ use super::{Error, Mirror, proxy::libcurl_proxy_url};
 pub struct ClientBuilder {
     pub(super) inner: reqwest::ClientBuilder,
     pub(super) mirrors: Vec<Mirror>,
+    pub(super) unpack_limit: UnpackLimit,
 }
 
 impl ClientBuilder {
@@ -53,6 +54,19 @@ impl ClientBuilder {
         self.mirrors.extend(mirrors);
         self
     }
+
+    /// Cap how much extracting what the client downloads may write to disk,
+    /// [`UnpackLimit::DEFAULT`] unless set: every
+    /// [`Download`](crate::download::Download) made from the client or from
+    /// its responses uses it.
+    ///
+    /// Extraction fails with
+    /// [`DownloadError::UnpackLimitExceeded`](crate::download::DownloadError::UnpackLimitExceeded)
+    /// once a download goes over it.
+    pub fn unpack_limit(mut self, unpack_limit: UnpackLimit) -> Self {
+        self.unpack_limit = unpack_limit;
+        self
+    }
 }
 
 impl From<reqwest::ClientBuilder> for ClientBuilder {
@@ -60,6 +74,7 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
         Self {
             inner,
             mirrors: Vec::new(),
+            unpack_limit: UnpackLimit::DEFAULT,
         }
     }
 }
