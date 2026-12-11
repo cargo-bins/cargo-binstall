@@ -341,7 +341,7 @@ impl Download<'_> {
     /// and will ignore one if specified.
     ///
     /// NOTE that this API does not support gnu extension sparse file unlike
-    /// [`Download::and_extract`].
+    /// [`Download::and_extract_flat`].
     #[instrument(skip(self, visitor))]
     pub async fn and_visit_tar(
         self,
