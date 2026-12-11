@@ -1,6 +1,6 @@
 """Serve a directory over HTTPS on localhost, for e2e tests.
 
-Usage: https_server.py DIR CERT KEY PORT_FILE REQUEST_LOG SENT_LOG BUSY_FILE [ROUTES]
+Usage: https_server.py DIR CERT KEY PORT_FILE REQUEST_LOG [ROUTES]
 
 Listens on an OS-chosen port, on both ::1 and 127.0.0.1 where the OS allows
 it, so that `localhost` works whichever address it resolves to first.
@@ -14,15 +14,6 @@ Every request is appended to REQUEST_LOG as `METHOD PATH`, followed by
 HTTPS_SERVER_LOG_AUTH is 1, ` Authorization: ...` when it sends credentials.
 It is opt-in, so that a test that sends no credentials on purpose (but runs
 with a real GITHUB_TOKEN in CI) never gets one into its log.
-
-Once the whole body of a file has been sent for a GET (or the rest of it,
-for a range), its path is appended to SENT_LOG, so that a test can tell a
-download from a request whose response wasn't read: for a file larger than
-the socket buffers hold, that one isn't logged.
-
-BUSY_FILE holds the number of requests still being answered, so that a test
-can wait for it to be 0 before it reads SENT_LOG: the client can be done
-with a response, and even have exited, before the server gets to log it.
 
 ROUTES, if given, is a JSON file mapping a path to a list of responses to
 give, in order, to the requests for that path (HEAD and GET alike); once the
@@ -67,7 +58,7 @@ def listen():
     return sock
 
 
-def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_file):
+def serve(sock, directory, cert, key, request_log, routes_file):
     import functools
     import http.server
     import json
@@ -75,28 +66,12 @@ def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_f
     import threading
     from email.utils import formatdate
 
-    # The number of requests being answered, in BUSY_FILE too.
-    busy = 0
-
     class Handler(http.server.SimpleHTTPRequestHandler):
-        def __init__(self, *args, routes, lock, request_log, sent_log, **kwargs):
+        def __init__(self, *args, routes, lock, request_log, **kwargs):
             self.routes = routes
             self.lock = lock
             self.request_log = request_log
-            self.sent_log = sent_log
             super().__init__(*args, **kwargs)
-
-        def count_busy(self, n):
-            nonlocal busy
-            with self.lock:
-                busy += n
-                with open(busy_file, "w") as f:
-                    f.write(str(busy))
-
-        def log_sent(self):
-            with self.lock:
-                with open(self.sent_log, "a", newline="\n") as f:
-                    f.write(f"{self.path.split('?', 1)[0]}\n")
 
         def next_action(self):
             path = self.path.split("?", 1)[0]
@@ -110,11 +85,6 @@ def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_f
                     f.write(f"{self.command} {path}{suffix}\n")
                 actions = self.routes.get(path)
                 return actions.pop(0) if actions else None
-
-        def copyfile(self, source, outputfile):
-            super().copyfile(source, outputfile)
-            outputfile.flush()
-            self.log_sent()
 
         def wait_for_hang_up(self):
             """Send nothing (more), until the client closes the connection."""
@@ -192,25 +162,15 @@ def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_f
             self.send_header("Last-Modified", last_modified)
             self.end_headers()
             self.wfile.write(data[start:])
-            self.wfile.flush()
-            self.log_sent()
             return True
 
         def do_GET(self):
-            self.count_busy(1)
-            try:
-                if not self.handle_action(self.next_action()) and not self.serve_range():
-                    super().do_GET()
-            finally:
-                self.count_busy(-1)
+            if not self.handle_action(self.next_action()) and not self.serve_range():
+                super().do_GET()
 
         def do_HEAD(self):
-            self.count_busy(1)
-            try:
-                if not self.handle_action(self.next_action()):
-                    super().do_HEAD()
-            finally:
-                self.count_busy(-1)
+            if not self.handle_action(self.next_action()):
+                super().do_HEAD()
 
     routes = {}
     if routes_file is not None:
@@ -223,7 +183,6 @@ def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_f
         routes=routes,
         lock=threading.Lock(),
         request_log=request_log,
-        sent_log=sent_log,
     )
 
     class Server(http.server.ThreadingHTTPServer):
@@ -243,8 +202,8 @@ def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_f
 
 
 def main():
-    directory, cert, key, port_file, request_log, sent_log, busy_file = sys.argv[1:8]
-    routes_file = sys.argv[8] if len(sys.argv) > 8 else None
+    directory, cert, key, port_file, request_log = sys.argv[1:6]
+    routes_file = sys.argv[6] if len(sys.argv) > 6 else None
 
     sock = listen()
     port = sock.getsockname()[1]
@@ -254,7 +213,7 @@ def main():
     os.replace(tmp, port_file)
     print(f"https_server.py: listening on port {port}", file=sys.stderr, flush=True)
 
-    serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_file)
+    serve(sock, directory, cert, key, request_log, routes_file)
 
 
 if __name__ == "__main__":
