@@ -357,11 +357,11 @@ impl BinFile {
         &mut self,
         get_file: &mut dyn FnMut(&Path) -> Option<PathBuf>,
     ) -> Result<(), Error> {
-        self.source = Some(
-            get_file(&self.archive_source_path)
-                .ok_or_else(|| Error::BinFileNotFound((&*self.archive_source_path).into()))?,
-        );
-        Ok(())
+        self.source = get_file(&self.archive_source_path);
+        match self.source {
+            Some(_) => Ok(()),
+            None => Err(Error::BinFileNotFound((&*self.archive_source_path).into())),
+        }
     }
 
     /// Where the binary is on disk, once [`BinFile::find_source`] found it.

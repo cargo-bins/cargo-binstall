@@ -371,7 +371,7 @@ impl Download<'_> {
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F, DownloadError>
     where
-        F: ExtractFs + Send + Sync + 'static,
+        F: ExtractFs + Send + 'static,
     {
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;

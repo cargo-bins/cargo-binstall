@@ -16,7 +16,7 @@ use crate::{
 pub async fn extract_bin<S, F>(stream: S, fs: F, name: &Path) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     debug!("Writing to `{}`", name.display());
 
@@ -37,7 +37,7 @@ pub async fn extract_compressed_bin<S, F>(
 ) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     debug!("Decompressing {fmt} stream");
 
@@ -72,7 +72,7 @@ where
 pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Unpin + Send + Sync,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     debug!("Downloading from zip archive to tempfile");
 
@@ -94,7 +94,7 @@ pub async fn extract_tar_based_stream<S, F>(
 ) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     debug!("Extracting from {fmt} archive");
 
@@ -124,11 +124,11 @@ where
 fn extract_with_blocking_fs<S, F>(
     stream: S,
     mut fs: F,
-    f: impl FnOnce(StreamReadable, &mut F) -> io::Result<()> + Send + Sync + 'static,
+    f: impl FnOnce(StreamReadable, &mut F) -> io::Result<()> + Send + 'static,
 ) -> impl Future<Output = Result<F, DownloadError>>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     extract_with_blocking_task(stream, move |rx| {
         f(StreamReadable::new(rx), &mut fs)?;
