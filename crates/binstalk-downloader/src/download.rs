@@ -194,7 +194,12 @@ async fn collect_bytes(
 /// Where a single binary goes: the file `path`, in the dir it is in.
 fn bin_dir_and_name(path: &Path, budget: UnpackBudget) -> (ExtractDir, &Path) {
     (
-        ExtractDir::new(path.parent().unwrap_or(Path::new("")), budget),
+        ExtractDir::new(
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+            budget,
+        ),
         Path::new(path.file_name().unwrap_or_default()),
     )
 }
@@ -400,7 +405,6 @@ impl Download<'_> {
                 PkgFmtDecomposed::Tar(fmt) => {
                     extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
                 }
-                // A single binary is extracted as the file `path` itself.
                 PkgFmtDecomposed::Bin => {
                     let (dir, name) = bin_dir_and_name(path, budget);
                     extract_bin(&mut stream, dir, name).await

@@ -88,13 +88,18 @@ impl ExtractDir {
     /// already exists can go through a symlink: what is created below it is
     /// plain directories.
     fn create_dir_inside(&self, dir: &Path) -> io::Result<()> {
+        // Not following symlinks, so that a dangling or looping one is
+        // refused here too, like tar's `ensure_dir_created` does.
         let existing = dir
             .ancestors()
-            .find(|ancestor| ancestor.exists())
-            .unwrap_or(&self.root);
-        if !existing.canonicalize()?.starts_with(&self.root) {
+            .find(|ancestor| ancestor.symlink_metadata().is_ok())
+            .expect("the root exists");
+        if !existing
+            .canonicalize()
+            .is_ok_and(|existing| existing.starts_with(&self.root))
+        {
             return Err(io::Error::other(format!(
-                "`{}` resolves to outside of the extraction dir",
+                "`{}` does not resolve to inside of the extraction dir",
                 dir.display()
             )));
         }
@@ -327,6 +332,24 @@ mod tests {
         dir.create_dir(Path::new("l")).unwrap_err();
 
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_dangling_symlink_leading_out() {
+        let tmp = TempDir::new().unwrap();
+        let (root, outside) = (tmp.path().join("out"), tmp.path().join("outside"));
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("l")).unwrap();
+
+        let mut dir = extract_dir(&root);
+        let err = dir
+            .write_file(Path::new("l/f"), &mut &b"x"[..])
+            .unwrap_err();
+        assert!(err.to_string().contains("extraction dir"), "{err}");
+        dir.create_dir(Path::new("l/d")).unwrap_err();
+
+        assert!(!outside.exists());
     }
 
     #[test]
