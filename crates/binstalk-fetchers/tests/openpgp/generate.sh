@@ -1,7 +1,7 @@
 #!/bin/bash
 # Regenerates the OpenPGP fixtures used by src/signing/openpgp.rs: v4 ones
 # with GnuPG, v6 ones with Sequoia (`pip install pysequoia`), and checks all
-# of them with both.
+# of them with both; post-quantum ones with rPGP (`cargo`).
 
 set -euxo pipefail
 
@@ -111,3 +111,7 @@ for key in ed25519 rsa3072 nistp256 nistp384 nistp521 subkey dsa-primary notatio
 done
 
 "${PYTHON:-python3}" generate_v6.py
+
+# GnuPG has no post-quantum signing keys: make them with rPGP.
+CARGO_TARGET_DIR="$GNUPGHOME/target" cargo run --quiet --manifest-path post-quantum/Cargo.toml -- message
+rm -f post-quantum/Cargo.lock

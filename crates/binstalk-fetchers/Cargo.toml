@@ -24,7 +24,7 @@ leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
 minisign-verify = "0.3.2"
-pgp = { version = "0.21.1", optional = true, default-features = false }
+pgp = { version = "0.21.1", optional = true, default-features = false, features = ["pqc"] }
 rsa = { version = "0.9.10", optional = true, default-features = false }
 strum = "0.28.0"
 sync_wrapper = { version = "1.0.2", optional = true }

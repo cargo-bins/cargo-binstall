@@ -50,6 +50,23 @@ fn valid_signatures() {
     }
 }
 
+/// RFC 9980 post-quantum v6 keys, made with rPGP.
+const POST_QUANTUM: &[(&str, &[u8])] = &[
+    (key!("mldsa65-ed25519"), fixture!("mldsa65-ed25519.sig")),
+    (key!("mldsa87-ed448"), fixture!("mldsa87-ed448.sig")),
+    (key!("slhdsa-shake128s"), fixture!("slhdsa-shake128s.sig")),
+];
+
+#[test]
+fn post_quantum() {
+    let mut tampered = MESSAGE.to_vec();
+    tampered.push(b'!');
+    for (i, (key, sig)) in POST_QUANTUM.iter().enumerate() {
+        assert!(verify(key, sig, MESSAGE).unwrap(), "fixture {i}");
+        assert!(!verify(key, sig, &tampered).unwrap(), "fixture {i}");
+    }
+}
+
 #[test]
 fn tampered_message() {
     let mut message = MESSAGE.to_vec();
@@ -109,6 +126,9 @@ fn weak_keys() {
     assert_eq!(weak(key!("rsa3072")), [None]);
     assert_eq!(weak(key!("nistp384")), [None]);
     assert_eq!(weak(key!("nistp521")), [None]);
+    for (key, _) in POST_QUANTUM {
+        assert!(weak(key).iter().all(Option::is_none));
+    }
 }
 
 /// The warning names the (sub)key that verified the package, once it has.
@@ -124,7 +144,9 @@ fn weak_key_warning() {
     let subkey = verifier.certs[0].public_subkeys[0].fingerprint();
     assert_eq!(
         verifier.weak_key().unwrap(),
-        format!("an Ed25519 key {subkey:X}; a P-384, P-521 or Ed448 key is recommended")
+        format!(
+            "an Ed25519 key {subkey:X}; a P-384, P-521, Ed448 or post-quantum key is recommended"
+        )
     );
 
     let verifier = OpenPgpVerifier::new(key!("rsa3072"), fixture!("rsa3072.sig")).unwrap();
