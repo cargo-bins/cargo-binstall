@@ -18,7 +18,7 @@ use bytes::Bytes;
 use pgp::{
     composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
     packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
-    types::{KeyDetails, KeyVersion, PublicParams, VerifyingKey},
+    types::{EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, VerifyingKey},
 };
 use rsa::traits::PublicKeyParts;
 use sync_wrapper::SyncWrapper;
@@ -233,6 +233,25 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     }
 }
 
+/// What `key` is, if it is of about 128-bit security or less: such keys are
+/// accepted with a warning.
+fn weak_key(key: &dyn Key) -> Option<String> {
+    match key.public_params() {
+        PublicParams::RSA(params) => {
+            let bits = params.key.n().bits();
+            (bits < 3072).then(|| format!("a {bits}-bit RSA"))
+        }
+        PublicParams::DSA(params) => {
+            let bits = params.key.components().p().bits();
+            (bits < 3072).then(|| format!("a {bits}-bit DSA"))
+        }
+        PublicParams::ECDSA(EcdsaPublicParams::P256 { .. }) => Some("a P-256".into()),
+        PublicParams::ECDSA(EcdsaPublicParams::Secp256k1 { .. }) => Some("a secp256k1".into()),
+        PublicParams::EdDSALegacy(_) | PublicParams::Ed25519(_) => Some("an Ed25519".into()),
+        _ => None,
+    }
+}
+
 /// How many armored blocks `data` has. rPGP only reads the first one.
 fn armored_blocks(data: &[u8]) -> usize {
     data.split(|&b| b == b'\n')
@@ -300,11 +319,20 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             let Some(hash) = finish_hash(signature, hasher.into_inner()) else {
                 continue;
             };
-            if let Some(i) = certs.iter().position(|cert| {
-                signing_keys(cert).any(|k| {
-                    may_be_made_by(signature, k) && k.verify(config.hash_alg, &hash, bytes).is_ok()
-                })
-            }) {
+            let verified = certs.iter().enumerate().find_map(|(i, cert)| {
+                signing_keys(cert)
+                    .find(|k| {
+                        may_be_made_by(signature, *k)
+                            && k.verify(config.hash_alg, &hash, bytes).is_ok()
+                    })
+                    .map(|k| (i, k))
+            });
+            if let Some((i, key)) = verified {
+                if let Some(weak) = weak_key(key) {
+                    warn!(
+                        "Package is signed with {weak} key; a 3072-bit or larger RSA key, or an ECDSA P-384 or P-521 or Ed448 key, is recommended"
+                    );
+                }
                 let _ = verified_by.set(i);
                 return true;
             }

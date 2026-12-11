@@ -92,6 +92,26 @@ fn info() {
 }
 
 #[test]
+fn weak_keys() {
+    // What each signing key of the certificate is warned about.
+    let weak = |key: &str| {
+        let certs = parse_certs(key).unwrap();
+        signing_keys(&certs[0]).map(weak_key).collect::<Vec<_>>()
+    };
+    let some = |s: &str| Some(s.to_owned());
+    assert_eq!(weak(key!("ed25519")), [some("an Ed25519")]);
+    assert_eq!(weak(key!("nistp256")), [some("a P-256")]);
+    assert_eq!(weak(key!("rsa1024")), [some("a 1024-bit RSA")]);
+    assert_eq!(
+        weak(key!("dsa-primary")),
+        [some("a 2048-bit DSA"), some("an Ed25519")]
+    );
+    assert_eq!(weak(key!("rsa3072")), [None]);
+    assert_eq!(weak(key!("nistp384")), [None]);
+    assert_eq!(weak(key!("nistp521")), [None]);
+}
+
+#[test]
 fn wrong_key() {
     assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("rsa3072.sig")).is_err());
     assert!(OpenPgpVerifier::new(key!("nistp256"), fixture!("ed25519.sig")).is_err());
