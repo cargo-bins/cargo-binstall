@@ -196,6 +196,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        // Drops would go to the blocking pool, which is what used to defer close.
         let _guard = rt.enter();
         let outer = TempDir::new().unwrap();
         let path = outer.path().to_owned();
