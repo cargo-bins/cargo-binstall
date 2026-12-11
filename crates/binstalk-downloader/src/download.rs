@@ -30,7 +30,7 @@ pub use extracted_files::ExtractedFiles;
 mod zip_extraction;
 
 mod extract_fs;
-pub use extract_fs::{ExtractDir, ExtractFs};
+pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
 
 mod resumable;
 use resumable::resumable_stream;
@@ -376,7 +376,7 @@ impl Download<'_> {
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
 
-        let name = Path::new(PkgFmt::SINGLE_FILE_NAME);
+        let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
         let res = match fmt.decompose() {
             PkgFmtDecomposed::Tar(fmt) => extract_tar_based_stream(&mut stream, fs, fmt).await,
             PkgFmtDecomposed::Bin => extract_bin(&mut stream, fs, name).await,

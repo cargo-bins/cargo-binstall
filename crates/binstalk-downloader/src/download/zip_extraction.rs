@@ -7,17 +7,18 @@ use std::{
 use rc_zip_sync::{ReadZip, rc_zip::parse::EntryKind};
 use tracing::warn;
 
-use super::{DownloadError, extract_fs::ExtractFs};
+use super::{
+    DownloadError,
+    extract_fs::{EntryName, ExtractFs},
+};
 
 const MAX_LINK_TARGET: u64 = 4096;
 
 pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<(), DownloadError> {
     for entry in f.read_zip()?.entries() {
-        let Some(name) = entry.sanitized_name() else {
-            warn!("Skip zip entry {} for suspected zip slip", entry.name);
+        let Some(name) = EntryName::new(Path::new(&entry.name)) else {
             continue;
         };
-        let name = Path::new(name);
 
         match entry.kind() {
             EntryKind::Symlink => {
@@ -27,18 +28,24 @@ pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<(), Dow
                     .take(MAX_LINK_TARGET + 1)
                     .read_to_end(&mut target)?;
                 if target.len() as u64 > MAX_LINK_TARGET {
-                    warn!("Skip zip symlink {} with too long a target", name.display());
+                    warn!(
+                        "Skip zip symlink {} with too long a target",
+                        name.as_path().display()
+                    );
                     continue;
                 }
                 let Some(target) = path_from_bytes(target) else {
-                    warn!("Skip zip symlink {} with invalid target", name.display());
+                    warn!(
+                        "Skip zip symlink {} with invalid target",
+                        name.as_path().display()
+                    );
                     continue;
                 };
 
-                fs.symlink(name, &target)?;
+                fs.symlink(&name, &target)?;
             }
-            EntryKind::Directory => fs.create_dir(name)?,
-            EntryKind::File => fs.write_file(name, &mut entry.reader())?,
+            EntryKind::Directory => fs.create_dir(&name)?,
+            EntryKind::File => fs.write_file(&name, &mut entry.reader())?,
         }
     }
 
@@ -268,13 +275,12 @@ mod tests {
     }
 
     #[test]
-    fn dotdot_inside_entry_name_never_escapes() {
+    fn dotdot_inside_entry_name_is_resolved() {
         let sb = Sandbox::new();
-        // rc-zip's `sanitized_name()` drops names containing `..`, so this
-        // entry is skipped before our own normalization sees it.
-        sb.extract(&[TestEntry::file("a/../b.txt", b"b")]).unwrap();
+        let files = sb.extract(&[TestEntry::file("a/../b.txt", b"b")]).unwrap();
 
         sb.assert_root_contains_only(&["out"]);
+        assert_eq!(read(&files, "b.txt"), b"b");
     }
 
     #[test]
@@ -304,7 +310,7 @@ mod tests {
         assert_eq!(
             mem.0.into_iter().collect::<Vec<_>>(),
             [
-                // rc-zip's `sanitized_name()` drops names with `..`.
+                // Names leading outside are dropped.
                 ("d".into(), Node::Dir),
                 ("d/a".into(), Node::File(b"a".to_vec())),
                 ("l".into(), Node::Symlink("d/a".into())),

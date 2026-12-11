@@ -19,27 +19,25 @@ use super::{
 /// The file system [`Download::and_extract`](super::Download::and_extract)
 /// extracts to, such as [`ExtractDir`].
 ///
-/// Paths and symlink targets are the ones the archive names, relative to the
-/// extraction root, and are NOT checked: they may contain `..`, be absolute,
-/// or be very long (zip entries with `..` are dropped before they get here,
-/// tar ones are not). The implementation decides whether and where each one
-/// lands, and skips what it refuses, so an extractor doesn't check them
-/// itself.
+/// Entries are named by an [`EntryName`], which is always inside the
+/// extraction root. Symlink targets are the ones the archive names, relative
+/// to the dir the symlink is in, and are NOT checked: they may contain `..`
+/// or be absolute, and the implementation decides how to follow them.
 ///
 /// The methods are called on a blocking thread. An error made with
 /// `io::Error::other(DownloadError::UnpackLimitExceeded { .. })` is returned
 /// as that [`DownloadError`](super::DownloadError).
 pub trait ExtractFs {
-    /// Create the directory `path`, with its parents.
-    fn create_dir(&mut self, path: &Path) -> io::Result<()>;
+    /// Create the directory `name`, with its parents.
+    fn create_dir(&mut self, name: &EntryName) -> io::Result<()>;
 
-    /// Create the file `path`, with its parents, replacing a file or symlink
+    /// Create the file `name`, with its parents, replacing a file or symlink
     /// already there, and fill it with `content`.
-    fn write_file(&mut self, path: &Path, content: &mut dyn Read) -> io::Result<()>;
+    fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()>;
 
-    /// Create `path` as a symlink to `target`, which is relative to the
-    /// directory `path` is in, replacing a file or symlink already there.
-    fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()>;
+    /// Create `name` as a symlink to `target`, which is relative to the
+    /// directory `name` is in, replacing a file or symlink already there.
+    fn symlink(&mut self, name: &EntryName, target: &Path) -> io::Result<()>;
 
     /// Copy `content` to an unnamed temporary file outside the extracted tree,
     /// for an archive that has to be read out of order.
@@ -81,7 +79,7 @@ impl ExtractDir {
 
     /// Add `entry` as `name`, taking what that keeps in memory from the
     /// budget too, as nothing on disk limits it any more.
-    fn add(&mut self, name: &Path, entry: ExtractedFilesEntry) -> io::Result<()> {
+    fn add(&mut self, name: &EntryName, entry: ExtractedFilesEntry) -> io::Result<()> {
         let (added, replaced) = self.extracted_files.add(name, entry)?;
         if let Some(n) = replaced {
             // So that the same name over and over leaves one file, as when
@@ -92,40 +90,52 @@ impl ExtractDir {
     }
 }
 
-/// `path` normalized, or `None` if it is absolute, points outside of the
-/// extraction root or at the root itself.
-fn entry_name(path: &Path) -> Option<PathBuf> {
-    // Nothing on disk limits names any more, so keep to Linux's `PATH_MAX`,
-    // which also keeps the dirs `ExtractedFiles` adds for one in check.
-    if path.as_os_str().len() > 4096 {
-        warn!("Skip archive entry with a name longer than 4096 bytes");
-        return None;
+/// The name of an archive entry, relative to the extraction root: normalized,
+/// so without `.` or `..`, not the root itself, and at most 4096 bytes long.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct EntryName(PathBuf);
+
+impl EntryName {
+    /// `path`, as an archive names it, normalized, or `None`, with a
+    /// warning, if it is absolute, points outside of the extraction root,
+    /// or is too long. Also `None` for the root itself, such as tar's `./`,
+    /// which needs nothing done.
+    pub fn new(path: &Path) -> Option<Self> {
+        // Nothing on disk limits names any more, so keep to Linux's
+        // `PATH_MAX`, which also keeps the dirs `ExtractedFiles` adds for one
+        // in check.
+        if path.as_os_str().len() > 4096 {
+            warn!("Skip archive entry with a name longer than 4096 bytes");
+            return None;
+        }
+
+        let Some(name) = path.try_normalize() else {
+            warn!(
+                "Skip archive entry {} that is absolute or points outside, report to packager please",
+                path.display()
+            );
+            return None;
+        };
+        (name != Path::new(".")).then_some(Self(name))
     }
 
-    let Some(name) = path.try_normalize() else {
-        warn!(
-            "Skip archive entry {} that is absolute or points outside, report to packager please",
-            path.display()
-        );
-        return None;
-    };
-    // Such as tar's `./`, which needs nothing done.
-    (name != Path::new(".")).then_some(name)
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for EntryName {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl ExtractFs for ExtractDir {
-    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
-        match entry_name(path) {
-            Some(name) => self.add(&name, ExtractedFilesEntry::Dir),
-            None => Ok(()),
-        }
+    fn create_dir(&mut self, name: &EntryName) -> io::Result<()> {
+        self.add(name, ExtractedFilesEntry::Dir)
     }
 
-    fn write_file(&mut self, path: &Path, content: &mut dyn Read) -> io::Result<()> {
-        let Some(name) = entry_name(path) else {
-            return Ok(());
-        };
-
+    fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
         if self.files_written == 0 {
             fs::create_dir_all(&self.root)?;
         }
@@ -140,14 +150,11 @@ impl ExtractFs for ExtractDir {
         file.flush()?;
         drop(file);
 
-        self.add(&name, ExtractedFilesEntry::File(n))
+        self.add(name, ExtractedFilesEntry::File(n))
     }
 
-    fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()> {
-        match entry_name(path) {
-            Some(name) => self.add(&name, ExtractedFilesEntry::Symlink(target.into())),
-            None => Ok(()),
-        }
+    fn symlink(&mut self, name: &EntryName, target: &Path) -> io::Result<()> {
+        self.add(name, ExtractedFilesEntry::Symlink(target.into()))
     }
 
     fn spool(&mut self, content: &mut dyn Read) -> io::Result<File> {
@@ -182,20 +189,21 @@ pub(super) mod mem {
     pub(crate) struct MemFs(pub(crate) BTreeMap<PathBuf, Node>);
 
     impl ExtractFs for MemFs {
-        fn create_dir(&mut self, path: &Path) -> io::Result<()> {
-            self.0.insert(path.into(), Node::Dir);
+        fn create_dir(&mut self, name: &EntryName) -> io::Result<()> {
+            self.0.insert(name.as_path().into(), Node::Dir);
             Ok(())
         }
 
-        fn write_file(&mut self, path: &Path, content: &mut dyn Read) -> io::Result<()> {
+        fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
             let mut data = Vec::new();
             content.read_to_end(&mut data)?;
-            self.0.insert(path.into(), Node::File(data));
+            self.0.insert(name.as_path().into(), Node::File(data));
             Ok(())
         }
 
-        fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()> {
-            self.0.insert(path.into(), Node::Symlink(target.into()));
+        fn symlink(&mut self, name: &EntryName, target: &Path) -> io::Result<()> {
+            self.0
+                .insert(name.as_path().into(), Node::Symlink(target.into()));
             Ok(())
         }
 
@@ -214,6 +222,10 @@ mod tests {
     use super::*;
     use crate::download::UnpackLimit;
 
+    fn name(path: &str) -> EntryName {
+        EntryName::new(Path::new(path)).unwrap()
+    }
+
     fn extract_dir(root: &Path) -> ExtractDir {
         ExtractDir::new(root, UnpackLimit::DEFAULT)
     }
@@ -228,10 +240,10 @@ mod tests {
         let root = tmp.path().join("a/b");
 
         let mut dir = extract_dir(&root);
-        dir.create_dir(Path::new("d")).unwrap();
+        dir.create_dir(&name("d")).unwrap();
         assert!(!root.exists());
 
-        dir.write_file(Path::new("d/f"), &mut &b"x"[..]).unwrap();
+        dir.write_file(&name("d/f"), &mut &b"x"[..]).unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "d/f"), b"x");
     }
 
@@ -241,14 +253,11 @@ mod tests {
         let root = tmp.path().join("out");
 
         let mut dir = extract_dir(&root);
-        for path in ["../x", "a/../../x", "/abs/f", "a/./../b", ".", ""] {
-            dir.write_file(Path::new(path), &mut &b"x"[..]).unwrap();
-        }
-        dir.create_dir(Path::new("d")).unwrap();
-        dir.symlink(Path::new("l"), Path::new("b")).unwrap();
+        dir.write_file(&name("a/./../b"), &mut &b"x"[..]).unwrap();
+        dir.create_dir(&name("d")).unwrap();
+        dir.symlink(&name("l"), Path::new("b")).unwrap();
 
         let files = dir.into_extracted_files();
-        assert!(!files.has_file(Path::new("abs/f")));
         assert_eq!(read(&files, "b"), b"x");
         assert_eq!(
             files.get_file(Path::new("l")),
@@ -260,6 +269,19 @@ mod tests {
         for entry in fs::read_dir(&root).unwrap() {
             assert!(entry.unwrap().file_type().unwrap().is_file());
         }
+    }
+
+    #[test]
+    fn entry_names_stay_inside_the_root() {
+        for path in ["../x", "a/../../x", "/abs/f", ".", "", "./"] {
+            assert_eq!(EntryName::new(Path::new(path)), None, "{path}");
+        }
+        assert_eq!(name("./a/./../b/").as_path(), Path::new("b"));
+
+        // Nothing on disk limits how long a name is any more.
+        let too_long = "a/".repeat(2048) + "f";
+        assert_eq!(EntryName::new(Path::new(&too_long)), None);
+        assert!(EntryName::new(Path::new(&too_long[2..])).is_some());
     }
 
     /// Should the root have something in it already, such as a symlink
@@ -274,7 +296,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("0")).unwrap();
 
         extract_dir(&root)
-            .write_file(Path::new("f"), &mut &b"x"[..])
+            .write_file(&name("f"), &mut &b"x"[..])
             .unwrap_err();
 
         assert_eq!(fs::read(&outside).unwrap(), b"original");
@@ -285,13 +307,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
 
-        dir.write_file(Path::new("f"), &mut &b"1"[..]).unwrap();
-        dir.write_file(Path::new("f"), &mut &b"2"[..]).unwrap();
+        dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
+        dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
 
-        dir.symlink(Path::new("f"), Path::new("g")).unwrap();
+        dir.symlink(&name("f"), Path::new("g")).unwrap();
 
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
-        dir.write_file(Path::new("g"), &mut &b"3"[..]).unwrap();
+        dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
     }
 
@@ -301,8 +323,7 @@ mod tests {
         let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(10));
 
         dir.spool(&mut &[0; 6][..]).unwrap();
-        dir.write_file(Path::new("f"), &mut &[0; 5][..])
-            .unwrap_err();
+        dir.write_file(&name("f"), &mut &[0; 5][..]).unwrap_err();
     }
 
     #[test]
@@ -311,29 +332,23 @@ mod tests {
         let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(600));
 
         // About 256 bytes for each entry, plus its name and symlink target.
-        dir.create_dir(Path::new("dddd")).unwrap();
-        dir.create_dir(Path::new("dddd")).unwrap();
-        dir.symlink(Path::new("l"), Path::new("tttt")).unwrap();
-        dir.symlink(Path::new("m"), Path::new(&"t".repeat(100)))
+        dir.create_dir(&name("dddd")).unwrap();
+        dir.create_dir(&name("dddd")).unwrap();
+        dir.symlink(&name("l"), Path::new("tttt")).unwrap();
+        dir.symlink(&name("m"), Path::new(&"t".repeat(100)))
             .unwrap_err();
     }
 
-    /// Nothing on disk limits how long and deep a name is, so one that is
-    /// too long is skipped, and one as deep as can be is quick to add and
-    /// look up.
+    /// A name as deep as can be is quick to add and look up.
     #[test]
     fn long_and_deep_names() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
 
-        let too_long = "a/".repeat(2048) + "f";
-        dir.write_file(Path::new(&too_long), &mut &b"x"[..])
-            .unwrap();
         let deep = "a/".repeat(2047) + "f";
-        dir.write_file(Path::new(&deep), &mut &b"x"[..]).unwrap();
+        dir.write_file(&name(&deep), &mut &b"x"[..]).unwrap();
 
         let files = dir.into_extracted_files();
-        assert!(!files.has_file(Path::new(&too_long)));
         assert!(files.has_file(Path::new(&deep)));
     }
 }

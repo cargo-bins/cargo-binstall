@@ -1,11 +1,13 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry as HashMapEntry},
     ffi::OsStr,
     io, mem,
     path::{Component, Path, PathBuf},
 };
 
 use normalize_path::NormalizePath;
+
+use super::EntryName;
 
 /// Symlinks followed in one lookup at most, as Linux does.
 const MAX_SYMLINKS: usize = 40;
@@ -51,8 +53,7 @@ impl ExtractedFiles {
         self.dir.join(n.to_string())
     }
 
-    /// Put `entry` at `path`, which must be normalized and must not be ".",
-    /// along with the dirs it is in.
+    /// Put `entry` at `name`, along with the dirs it is in.
     ///
     /// A dir may be added again, and a file or symlink replaces an earlier
     /// file or symlink, as with a tar appended to. Anything else, such as a
@@ -62,9 +63,10 @@ impl ExtractedFiles {
     /// it replaced, if any, which is no longer needed.
     pub(super) fn add(
         &mut self,
-        path: &Path,
+        name: &EntryName,
         entry: ExtractedFilesEntry,
     ) -> io::Result<(u64, Option<u32>)> {
+        let path = name.as_path();
         let target_len = match &entry {
             ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
             _ => 0,
@@ -84,26 +86,26 @@ impl ExtractedFiles {
             };
         }
 
-        // The dirs missing, up to the first one there, which has its own.
-        let mut missing = Vec::new();
-        for dir in path.ancestors().skip(1) {
-            if dir.as_os_str().is_empty() {
-                break;
-            }
-            match self.entries.get(dir.as_os_str()) {
-                None => missing.push(dir),
-                Some(ExtractedFilesEntry::Dir) => break,
-                Some(_) => return Err(conflict(dir, "not a dir but has entries in it")),
-            }
-        }
-
         let mut added = entry_size(path) + target_len;
-        self.entries.insert(path.as_os_str().into(), entry);
-        for dir in missing {
-            added += entry_size(dir);
-            self.entries
-                .insert(dir.as_os_str().into(), ExtractedFilesEntry::Dir);
+        // Its dirs, skipping `path` itself, which `ancestors` starts with, up
+        // to the root, an empty path, or the first dir that is there, which
+        // has its own dirs already.
+        let dirs = path.ancestors().skip(1);
+        for dir in dirs.take_while(|dir| !dir.as_os_str().is_empty()) {
+            match self.entries.entry(dir.as_os_str().into()) {
+                HashMapEntry::Vacant(vacant) => {
+                    added += entry_size(dir);
+                    vacant.insert(ExtractedFilesEntry::Dir);
+                }
+                HashMapEntry::Occupied(old) if matches!(old.get(), ExtractedFilesEntry::Dir) => {
+                    break;
+                }
+                HashMapEntry::Occupied(_) => {
+                    return Err(conflict(dir, "not a dir but has entries in it"));
+                }
+            }
         }
+        self.entries.insert(path.as_os_str().into(), entry);
         Ok((added, None))
     }
 
@@ -215,14 +217,14 @@ mod tests {
         files
     }
 
-    /// Add `entry` at `path`, normalized as `ExtractDir` does, so that it
-    /// uses the separator of the platform.
+    /// Add `entry` at `path`, made an `EntryName`, which uses the separator
+    /// of the platform.
     fn add(
         files: &mut ExtractedFiles,
         path: &str,
         entry: ExtractedFilesEntry,
     ) -> io::Result<(u64, Option<u32>)> {
-        files.add(&Path::new(path).try_normalize().unwrap(), entry)
+        files.add(&EntryName::new(Path::new(path)).unwrap(), entry)
     }
 
     fn get_file(files: &ExtractedFiles, path: &str) -> Option<String> {
