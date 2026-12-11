@@ -308,7 +308,6 @@ async fn download_extract_and_verify(
             package_info,
             &binaries,
             package.meta,
-            extracted.dir(),
             install_path,
             no_symlinks,
             extracted.files(),
@@ -326,7 +325,8 @@ async fn download_extract_and_verify(
     bins::check_aliases_unique(&bin_files)?;
 
     for bin_file in &bin_files {
-        if let Err(reason) = desired_targets.check_binary(&bin_file.source).await {
+        let source = bin_file.source().expect("found by verify_bin_files");
+        if let Err(reason) = desired_targets.check_binary(source).await {
             return Err(BinstallError::IncompatibleBinary {
                 bin: bin_file.base_name.clone(),
                 target: found.target().into(),
@@ -401,7 +401,6 @@ fn collect_bin_files(
     package_info: &PackageInfo,
     binaries: &[&Bin],
     meta: PkgMeta,
-    bin_path: &Path,
     install_path: &Path,
     no_symlinks: bool,
     extracted_files: &ExtractedFiles,
@@ -421,7 +420,6 @@ fn collect_bin_files(
         version: &package_info.version_str,
         repo: package_info.repo.as_deref(),
         meta,
-        bin_path,
         install_path,
         target_related_info: &target_related_info,
     };
@@ -481,9 +479,9 @@ fn collect_bin_files(
     let mut source_set = BTreeSet::new();
 
     for bin in &bin_files {
-        if !source_set.insert(&bin.source) {
+        if !source_set.insert(&bin.archive_source_path) {
             return Err(BinstallError::DuplicateSourceFilePath {
-                path: bin.source.clone(),
+                path: bin.archive_source_path.clone(),
             });
         }
     }

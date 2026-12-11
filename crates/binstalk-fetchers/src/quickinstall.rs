@@ -286,7 +286,7 @@ impl QuickInstallFound {
     ) -> Result<ExtractedFiles, FetchError> {
         let fetcher = &self.fetcher;
 
-        debug!(url=%fetcher.package_url, "Downloading package");
+        debug!(url=%fetcher.package_url, dst=%dst.display(), "Downloading package");
         let mut data_verifier = self.verifier.data_verifier()?;
         let files = response
             .map(Download::from)

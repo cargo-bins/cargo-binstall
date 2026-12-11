@@ -48,8 +48,8 @@ pub enum DownloadError {
     #[error("Failed to download from remote: {0}")]
     Remote(#[from] RemoteError),
 
-    /// Extraction would have written more than the download's
-    /// [`UnpackLimit`] allows, which is most likely a decompression bomb.
+    /// Extraction would have written more than the [`UnpackLimit`] of the
+    /// [`ExtractDir`] allows, which is most likely a decompression bomb.
     #[error(
         "Extraction would write more than {} MiB, refusing to extract further (possible decompression bomb)",
         *limit as f64 / (1024.0 * 1024.0)
@@ -335,8 +335,7 @@ impl Download<'_> {
     /// This does not support verifying a checksum due to the partial extraction
     /// and will ignore one if specified.
     ///
-    /// NOTE that this API does not support gnu extension sparse file unlike
-    /// [`Download::and_extract`].
+    /// NOTE that this API does not support gnu extension sparse file.
     #[instrument(skip(self, visitor))]
     pub async fn and_visit_tar(
         self,

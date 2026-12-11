@@ -19,9 +19,16 @@ use super::{
 /// The file system [`Download::and_extract`](super::Download::and_extract)
 /// extracts to, such as [`ExtractDir`].
 ///
-/// Paths are the ones the archive names, relative to the extraction root. The
-/// implementation decides whether and where each one lands, and skips what it
-/// refuses, so an extractor doesn't check them itself.
+/// Paths and symlink targets are the ones the archive names, relative to the
+/// extraction root, and are NOT checked: they may contain `..`, be absolute,
+/// or be very long (zip entries with `..` are dropped before they get here,
+/// tar ones are not). The implementation decides whether and where each one
+/// lands, and skips what it refuses, so an extractor doesn't check them
+/// itself.
+///
+/// The methods are called on a blocking thread. An error made with
+/// `io::Error::other(DownloadError::UnpackLimitExceeded { .. })` is returned
+/// as that [`DownloadError`](super::DownloadError).
 pub trait ExtractFs {
     /// Create the directory `path`, with its parents.
     fn create_dir(&mut self, path: &Path) -> io::Result<()>;
