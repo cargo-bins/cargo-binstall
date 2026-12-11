@@ -33,8 +33,9 @@ Short and in the maintainer's own style:
 
 ## On GitHub
 
-- Don't post anything where someone other than the maintainer takes part,
-  not even replies on PRs you opened. Show the maintainer the review or
-  reply instead (locally, e.g. `plannotator review`); approving is theirs.
+- Only where nobody besides the person you're working for takes part (see
+  "Agent workflow" in AGENTS.md): post a review as one `COMMENT` review with
+  inline comments, and reply to review comments on PRs you opened. Approving
+  is theirs.
 - Carrying over a fork PR that can't be pushed to: make a branch here that
   keeps the author's commit and the PR's closing keyword.

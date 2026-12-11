@@ -12,7 +12,7 @@ SUPPORT.md (crate-author metadata), HELP.md (CLI, generated), SIGNING.md.
 - `crates/binstalk-downloader`: the shared HTTP client and the extractors.
 - `crates/binstalk-{registry,git-repo-api,manifests,bins,types}`, `atomic-file-install`,
   `detect-targets`, `fs-lock`, `normalize-path`, ...: see each crate's Cargo.toml.
-- `e2e-tests/*.sh`: end-to-end tests against the built binary.
+- `e2e-tests/*.sh` / `*.py`: end-to-end tests against the built binary.
 
 ## Commands
 
@@ -47,12 +47,12 @@ before pushing.
 ## Agent workflow
 
 - Don't comment on GitHub (comments, reviews, replies) on any PR or issue
-  where someone other than the maintainer takes part. Give the maintainer the
-  text instead; agents must not speak for them.
+  where anyone besides the person you're working for takes part. Give that
+  person the text instead; agents must not speak for them.
 - Before opening a PR: have the branch reviewed hard by a separate reviewer
   session (bar in [.claude/docs/review.md](.claude/docs/review.md)) and fix
-  the findings. Then show the maintainer the diff locally in a PR-like view
-  (e.g. `plannotator review`) and address their comments. Open the PR only
+  the findings. Then show the person you're working for the diff locally in
+  a PR-like view (e.g. `plannotator review`) and address their comments. Open the PR only
   after that.
 
 Code style: [.claude/docs/code-style.md](.claude/docs/code-style.md).

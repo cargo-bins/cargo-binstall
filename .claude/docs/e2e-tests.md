@@ -36,9 +36,10 @@ needs docker and only runs in CI.
 
 - **Log text.** Scripts grep cargo-binstall's output (e.g. `pkg-url-hint.sh`).
   Before changing a `debug!`/`info!`/`warn!` message, `grep -rn "<old text>" e2e-tests/`.
-- **Request sequences.** `http-faults` gives each path a list of canned
+- **Request sequences.** Tests such as `http-faults` give paths canned
   responses (`routes`), consumed one per request, so adding or dropping a
-  request (e.g. a probe before the download) shifts them. Other tests count
-  requests per path from the server's log (`HttpsServer.requests()`).
+  request (e.g. a probe before the download) shifts them. Others assert on
+  `HttpsServer.requests()` (every request) or `.downloads()` (full-body
+  downloads, e.g. `shared-package`).
 
 Update the scripts in the same PR as the change.
