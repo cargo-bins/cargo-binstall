@@ -8,9 +8,9 @@
 //! a chance to reject it.
 //!
 //! What is counted is what extraction writes to disk, through
-//! [`UnpackBudget::writer`] at each place that writes an extracted file, or
-//! [`UnpackBudget::take`] before a library writes one, so the cap does not
-//! depend on which library decompresses or parses the archive.
+//! [`UnpackBudget::writer`] where [`ExtractDir`](super::extract_fs::ExtractDir)
+//! writes a file, so the cap does not depend on which library decompresses or
+//! parses the archive.
 //!
 //! It is a fixed number of bytes rather than a multiple of the download's
 //! size, since the size of the body reqwest hands over is the size after any
@@ -62,23 +62,6 @@ impl UnpackBudget {
         LimitedWriter {
             inner,
             budget: self,
-        }
-    }
-
-    /// Draw `n` bytes about to be written by something that writes the file
-    /// itself, so can't be given a [`UnpackBudget::writer`], such as the tar
-    /// crate.
-    pub(crate) fn take(&mut self, n: u64) -> io::Result<()> {
-        self.check(n)?;
-        self.written = self.written.saturating_add(n);
-        Ok(())
-    }
-
-    fn check(&self, n: u64) -> io::Result<()> {
-        if self.written.saturating_add(n) > self.limit {
-            Err(self.exceeded())
-        } else {
-            Ok(())
         }
     }
 
@@ -150,24 +133,6 @@ mod tests {
         let err = budget.writer(&mut b).write_all(&[0; 70]).unwrap_err();
         assert_eq!(limit_of(err), 100);
         assert_eq!(b.len(), 30);
-    }
-
-    #[test]
-    fn take_shares_the_budget_with_writers() {
-        let mut budget = UnpackBudget::new(UnpackLimit::new(100));
-        budget.take(60).unwrap();
-        assert_eq!(limit_of(budget.take(41).unwrap_err()), 100);
-
-        let mut out = Vec::new();
-        budget.writer(&mut out).write_all(&[0; 40]).unwrap();
-        budget.writer(&mut out).write_all(&[0]).unwrap_err();
-    }
-
-    #[test]
-    fn take_unlimited_does_not_overflow() {
-        let mut budget = UnpackBudget::new(UnpackLimit::new(u64::MAX));
-        budget.take(10).unwrap();
-        budget.take(u64::MAX - 5).unwrap();
     }
 
     #[test]

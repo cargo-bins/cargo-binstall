@@ -29,6 +29,9 @@ pub use extracted_files::{ExtractedFiles, ExtractedFilesEntry};
 
 mod zip_extraction;
 
+mod extract_fs;
+use extract_fs::ExtractDir;
+
 mod resumable;
 use resumable::resumable_stream;
 
@@ -186,6 +189,19 @@ async fn collect_bytes(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes.freeze())
+}
+
+/// Where a single binary goes: the file `path`, in the dir it is in.
+fn bin_dir_and_name(path: &Path, budget: UnpackBudget) -> (ExtractDir, &Path) {
+    (
+        ExtractDir::new(
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+            budget,
+        ),
+        Path::new(path.file_name().unwrap_or_default()),
+    )
 }
 
 pub struct Download<'a> {
@@ -387,14 +403,21 @@ impl Download<'_> {
 
             let res = match fmt.decompose() {
                 PkgFmtDecomposed::Tar(fmt) => {
-                    extract_tar_based_stream(&mut stream, path, fmt, budget).await
+                    extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
                 }
-                PkgFmtDecomposed::Bin => extract_bin(&mut stream, path, budget).await,
+                PkgFmtDecomposed::Bin => {
+                    let (dir, name) = bin_dir_and_name(path, budget);
+                    extract_bin(&mut stream, dir, name).await
+                }
                 PkgFmtDecomposed::CompressedBin(fmt) => {
-                    extract_compressed_bin(&mut stream, path, fmt, budget).await
+                    let (dir, name) = bin_dir_and_name(path, budget);
+                    extract_compressed_bin(&mut stream, dir, name, fmt).await
                 }
-                PkgFmtDecomposed::Zip => extract_zip(&mut stream, path, budget).await,
-            };
+                PkgFmtDecomposed::Zip => {
+                    extract_zip(&mut stream, ExtractDir::new(path, budget)).await
+                }
+            }
+            .map(ExtractDir::into_extracted_files);
 
             if has_data_verifier {
                 consume_stream(&mut stream).await;
@@ -430,6 +453,16 @@ mod test {
         ffi::OsStr,
         num::NonZeroU16,
     };
+
+    #[test]
+    fn bin_is_extracted_in_the_dir_it_is_in() {
+        let budget = || UnpackBudget::new(UnpackLimit::DEFAULT);
+        for (path, dir) in [("foo", "."), ("/a/b", "/a"), ("a/b", "a")] {
+            let (extract_dir, name) = bin_dir_and_name(Path::new(path), budget());
+            assert_eq!(extract_dir.root(), Path::new(dir), "{path}");
+            assert_eq!(name, Path::new(path).file_name().unwrap(), "{path}");
+        }
+    }
 
     #[tokio::test]
     async fn test_and_extract() {
