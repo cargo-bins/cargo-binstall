@@ -24,10 +24,6 @@
 #   ` Range: ...`, if any, and ` Authorization: ...` if the test exported
 #   HTTPS_SERVER_LOG_AUTH=1) to for every request, so that a test can check
 #   what was requested, and how often
-# - HTTPS_SERVER_SENT_LOG, a file the server appends the path to once it
-#   has sent the whole body of a GET, so that a test can tell how often a
-#   file was downloaded rather than only asked for; call
-#   wait_for_https_server before reading it
 #
 # The server is stopped when the test script exits.
 
@@ -99,16 +95,12 @@ start_https_server() {
 
     local port_file="$cert_dir/port"
     HTTPS_SERVER_LOG="$cert_dir/requests.log"
-    HTTPS_SERVER_SENT_LOG="$cert_dir/sent.log"
     : >"$HTTPS_SERVER_LOG"
-    : >"$HTTPS_SERVER_SENT_LOG"
-    _HTTPS_SERVER_BUSY_FILE="$cert_dir/busy"
-    printf 0 >"$_HTTPS_SERVER_BUSY_FILE"
     # -I -S: skip the environment, user site and site-packages, which the
     # server doesn't need, to start faster.
     "$(_https_server_python)" -I -S lib/https_server.py \
         "$serve_dir" "$cert_dir/server.pem" "$cert_dir/server.key" "$port_file" \
-        "$HTTPS_SERVER_LOG" "$HTTPS_SERVER_SENT_LOG" "$_HTTPS_SERVER_BUSY_FILE" \
+        "$HTTPS_SERVER_LOG" \
         ${routes:+"$routes"} &
     HTTPS_SERVER_PID=$!
     # shellcheck disable=SC2064
@@ -137,19 +129,4 @@ start_https_server() {
     export BINSTALL_HTTPS_ROOT_CERTS="$cert_dir/ca.pem"
     export NO_PROXY="localhost,127.0.0.1,::1${NO_PROXY:+,$NO_PROXY}"
     export no_proxy="$NO_PROXY"
-}
-
-# Wait until the server is done with every request it got, so that
-# HTTPS_SERVER_SENT_LOG lists every download. Without that, a file can be
-# missing from it: the server logs a file once its last write returns, and
-# the client can read the response and exit before the server gets to it
-# (seen on a busy macOS runner).
-wait_for_https_server() {
-    local _
-    for _ in $(seq 1 600); do
-        [ "$(cat "$_HTTPS_SERVER_BUSY_FILE")" = 0 ] && return 0
-        sleep 0.1
-    done
-    echo "HTTPS server was still answering requests after a minute"
-    return 1
 }
