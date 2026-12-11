@@ -454,6 +454,16 @@ mod test {
         num::NonZeroU16,
     };
 
+    #[test]
+    fn bin_is_extracted_in_the_dir_it_is_in() {
+        let budget = || UnpackBudget::new(UnpackLimit::DEFAULT);
+        for (path, dir) in [("foo", "."), ("/a/b", "/a"), ("a/b", "a")] {
+            let (extract_dir, name) = bin_dir_and_name(Path::new(path), budget());
+            assert_eq!(extract_dir.root(), Path::new(dir), "{path}");
+            assert_eq!(name, Path::new(path).file_name().unwrap(), "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn test_and_extract() {
         let client = crate::remote::Client::new(

@@ -65,6 +65,11 @@ impl ExtractDir {
         self.extracted_files
     }
 
+    #[cfg(test)]
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Where `name` goes on disk, creating the root first if needed.
     fn path_of(&mut self, name: &Path) -> io::Result<PathBuf> {
         if !self.root_created {
@@ -93,15 +98,22 @@ impl ExtractDir {
         let existing = dir
             .ancestors()
             .find(|ancestor| ancestor.symlink_metadata().is_ok())
-            .expect("the root exists");
-        if !existing
-            .canonicalize()
-            .is_ok_and(|existing| existing.starts_with(&self.root))
-        {
-            return Err(io::Error::other(format!(
-                "`{}` does not resolve to inside of the extraction dir",
-                dir.display()
-            )));
+            .expect("the file system root exists");
+        let outside = |kind, cause: Option<io::Error>| {
+            let cause = cause.map(|err| format!(": {err}")).unwrap_or_default();
+            io::Error::new(
+                kind,
+                format!(
+                    "`{}` does not resolve to inside of the extraction dir{cause}",
+                    dir.display()
+                ),
+            )
+        };
+        match existing.canonicalize() {
+            Ok(existing) if existing.starts_with(&self.root) => (),
+            Ok(_) => return Err(outside(io::ErrorKind::Other, None)),
+            // Keep the kind and cause of an error such as EACCES.
+            Err(err) => return Err(outside(err.kind(), Some(err))),
         }
         fs::create_dir_all(dir)
     }
@@ -350,6 +362,25 @@ mod tests {
         dir.create_dir(Path::new("l/d")).unwrap_err();
 
         assert!(!outside.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_symlink_loop() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("out");
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+        std::os::unix::fs::symlink("a", root.join("b")).unwrap();
+
+        let mut dir = extract_dir(&root);
+        let err = dir
+            .write_file(Path::new("a/f"), &mut &b"x"[..])
+            .unwrap_err();
+        assert!(err.to_string().contains("extraction dir"), "{err}");
+        dir.create_dir(Path::new("b/d")).unwrap_err();
+
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     }
 
     #[test]
