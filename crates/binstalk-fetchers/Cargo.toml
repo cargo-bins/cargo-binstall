@@ -26,7 +26,7 @@ itertools = "0.15.0"
 leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
-minisign-verify = "0.3.0"
+minisign-verify = "0.3.2"
 serde_json = { version = "1.0.149", optional = true }
 # Only verifies against the trusted roots embedded in sigstore-trust-root:
 # its `tuf` feature would fetch them with its own HTTP client.

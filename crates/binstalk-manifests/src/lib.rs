@@ -12,6 +12,7 @@
 mod helpers;
 
 pub mod binstall_crates_v1;
+pub mod binstall_settings;
 pub mod cargo_config;
 pub mod cargo_crates_v1;
 pub mod cargo_crates_v2;

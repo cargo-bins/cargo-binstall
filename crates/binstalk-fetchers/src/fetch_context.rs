@@ -27,7 +27,10 @@ use compact_str::CompactString;
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
-use binstalk_types::cargo_toml_binstall::{PkgFmt, SigningAlgorithm};
+use binstalk_types::{
+    TempDir, WeakTempDir,
+    cargo_toml_binstall::{PkgFmt, SigningAlgorithm},
+};
 
 use crate::{Extracted, FetchError, RepoInfo};
 
@@ -50,6 +53,10 @@ pub struct FetchContext {
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
+    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
+    pub(crate) keep_extracted: bool,
+    /// The install's temp dir, which packages are extracted in.
+    pub(crate) temp_dir: Option<WeakTempDir>,
 }
 
 impl fmt::Debug for FetchContext {
@@ -59,6 +66,20 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
+    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
+    pub fn keep_extracted(mut self, keep: bool) -> Self {
+        self.keep_extracted = keep;
+        self
+    }
+
+    /// The install's temp dir, which packages are extracted in: each is
+    /// removed before it, see [`TempDir::with_prefix_in_temp_dir`]. It is not
+    /// kept from being removed by this.
+    pub fn temp_dir(mut self, temp_dir: &TempDir) -> Self {
+        self.temp_dir = Some(temp_dir.downgrade());
+        self
+    }
+
     /// Where what is known about the repository `repo` is kept, `None` if
     /// it is no repository the fetchers can use.
     pub(crate) fn repo_info(&self, repo: &str) -> Arc<OnceCell<Option<RepoInfo>>> {
@@ -93,11 +114,12 @@ impl FetchContext {
         self.asset_lists.get(listing)
     }
 
-    /// Extract the package `id` to `dst` with `extract`, unless it was
+    /// Extract the package `id` with `extract`, unless it was
     /// extracted for another crate already, or is being extracted: then
     /// that one is returned once ready.
     ///
-    /// If extracting it for another crate failed, it is tried again.
+    /// If extracting it for another crate failed, it is tried again. See
+    /// [`Extracted::extract_to`] for where it is extracted to.
     pub(crate) async fn extract_once<F>(
         &self,
         id: PackageId,
@@ -105,13 +127,14 @@ impl FetchContext {
         extract: F,
     ) -> Result<Arc<Extracted>, FetchError>
     where
-        F: AsyncFnOnce() -> Result<ExtractedFiles, FetchError>,
+        F: AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     {
         self.packages
             .get(&id)
             .get_or_try_init(async || {
-                let files = extract().await?;
-                Ok(Arc::new(Extracted::new(dst.to_path_buf(), files)))
+                Extracted::extract_to(self, dst, extract)
+                    .await
+                    .map(Arc::new)
             })
             .await
             .cloned()
@@ -235,5 +258,77 @@ mod test {
         tags.add(None);
         assert!(tags.unasked(["v1.0.0", "v2.0.0"]).is_empty());
         assert_eq!(tags.exists("v1.0.0"), None);
+    }
+
+    #[test]
+    fn failed_extraction_is_removed_and_retried() {
+        let root = TempDir::new().unwrap();
+        // Without `temp_dir`: extracted next to `dst`.
+        let context = FetchContext::default();
+        let id = PackageId {
+            url: Url::parse("https://example.com/pkg.tgz").unwrap(),
+            pkg_fmt: PkgFmt::Tgz,
+            signing: None,
+        };
+        let dst = root.path().join("a");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let err = context
+                .extract_once(id.clone(), &dst, async |dir| {
+                    std::fs::create_dir(dir).unwrap();
+                    std::fs::write(dir.join("partial"), b"x").unwrap();
+                    Err(FetchError::MissingSignature)
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
+
+            // Not cached: the next crate tries again.
+            let err = context
+                .extract_once(id, &dst, async |_| Err(FetchError::InvalidSignature))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
+        });
+        // Waits for the removals on the blocking pool.
+        drop(rt);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn cancelled_extraction_is_removed() {
+        let root = TempDir::new().unwrap();
+        let context = Arc::new(FetchContext::default().temp_dir(&root));
+        let dst = root.path().join("a");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let id = PackageId {
+                    url: Url::parse("https://example.com/pkg.tgz").unwrap(),
+                    pkg_fmt: PkgFmt::Tgz,
+                    signing: None,
+                };
+                context
+                    .extract_once(id, &dst, async |dir| {
+                        std::fs::create_dir(dir).unwrap();
+                        tx.send(()).unwrap();
+                        std::future::pending().await
+                    })
+                    .await
+            });
+            rx.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
+        // Waits for the removal on the blocking pool.
+        drop(rt);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }

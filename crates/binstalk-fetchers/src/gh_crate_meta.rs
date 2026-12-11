@@ -1,6 +1,5 @@
 use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
-use binstalk_downloader::download::DownloadError;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
@@ -691,12 +690,12 @@ impl GhCrateMetaFound {
 }
 
 impl GhCrateMetaFound {
-    /// Fetch and extract it to `dst`, unless it was for another crate.
+    /// Fetch and extract it next to `dst`, unless it was for another crate.
     async fn extract(&mut self, dst: &Path) -> Result<Arc<Extracted>, FetchError> {
         let id = self.package_id()?;
         let context = Arc::clone(&self.fetcher.data.context);
         context
-            .extract_once(id, dst, async || self.download_and_extract(dst).await)
+            .extract_once(id, dst, async |dir| self.download_and_extract(dir).await)
             .await
     }
 }
@@ -803,10 +802,9 @@ impl PerBinFound {
 
 #[async_trait::async_trait]
 impl Found for PerBinFound {
-    /// Each package is extracted to `dst/BIN`.
+    /// Each package is extracted next to `dst-BIN`, see
+    /// [`Extracted::extract_to`].
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
-        std::fs::create_dir_all(dst).map_err(DownloadError::from)?;
-
         let mut packages = Vec::with_capacity(self.0.len());
         for found in &mut self.0 {
             let bin = found
@@ -814,7 +812,10 @@ impl Found for PerBinFound {
                 .bin
                 .as_deref()
                 .expect("PerBinFound is only made of packages of a binary");
-            packages.extend(found.fetch_and_extract(&dst.join(bin)).await?);
+            let mut path = dst.as_os_str().to_owned();
+            path.push("-");
+            path.push(bin);
+            packages.extend(found.fetch_and_extract(Path::new(&path)).await?);
         }
         Ok(packages)
     }
