@@ -1,7 +1,7 @@
 """How cargo-binstall copes with a flaky server: error statuses it should
 retry, redirects, and a download cut short. The package is
 signing/signing-test.tar, installed with --skip-signatures since signing is
-tested in signing.sh.
+tested in signing.py.
 """
 
 import os
@@ -102,6 +102,6 @@ with HttpsServer(serve_dir, routes) as server:
     install("silent.tar", "--http-timeout", "2")
     assert len(requests_for("silent.tar")) == 2
 
-    install("stalled.tar", env={**os.environ, "CARGO_HTTP_TIMEOUT": "2"})
+    install("stalled.tar", env={"CARGO_HTTP_TIMEOUT": "2"})
     assert_resumed("stalled.tar")
     assert len(requests_for("stalled.tar")) == 2
