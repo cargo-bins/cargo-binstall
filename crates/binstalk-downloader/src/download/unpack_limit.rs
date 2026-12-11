@@ -10,7 +10,8 @@
 //! What is counted is what extraction writes to disk, through
 //! [`UnpackBudget::writer`] where [`ExtractDir`](super::extract_fs::ExtractDir)
 //! writes a file, so the cap does not depend on which library decompresses or
-//! parses the archive.
+//! parses the archive, and what it keeps of the archive's tree in memory,
+//! through [`UnpackBudget::take`].
 //!
 //! It is a fixed number of bytes rather than a multiple of the download's
 //! size, since the size of the body reqwest hands over is the size after any
@@ -63,6 +64,15 @@ impl UnpackBudget {
             inner,
             budget: self,
         }
+    }
+
+    /// Take `n` bytes from what is left, or fail if fewer are left.
+    pub(crate) fn take(&mut self, n: u64) -> io::Result<()> {
+        if n > self.limit - self.written {
+            return Err(self.exceeded());
+        }
+        self.written += n;
+        Ok(())
     }
 
     fn exceeded(&self) -> io::Error {
@@ -133,6 +143,17 @@ mod tests {
         let err = budget.writer(&mut b).write_all(&[0; 70]).unwrap_err();
         assert_eq!(limit_of(err), 100);
         assert_eq!(b.len(), 30);
+    }
+
+    #[test]
+    fn take_is_all_or_nothing() {
+        let mut budget = UnpackBudget::new(UnpackLimit::new(100));
+        budget.take(60).unwrap();
+        assert_eq!(limit_of(budget.take(50).unwrap_err()), 100);
+
+        let mut out = Vec::new();
+        budget.writer(&mut out).write_all(&[0; 40]).unwrap();
+        budget.take(1).unwrap_err();
     }
 
     #[test]
