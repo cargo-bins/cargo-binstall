@@ -41,7 +41,7 @@ struct Inner {
     dir: Option<tempfile::TempDir>,
     keep: AtomicBool,
     /// The one it is in, kept until it is removed.
-    _outer: Option<Arc<Inner>>,
+    _outer: Option<TempDir>,
 }
 
 impl Inner {
@@ -93,14 +93,17 @@ impl TempDir {
     pub fn with_prefix_in_temp_dir(prefix: impl AsRef<OsStr>, dir: &TempDir) -> io::Result<Self> {
         let outer = dir.0.as_ref().unwrap();
         let inner = tempfile::TempDir::with_prefix_in(prefix, outer.path())?;
-        Ok(Self::with_outer(inner, Some(Arc::clone(outer))))
+        Ok(Self::with_outer(
+            inner,
+            Some(TempDir(Some(Arc::clone(outer)))),
+        ))
     }
 
     fn from_inner(dir: tempfile::TempDir) -> Self {
         Self::with_outer(dir, None)
     }
 
-    fn with_outer(dir: tempfile::TempDir, outer: Option<Arc<Inner>>) -> Self {
+    fn with_outer(dir: tempfile::TempDir, outer: Option<TempDir>) -> Self {
         Self(Some(Arc::new(Inner {
             dir: Some(dir),
             keep: AtomicBool::new(false),
@@ -135,12 +138,9 @@ impl TempDir {
     ///
     /// WARNING: This is a blocking operation.
     pub fn close(mut self) -> io::Result<()> {
-        match Arc::try_unwrap(self.0.take().unwrap()) {
-            Ok(mut inner) => inner.dir.take().unwrap().close(),
-            Err(inner) => {
-                drop(inner);
-                Ok(())
-            }
+        match Arc::into_inner(self.0.take().unwrap()) {
+            Some(mut inner) => inner.dir.take().unwrap().close(),
+            None => Ok(()),
         }
     }
 }
@@ -153,7 +153,12 @@ impl AsRef<Path> for TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Some(inner) = self.0.take() {
+        // Only the last one removes it.
+        if let Some(inner) = self.0.take().and_then(Arc::into_inner) {
+            // A kept one has nothing to remove: drop the one it is in now.
+            if inner.keep.load(Ordering::Relaxed) {
+                return drop(inner);
+            }
             match Handle::try_current() {
                 Ok(handle) => drop(handle.spawn_blocking(move || drop(inner))),
                 Err(_) => drop(inner),
@@ -177,5 +182,16 @@ mod tests {
 
         drop(inner);
         assert!(!outer_path.exists());
+    }
+
+    #[test]
+    fn weak_does_not_keep_it() {
+        let dir = TempDir::new().unwrap();
+        let weak = dir.downgrade();
+        let path = dir.path().to_owned();
+
+        dir.close().unwrap();
+        assert!(!path.exists());
+        assert!(weak.upgrade().is_none());
     }
 }

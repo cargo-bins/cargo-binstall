@@ -1,10 +1,11 @@
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use binstalk_downloader::download::{DownloadError, ExtractedFiles};
-use binstalk_types::{TempDir, WeakTempDir, cargo_toml_binstall::PkgMeta};
+use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
 use compact_str::CompactString;
 
 use crate::{FetchContext, FetchError};
@@ -33,12 +34,16 @@ impl Extracted {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
-        let temp_dir = match context.temp_dir.as_ref().and_then(WeakTempDir::upgrade) {
-            // Removed before the install's temp dir.
-            Some(outer) => {
-                debug_assert_eq!(parent, outer.path());
-                TempDir::with_prefix_in_temp_dir(name, &outer)
-            }
+        let temp_dir = match &context.temp_dir {
+            // Removed before the install's temp dir, which is only gone if
+            // the install is aborted.
+            Some(outer) => match outer.upgrade() {
+                Some(outer) => {
+                    debug_assert_eq!(parent, outer.path());
+                    TempDir::with_prefix_in_temp_dir(name, &outer)
+                }
+                None => Err(io::ErrorKind::NotFound.into()),
+            },
             None => TempDir::with_prefix_in(name, parent),
         }
         .map_err(DownloadError::from)?;
