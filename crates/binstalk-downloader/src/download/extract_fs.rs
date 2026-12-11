@@ -69,15 +69,40 @@ impl ExtractDir {
     fn path_of(&mut self, name: &Path) -> io::Result<PathBuf> {
         if !self.root_created {
             fs::create_dir_all(&self.root)?;
-            // On Windows this adds the `\\?\` prefix, which lifts the
+            // Canonical so that `create_dir_inside` can compare against it.
+            // On Windows this also adds the `\\?\` prefix, which lifts the
             // 260-character limit on the paths extracted under it.
-            if let Ok(root) = self.root.canonicalize() {
-                self.root = root;
-            }
+            self.root = self.root.canonicalize()?;
             self.root_created = true;
         }
 
         Ok(self.root.join(name))
+    }
+
+    /// Create `dir` and its parents, after checking that it resolves to
+    /// inside the root, as tar's `unpack_in` does.
+    ///
+    /// Names and symlink targets are normalized before they get here, so no
+    /// symlink this writes leads out of the root, but where `dir` resolves
+    /// is checked on disk rather than trusted. Only the part of `dir` that
+    /// already exists can go through a symlink: what is created below it is
+    /// plain directories.
+    fn create_dir_inside(&self, dir: &Path) -> io::Result<()> {
+        let existing = dir
+            .ancestors()
+            .find(|ancestor| ancestor.exists())
+            .unwrap_or(&self.root);
+        if !existing.canonicalize()?.starts_with(&self.root) {
+            return Err(io::Error::other(format!(
+                "`{}` resolves to outside of the extraction dir",
+                dir.display()
+            )));
+        }
+        fs::create_dir_all(dir)
+    }
+
+    fn create_parent_dir_inside(&self, path: &Path) -> io::Result<()> {
+        self.create_dir_inside(path.parent().unwrap_or(&self.root))
     }
 }
 
@@ -112,20 +137,14 @@ fn create_replacing<T>(path: &Path, create: impl Fn(&Path) -> io::Result<T>) -> 
     })
 }
 
-fn create_parent_dir(path: &Path) -> io::Result<()> {
-    match path.parent() {
-        Some(parent) => fs::create_dir_all(parent),
-        None => Ok(()),
-    }
-}
-
 impl ExtractFs for ExtractDir {
     fn create_dir(&mut self, path: &Path) -> io::Result<()> {
         let Some(name) = entry_name(path) else {
             return Ok(());
         };
 
-        fs::create_dir_all(self.path_of(&name)?)?;
+        let path = self.path_of(&name)?;
+        self.create_dir_inside(&path)?;
         self.extracted_files.add_dir(&name);
 
         Ok(())
@@ -136,7 +155,7 @@ impl ExtractFs for ExtractDir {
             return Ok(());
         };
         let path = self.path_of(&name)?;
-        create_parent_dir(&path)?;
+        self.create_parent_dir_inside(&path)?;
 
         // A later entry replaces an earlier one, as with tar, and a symlink
         // is replaced rather than written through.
@@ -183,7 +202,7 @@ impl ExtractFs for ExtractDir {
         }
 
         let path = self.path_of(&name)?;
-        create_parent_dir(&path)?;
+        self.create_parent_dir_inside(&path)?;
         create_replacing(&path, |path| symlink(&target, path))?;
 
         self.extracted_files.add_file(&name);
@@ -288,6 +307,26 @@ mod tests {
         assert!(root.join("abs/f").is_file());
         assert!(root.join("b").is_file());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    /// Should a symlink leading out be in the root, such as one left by an
+    /// earlier extraction, nothing is written through it.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_symlink_leading_out() {
+        let tmp = TempDir::new().unwrap();
+        let (root, outside) = (tmp.path().join("out"), tmp.path().join("outside"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("l")).unwrap();
+
+        let mut dir = extract_dir(&root);
+        dir.write_file(Path::new("l/f"), &mut &b"x"[..])
+            .unwrap_err();
+        dir.create_dir(Path::new("l/d")).unwrap_err();
+        dir.create_dir(Path::new("l")).unwrap_err();
+
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]

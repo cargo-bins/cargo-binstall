@@ -191,6 +191,14 @@ async fn collect_bytes(
     Ok(bytes.freeze())
 }
 
+/// Where a single binary goes: the file `path`, in the dir it is in.
+fn bin_dir_and_name(path: &Path, budget: UnpackBudget) -> (ExtractDir, &Path) {
+    (
+        ExtractDir::new(path.parent().unwrap_or(Path::new("")), budget),
+        Path::new(path.file_name().unwrap_or_default()),
+    )
+}
+
 pub struct Download<'a> {
     content: DownloadContent,
     data_verifier: Option<&'a mut dyn DataVerifier>,
@@ -388,22 +396,18 @@ impl Download<'_> {
 
             debug!("Downloading and extracting to: '{}'", path.display());
 
-            // A single binary is extracted as the file `path` itself.
-            let (bin_dir, bin_name) = (
-                path.parent().unwrap_or(Path::new("")),
-                Path::new(path.file_name().unwrap_or_default()),
-            );
-
             let res = match fmt.decompose() {
                 PkgFmtDecomposed::Tar(fmt) => {
                     extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
                 }
+                // A single binary is extracted as the file `path` itself.
                 PkgFmtDecomposed::Bin => {
-                    extract_bin(&mut stream, ExtractDir::new(bin_dir, budget), bin_name).await
+                    let (dir, name) = bin_dir_and_name(path, budget);
+                    extract_bin(&mut stream, dir, name).await
                 }
                 PkgFmtDecomposed::CompressedBin(fmt) => {
-                    let dir = ExtractDir::new(bin_dir, budget);
-                    extract_compressed_bin(&mut stream, dir, bin_name, fmt).await
+                    let (dir, name) = bin_dir_and_name(path, budget);
+                    extract_compressed_bin(&mut stream, dir, name, fmt).await
                 }
                 PkgFmtDecomposed::Zip => {
                     extract_zip(&mut stream, ExtractDir::new(path, budget)).await
