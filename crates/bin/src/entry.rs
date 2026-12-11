@@ -315,7 +315,7 @@ pub fn install_crates(
         fetch_context: Arc::new(
             FetchContext::default()
                 .keep_extracted(args.no_cleanup)
-                .temp_dir(temp_dir.clone()),
+                .temp_dir(&temp_dir),
         ),
     });
 

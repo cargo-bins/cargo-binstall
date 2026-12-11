@@ -761,10 +761,10 @@ impl Found for PerBinFound {
                 .bin
                 .as_deref()
                 .expect("PerBinFound is only made of packages of a binary");
-            let mut name = dst.as_os_str().to_owned();
-            name.push("-");
-            name.push(bin);
-            packages.extend(found.fetch_and_extract(Path::new(&name)).await?);
+            let mut path = dst.as_os_str().to_owned();
+            path.push("-");
+            path.push(bin);
+            packages.extend(found.fetch_and_extract(Path::new(&path)).await?);
         }
         Ok(packages)
     }

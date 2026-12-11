@@ -28,7 +28,7 @@ use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
 use binstalk_types::{
-    TempDir,
+    TempDir, WeakTempDir,
     cargo_toml_binstall::{PkgFmt, SigningAlgorithm},
 };
 
@@ -56,7 +56,7 @@ pub struct FetchContext {
     /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub(crate) keep_extracted: bool,
     /// The install's temp dir, which packages are extracted in.
-    pub(crate) temp_dir: Option<TempDir>,
+    pub(crate) temp_dir: Option<WeakTempDir>,
 }
 
 impl fmt::Debug for FetchContext {
@@ -73,9 +73,10 @@ impl FetchContext {
     }
 
     /// The install's temp dir, which packages are extracted in: each is
-    /// removed before it, see [`TempDir::with_prefix_in_temp_dir`].
-    pub fn temp_dir(mut self, temp_dir: TempDir) -> Self {
-        self.temp_dir = Some(temp_dir);
+    /// removed before it, see [`TempDir::with_prefix_in_temp_dir`]. It is not
+    /// kept from being removed by this.
+    pub fn temp_dir(mut self, temp_dir: &TempDir) -> Self {
+        self.temp_dir = Some(temp_dir.downgrade());
         self
     }
 
@@ -262,7 +263,8 @@ mod test {
     #[test]
     fn failed_extraction_is_removed_and_retried() {
         let root = TempDir::new().unwrap();
-        let context = FetchContext::default().temp_dir(root.clone());
+        // Without `temp_dir`: extracted next to `dst`.
+        let context = FetchContext::default();
         let id = PackageId {
             url: Url::parse("https://example.com/pkg.tgz").unwrap(),
             pkg_fmt: PkgFmt::Tgz,
@@ -299,7 +301,7 @@ mod test {
     #[test]
     fn cancelled_extraction_is_removed() {
         let root = TempDir::new().unwrap();
-        let context = Arc::new(FetchContext::default().temp_dir(root.clone()));
+        let context = Arc::new(FetchContext::default().temp_dir(&root));
         let dst = root.path().join("a");
 
         let rt = tokio::runtime::Builder::new_current_thread()

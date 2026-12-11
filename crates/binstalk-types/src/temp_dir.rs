@@ -5,7 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -19,11 +19,22 @@ use tokio::runtime::Handle;
 /// large one. The runtime waits for its blocking tasks when it shuts down,
 /// so it is still removed before the process exits.
 ///
-/// Clones share the directory: it is removed once the last one is dropped.
 /// One made with [`TempDir::with_prefix_in_temp_dir`] holds on to the one it
 /// is in, so that one is only removed after it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TempDir(Option<Arc<Inner>>);
+
+/// A [`TempDir`] that does not keep it from being removed, see
+/// [`TempDir::downgrade`].
+#[derive(Clone, Debug)]
+pub struct WeakTempDir(Weak<Inner>);
+
+impl WeakTempDir {
+    /// The [`TempDir`], unless it is removed or kept already.
+    pub fn upgrade(&self) -> Option<TempDir> {
+        self.0.upgrade().map(|inner| TempDir(Some(inner)))
+    }
+}
 
 #[derive(Debug)]
 struct Inner {
@@ -102,7 +113,12 @@ impl TempDir {
         self.0.as_ref().unwrap().path()
     }
 
-    /// Keep the directory, and its clones, returning its path.
+    /// A handle to it that does not keep it from being removed.
+    pub fn downgrade(&self) -> WeakTempDir {
+        WeakTempDir(Arc::downgrade(self.0.as_ref().unwrap()))
+    }
+
+    /// Keep the directory, returning its path.
     ///
     /// Ones made in it are still removed when dropped, and it is still
     /// removed with the one it is in.
@@ -114,8 +130,8 @@ impl TempDir {
 
     /// Remove the directory now, unlike on drop returning any error.
     ///
-    /// If clones of it, or ones made in it, are not dropped yet, it is
-    /// removed once they are, as on drop.
+    /// If ones made in it, or upgraded [`WeakTempDir`]s, are not dropped yet,
+    /// it is removed once they are, as on drop.
     ///
     /// WARNING: This is a blocking operation.
     pub fn close(mut self) -> io::Result<()> {
