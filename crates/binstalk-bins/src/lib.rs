@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fmt, fs, io, iter,
+    fmt, io, iter,
     path::{self, Component, Path, PathBuf},
 };
 
@@ -370,7 +370,7 @@ impl BinFile {
         let source = self.check_source_exists()?;
 
         #[cfg(unix)]
-        fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        std::fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
 
         Ok(source)
     }
@@ -824,6 +824,8 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn aliases_are_relative_symlinks() {
+            use std::fs;
+
             for (no_symlinks, target) in [(true, "mycrate"), (false, "mycrate-v1.2.3")] {
                 let tmp = binstalk_types::TempDir::new().unwrap();
                 let pkg = tmp.path().join("pkg");
