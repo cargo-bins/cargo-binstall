@@ -314,8 +314,7 @@ impl Found for QuickInstallFound {
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
         let response = self.response.take();
         // Its URLs are per crate, so it is not kept in `FetchContext`.
-        let keep = self.fetcher.data.context.keep_extracted;
-        let ret = Extracted::extract_to(dst, keep, async |dir| {
+        let ret = Extracted::extract_to(&self.fetcher.data.context, dst, async |dir| {
             self.download_and_extract(response, dir).await
         })
         .await
