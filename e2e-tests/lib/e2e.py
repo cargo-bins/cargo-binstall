@@ -18,6 +18,7 @@ import functools
 import http.server
 import io
 import os
+import re
 import shlex
 import socket
 import socketserver
@@ -40,11 +41,15 @@ EXE = ".exe" if os.name == "nt" else ""
 def run(*args, check=True, env=None, capture=False, **kwargs):
     """Run a command, printing it first like bash's `set -x`.
 
-    ENV is added to the environment. With CAPTURE, what it prints (stdout
-    and stderr together) is printed once it exits, and returned as the
-    result's stdout too.
+    ENV is added to the environment, and printed too, but for the values of
+    tokens, passwords and secrets. With CAPTURE, what it prints (stdout and
+    stderr together) is printed once it exits, and returned as the result's
+    stdout too.
     """
-    prefix = [f"{name}={value}" for name, value in (env or {}).items()]
+    prefix = [
+        f"{name}={'***' if re.search('TOKEN|PASSWORD|SECRET', name) else value}"
+        for name, value in (env or {}).items()
+    ]
     print("+", shlex.join(prefix + [str(arg) for arg in args]))
     if env:
         kwargs["env"] = {**os.environ, **env}

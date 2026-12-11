@@ -15,8 +15,9 @@ RELEASE_PATH = "gh/cargo-bins/mirror-e2e-test/releases/download/v0.1.0"
 PKG_URL = "https://github.com/cargo-bins/mirror-e2e-test/releases/download/v0.1.0/signing-test.tar"
 
 serve_dir = tempfile.mkdtemp(prefix="mirror")
-os.makedirs(os.path.join(serve_dir, *RELEASE_PATH.split("/")))
-shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, *RELEASE_PATH.split("/")))
+release_dir = os.path.join(serve_dir, *RELEASE_PATH.split("/"))
+os.makedirs(release_dir)
+shutil.copy("signing/signing-test.tar", release_dir)
 
 # The first request for each of these is refused, as by a mirror that
 # doesn't take the credentials sent to it.
@@ -102,8 +103,7 @@ with HttpsServer(serve_dir, routes) as server:
     # A 401 with several candidates, which are checked at once, here with
     # the registry token from above.
     fails_with_401(
-        "--pkg-url", PKG_URL.removesuffix(".tar") + "{ archive-suffix }", "--pkg-fmt", "tgz",
-        env={"NETRC": netrc},
+        "--pkg-url", PKG_URL.removesuffix(".tar") + "{ archive-suffix }", "--pkg-fmt", "tgz"
     )
     # Which of them were asked depends on timing, but nothing else was.
     allowed = {

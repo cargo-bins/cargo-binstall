@@ -20,6 +20,7 @@ CHUNK = b"\0" * (1 << 20)
 
 
 def write_zeros(f, size):
+    assert size % len(CHUNK) == 0
     for _ in range(size // len(CHUNK)):
         f.write(CHUNK)
 
@@ -64,9 +65,8 @@ def leftovers():
 
 
 def clear_root():
-    for name in os.listdir(root):
-        path = os.path.join(root, name)
-        shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+    shutil.rmtree(root)
+    os.mkdir(root)
 
 
 with HttpsServer(serve_dir) as server:
