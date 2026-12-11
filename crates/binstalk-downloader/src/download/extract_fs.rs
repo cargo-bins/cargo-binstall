@@ -33,12 +33,12 @@ pub trait ExtractFs {
     /// Create the directory `path`, with its parents.
     fn create_dir(&mut self, path: &Path) -> io::Result<()>;
 
-    /// Create the file `path`, with its parents, replacing whatever is already
-    /// there, and fill it with `content`.
+    /// Create the file `path`, with its parents, replacing a file or symlink
+    /// already there, and fill it with `content`.
     fn write_file(&mut self, path: &Path, content: &mut dyn Read) -> io::Result<()>;
 
     /// Create `path` as a symlink to `target`, which is relative to the
-    /// directory `path` is in, replacing whatever is already there.
+    /// directory `path` is in, replacing a file or symlink already there.
     fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()>;
 
     /// Copy `content` to an unnamed temporary file outside the extracted tree,
@@ -82,12 +82,8 @@ impl ExtractDir {
     /// Add `entry` as `name`, taking what that keeps in memory from the
     /// budget too, as nothing on disk limits it any more.
     fn add(&mut self, name: &Path, entry: ExtractedFilesEntry) -> io::Result<()> {
-        let added = self.extracted_files.add(name, entry);
-        io::copy(
-            &mut io::repeat(0).take(added),
-            &mut self.budget.writer(io::sink()),
-        )?;
-        Ok(())
+        let added = self.extracted_files.add(name, entry)?;
+        self.budget.take(added)
     }
 }
 
@@ -95,7 +91,7 @@ impl ExtractDir {
 /// extraction root or at the root itself.
 fn entry_name(path: &Path) -> Option<PathBuf> {
     // Nothing on disk limits names any more, so keep to Linux's `PATH_MAX`,
-    // which also keeps the tree of `ExtractedFiles` from getting too deep.
+    // which also keeps the dirs `ExtractedFiles` adds for one in check.
     if path.as_os_str().len() > 4096 {
         warn!("Skip archive entry with a name longer than 4096 bytes");
         return None;
@@ -115,7 +111,7 @@ fn entry_name(path: &Path) -> Option<PathBuf> {
 impl ExtractFs for ExtractDir {
     fn create_dir(&mut self, path: &Path) -> io::Result<()> {
         match entry_name(path) {
-            Some(name) => self.add(&name, ExtractedFilesEntry::Dir(Default::default())),
+            Some(name) => self.add(&name, ExtractedFilesEntry::Dir),
             None => Ok(()),
         }
     }
@@ -314,8 +310,8 @@ mod tests {
     }
 
     /// Nothing on disk limits how long and deep a name is, so one that is
-    /// too long is skipped, and one as deep as can be is quick to add, look
-    /// up and drop, even on a thread with a small stack.
+    /// too long is skipped, and one as deep as can be is quick to add and
+    /// look up.
     #[test]
     fn long_and_deep_names() {
         let tmp = TempDir::new().unwrap();
@@ -330,12 +326,5 @@ mod tests {
         let files = dir.into_extracted_files();
         assert!(!files.has_file(Path::new(&too_long)));
         assert!(files.has_file(Path::new(&deep)));
-
-        std::thread::Builder::new()
-            .stack_size(256 << 10)
-            .spawn(move || drop(files))
-            .unwrap()
-            .join()
-            .unwrap();
     }
 }
