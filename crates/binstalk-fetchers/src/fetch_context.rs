@@ -27,7 +27,10 @@ use compact_str::CompactString;
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
-use binstalk_types::cargo_toml_binstall::{PkgFmt, SigningAlgorithm};
+use binstalk_types::{
+    TempDir,
+    cargo_toml_binstall::{PkgFmt, SigningAlgorithm},
+};
 
 use crate::{Extracted, FetchError, RepoInfo};
 
@@ -52,6 +55,8 @@ pub struct FetchContext {
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
     /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub(crate) keep_extracted: bool,
+    /// The install's temp dir, which packages are extracted in.
+    pub(crate) temp_dir: Option<TempDir>,
 }
 
 impl fmt::Debug for FetchContext {
@@ -64,6 +69,13 @@ impl FetchContext {
     /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub fn keep_extracted(mut self, keep: bool) -> Self {
         self.keep_extracted = keep;
+        self
+    }
+
+    /// The install's temp dir, which packages are extracted in: each is
+    /// removed before it, see [`TempDir::with_prefix_in_temp_dir`].
+    pub fn temp_dir(mut self, temp_dir: TempDir) -> Self {
+        self.temp_dir = Some(temp_dir);
         self
     }
 
@@ -119,7 +131,7 @@ impl FetchContext {
         self.packages
             .get(&id)
             .get_or_try_init(async || {
-                Extracted::extract_to(dst, self.keep_extracted, extract)
+                Extracted::extract_to(self, dst, extract)
                     .await
                     .map(Arc::new)
             })
@@ -249,13 +261,13 @@ mod test {
 
     #[test]
     fn failed_extraction_is_removed_and_retried() {
-        let context = FetchContext::default();
+        let root = TempDir::new().unwrap();
+        let context = FetchContext::default().temp_dir(root.clone());
         let id = PackageId {
             url: Url::parse("https://example.com/pkg.tgz").unwrap(),
             pkg_fmt: PkgFmt::Tgz,
             signing: None,
         };
-        let root = binstalk_types::TempDir::new().unwrap();
         let dst = root.path().join("a");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -286,8 +298,8 @@ mod test {
 
     #[test]
     fn cancelled_extraction_is_removed() {
-        let context = Arc::new(FetchContext::default());
-        let root = binstalk_types::TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let context = Arc::new(FetchContext::default().temp_dir(root.clone()));
         let dst = root.path().join("a");
 
         let rt = tokio::runtime::Builder::new_current_thread()

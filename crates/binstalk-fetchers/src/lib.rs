@@ -173,7 +173,7 @@ pub trait Found: Send + Sync {
     /// [`Extracted::dir`] for where it is.
     ///
     /// Returns one package, or one per binary when `pkg-url` contains
-    /// `{ bin }`, each next to `dst/BIN`.
+    /// `{ bin }`, each next to `dst-BIN`.
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError>;
 
     /// Return the package format

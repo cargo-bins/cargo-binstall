@@ -5,7 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -19,11 +19,10 @@ use tokio::runtime::Handle;
 /// large one. The runtime waits for its blocking tasks when it shuts down,
 /// so it is still removed before the process exits.
 ///
-/// One created inside another one is removed before it: the outer one is
-/// only removed once every one inside it is. Removing both at once would
-/// race, which on Windows leaves the outer one behind. The outer one is
-/// found by its `path()`, so only paths built from that are linked.
-#[derive(Debug)]
+/// Clones share the directory: it is removed once the last one is dropped.
+/// One made with [`TempDir::with_prefix_in_temp_dir`] holds on to the one it
+/// is in, so that one is only removed after it.
+#[derive(Clone, Debug)]
 pub struct TempDir(Option<Arc<Inner>>);
 
 #[derive(Debug)]
@@ -52,10 +51,6 @@ impl Drop for Inner {
     }
 }
 
-/// The temporary directories that are not removed yet, to find the one a
-/// new one is in.
-static LIVE: Mutex<Vec<(PathBuf, Weak<Inner>)>> = Mutex::new(Vec::new());
-
 impl TempDir {
     /// Create a directory in the system's temporary directory.
     ///
@@ -78,25 +73,28 @@ impl TempDir {
         tempfile::TempDir::with_prefix_in(prefix, dir).map(Self::from_inner)
     }
 
+    /// Create a directory in `dir` whose name starts with `prefix`, removed
+    /// before `dir` is: `dir` is only removed once every one made in it this
+    /// way is. Removing both at once would race, which on Windows leaves
+    /// `dir` behind.
+    ///
+    /// WARNING: This is a blocking operation.
+    pub fn with_prefix_in_temp_dir(prefix: impl AsRef<OsStr>, dir: &TempDir) -> io::Result<Self> {
+        let outer = dir.0.as_ref().unwrap();
+        let inner = tempfile::TempDir::with_prefix_in(prefix, outer.path())?;
+        Ok(Self::with_outer(inner, Some(Arc::clone(outer))))
+    }
+
     fn from_inner(dir: tempfile::TempDir) -> Self {
-        let path = dir.path().to_owned();
-        let mut live = LIVE.lock().unwrap();
-        live.retain(|(_, inner)| inner.strong_count() > 0);
-        // The innermost live one it is in. It keeps the others upgraded here
-        // alive through `_outer`, so dropping them under the lock removes nothing.
-        let outer = live
-            .iter()
-            .filter(|(outer, _)| path.starts_with(outer))
-            .filter_map(|(outer, inner)| Some((outer, inner.upgrade()?)))
-            .max_by_key(|(outer, _)| outer.components().count())
-            .map(|(_, inner)| inner);
-        let inner = Arc::new(Inner {
+        Self::with_outer(dir, None)
+    }
+
+    fn with_outer(dir: tempfile::TempDir, outer: Option<Arc<Inner>>) -> Self {
+        Self(Some(Arc::new(Inner {
             dir: Some(dir),
             keep: AtomicBool::new(false),
             _outer: outer,
-        });
-        live.push((path, Arc::downgrade(&inner)));
-        Self(Some(inner))
+        })))
     }
 
     pub fn path(&self) -> &Path {
@@ -104,10 +102,10 @@ impl TempDir {
         self.0.as_ref().unwrap().path()
     }
 
-    /// Keep the directory, returning its path.
+    /// Keep the directory, and its clones, returning its path.
     ///
-    /// Ones inside it are still removed when dropped, and it is still removed
-    /// with the one it is in.
+    /// Ones made in it are still removed when dropped, and it is still
+    /// removed with the one it is in.
     pub fn keep(self) -> PathBuf {
         let inner = self.0.as_ref().unwrap();
         inner.keep.store(true, Ordering::Relaxed);
@@ -116,8 +114,8 @@ impl TempDir {
 
     /// Remove the directory now, unlike on drop returning any error.
     ///
-    /// If ones inside it are not removed yet, it is removed once they are,
-    /// as on drop.
+    /// If clones of it, or ones made in it, are not dropped yet, it is
+    /// removed once they are, as on drop.
     ///
     /// WARNING: This is a blocking operation.
     pub fn close(mut self) -> io::Result<()> {
@@ -156,7 +154,7 @@ mod tests {
     fn outer_is_removed_after_inner() {
         let outer = TempDir::new().unwrap();
         let outer_path = outer.path().to_owned();
-        let inner = TempDir::new_in(outer.path()).unwrap();
+        let inner = TempDir::with_prefix_in_temp_dir("inner", &outer).unwrap();
 
         outer.close().unwrap();
         assert!(inner.path().exists());

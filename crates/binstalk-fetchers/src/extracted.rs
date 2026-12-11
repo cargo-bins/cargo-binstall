@@ -7,7 +7,7 @@ use binstalk_downloader::download::{DownloadError, ExtractedFiles};
 use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
 use compact_str::CompactString;
 
-use crate::FetchError;
+use crate::{FetchContext, FetchError};
 
 /// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
 /// extracted, maybe for other crates in the same package too.
@@ -19,24 +19,30 @@ pub struct Extracted {
 
 impl Extracted {
     /// Extract it with `extract` to a new temporary directory next to `dst`,
-    /// named after it: what a failed extraction wrote, which can be as much
-    /// as the unpack limit for a decompression bomb, is removed in the
-    /// background, unless `keep` (`--no-cleanup`), and so is a cancelled one.
-    /// One that extracted is removed with the install's temp dir.
+    /// named after it, in [`FetchContext::temp_dir`] if set: what a failed
+    /// extraction wrote, which can be as much as the unpack limit for a
+    /// decompression bomb, is removed in the background, unless
+    /// [`FetchContext::keep_extracted`] (`--no-cleanup`), and so is a
+    /// cancelled one. One that extracted is removed with the install's temp
+    /// dir.
     pub(crate) async fn extract_to(
+        context: &FetchContext,
         dst: &Path,
-        keep: bool,
         extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     ) -> Result<Self, FetchError> {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
-        // Removed before the install's temp dir it is in, see `TempDir`.
-        let temp_dir = TempDir::with_prefix_in(name, parent).map_err(DownloadError::from)?;
+        let temp_dir = match &context.temp_dir {
+            // Removed before the install's temp dir.
+            Some(outer) => TempDir::with_prefix_in_temp_dir(name, outer),
+            None => TempDir::with_prefix_in(name, parent),
+        }
+        .map_err(DownloadError::from)?;
         // A package of a single binary is extracted to the file `dir`.
         let dir = temp_dir.path().join(name);
         let res = extract(&dir).await;
-        if res.is_ok() || keep {
+        if res.is_ok() || context.keep_extracted {
             temp_dir.keep();
         }
         res.map(|files| Self { dir, files })
