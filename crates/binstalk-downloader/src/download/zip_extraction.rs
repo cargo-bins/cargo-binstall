@@ -272,6 +272,16 @@ mod tests {
         assert_eq!(read(&files, "ok.txt"), b"ok");
         assert!(!files.has_file(Path::new("escape1.txt")));
         assert!(!files.has_file(Path::new("escape2.txt")));
+        // Skipped like in tar, rather than made relative.
+        assert!(!files.has_file(Path::new("escape/rooted.txt")));
+    }
+
+    #[test]
+    fn dots_in_a_file_name_are_fine() {
+        let sb = Sandbox::new();
+        let files = sb.extract(&[TestEntry::file("foo..bar", b"x")]).unwrap();
+
+        assert_eq!(read(&files, "foo..bar"), b"x");
     }
 
     #[test]

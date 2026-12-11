@@ -5,7 +5,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use normalize_path::NormalizePath;
@@ -109,7 +109,13 @@ impl EntryName {
             return None;
         }
 
-        let Some(name) = path.try_normalize() else {
+        // On Windows, a name in the middle such as `C:y` is a drive once
+        // pushed, which replaces the whole path, so check what comes out too.
+        let normalized = path.try_normalize().filter(|name| {
+            name.components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        });
+        let Some(name) = normalized else {
             warn!(
                 "Skip archive entry {} that is absolute or points outside, report to packager please",
                 path.display()
@@ -282,6 +288,14 @@ mod tests {
         let too_long = "a/".repeat(2048) + "f";
         assert_eq!(EntryName::new(Path::new(&too_long)), None);
         assert!(EntryName::new(Path::new(&too_long[2..])).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drives_in_the_middle_of_a_name_are_refused() {
+        for path in ["x/C:y", "x/C:/y", r"x\C:y"] {
+            assert_eq!(EntryName::new(Path::new(path)), None, "{path}");
+        }
     }
 
     /// Should the root have something in it already, such as a symlink

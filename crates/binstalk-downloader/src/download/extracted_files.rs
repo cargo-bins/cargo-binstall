@@ -60,7 +60,8 @@ impl ExtractedFiles {
     /// file in what is a file already, is an error.
     ///
     /// Returns about how many bytes of memory that takes up, and the file
-    /// it replaced, if any, which is no longer needed.
+    /// it replaced, if any, which is no longer needed. On an error, some of
+    /// the dirs may have been added already, so extraction stops there.
     pub(super) fn add(
         &mut self,
         name: &EntryName,
