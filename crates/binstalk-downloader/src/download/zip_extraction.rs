@@ -1,38 +1,20 @@
-use std::{
-    fs::{File, create_dir_all},
-    io,
-    path::Path,
-};
+use std::{fs::File, path::Path};
 
-use normalize_path::NormalizePath;
 use rc_zip_sync::{ReadZip, rc_zip::parse::EntryKind};
 use tracing::warn;
 
-use super::{DownloadError, ExtractedFiles};
+use super::{DownloadError, extract_fs::ExtractFs};
 
 #[cfg(any(unix, target_os = "wasi"))]
 const MAX_LINK_TARGET: u64 = 4096;
 
-fn create_parent_dir(path: &Path) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .expect("all full entry paths should have parent paths");
-    create_dir_all(parent)
-}
-
-pub(super) fn do_extract_zip(f: File, dir: &Path) -> Result<ExtractedFiles, DownloadError> {
-    let mut extracted_files = ExtractedFiles::new();
-
+pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<(), DownloadError> {
     for entry in f.read_zip()?.entries() {
         let Some(name) = entry.sanitized_name() else {
             warn!("Skip zip entry {} for suspected zip slip", entry.name);
             continue;
         };
-        let Some(name) = &Path::new(name).try_normalize() else {
-            warn!("Skip zip entry {name} pointing outside, report to packager please");
-            continue;
-        };
-        let path = &dir.join(name);
+        let name = Path::new(name);
 
         match entry.kind() {
             #[cfg(any(unix, target_os = "wasi"))]
@@ -40,63 +22,30 @@ pub(super) fn do_extract_zip(f: File, dir: &Path) -> Result<ExtractedFiles, Down
                 use std::{ffi::OsStr, io::Read};
 
                 #[cfg(unix)]
-                use std::os::unix::{ffi::OsStrExt, fs::symlink};
+                use std::os::unix::ffi::OsStrExt;
 
                 #[cfg(target_os = "wasi")]
-                use std::os::wasi::{ffi::OsStrExt, fs::symlink_path as symlink};
+                use std::os::wasi::ffi::OsStrExt;
 
-                let mut src = Vec::new();
+                let mut target = Vec::new();
                 entry
                     .reader()
                     .take(MAX_LINK_TARGET + 1)
-                    .read_to_end(&mut src)?;
-                if src.is_empty() || src.len() as u64 > MAX_LINK_TARGET || src.contains(&0) {
-                    warn!(
-                        "Skip zip symlink dest={} with invalid target",
-                        path.display(),
-                    );
+                    .read_to_end(&mut target)?;
+                if target.len() as u64 > MAX_LINK_TARGET {
+                    warn!("Skip zip symlink {} with too long a target", name.display());
                     continue;
                 }
 
-                let src = Path::new(OsStr::from_bytes(&src));
-                let Some(src) = &src.try_normalize() else {
-                    warn!(
-                        "Skip zip symlink {} => {} with target pointing outside, beware of possible malware",
-                        src.display(),
-                        path.display(),
-                    );
-                    continue;
-                };
-
-                // src is relative to link_dir
-                let link_dir = name.parent().unwrap_or(Path::new(""));
-                if link_dir.join(src) == *name {
-                    warn!("Skip symlink loop {}", path.display());
-                    continue;
-                }
-
-                create_parent_dir(path)?;
-                symlink(src, path)?;
-
-                extracted_files.add_file(name);
+                fs.symlink(name, Path::new(OsStr::from_bytes(&target)))?;
             }
-            EntryKind::Directory => {
-                create_dir_all(path)?;
-            }
+            EntryKind::Directory => fs.create_dir(name)?,
             #[cfg_attr(any(unix, target_os = "wasi"), allow(unreachable_patterns))]
-            EntryKind::File | EntryKind::Symlink => {
-                create_parent_dir(path)?;
-
-                let mut entry_writer = File::create_new(path)?;
-                let mut entry_reader = entry.reader();
-                io::copy(&mut entry_reader, &mut entry_writer)?;
-
-                extracted_files.add_file(name);
-            }
+            EntryKind::File | EntryKind::Symlink => fs.write_file(name, &mut entry.reader())?,
         }
     }
 
-    Ok(extracted_files)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,9 +56,16 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use tempfile::TempDir;
+    use binstalk_types::TempDir;
 
     use super::*;
+    use crate::download::{
+        ExtractedFiles, UnpackBudget, UnpackLimit,
+        extract_fs::{
+            ExtractDir,
+            mem::{MemFs, Node},
+        },
+    };
 
     const MODE_FILE: u32 = 0o100_644;
     const MODE_DIR: u32 = 0o040_755;
@@ -242,7 +198,9 @@ mod tests {
 
             let out = self.out();
             fs::create_dir_all(&out).unwrap();
-            do_extract_zip(f, &out)
+            let mut dir = ExtractDir::new(&out, UnpackBudget::new(UnpackLimit::DEFAULT));
+            do_extract_zip(f, &mut dir)?;
+            Ok(dir.into_extracted_files())
         }
 
         fn assert_root_contains_only(&self, expected: &[&str]) {
@@ -319,12 +277,42 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_file_entries_are_an_error() {
+    fn later_duplicate_entry_wins() {
         let sb = Sandbox::new();
-        let res = sb.extract(&[TestEntry::file("x", b"1"), TestEntry::file("x", b"2")]);
+        sb.extract(&[TestEntry::file("x", b"1"), TestEntry::file("x", b"2")])
+            .unwrap();
 
-        assert!(res.is_err());
-        assert_eq!(fs::read(sb.out().join("x")).unwrap(), b"1");
+        assert_eq!(fs::read(sb.out().join("x")).unwrap(), b"2");
+    }
+
+    #[test]
+    fn entries_are_passed_on_as_named() {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&build_zip(&[
+            TestEntry::dir("d"),
+            TestEntry::file("d/a", b"a"),
+            TestEntry::symlink("l", "d/a"),
+            TestEntry::file("../x", b"x"),
+        ]))
+        .unwrap();
+
+        let mut mem = MemFs::default();
+        do_extract_zip(f, &mut mem).unwrap();
+
+        let link = if cfg!(any(unix, target_os = "wasi")) {
+            Node::Symlink("d/a".into())
+        } else {
+            Node::File(b"d/a".to_vec())
+        };
+        assert_eq!(
+            mem.0.into_iter().collect::<Vec<_>>(),
+            [
+                // rc-zip's `sanitized_name()` drops names with `..`.
+                ("d".into(), Node::Dir),
+                ("d/a".into(), Node::File(b"a".to_vec())),
+                ("l".into(), link),
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -458,16 +446,19 @@ mod tests {
         }
 
         #[test]
-        fn file_entry_cannot_overwrite_symlink_or_its_target() {
+        fn file_entry_replaces_symlink_not_its_target() {
             let sb = Sandbox::new();
-            let res = sb.extract(&[
+            sb.extract(&[
                 TestEntry::file("target", b"A"),
                 TestEntry::symlink("l", "target"),
                 TestEntry::file("l", b"B"),
-            ]);
+            ])
+            .unwrap();
 
-            assert!(res.is_err());
             assert_eq!(fs::read(sb.out().join("target")).unwrap(), b"A");
+            let l = sb.out().join("l");
+            assert!(fs::symlink_metadata(&l).unwrap().is_file());
+            assert_eq!(fs::read(l).unwrap(), b"B");
         }
 
         #[test]
@@ -500,6 +491,19 @@ mod tests {
                 assert!(!exists_nofollow(&sb.out().join(name)), "{name}");
             }
             assert!(sb.out().join("ok.txt").is_file());
+        }
+
+        #[test]
+        fn symlink_entry_replaces_file_or_symlink() {
+            let sb = Sandbox::new();
+            sb.extract(&[
+                TestEntry::file("x", b"1"),
+                TestEntry::symlink("x", "y"),
+                TestEntry::symlink("x", "z"),
+            ])
+            .unwrap();
+
+            assert_eq!(fs::read_link(sb.out().join("x")).unwrap(), Path::new("z"));
         }
 
         #[cfg(target_os = "linux")]

@@ -85,45 +85,70 @@ impl Redacted<Zeroizing<ZeroizableUrl>> {
     }
 }
 
-/// `url` with the user name and password it may hold replaced, for logs and
-/// error messages.
+/// `url` with the parts that may hold a secret replaced, for logs and error
+/// messages:
 ///
-/// A token is commonly passed as either of them, e.g.
-/// `https://<token>@github.com/owner/repo` or
-/// `sparse+https://user:<token>@registry.example.com/index/`.
+/// - the user name and password, where a token is commonly passed, e.g.
+///   `https://<token>@github.com/owner/repo` or
+///   `sparse+https://user:<token>@registry.example.com/index/`, also without a
+///   `scheme://`, as in `user:<token>@mirror.example.com/`;
+/// - the query and the fragment, e.g. `?apiKey=<token>` or
+///   `#access_token=<token>`.
 ///
 /// Takes a string (a `&str`, `Url::as_str`, `Cow<str>`, ...) and writes the
 /// parts around them, without allocating.
-pub fn redact_url_userinfo<S: AsRef<str>>(url: S) -> RedactUrlUserinfo<S> {
-    RedactUrlUserinfo(url)
+pub fn redact_url<S: AsRef<str>>(url: S) -> RedactUrl<S> {
+    RedactUrl(url)
 }
 
-/// See [`redact_url_userinfo`].
+/// See [`redact_url`].
 #[derive(Clone, Copy)]
-pub struct RedactUrlUserinfo<S>(S);
+pub struct RedactUrl<S>(S);
 
-impl<S: AsRef<str>> fmt::Display for RedactUrlUserinfo<S> {
+impl<S: AsRef<str>> fmt::Display for RedactUrl<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let url = self.0.as_ref();
-        match userinfo_range(url) {
-            Some(userinfo) => {
-                f.write_str(&url[..userinfo.start])?;
-                f.write_str("<redacted>")?;
-                f.write_str(&url[userinfo.end..])
+        let mut written = 0;
+        if let Some(userinfo) = userinfo_range(url) {
+            f.write_str(&url[..userinfo.start])?;
+            f.write_str("<redacted>")?;
+            written = userinfo.end;
+        }
+        let rest = &url[written..];
+        match rest.find(['?', '#']) {
+            // Keep the `?` or `#`, and an empty query or fragment.
+            Some(i) if i + 1 < rest.len() => {
+                f.write_str(&rest[..=i])?;
+                f.write_str("<redacted>")
             }
-            None => f.write_str(url),
+            _ => f.write_str(rest),
         }
     }
 }
 
-/// Where the user name and password are in `url`: from after the first `://`
-/// to the last `@` before the authority ends at a `/`, `?` or `#`.
+/// Where the user name and password are in `url`.
+///
+/// After a valid `scheme://`, they end at the last `@` before the authority
+/// ends at a `/`, `?` or `#`, which [`Url`] percent-encodes in them. Without
+/// one, they are kept as written, e.g. by `Url` for `user:to/ken@host/` (where
+/// `user` is the scheme), so they end at the last `@` anywhere: redacting too
+/// much is better than leaking.
 fn userinfo_range(url: &str) -> Option<Range<usize>> {
-    let start = url.find("://")? + "://".len();
-    let rest = &url[start..];
-    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let at = rest[..authority_len].rfind('@')?;
-    Some(start..start + at)
+    match url.find("://") {
+        Some(i)
+            if !url[..i].is_empty()
+                && url[..i]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            let start = i + "://".len();
+            let rest = &url[start..];
+            let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let at = rest[..authority_len].rfind('@')?;
+            Some(start..start + at)
+        }
+        _ => url.rfind('@').map(|at| 0..at),
+    }
 }
 
 #[cfg(test)]
@@ -141,7 +166,7 @@ mod test {
     }
 
     #[test]
-    fn test_redact_url_userinfo() {
+    fn test_redact_url() {
         for (url, expected) in [
             (
                 "https://ghp_token@github.com/owner/repo",
@@ -149,26 +174,50 @@ mod test {
             ),
             (
                 "sparse+https://user:p%40ss@registry.example.com:8080/index/?a=b",
-                "sparse+https://<redacted>@registry.example.com:8080/index/?a=b",
+                "sparse+https://<redacted>@registry.example.com:8080/index/?<redacted>",
             ),
             ("https://user:pa@ss@host", "https://<redacted>@host"),
+            // Without `scheme://`, as `Url` parses `user:` as the scheme and
+            // keeps the rest as written.
             (
-                "--index=https://token@host/",
-                "--index=https://<redacted>@host/",
+                "user:token@mirror.example.com/github/",
+                "<redacted>@mirror.example.com/github/",
+            ),
+            ("user:to/ken@m.example.com/", "<redacted>@m.example.com/"),
+            ("user:to#ken@m.example.com/", "<redacted>@m.example.com/"),
+            ("user:to?ken@m.example.com/", "<redacted>@m.example.com/"),
+            ("user:pa://ss@m.example.com/", "<redacted>@m.example.com/"),
+            (
+                "user:token@m.example.com:1:https://x/",
+                "<redacted>@m.example.com:1:https://x/",
+            ),
+            ("token@host/?next=https://x/", "<redacted>@host/?<redacted>"),
+            (
+                "https://mirror.example.com/?apiKey=key#top",
+                "https://mirror.example.com/?<redacted>",
+            ),
+            (
+                "https://mirror.example.com/#access_token=abc",
+                "https://mirror.example.com/#<redacted>",
+            ),
+            (
+                "https://example.com/a@b?c=d@e#f@g",
+                "https://example.com/a@b?<redacted>",
             ),
         ] {
-            assert_eq!(redact_url_userinfo(url).to_string(), expected);
+            assert_eq!(redact_url(url).to_string(), expected);
         }
 
         // Nothing to redact.
         for url in [
             "https://github.com/owner/repo",
-            "https://example.com/a@b?c=d@e#f@g",
-            "git@github.com:owner/repo.git",
+            "https://example.com/a@b/c",
+            "https://example.com/?",
+            "https://example.com/#",
             "cargo-binstall",
             "",
         ] {
-            assert_eq!(redact_url_userinfo(url).to_string(), url);
+            assert_eq!(redact_url(url).to_string(), url);
         }
     }
 }

@@ -640,8 +640,8 @@ mod tests {
 
         /// A tempdir with an `extracted` and an `install` dir, and a file
         /// `outside` of the extracted dir.
-        fn setup() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-            let tmp = tempfile::tempdir().unwrap();
+        fn setup() -> (binstalk_types::TempDir, PathBuf, PathBuf, PathBuf) {
+            let tmp = binstalk_types::TempDir::new().unwrap();
             let extracted = tmp.path().join("extracted");
             let install = tmp.path().join("install");
             fs::create_dir(&extracted).unwrap();
@@ -924,7 +924,7 @@ mod tests {
         #[test]
         fn aliases_are_relative_symlinks() {
             for (no_symlinks, target) in [(true, "mycrate"), (false, "mycrate-v1.2.3")] {
-                let tmp = tempfile::tempdir().unwrap();
+                let tmp = binstalk_types::TempDir::new().unwrap();
                 let pkg = tmp.path().join("pkg");
                 let install = tmp.path().join("install");
                 fs::create_dir(&pkg).unwrap();
