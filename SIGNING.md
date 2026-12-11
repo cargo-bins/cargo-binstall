@@ -10,10 +10,12 @@ This feature requires adding to the Cargo.toml metadata: no autodiscovery here!
 Generate a [minisign](https://jedisct1.github.io/minisign/) keypair:
 
 ```console
-minisign -G -W -p signing.pub -s signing.key
+# -E picks Ed25519 on minisign 2.0+ / rsign2 0.7+ (see Post-quantum below);
+# older versions only make Ed25519 keys and don't know -E, so drop it there.
+minisign -G -E -W -p signing.pub -s signing.key
 
 # or with rsign2:
-rsign generate -W -p signing.pub -s signing.key
+rsign generate -E -W -p signing.pub -s signing.key
 ```
 
 In your Cargo.toml, put:
@@ -73,6 +75,22 @@ The legacy signature format is not supported.
 
 The `pubkey` must be in the same format as minisign generates.
 It may or may not include the untrusted comment; it's ignored by Binstall so we recommend not.
+
+#### Post-quantum (Minisign 2) keys
+
+Minisign 2 adds post-quantum SLH-DSA keys, and minisign 2.0 (`minisign -G`) and rsign2 0.7 (`rsign generate`) create them by default.
+Binstall verifies them since v1.30.0, but v1.29.0 and older reject them, so their users fall back to other strategies.
+The examples above pass `-E` to create an Ed25519 key instead; drop it once your users run v1.30.0 or newer.
+
+SLH-DSA signatures are about 10 KB instead of about 300 bytes, and Minisign 2 tools write them to `.minisig2` by default.
+Either pass `-x package-name.tar.zst.sig` when signing, or tell binstall where to look:
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "..."
+file = "{ url }.minisig2"
+```
 
 ## Just-in-time signing
 
