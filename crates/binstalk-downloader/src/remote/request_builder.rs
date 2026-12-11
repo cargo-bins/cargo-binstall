@@ -1,18 +1,42 @@
 use std::{
-    fmt,
+    fmt, mem,
     ops::{Deref, DerefMut},
 };
 
+use binstalk_types::SecretString;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
-use reqwest::Method;
+use reqwest::{
+    Method,
+    header::{HeaderValue, InvalidHeaderValue},
+};
+use zeroize::Zeroizing;
 
-use super::{Client, Error, HttpError, StatusCode, Url, header};
+use super::{Client, Error, HttpError, HttpErrorKind, StatusCode, UnpackLimit, Url, header};
 
 pub use reqwest::Body;
 
 #[cfg(feature = "json")]
 pub use serde_json::Error as JsonError;
+
+/// A header value for a secret, such as a token, to pass to
+/// [`RequestBuilder::sensitive_header`] for each request.
+///
+/// It isn't copied: its clones share the buffer of `value`, which is zeroed
+/// once the last one is dropped. It is also left out of `Debug` output.
+pub fn sensitive_header_value(mut value: SecretString) -> Result<HeaderValue, InvalidHeaderValue> {
+    sensitive_header(Zeroizing::new(mem::take(&mut **value).into_bytes()))
+}
+
+/// A sensitive header value, which keeps `value` without copying it and
+/// zeroes it once its last clone is dropped.
+pub(super) fn sensitive_header(
+    value: Zeroizing<Vec<u8>>,
+) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(value))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
 
 #[derive(Debug)]
 pub struct RequestBuilder {
@@ -42,29 +66,18 @@ impl RequestBuilder {
         }
     }
 
-    /// Set a header whose value is a secret, such as a token.
+    /// Set a header whose value is a secret, such as a token, best made
+    /// with [`sensitive_header_value`].
     ///
-    /// Unlike with [`RequestBuilder::header`], the value is left out of the
-    /// `Debug` output of the request, so that it does not end up in logs.
-    pub fn sensitive_header(self, key: impl AsRef<str>, value: &str) -> Self {
-        fn inner(
-            inner: reqwest::RequestBuilder,
-            key: &str,
-            value: &str,
-        ) -> reqwest::RequestBuilder {
-            match header::HeaderValue::from_str(value) {
-                Ok(mut value) => {
-                    value.set_sensitive(true);
-                    inner.header(key, value)
-                }
-                // Let reqwest record the error, which does not hold the value.
-                Err(_) => inner.header(key, value),
-            }
-        }
-
+    /// Unlike with [`RequestBuilder::header`], the value is marked
+    /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
+    /// `Debug` output of the request and does not end up in logs, and it
+    /// isn't copied.
+    pub fn sensitive_header(self, key: impl AsRef<str>, mut value: HeaderValue) -> Self {
+        value.set_sensitive(true);
         Self {
             client: self.client,
-            inner: inner(self.inner, key.as_ref(), value),
+            inner: self.inner.header(key.as_ref(), value),
         }
     }
 
@@ -99,6 +112,8 @@ pub struct Response {
     /// The url asked for, if the request was sent to a mirror instead: the
     /// url of `inner` is then the mirror's.
     asked_url: Option<Box<Url>>,
+    /// The [`Client::unpack_limit`] of the client that got it.
+    pub(crate) unpack_limit: UnpackLimit,
 }
 
 impl Response {
@@ -107,6 +122,8 @@ impl Response {
             inner,
             method,
             asked_url: asked_url.map(Box::new),
+            // Set to the client's by `Client::send_request`.
+            unpack_limit: UnpackLimit::DEFAULT,
         }
     }
 
@@ -120,7 +137,7 @@ impl Response {
             Error::Http(Box::new(HttpError {
                 method: self.method.clone(),
                 url: self.url().clone(),
-                err,
+                err: err.into(),
             }))
         })
     }
@@ -134,7 +151,7 @@ impl Response {
                 Error::Http(Box::new(HttpError {
                     method: method.clone(),
                     url: Url::clone(&*url),
-                    err,
+                    err: err.into(),
                 }))
             })
         })
@@ -155,8 +172,8 @@ impl Response {
     }
 
     pub fn error_for_status_ref(&self) -> Result<&Self, Error> {
-        match self.inner.error_for_status_ref() {
-            Ok(_) => Ok(self),
+        match HttpErrorKind::check_status(&self.inner) {
+            Ok(()) => Ok(self),
             Err(err) => Err(Error::Http(Box::new(HttpError {
                 method: self.method().clone(),
                 url: self.url().clone(),

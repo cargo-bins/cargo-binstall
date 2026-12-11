@@ -15,7 +15,7 @@
 use std::{cell::LazyCell, env, path::Path};
 
 use binstalk::{
-    helpers::remote::{Mirror, Url},
+    helpers::remote::{Mirror, Url, header::HeaderValue},
     registry::Registry,
 };
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
@@ -58,8 +58,10 @@ fn fill_with(
                 return mirror;
             }
 
-            if let Some(mirror) = from_registry(&mirror, &registries, cargo_config, cargo_home) {
-                return mirror;
+            if let Some(header) =
+                registry_authorization(mirror.to(), &registries, cargo_config, cargo_home)
+            {
+                return mirror.with_authorization(header);
             }
 
             let host = mirror.to().host_str().unwrap_or_default();
@@ -101,14 +103,15 @@ fn registry_names(
         .collect()
 }
 
-/// `mirror` with the token of a cargo registry on its host, if one has one.
-fn from_registry(
-    mirror: &Mirror,
+/// The token of a cargo registry on the host of `to`, if one has one, as
+/// the `Authorization` header.
+fn registry_authorization(
+    to: &Url,
     registries: &[CompactString],
     cargo_config: &CargoConfig,
     cargo_home: &Path,
-) -> Option<Mirror> {
-    let origin = mirror.to().origin();
+) -> Option<HeaderValue> {
+    let origin = to.origin();
 
     registries.iter().find_map(|name| {
         let index = get_registry_env_var(name, "INDEX")
@@ -120,16 +123,8 @@ fn from_registry(
 
         let registry: Registry = index.parse().ok()?;
         let auth = resolve_registry_auth(cargo_config, cargo_home, Some(name), &registry)?;
-        match mirror.clone().with_authorization(auth.token()) {
-            Ok(mirror) => {
-                debug!(registry = %name, "Using the token of the registry for the mirror on its host");
-                Some(mirror)
-            }
-            Err(err) => {
-                warn!(registry = %name, "Not using the token of the registry for the mirror: {err}");
-                None
-            }
-        }
+        debug!(registry = %name, "Using the token of the registry for the mirror on its host");
+        Some(auth.into_header())
     })
 }
 
@@ -145,7 +140,7 @@ mod test {
 
     #[test]
     fn registry_token_on_the_same_host() {
-        let cargo_home = tempfile::tempdir().unwrap();
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
         fs::write(
             cargo_home.path().join("credentials.toml"),
             "[registries.artifactory]\ntoken = \"Bearer secret\"\n",
@@ -192,7 +187,7 @@ mod test {
             );
             env::set_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN", "env-token");
         }
-        let cargo_home = tempfile::tempdir().unwrap();
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
         let cargo_config = CargoConfig::load_from_reader(
             "[registries.b]\nindex = \"sparse+https://b.example.com/\"\n[registries.a]\nindex = \"sparse+https://a.example.com/\"\n"
                 .as_bytes(),

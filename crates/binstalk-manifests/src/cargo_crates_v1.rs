@@ -248,9 +248,9 @@ mod tests {
     use super::*;
     use crate::crate_info::CrateSource;
 
+    use binstalk_types::TempDir;
     use detect_targets::TARGET;
     use semver::Version;
-    use tempfile::TempDir;
 
     #[test]
     fn test_empty() {

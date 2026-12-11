@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     env,
     ffi::OsString,
     fmt, mem,
@@ -16,12 +17,12 @@ use binstalk::{
     registry::Registry,
 };
 use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgOverride, Strategy};
+use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use clap_complete::Shell;
 use compact_str::CompactString;
 use log::LevelFilter;
 use semver::VersionReq;
-use serde::{Deserialize, Serialize};
 use strum::EnumCount;
 use zeroize::Zeroizing;
 
@@ -463,6 +464,21 @@ pub struct Args {
     )]
     pub(crate) min_publish_age: Option<Duration>,
 
+    /// The most extracting a package may write to disk, against
+    /// decompression bombs.
+    ///
+    /// A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB`
+    /// (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.
+    #[clap(
+        help_heading = "Overrides",
+        long,
+        env = "BINSTALL_MAX_UNPACK_SIZE",
+        value_name = "SIZE",
+        default_value = "2GiB",
+        value_parser = parse_unpack_size,
+    )]
+    pub(crate) max_unpack_size: u64,
+
     /// This option will be passed through to all `cargo-install` invocations.
     ///
     /// It will require `Cargo.lock` to be up to date.
@@ -592,10 +608,15 @@ pub struct Args {
         help_heading = "Options",
         long = "mirror",
         env = "BINSTALL_MIRRORS",
+        // Otherwise `--help` prints the credentials in `TO`.
+        hide_env_values = true,
         value_name = "FROM=TO",
-        value_delimiter = ' '
+        value_delimiter = ' ',
+        // Parsed by `settings::load`: clap's error would print the value, and
+        // `TO` may hold credentials.
+        value_parser = secret_string
     )]
-    pub(crate) mirrors: Vec<remote::Mirror>,
+    pub(crate) mirrors: Vec<SecretString>,
 
     /// Print logs in json format to be parsable.
     #[clap(help_heading = "Options", long)]
@@ -720,6 +741,36 @@ pub struct Args {
     pub(crate) markdown_help: bool,
 }
 
+/// Parse `--max-unpack-size`: bytes with an optional binary unit, or
+/// `unlimited`.
+fn parse_unpack_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("unlimited") {
+        return Ok(u64::MAX);
+    }
+
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kib" => 10,
+        "m" | "mib" => 20,
+        "g" | "gib" => 30,
+        "t" | "tib" => 40,
+        unit => {
+            return Err(format!(
+                "unknown unit `{unit}`, expected KiB, MiB, GiB or TiB"
+            ));
+        }
+    };
+    let num: u64 = num
+        .parse()
+        .map_err(|_| format!("`{s}` is not a size, such as `512MiB`"))?;
+
+    num.checked_mul(1 << shift)
+        .ok_or_else(|| format!("`{s}` is too large"))
+}
+
 /// `Debug` does not print the token: `Zeroizing`'s does not since 1.9.1.
 #[derive(Debug, Clone)]
 pub(crate) struct GithubToken(pub(crate) Zeroizing<Box<str>>);
@@ -826,9 +877,12 @@ impl Default for RateLimit {
     }
 }
 
+fn secret_string(value: &str) -> Result<SecretString, Infallible> {
+    Ok(SecretString::from_string(value.to_owned()))
+}
+
 /// Strategy for installing the package
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct StrategyWrapped(pub(crate) Strategy);
 
 impl StrategyWrapped {
@@ -1080,6 +1134,28 @@ mod test {
     use super::*;
 
     #[test]
+    fn mirror_value_is_not_printed() {
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "mirrors")
+            .unwrap();
+        assert!(arg.is_hide_env_values_set());
+        assert!(
+            !format!(
+                "{:?}",
+                Args::parse_from([
+                    "cargo-binstall",
+                    "--mirror",
+                    "a=https://u:secret-p@m/",
+                    "ripgrep"
+                ])
+            )
+            .contains("secret-p")
+        );
+    }
+
+    #[test]
     fn verify_cli() {
         Args::command().debug_assert()
     }
@@ -1095,6 +1171,21 @@ mod test {
 
         let token = GithubToken::from("ghp_secret-token");
         assert!(!format!("{token:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn test_parse_unpack_size() {
+        assert_eq!(parse_unpack_size("0"), Ok(0));
+        assert_eq!(parse_unpack_size("1234"), Ok(1234));
+        assert_eq!(parse_unpack_size("512MiB"), Ok(512 << 20));
+        assert_eq!(parse_unpack_size("2 GiB"), Ok(2 << 30));
+        assert_eq!(parse_unpack_size("3g"), Ok(3 << 30));
+        assert_eq!(parse_unpack_size("1T"), Ok(1 << 40));
+        assert_eq!(parse_unpack_size("Unlimited"), Ok(u64::MAX));
+
+        for bad in ["", "MiB", "1.5GiB", "-1", "1PiB", "99999999999TiB"] {
+            assert!(parse_unpack_size(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

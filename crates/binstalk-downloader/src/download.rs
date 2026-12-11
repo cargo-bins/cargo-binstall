@@ -29,8 +29,15 @@ pub use extracted_files::{ExtractedFiles, ExtractedFilesEntry};
 
 mod zip_extraction;
 
+mod extract_fs;
+use extract_fs::ExtractDir;
+
 mod resumable;
 use resumable::resumable_stream;
+
+mod unpack_limit;
+use unpack_limit::UnpackBudget;
+pub use unpack_limit::UnpackLimit;
 
 #[derive(Debug, ThisError)]
 #[non_exhaustive]
@@ -40,6 +47,14 @@ pub enum DownloadError {
 
     #[error("Failed to download from remote: {0}")]
     Remote(#[from] RemoteError),
+
+    /// Extraction would have written more than the download's
+    /// [`UnpackLimit`] allows, which is most likely a decompression bomb.
+    #[error(
+        "Extraction would write more than {} MiB, refusing to extract further (possible decompression bomb)",
+        *limit as f64 / (1024.0 * 1024.0)
+    )]
+    UnpackLimitExceeded { limit: u64 },
 
     /// A generic I/O error.
     ///
@@ -174,6 +189,19 @@ async fn collect_bytes(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes.freeze())
+}
+
+/// Where a single binary goes: the file `path`, in the dir it is in.
+fn bin_dir_and_name(path: &Path, budget: UnpackBudget) -> (ExtractDir, &Path) {
+    (
+        ExtractDir::new(
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+            budget,
+        ),
+        Path::new(path.file_name().unwrap_or_default()),
+    )
 }
 
 pub struct Download<'a> {
@@ -364,20 +392,32 @@ impl Download<'_> {
             path: &Path,
         ) -> Result<ExtractedFiles, DownloadError> {
             let has_data_verifier = this.data_verifier.is_some();
+            let budget = UnpackBudget::new(match &this.content {
+                DownloadContent::ToIssue { client, .. } => client.unpack_limit(),
+                DownloadContent::Got(response) => response.unpack_limit,
+                DownloadContent::Response(response) => response.unpack_limit,
+            });
             let mut stream = this.get_stream().await?;
 
             debug!("Downloading and extracting to: '{}'", path.display());
 
             let res = match fmt.decompose() {
                 PkgFmtDecomposed::Tar(fmt) => {
-                    extract_tar_based_stream(&mut stream, path, fmt).await
+                    extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
                 }
-                PkgFmtDecomposed::Bin => extract_bin(&mut stream, path).await,
+                PkgFmtDecomposed::Bin => {
+                    let (dir, name) = bin_dir_and_name(path, budget);
+                    extract_bin(&mut stream, dir, name).await
+                }
                 PkgFmtDecomposed::CompressedBin(fmt) => {
-                    extract_compressed_bin(&mut stream, path, fmt).await
+                    let (dir, name) = bin_dir_and_name(path, budget);
+                    extract_compressed_bin(&mut stream, dir, name, fmt).await
                 }
-                PkgFmtDecomposed::Zip => extract_zip(&mut stream, path).await,
-            };
+                PkgFmtDecomposed::Zip => {
+                    extract_zip(&mut stream, ExtractDir::new(path, budget)).await
+                }
+            }
+            .map(ExtractDir::into_extracted_files);
 
             if has_data_verifier {
                 consume_stream(&mut stream).await;
@@ -407,12 +447,22 @@ impl Download<'_> {
 mod test {
     use super::*;
 
+    use binstalk_types::TempDir;
     use std::{
         collections::{HashMap, HashSet},
         ffi::OsStr,
         num::NonZeroU16,
     };
-    use tempfile::tempdir;
+
+    #[test]
+    fn bin_is_extracted_in_the_dir_it_is_in() {
+        let budget = || UnpackBudget::new(UnpackLimit::DEFAULT);
+        for (path, dir) in [("foo", "."), ("/a/b", "/a"), ("a/b", "a")] {
+            let (extract_dir, name) = bin_dir_and_name(Path::new(path), budget());
+            assert_eq!(extract_dir.root(), Path::new(dir), "{path}");
+            assert_eq!(name, Path::new(path).file_name().unwrap(), "{path}");
+        }
+    }
 
     #[tokio::test]
     async fn test_and_extract() {
@@ -432,7 +482,7 @@ mod test {
 
         let extracted_files =
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
-                .and_extract(PkgFmt::Tgz, tempdir().unwrap())
+                .and_extract(PkgFmt::Tgz, TempDir::new().unwrap())
                 .await
                 .unwrap();
 
@@ -460,7 +510,7 @@ mod test {
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";
 
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
-            .and_extract(PkgFmt::Txz, tempdir().unwrap())
+            .and_extract(PkgFmt::Txz, TempDir::new().unwrap())
             .await
             .unwrap();
 
@@ -516,7 +566,7 @@ mod test {
 
         for (sccache_url, fmt) in sccache_config {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract(fmt, tempdir().unwrap())
+                .and_extract(fmt, TempDir::new().unwrap())
                 .await
                 .unwrap();
 

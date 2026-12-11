@@ -315,12 +315,16 @@ impl QuickInstallFound {
 impl Found for QuickInstallFound {
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
         let response = self.response.take();
-        // Its URLs are per crate, so it is never shared with other crates.
-        let ret = self.download_and_extract(response, dst).await.map(|files| {
+        // Its URLs are per crate, so it is not kept in `FetchContext`.
+        let ret = Extracted::extract_to(&self.fetcher.data.context, dst, async |dir| {
+            self.download_and_extract(response, dir).await
+        })
+        .await
+        .map(|extracted| {
             vec![Fetched {
                 bin: None,
                 meta: self.target_meta(),
-                extracted: Arc::new(Extracted::new(dst.to_path_buf(), files)),
+                extracted: Arc::new(extracted),
             }]
         });
 

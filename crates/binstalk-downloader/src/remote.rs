@@ -18,6 +18,8 @@ use tracing::{debug, info, instrument};
 pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
 pub use url::Url;
 
+pub use crate::download::UnpackLimit;
+
 mod delay_request;
 use delay_request::DelayRequest;
 
@@ -37,7 +39,7 @@ pub use mirror::{Mirror, MirrorError};
 mod proxy;
 
 mod request_builder;
-pub use request_builder::{Body, GetResponse, RequestBuilder, Response};
+pub use request_builder::{Body, GetResponse, RequestBuilder, Response, sensitive_header_value};
 
 mod tls_version;
 pub use tls_version::TLSVersion;
@@ -102,19 +104,47 @@ pub struct HttpError {
     method: reqwest::Method,
     url: url::Url,
     #[source]
-    err: reqwest::Error,
+    err: HttpErrorKind,
 }
 
 impl HttpError {
     /// Returns true if the error is from [`Response::error_for_status`].
     pub fn is_status(&self) -> bool {
-        self.err.is_status()
+        self.status().is_some()
     }
 
     /// The status the server answered with, if the error is from
     /// [`Response::error_for_status`].
     pub fn status(&self) -> Option<StatusCode> {
-        self.err.status()
+        match &self.err {
+            HttpErrorKind::Reqwest(err) => err.status(),
+            HttpErrorKind::Status(status) => Some(*status),
+        }
+    }
+}
+
+#[derive(Debug, ThisError)]
+enum HttpErrorKind {
+    #[error(transparent)]
+    Reqwest(#[from] reqwest::Error),
+
+    /// A status that is not a success, but that
+    /// [`reqwest::Response::error_for_status`] lets through since it is
+    /// neither 4xx nor 5xx, e.g. the 618 GitHub sometimes answers with.
+    #[error("HTTP status error ({0})")]
+    Status(StatusCode),
+}
+
+impl HttpErrorKind {
+    /// `Err` unless `response` is a success.
+    fn check_status(response: &reqwest::Response) -> Result<(), Self> {
+        response.error_for_status_ref()?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(Self::Status(status))
+        }
     }
 }
 
@@ -123,6 +153,7 @@ struct Inner {
     client: reqwest::Client,
     service: DelayRequest,
     mirrors: Mirrors,
+    unpack_limit: UnpackLimit,
 }
 
 #[derive(Clone, Debug)]
@@ -232,7 +263,11 @@ impl Client {
     }
 
     fn from_client_builder(
-        ClientBuilder { inner, mirrors }: ClientBuilder,
+        ClientBuilder {
+            inner,
+            mirrors,
+            unpack_limit,
+        }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
     ) -> Result<Self, Error> {
@@ -246,7 +281,13 @@ impl Client {
                 client,
             ),
             mirrors: mirrors.into(),
+            unpack_limit,
         })))
+    }
+
+    /// The limit set by [`ClientBuilder::unpack_limit`].
+    pub fn unpack_limit(&self) -> UnpackLimit {
+        self.0.unpack_limit
     }
 
     /// Whether requests for `url` are sent to a [`Mirror`].
@@ -396,12 +437,13 @@ impl Client {
                     Error::Http(Box::new(HttpError {
                         method: request.method().clone(),
                         url: request.url().clone(),
-                        err,
+                        err: err.into(),
                     }))
                 })
             })
             .map(move |response| {
-                let response = response?;
+                let mut response = response?;
+                response.unpack_limit = self.unpack_limit();
                 if error_for_status {
                     response.error_for_status()
                 } else {
@@ -432,7 +474,7 @@ impl Client {
         };
 
         let retry_with_get = match &res {
-            Err(Error::Http(http_error)) => http_error.err.status().is_some_and(is_retryable),
+            Err(Error::Http(http_error)) => http_error.status().is_some_and(is_retryable),
             Ok(response) => is_retryable(response.status()),
             Err(_) => false,
         };
@@ -601,6 +643,8 @@ fn parse_header_ratelimit_reset_with_current_time(
 mod tests {
     use super::*;
 
+    use binstalk_types::SecretString;
+
     use crate::test_server::{TestServer, empty_response};
 
     fn epoch(secs: u64) -> Duration {
@@ -645,7 +689,7 @@ mod tests {
         let request = test_client(false)
             .get(url)
             .header("Accept", "text/plain")
-            .sensitive_header("Authorization", "secret-token");
+            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -654,6 +698,13 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
+
+        let token = SecretString::from_string("secret-token".into());
+        let ptr = token.as_ptr();
+        let value = sensitive_header_value(token).unwrap();
+        assert!(value.is_sensitive());
+        // Moved, not copied.
+        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     #[cfg(feature = "hickory-dns")]
@@ -930,6 +981,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_unknown_non_success_status() {
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve([empty_response("618 Unknown")]);
+
+        let err = test_client(true).get(url).send(true).await.unwrap_err();
+        let Error::Http(err) = err else {
+            panic!("expected an http error, got {err:?}")
+        };
+        assert_eq!(err.status(), Some(StatusCode::from_u16(618).unwrap()));
+        assert_eq!(server.requests().await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn https_only_rejects_plaintext_http_by_default() {
         // No server is needed here: with `https_only` the request is rejected
         // before any connection is attempted.
@@ -1011,7 +1076,7 @@ mod tests {
             panic!("expected an http error, got {err:?}")
         };
         assert_eq!(err.method, Method::HEAD);
-        assert_eq!(err.err.status(), Some(StatusCode::NOT_FOUND));
+        assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
         assert_eq!(server.requests().await.len(), 1);
     }
 
