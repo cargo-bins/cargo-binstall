@@ -62,7 +62,24 @@ runs:
       RUNNER_TARGET="${RUNNER_TARGET%" (default)"}"
       echo "target=$RUNNER_TARGET" >>"$GITHUB_OUTPUT"
     shell: bash
-    
+
+  # Windows runner images since 20261207 have no unzip, which
+  # taiki-e/install-action needs for .zip releases such as just's.
+  # Windows' own tar.exe (bsdtar) extracts zip files, so it stands in.
+  - name: Provide unzip on Windows
+    if: runner.os == 'Windows'
+    # GITHUB_PATH only gets a fixed directory under RUNNER_TEMP.
+    run: | # zizmor: ignore[github-env]
+      set -euxo pipefail
+      if ! command -v unzip >/dev/null; then
+        dir="$(cygpath -u "$RUNNER_TEMP")/unzip"
+        mkdir -p "$dir"
+        # install-action only runs `unzip -q FILE`: refuse anything else.
+        printf '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -q ] || { echo "unzip stand-in: only -q FILE is supported" >&2; exit 2; }\nexec %s -xf "$2"\n' "$(cygpath -S)/tar.exe" >"$dir/unzip"
+        cygpath -w "$dir" >>"$GITHUB_PATH"
+      fi
+    shell: bash
+
   - name: Install tools
     uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
     with:

@@ -27,7 +27,10 @@ use compact_str::CompactString;
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
-use binstalk_types::cargo_toml_binstall::{PkgFmt, SigningAlgorithm};
+use binstalk_types::{
+    TempDir, WeakTempDir,
+    cargo_toml_binstall::{PkgFmt, SigningAlgorithm},
+};
 
 use crate::{Extracted, FetchError, RepoInfo};
 
@@ -52,6 +55,8 @@ pub struct FetchContext {
     packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
     /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub(crate) keep_extracted: bool,
+    /// The install's temp dir, which packages are extracted in.
+    pub(crate) temp_dir: Option<WeakTempDir>,
 }
 
 impl fmt::Debug for FetchContext {
@@ -64,6 +69,14 @@ impl FetchContext {
     /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub fn keep_extracted(mut self, keep: bool) -> Self {
         self.keep_extracted = keep;
+        self
+    }
+
+    /// The install's temp dir, which packages are extracted in: each is
+    /// removed before it, see [`TempDir::with_prefix_in_temp_dir`]. It is not
+    /// kept from being removed by this.
+    pub fn temp_dir(mut self, temp_dir: &TempDir) -> Self {
+        self.temp_dir = Some(temp_dir.downgrade());
         self
     }
 
@@ -119,7 +132,7 @@ impl FetchContext {
         self.packages
             .get(&id)
             .get_or_try_init(async || {
-                Extracted::extract_to(dst, self.keep_extracted, extract)
+                Extracted::extract_to(self, dst, extract)
                     .await
                     .map(Arc::new)
             })
@@ -249,13 +262,14 @@ mod test {
 
     #[test]
     fn failed_extraction_is_removed_and_retried() {
+        let root = TempDir::new().unwrap();
+        // Without `temp_dir`: extracted next to `dst`.
         let context = FetchContext::default();
         let id = PackageId {
             url: Url::parse("https://example.com/pkg.tgz").unwrap(),
             pkg_fmt: PkgFmt::Tgz,
             signing: None,
         };
-        let root = binstalk_types::TempDir::new().unwrap();
         let dst = root.path().join("a");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -278,15 +292,16 @@ mod test {
                 .await
                 .unwrap_err();
             assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
-            // Removed before the error is returned.
-            assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
         });
+        // Waits for the removals on the blocking pool.
+        drop(rt);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 
     #[test]
-    fn cancelled_extraction_is_left_to_the_install_temp_dir() {
-        let context = Arc::new(FetchContext::default());
-        let root = binstalk_types::TempDir::new().unwrap();
+    fn cancelled_extraction_is_removed() {
+        let root = TempDir::new().unwrap();
+        let context = Arc::new(FetchContext::default().temp_dir(&root));
         let dst = root.path().join("a");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -312,10 +327,8 @@ mod test {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
         });
-        // Waits for any removal on the blocking pool.
+        // Waits for the removal on the blocking pool.
         drop(rt);
-        // Nothing removes it but the install's temp dir: removing it too
-        // races with that, which on Windows leaves the latter behind.
-        assert!(std::fs::read_dir(root.path()).unwrap().next().is_some());
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }

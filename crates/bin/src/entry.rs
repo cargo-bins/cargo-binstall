@@ -312,7 +312,11 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Arc::new(FetchContext::default().keep_extracted(args.no_cleanup)),
+        fetch_context: Arc::new(
+            FetchContext::default()
+                .keep_extracted(args.no_cleanup)
+                .temp_dir(&temp_dir),
+        ),
     });
 
     // Destruct args before any async function to reduce size of the future

@@ -1,4 +1,5 @@
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -7,7 +8,7 @@ use binstalk_downloader::download::{DownloadError, ExtractedFiles};
 use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
 use compact_str::CompactString;
 
-use crate::FetchError;
+use crate::{FetchContext, FetchError};
 
 /// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
 /// extracted, maybe for other crates in the same package too.
@@ -19,29 +20,38 @@ pub struct Extracted {
 
 impl Extracted {
     /// Extract it with `extract` to a new temporary directory next to `dst`,
-    /// named after it: what a failed extraction wrote, which can be as much
-    /// as the unpack limit for a decompression bomb, is removed before this
-    /// returns, unless `keep` (`--no-cleanup`). One that extracted is
-    /// removed with the install's temp dir.
+    /// named after it, in [`FetchContext::temp_dir`] if set: what a failed
+    /// extraction wrote, which can be as much as the unpack limit for a
+    /// decompression bomb, is removed in the background, unless
+    /// [`FetchContext::keep_extracted`] (`--no-cleanup`), and so is a
+    /// cancelled one. One that extracted is removed with the install's temp
+    /// dir.
     pub(crate) async fn extract_to(
+        context: &FetchContext,
         dst: &Path,
-        keep: bool,
         extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
     ) -> Result<Self, FetchError> {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
-        // Left to the install's temp dir it is in, also when this is
-        // cancelled: removing it on its own as well races with removing
-        // that, which on Windows leaves the latter behind.
-        let temp_dir = TempDir::with_prefix_in(name, parent)
-            .map_err(DownloadError::from)?
-            .keep();
+        let temp_dir = match &context.temp_dir {
+            // Removed before the install's temp dir, which is only gone if
+            // the install is aborted.
+            Some(outer) => match outer.upgrade() {
+                Some(outer) => {
+                    debug_assert_eq!(parent, outer.path());
+                    TempDir::with_prefix_in_temp_dir(name, &outer)
+                }
+                None => Err(io::ErrorKind::NotFound.into()),
+            },
+            None => TempDir::with_prefix_in(name, parent),
+        }
+        .map_err(DownloadError::from)?;
         // A package of a single binary is extracted to the file `dir`.
-        let dir = temp_dir.join(name);
+        let dir = temp_dir.path().join(name);
         let res = extract(&dir).await;
-        if res.is_err() && !keep {
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(temp_dir)).await;
+        if res.is_ok() || context.keep_extracted {
+            temp_dir.keep();
         }
         res.map(|files| Self { dir, files })
     }

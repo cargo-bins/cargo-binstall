@@ -5,4 +5,4 @@ pub mod temp_dir;
 
 pub use maybe_owned;
 pub use secrets::{RedactUrl, Redacted, SecretString, SecretUrl, ZeroizableUrl, redact_url};
-pub use temp_dir::TempDir;
+pub use temp_dir::{TempDir, WeakTempDir};
