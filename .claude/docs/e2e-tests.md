@@ -24,13 +24,13 @@ bash e2e-tests/run_tests.sh http-faults target/debug/cargo-binstall
 `crates/bin` needs a toolchain >= its `rust-version`; if the local stable is
 older, `rustup toolchain install stable` (or the pinned version) first.
 
-Tests that serve the packages from a local HTTPS server (`HttpsServer` in `lib/e2e.py`,
-needs python3) are quick to run while
-iterating, e.g. `http-faults`, `target-arch`, `signing`, `unpack-limit`,
-`mirror`, `per-bin-pkg-url`, `host-compat` (Linux); `shared-package` and
-`candidate-repos` still resolve crates on crates.io. The rest hit crates.io /
-GitHub and may need `GITHUB_TOKEN` to avoid rate limits. `artifactory-mirror`
-needs docker and only runs in CI.
+Tests that serve the packages from a local HTTPS server (`HttpsServer` in
+`lib/e2e.py`, needs python3) are quick to run while iterating, e.g. `http-
+faults`, `target-arch`, `signing`, `unpack-limit`, `mirror`, `per-bin-pkg-url`,
+`host-compat` (Linux); `shared-package` and `candidate-repos` still resolve
+crates on crates.io. The rest hit crates.io / GitHub and may need
+`GITHUB_TOKEN` to avoid rate limits. `artifactory-mirror` needs docker and only
+runs in CI.
 
 ## What they assert on
 
