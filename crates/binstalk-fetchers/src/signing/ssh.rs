@@ -7,11 +7,11 @@ use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
 use signature::Verifier;
 use ssh_key::{
-    HashAlg, PublicKey, Signature, SshSig,
-    public::KeyData,
+    EcdsaCurve, HashAlg, PublicKey, Signature, SshSig,
+    public::{KeyData, RsaPublicKey},
     sha2::{Sha256, Sha512, digest::DynDigest},
 };
-use tracing::{error, trace};
+use tracing::{error, trace, warn};
 
 use crate::FetchError;
 
@@ -65,10 +65,7 @@ impl SshVerifier {
         match key.key_data() {
             KeyData::Ed25519(_) | KeyData::Ecdsa(_) => (),
             KeyData::Rsa(rsa) => {
-                let bits = match rsa.n.as_positive_bytes() {
-                    Some(n @ [first, ..]) => n.len() * 8 - first.leading_zeros() as usize,
-                    _ => 0,
-                };
+                let bits = rsa_bits(rsa);
                 // The `rsa` crate verifies keys of at most 4096 bits.
                 if !(2048..=4096).contains(&bits) {
                     error!("RSA key has {bits} bits, only 2048 to 4096 are supported");
@@ -87,6 +84,11 @@ impl SshVerifier {
                 error!("Unsupported SSH key type {}", key.algorithm());
                 return Err(FetchError::InvalidSignature);
             }
+        }
+        if let Some(weak) = weak_key(key.key_data()) {
+            warn!(
+                "Package is signed with {weak} key; a 3072-bit or larger RSA key, or an ECDSA P-384 or P-521 key, is recommended"
+            );
         }
 
         Ok(Self {
@@ -160,6 +162,27 @@ fn rewrap(signature: &[u8]) -> Option<Vec<u8>> {
     pem.push(b'\n');
     pem.extend_from_slice(END);
     Some(pem)
+}
+
+fn rsa_bits(rsa: &RsaPublicKey) -> usize {
+    match rsa.n.as_positive_bytes() {
+        Some(n @ [first, ..]) => n.len() * 8 - first.leading_zeros() as usize,
+        _ => 0,
+    }
+}
+
+/// What `key` is, if it is of about 128-bit security or less: such keys are
+/// accepted with a warning.
+fn weak_key(key: &KeyData) -> Option<String> {
+    match key {
+        KeyData::Ed25519(_) => Some("an Ed25519".into()),
+        KeyData::Ecdsa(ecdsa) => (ecdsa.curve() == EcdsaCurve::NistP256).then(|| "a P-256".into()),
+        KeyData::Rsa(rsa) => {
+            let bits = rsa_bits(rsa);
+            (bits < 3072).then(|| format!("a {bits}-bit RSA"))
+        }
+        _ => None,
+    }
 }
 
 struct SshDataVerifier<'a> {
@@ -315,6 +338,29 @@ mod tests {
         let (key, sig) = fixture!("sk-ed25519");
         assert!(SshSig::from_pem(sig).is_ok());
         assert!(SshVerifier::new(key, sig).is_err());
+    }
+
+    #[test]
+    fn weak_keys() {
+        let weak = |name| weak_key(PublicKey::from_openssh(name).unwrap().key_data());
+        let key = |name: &str| {
+            match name {
+                "ed25519" => include_str!("../../tests/ssh/ed25519.pub"),
+                "ecdsa256" => include_str!("../../tests/ssh/ecdsa256.pub"),
+                "ecdsa384" => include_str!("../../tests/ssh/ecdsa384.pub"),
+                "ecdsa521" => include_str!("../../tests/ssh/ecdsa521.pub"),
+                "rsa" => include_str!("../../tests/ssh/rsa.pub"),
+                "rsa-short" => include_str!("../../tests/ssh/rsa-short.pub"),
+                _ => unreachable!(),
+            }
+            .trim()
+        };
+        assert_eq!(weak(key("ed25519")).as_deref(), Some("an Ed25519"));
+        assert_eq!(weak(key("ecdsa256")).as_deref(), Some("a P-256"));
+        assert_eq!(weak(key("rsa-short")).as_deref(), Some("a 2048-bit RSA"));
+        for name in ["ecdsa384", "ecdsa521", "rsa"] {
+            assert_eq!(weak(key(name)), None, "{name}");
+        }
     }
 
     #[test]
