@@ -38,6 +38,7 @@ target="$("$1" -vV | sed -n 's/^build-target: //p')"
     --bin-dir "{ bin }{ binary-ext }" \
     b3sum@1.5.0 cargo-watch@8.4.0
 
+wait_for_https_server
 cat "$HTTPS_SERVER_LOG" "$HTTPS_SERVER_SENT_LOG"
 
 for bin in b3sum cargo-watch; do
@@ -66,6 +67,7 @@ rm -f "$CARGO_HOME"/bin/b3sum* "$CARGO_HOME"/bin/cargo-watch*
     --bin-dir "b3sum{ binary-ext }" \
     b3sum@1.5.0 cargo-watch@8.4.0
 
+wait_for_https_server
 cat "$HTTPS_SERVER_LOG" "$HTTPS_SERVER_SENT_LOG"
 
 for bin in b3sum cargo-watch; do
