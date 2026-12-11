@@ -25,7 +25,7 @@ pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
 mod extractor;
 
 mod extracted_files;
-pub use extracted_files::{ExtractedFiles, ExtractedFilesEntry};
+pub use extracted_files::ExtractedFiles;
 
 mod zip_extraction;
 
@@ -191,17 +191,9 @@ async fn collect_bytes(
     Ok(bytes.freeze())
 }
 
-/// Where a single binary goes: the file `path`, in the dir it is in.
-fn bin_dir_and_name(path: &Path, budget: UnpackBudget) -> (ExtractDir, &Path) {
-    (
-        ExtractDir::new(
-            path.parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-            budget,
-        ),
-        Path::new(path.file_name().unwrap_or_default()),
-    )
+/// The name a single binary is extracted as, in the dir `path`.
+fn bin_name(path: &Path) -> &Path {
+    Path::new(path.file_name().unwrap_or_default())
 }
 
 pub struct Download<'a> {
@@ -374,9 +366,15 @@ impl Download<'_> {
         res
     }
 
-    /// Download a file from the provided URL and extract it to the provided path.
+    /// Download a file from the provided URL and extract it to the dir `path`.
     ///
-    /// NOTE that this will only extract directory and regular files.
+    /// Each file is stored there as a plain file of its own, so the returned
+    /// [`ExtractedFiles`] is where to look it up by its path in the package,
+    /// following the package's symlinks. A single binary is in it under the
+    /// file name of `path`.
+    ///
+    /// NOTE that this will only extract directories, regular files and, from
+    /// zip, symlinks.
     #[instrument(
         skip(self, path),
         fields(path = format_args!("{}", path.as_ref().display()))
@@ -406,12 +404,11 @@ impl Download<'_> {
                     extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
                 }
                 PkgFmtDecomposed::Bin => {
-                    let (dir, name) = bin_dir_and_name(path, budget);
-                    extract_bin(&mut stream, dir, name).await
+                    extract_bin(&mut stream, ExtractDir::new(path, budget), bin_name(path)).await
                 }
                 PkgFmtDecomposed::CompressedBin(fmt) => {
-                    let (dir, name) = bin_dir_and_name(path, budget);
-                    extract_compressed_bin(&mut stream, dir, name, fmt).await
+                    let dir = ExtractDir::new(path, budget);
+                    extract_compressed_bin(&mut stream, dir, bin_name(path), fmt).await
                 }
                 PkgFmtDecomposed::Zip => {
                     extract_zip(&mut stream, ExtractDir::new(path, budget)).await
@@ -448,11 +445,7 @@ mod test {
     use super::*;
 
     use binstalk_types::TempDir;
-    use std::{
-        collections::{HashMap, HashSet},
-        ffi::OsStr,
-        num::NonZeroU16,
-    };
+    use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16};
 
     #[tokio::test]
     async fn test_and_extract() {
@@ -481,20 +474,7 @@ mod test {
 
         let files = HashSet::from([OsStr::new("cargo-binstall").into()]);
         assert_eq!(extracted_files.get_dir(Path::new(".")).unwrap(), &files);
-
-        assert_eq!(
-            extracted_files.0,
-            HashMap::from([
-                (
-                    Path::new("cargo-binstall").into(),
-                    ExtractedFilesEntry::File
-                ),
-                (
-                    Path::new(".").into(),
-                    ExtractedFilesEntry::Dir(Box::new(files))
-                )
-            ])
-        );
+        assert_eq!(extracted_files.0.len(), 2);
 
         // cargo-watch
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";

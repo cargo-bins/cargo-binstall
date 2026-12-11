@@ -22,14 +22,12 @@ pub(super) trait ExtractFs {
     /// Create the directory `path`, with its parents.
     fn create_dir(&mut self, path: &Path) -> io::Result<()>;
 
-    /// Create the file `path`, with its parents, replacing whatever file or
-    /// symlink is already there, and fill it with `content`.
+    /// Create the file `path`, with its parents, replacing whatever is already
+    /// there, and fill it with `content`.
     fn write_file(&mut self, path: &Path, content: &mut dyn Read) -> io::Result<()>;
 
     /// Create `path` as a symlink to `target`, which is relative to the
-    /// directory `path` is in, replacing whatever file or symlink is already
-    /// there.
-    #[cfg(any(unix, target_os = "wasi"))]
+    /// directory `path` is in, replacing whatever is already there.
     fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()>;
 
     /// Copy `content` to an unnamed temporary file outside the extracted tree,
@@ -39,23 +37,25 @@ pub(super) trait ExtractFs {
 
 /// [`ExtractFs`] for a directory on disk.
 ///
-/// It keeps every path inside the directory, takes what it writes from the
-/// download's [`UnpackBudget`] and records what it creates in
-/// [`ExtractedFiles`].
+/// Only files are written to it, each as a plain file of its own, named in
+/// the order they come in, so nothing in the archive decides where on disk
+/// anything goes. The tree the archive describes, with its dirs and symlinks,
+/// is kept in [`ExtractedFiles`] instead. What it writes is taken from the
+/// download's [`UnpackBudget`].
 #[derive(Debug)]
 pub(super) struct ExtractDir {
     root: PathBuf,
-    root_created: bool,
+    files_written: usize,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
 }
 
 impl ExtractDir {
-    /// Extract to `root`, which is created when the first entry is written.
+    /// Extract to `root`, which is created when the first file is written.
     pub(super) fn new(root: &Path, budget: UnpackBudget) -> Self {
         Self {
             root: root.to_owned(),
-            root_created: false,
+            files_written: 0,
             budget,
             extracted_files: ExtractedFiles::new(),
         }
@@ -63,51 +63,6 @@ impl ExtractDir {
 
     pub(super) fn into_extracted_files(self) -> ExtractedFiles {
         self.extracted_files
-    }
-
-    /// Where `name` goes on disk, creating the root first if needed.
-    fn path_of(&mut self, name: &Path) -> io::Result<PathBuf> {
-        if !self.root_created {
-            fs::create_dir_all(&self.root)?;
-            // Canonical so that `create_dir_inside` can compare against it.
-            // On Windows this also adds the `\\?\` prefix, which lifts the
-            // 260-character limit on the paths extracted under it.
-            self.root = self.root.canonicalize()?;
-            self.root_created = true;
-        }
-
-        Ok(self.root.join(name))
-    }
-
-    /// Create `dir` and its parents, after checking that it resolves to
-    /// inside the root, as tar's `unpack_in` does.
-    ///
-    /// Names and symlink targets are normalized before they get here, so no
-    /// symlink this writes leads out of the root, but where `dir` resolves
-    /// is checked on disk rather than trusted. Only the part of `dir` that
-    /// already exists can go through a symlink: what is created below it is
-    /// plain directories.
-    fn create_dir_inside(&self, dir: &Path) -> io::Result<()> {
-        // Not following symlinks, so that a dangling or looping one is
-        // refused here too, like tar's `ensure_dir_created` does.
-        let existing = dir
-            .ancestors()
-            .find(|ancestor| ancestor.symlink_metadata().is_ok())
-            .expect("the root exists");
-        if !existing
-            .canonicalize()
-            .is_ok_and(|existing| existing.starts_with(&self.root))
-        {
-            return Err(io::Error::other(format!(
-                "`{}` does not resolve to inside of the extraction dir",
-                dir.display()
-            )));
-        }
-        fs::create_dir_all(dir)
-    }
-
-    fn create_parent_dir_inside(&self, path: &Path) -> io::Result<()> {
-        self.create_dir_inside(path.parent().unwrap_or(&self.root))
     }
 }
 
@@ -131,27 +86,11 @@ fn entry_name(path: &Path) -> Option<PathBuf> {
     (name != Path::new(".")).then_some(name)
 }
 
-/// Run `create` on `path`, first removing a file or symlink already there.
-fn create_replacing<T>(path: &Path, create: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
-    create(path).or_else(|err| {
-        if err.kind() != io::ErrorKind::AlreadyExists {
-            return Err(err);
-        }
-        fs::remove_file(path)?;
-        create(path)
-    })
-}
-
 impl ExtractFs for ExtractDir {
     fn create_dir(&mut self, path: &Path) -> io::Result<()> {
-        let Some(name) = entry_name(path) else {
-            return Ok(());
-        };
-
-        let path = self.path_of(&name)?;
-        self.create_dir_inside(&path)?;
-        self.extracted_files.add_dir(&name);
-
+        if let Some(name) = entry_name(path) {
+            self.extracted_files.add_dir(&name);
+        }
         Ok(())
     }
 
@@ -159,59 +98,27 @@ impl ExtractFs for ExtractDir {
         let Some(name) = entry_name(path) else {
             return Ok(());
         };
-        let path = self.path_of(&name)?;
-        self.create_parent_dir_inside(&path)?;
 
-        // A later entry replaces an earlier one, as with tar, and a symlink
-        // is replaced rather than written through.
-        let file = create_replacing(&path, |path| File::create_new(path))?;
+        if self.files_written == 0 {
+            fs::create_dir_all(&self.root)?;
+        }
+        let stored_at = self.root.join(self.files_written.to_string());
+        self.files_written += 1;
+
+        let file = File::create_new(&stored_at)?;
         let mut file = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file));
         io::copy(content, &mut file)?;
         file.flush()?;
 
-        self.extracted_files.add_file(&name);
+        self.extracted_files.add_file(&name, stored_at.into());
 
         Ok(())
     }
 
-    #[cfg(any(unix, target_os = "wasi"))]
     fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()> {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink;
-
-        #[cfg(target_os = "wasi")]
-        use std::os::wasi::fs::symlink_path as symlink;
-
-        let Some(name) = entry_name(path) else {
-            return Ok(());
-        };
-
-        let target_bytes = target.as_os_str().as_encoded_bytes();
-        if target_bytes.is_empty() || target_bytes.contains(&0) {
-            warn!("Skip symlink {} with invalid target", name.display());
-            return Ok(());
+        if let Some(name) = entry_name(path) {
+            self.extracted_files.add_symlink(&name, target);
         }
-
-        let Some(target) = target.try_normalize() else {
-            warn!(
-                "Skip symlink {} => {} with target pointing outside, beware of possible malware",
-                name.display(),
-                target.display(),
-            );
-            return Ok(());
-        };
-
-        if name.parent().unwrap_or(Path::new("")).join(&target) == name {
-            warn!("Skip symlink loop {}", name.display());
-            return Ok(());
-        }
-
-        let path = self.path_of(&name)?;
-        self.create_parent_dir_inside(&path)?;
-        create_replacing(&path, |path| symlink(&target, path))?;
-
-        self.extracted_files.add_file(&name);
-
         Ok(())
     }
 
@@ -259,7 +166,6 @@ pub(super) mod mem {
             Ok(())
         }
 
-        #[cfg(any(unix, target_os = "wasi"))]
         fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()> {
             self.0.insert(path.into(), Node::Symlink(target.into()));
             Ok(())
@@ -284,20 +190,25 @@ mod tests {
         ExtractDir::new(root, UnpackBudget::new(UnpackLimit::DEFAULT))
     }
 
+    fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
+        fs::read(files.get_file(Path::new(path)).unwrap()).unwrap()
+    }
+
     #[test]
     fn root_is_created_on_first_write() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("a/b");
 
         let mut dir = extract_dir(&root);
+        dir.create_dir(Path::new("d")).unwrap();
         assert!(!root.exists());
 
-        dir.write_file(Path::new("f"), &mut &b"x"[..]).unwrap();
-        assert_eq!(fs::read(root.join("f")).unwrap(), b"x");
+        dir.write_file(Path::new("d/f"), &mut &b"x"[..]).unwrap();
+        assert_eq!(read(&dir.into_extracted_files(), "d/f"), b"x");
     }
 
     #[test]
-    fn paths_are_kept_inside_the_root() {
+    fn only_plain_files_are_written_inside_the_root() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("out");
 
@@ -305,51 +216,40 @@ mod tests {
         for path in ["../x", "a/../../x", "/abs/f", "a/./../b", ".", ""] {
             dir.write_file(Path::new(path), &mut &b"x"[..]).unwrap();
         }
+        dir.create_dir(Path::new("d")).unwrap();
+        dir.symlink(Path::new("l"), Path::new("b")).unwrap();
 
         let files = dir.into_extracted_files();
-        assert!(files.has_file(Path::new("abs/f")));
-        assert!(files.has_file(Path::new("b")));
-        assert!(root.join("abs/f").is_file());
-        assert!(root.join("b").is_file());
+        assert_eq!(read(&files, "abs/f"), b"x");
+        assert_eq!(read(&files, "b"), b"x");
+        assert_eq!(
+            files.get_file(Path::new("l")),
+            files.get_file(Path::new("b"))
+        );
+        assert!(files.get_dir(Path::new("d")).is_some());
+
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        for entry in fs::read_dir(&root).unwrap() {
+            assert!(entry.unwrap().file_type().unwrap().is_file());
+        }
     }
 
-    /// Should a symlink leading out be in the root, such as one left by an
-    /// earlier extraction, nothing is written through it.
+    /// Should the root have something in it already, such as a symlink
+    /// leading out, nothing is written through it.
     #[cfg(unix)]
     #[test]
-    fn nothing_is_written_through_a_symlink_leading_out() {
+    fn nothing_is_written_through_what_is_in_the_root() {
         let tmp = TempDir::new().unwrap();
         let (root, outside) = (tmp.path().join("out"), tmp.path().join("outside"));
         fs::create_dir_all(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("l")).unwrap();
+        fs::write(&outside, b"original").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("0")).unwrap();
 
-        let mut dir = extract_dir(&root);
-        dir.write_file(Path::new("l/f"), &mut &b"x"[..])
+        extract_dir(&root)
+            .write_file(Path::new("f"), &mut &b"x"[..])
             .unwrap_err();
-        dir.create_dir(Path::new("l/d")).unwrap_err();
-        dir.create_dir(Path::new("l")).unwrap_err();
 
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn nothing_is_written_through_a_dangling_symlink_leading_out() {
-        let tmp = TempDir::new().unwrap();
-        let (root, outside) = (tmp.path().join("out"), tmp.path().join("outside"));
-        fs::create_dir_all(&root).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("l")).unwrap();
-
-        let mut dir = extract_dir(&root);
-        let err = dir
-            .write_file(Path::new("l/f"), &mut &b"x"[..])
-            .unwrap_err();
-        assert!(err.to_string().contains("extraction dir"), "{err}");
-        dir.create_dir(Path::new("l/d")).unwrap_err();
-
-        assert!(!outside.exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
     }
 
     #[test]
@@ -360,7 +260,7 @@ mod tests {
         dir.write_file(Path::new("f"), &mut &b"1"[..]).unwrap();
         dir.write_file(Path::new("f"), &mut &b"2"[..]).unwrap();
 
-        assert_eq!(fs::read(tmp.path().join("f")).unwrap(), b"2");
+        assert_eq!(read(&dir.into_extracted_files(), "f"), b"2");
     }
 
     #[test]

@@ -287,7 +287,8 @@ mod tests {
             matches!(err, DownloadError::UnpackLimitExceeded { .. }),
             "{err:?}"
         );
-        let written = fs::metadata(path.join("b")).map_or(0, |m| m.len());
+        // `b` is the second file written.
+        let written = fs::metadata(path.join("1")).map_or(0, |m| m.len());
         assert!(written <= 1 << 19, "{written}");
 
         fs::remove_dir_all(&path).unwrap();
@@ -306,9 +307,9 @@ mod tests {
         for fmt in FMTS {
             let data = compress(fmt, &zeros);
             let tmp = binstalk_types::TempDir::new().unwrap();
-            let path = tmp.path().join("bin");
+            let (failed, ok) = (tmp.path().join("failed"), tmp.path().join("ok"));
 
-            let dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(1 << 20)));
+            let dir = ExtractDir::new(&failed, UnpackBudget::new(UnpackLimit::new(1 << 20)));
             let err = extract_compressed_bin(chunked(data.clone()), dir, Path::new("bin"), fmt)
                 .await
                 .unwrap_err();
@@ -316,14 +317,16 @@ mod tests {
                 matches!(err, DownloadError::UnpackLimitExceeded { limit } if limit == 1 << 20),
                 "{fmt}: {err:?}"
             );
-            let written = fs::metadata(&path).map_or(0, |m| m.len());
+            let written = fs::metadata(failed.join("0")).map_or(0, |m| m.len());
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
-            let dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(4 << 20)));
-            extract_compressed_bin(chunked(data), dir, Path::new("bin"), fmt)
+            let dir = ExtractDir::new(&ok, UnpackBudget::new(UnpackLimit::new(4 << 20)));
+            let files = extract_compressed_bin(chunked(data), dir, Path::new("bin"), fmt)
                 .await
-                .unwrap();
-            assert_eq!(fs::metadata(&path).unwrap().len(), 4 << 20, "{fmt}");
+                .unwrap()
+                .into_extracted_files();
+            let bin = files.get_file(Path::new("bin")).unwrap();
+            assert_eq!(fs::metadata(bin).unwrap().len(), 4 << 20, "{fmt}");
         }
     }
 
@@ -374,7 +377,8 @@ mod tests {
             .await
             .unwrap_err();
 
-        // Nothing writes to `bin` any more, so it can be removed.
-        assert_eq!(fs::metadata(dir.path().join("bin")).unwrap().len(), 2 << 20);
+        // Nothing writes to `bin`, stored as the first file, any more, so it
+        // can be removed.
+        assert_eq!(fs::metadata(dir.path().join("0")).unwrap().len(), 2 << 20);
     }
 }

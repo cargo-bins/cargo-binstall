@@ -205,12 +205,13 @@ pub fn infer_bin_dir_template(
 
 pub struct BinFile {
     pub base_name: CompactString,
+    /// Where the binary is on disk, once [`BinFile::find_source`] found it.
+    /// Until then, where it is in the package, under [`Data::bin_path`].
     pub source: PathBuf,
+    /// Where the binary is in the package.
     pub archive_source_path: PathBuf,
     pub dest: PathBuf,
     pub link: Option<PathBuf>,
-    /// The dir `source` must stay inside of.
-    extracted_dir: PathBuf,
     /// Extra symlinks in the install dir pointing at `dest`, like `link`,
     /// with the binary extension (e.g. `.exe` on Windows).
     ///
@@ -260,12 +261,9 @@ impl BinFile {
         // The download is the binary itself, raw or compressed on its own.
         let is_single_file = data.meta.pkg_fmt.is_some_and(PkgFmt::is_single_file);
 
-        let (source, archive_source_path, extracted_dir) = if is_single_file {
-            (
-                data.bin_path.to_path_buf(),
-                data.bin_path.file_name().unwrap().into(),
-                data.bin_path.parent().unwrap().to_path_buf(),
-            )
+        let archive_source_path = if is_single_file {
+            // As `Download::and_extract` names it.
+            data.bin_path.file_name().unwrap().into()
         } else {
             // Generate install paths
             // Source path is the download dir + the generated binary path
@@ -288,11 +286,7 @@ impl BinFile {
                 path_normalized.push(bin_file_name(base_name, binary_ext));
             }
 
-            (
-                data.bin_path.join(&path_normalized),
-                path_normalized,
-                data.bin_path.to_path_buf(),
-            )
+            path_normalized
         };
 
         // Destination at install dir + base-name{.extension}
@@ -315,11 +309,10 @@ impl BinFile {
 
         Ok(Self {
             base_name: format_compact!("{base_name}{binary_ext}"),
-            source,
+            source: data.bin_path.join(&archive_source_path),
             archive_source_path,
             dest,
             link,
-            extracted_dir,
             aliases,
         })
     }
@@ -360,45 +353,31 @@ impl BinFile {
         }))
     }
 
-    /// Return `Ok` if the source exists, otherwise `Err`.
-    pub fn check_source_exists(
-        &self,
-        has_file: &mut dyn FnMut(&Path) -> bool,
+    /// Find the source in the package with `get_file`, which returns where
+    /// a file in it is on disk, and set [`BinFile::source`] to it.
+    pub fn find_source(
+        &mut self,
+        get_file: &mut dyn FnMut(&Path) -> Option<PathBuf>,
     ) -> Result<(), Error> {
-        if has_file(&self.archive_source_path) {
-            Ok(())
-        } else {
-            Err(Error::BinFileNotFound((&*self.source).into()))
-        }
+        self.source = get_file(&self.archive_source_path)
+            .ok_or_else(|| Error::BinFileNotFound((&*self.source).into()))?;
+        Ok(())
     }
 
-    /// Return the source with symlinks resolved.
-    fn pre_install_bin(&self) -> Result<PathBuf, Error> {
-        let source = match fs::canonicalize(&self.source) {
-            Ok(source) => source,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::BinFileNotFound((&*self.source).into()));
-            }
-            Err(err) => return Err(err.into()),
-        };
-
-        // The archive may contain symlinks, as the bin itself or as a dir on its path, pointing
-        // outside of the extracted dir. Following them would chmod and install a file that does
-        // not come from the archive.
-        if !source.starts_with(fs::canonicalize(&self.extracted_dir)?) {
-            return Err(Error::InvalidSourceFilePath((&*self.source).into()));
-        }
-
+    fn pre_install_bin(&self) -> Result<(), Error> {
         #[cfg(unix)]
-        fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        fs::set_permissions(
+            &self.source,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )?;
 
-        Ok(source)
+        Ok(())
     }
 
     /// The source is left where it is, as it may be installed by other
     /// crates in the same package too.
     pub fn install_bin(&self) -> Result<(), Error> {
-        let source = self.pre_install_bin()?;
+        self.pre_install_bin()?;
 
         debug!(
             "Atomically install file from '{}' to '{}'",
@@ -406,13 +385,13 @@ impl BinFile {
             self.dest.display()
         );
 
-        atomic_install_keep_src(&source, &self.dest)?;
+        atomic_install_keep_src(&self.source, &self.dest)?;
 
         Ok(())
     }
 
     pub fn install_bin_noclobber(&self) -> Result<(), Error> {
-        let source = self.pre_install_bin()?;
+        self.pre_install_bin()?;
 
         debug!(
             "Installing file from '{}' to '{}' only if dst not exists",
@@ -420,7 +399,7 @@ impl BinFile {
             self.dest.display()
         );
 
-        atomic_install_noclobber(&source, &self.dest)?;
+        atomic_install_noclobber(&self.source, &self.dest)?;
 
         Ok(())
     }
@@ -621,102 +600,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    mod symlink {
-        use super::*;
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        fn bin_file(extracted: &Path, archive_source_path: &str, install: &Path) -> BinFile {
-            BinFile {
-                base_name: "bin".into(),
-                source: extracted.join(archive_source_path),
-                archive_source_path: archive_source_path.into(),
-                dest: install.join("bin"),
-                link: None,
-                extracted_dir: extracted.to_path_buf(),
-                aliases: Vec::new(),
-            }
-        }
-
-        /// A tempdir with an `extracted` and an `install` dir, and a file
-        /// `outside` of the extracted dir.
-        fn setup() -> (binstalk_types::TempDir, PathBuf, PathBuf, PathBuf) {
-            let tmp = binstalk_types::TempDir::new().unwrap();
-            let extracted = tmp.path().join("extracted");
-            let install = tmp.path().join("install");
-            fs::create_dir(&extracted).unwrap();
-            fs::create_dir(&install).unwrap();
-
-            let outside = tmp.path().join("outside");
-            fs::write(&outside, b"outside").unwrap();
-            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-
-            (tmp, extracted, install, outside)
-        }
-
-        fn assert_untouched(outside: &Path, install: &Path) {
-            let mode = fs::metadata(outside).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-            assert_eq!(fs::read(outside).unwrap(), b"outside");
-            assert!(fs::symlink_metadata(install.join("bin")).is_err());
-        }
-
-        #[test]
-        fn bin_symlink_outside() {
-            let (_tmp, extracted, install, outside) = setup();
-            symlink(&outside, extracted.join("bin")).unwrap();
-
-            let bin_file = bin_file(&extracted, "bin", &install);
-            for res in [bin_file.install_bin(), bin_file.install_bin_noclobber()] {
-                assert!(
-                    matches!(res, Err(Error::InvalidSourceFilePath(_))),
-                    "{res:?}"
-                );
-            }
-            assert_untouched(&outside, &install);
-        }
-
-        #[test]
-        fn dir_symlink_outside() {
-            let (tmp, extracted, install, outside) = setup();
-            symlink(tmp.path(), extracted.join("dir")).unwrap();
-
-            let bin_file = bin_file(&extracted, "dir/outside", &install);
-            let res = bin_file.install_bin();
-            assert!(
-                matches!(res, Err(Error::InvalidSourceFilePath(_))),
-                "{res:?}"
-            );
-            assert_untouched(&outside, &install);
-        }
-
-        #[test]
-        fn bin_symlink_dangling() {
-            let (_tmp, extracted, install, _outside) = setup();
-            symlink("missing", extracted.join("bin")).unwrap();
-
-            let res = bin_file(&extracted, "bin", &install).install_bin();
-            assert!(matches!(res, Err(Error::BinFileNotFound(_))), "{res:?}");
-        }
-
-        /// A symlink inside of the extracted dir is fine, and its target is
-        /// installed instead of the symlink itself.
-        #[test]
-        fn bin_symlink_inside() {
-            let (_tmp, extracted, install, _outside) = setup();
-            fs::write(extracted.join("real-bin"), b"bin").unwrap();
-            symlink("real-bin", extracted.join("bin")).unwrap();
-
-            bin_file(&extracted, "bin", &install).install_bin().unwrap();
-
-            let installed = install.join("bin");
-            assert!(fs::symlink_metadata(&installed).unwrap().is_file());
-            assert_eq!(fs::read(&installed).unwrap(), b"bin");
-            let mode = fs::metadata(&installed).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o755);
-        }
-    }
-
     mod aliases {
         use super::*;
         use binstalk_types::cargo_toml_binstall::PkgMeta;
@@ -805,7 +688,7 @@ mod tests {
                 let tt = Template::parse("mycrate-dir/{ bin }{ binary-ext }").unwrap();
                 BinFile::new(&data, "mycrate", &tt, &mut |_| false, true, &[])
                     .unwrap()
-                    .source
+                    .archive_source_path
             };
 
             // The file the download was decompressed to is the binary, and
@@ -817,17 +700,10 @@ mod tests {
                 PkgFmt::Xz,
                 PkgFmt::Zst,
             ] {
-                assert_eq!(
-                    source(pkg_fmt),
-                    Path::new("/tmp/pkg/bin-mycrate"),
-                    "{pkg_fmt}"
-                );
+                assert_eq!(source(pkg_fmt), Path::new("bin-mycrate"), "{pkg_fmt}");
             }
 
-            assert_eq!(
-                source(PkgFmt::Tgz),
-                Path::new("/tmp/pkg/bin-mycrate/mycrate-dir/mycrate")
-            );
+            assert_eq!(source(PkgFmt::Tgz), Path::new("mycrate-dir/mycrate"));
         }
 
         #[test]
@@ -931,14 +807,15 @@ mod tests {
                 fs::create_dir(&install).unwrap();
                 fs::write(pkg.join("mycrate"), b"bin").unwrap();
 
-                let bin = new_bin_file(
-                    &pkg.join("mycrate"),
+                let mut bin = new_bin_file(
+                    &pkg,
                     &install,
                     "x86_64-unknown-linux-gnu",
                     no_symlinks,
                     &["mcr"],
                 )
                 .unwrap();
+                bin.find_source(&mut |_| Some(pkg.join("mycrate"))).unwrap();
                 bin.install_bin().unwrap();
                 bin.install_link().unwrap();
 

@@ -344,7 +344,8 @@ fn is_requested(bins: &Option<Vec<CompactString>>, bin: &Bin) -> bool {
         .is_none_or(|bins| bins.iter().any(|b| b == bin.name))
 }
 
-/// Verify that all non-optional `bin_files`, made for `binaries`, exist.
+/// Verify that all non-optional `bin_files`, made for `binaries`, exist, and
+/// find where they are on disk.
 fn verify_bin_files(
     package_info: &PackageInfo,
     binaries: &[&Bin],
@@ -357,12 +358,13 @@ fn verify_bin_files(
     binaries
         .iter()
         .zip(bin_files)
-        .filter_map(|(bin, bin_file)| {
+        .filter_map(|(bin, mut bin_file)| {
             // skip binaries that were not requested by user
             if !is_requested(bins, bin) {
                 return None;
             }
-            match bin_file.check_source_exists(&mut |p| extracted_files.has_file(p)) {
+            match bin_file.find_source(&mut |p| extracted_files.get_file(p).map(Path::to_path_buf))
+            {
                 Ok(()) => Some(Ok(bin_file)),
 
                 // This binary is optional
