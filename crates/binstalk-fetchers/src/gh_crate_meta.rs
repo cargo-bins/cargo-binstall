@@ -615,7 +615,7 @@ impl GhCrateMetaFound {
                 .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
                 .with_data_verifier(data_verifier.as_mut()),
         }
-        .and_extract(resolved.pkg_fmt, dst)
+        .and_extract_flat(resolved.pkg_fmt, dst)
         .await?;
         trace!("validating signature (if any)");
         if data_verifier.validate() {

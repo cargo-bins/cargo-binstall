@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fmt, io, iter,
+    fmt, fs, io, iter,
     path::{self, Component, Path, PathBuf},
 };
 
@@ -262,7 +262,7 @@ impl BinFile {
         let is_single_file = data.meta.pkg_fmt.is_some_and(PkgFmt::is_single_file);
 
         let archive_source_path = if is_single_file {
-            // As `Download::and_extract` names it.
+            // As `Download::and_extract_flat` names it.
             data.bin_path.file_name().unwrap().into()
         } else {
             // Generate install paths
@@ -365,8 +365,19 @@ impl BinFile {
     }
 
     fn pre_install_bin(&self) -> Result<(), Error> {
+        // `source` may be set by the caller, so make sure it is not a symlink
+        // leading anywhere, or a dir.
+        match fs::symlink_metadata(&self.source) {
+            Ok(metadata) if metadata.is_file() => (),
+            Ok(_) => return Err(Error::InvalidSourceFilePath((&*self.source).into())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::BinFileNotFound((&*self.source).into()));
+            }
+            Err(err) => return Err(err.into()),
+        }
+
         #[cfg(unix)]
-        std::fs::set_permissions(
+        fs::set_permissions(
             &self.source,
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         )?;
@@ -380,7 +391,8 @@ impl BinFile {
         self.pre_install_bin()?;
 
         debug!(
-            "Atomically install file from '{}' to '{}'",
+            "Atomically install file '{}' from '{}' to '{}'",
+            self.archive_source_path.display(),
             self.source.display(),
             self.dest.display()
         );
@@ -394,7 +406,8 @@ impl BinFile {
         self.pre_install_bin()?;
 
         debug!(
-            "Installing file from '{}' to '{}' only if dst not exists",
+            "Installing file '{}' from '{}' to '{}' only if dst not exists",
+            self.archive_source_path.display(),
             self.source.display(),
             self.dest.display()
         );
@@ -794,13 +807,42 @@ mod tests {
             }
         }
 
+        /// A `source` set by the caller is installed only if it is a file.
+        #[cfg(unix)]
+        #[test]
+        fn source_must_be_a_file() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let tmp = binstalk_types::TempDir::new().unwrap();
+            let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
+            fs::create_dir(&pkg).unwrap();
+            fs::create_dir(&install).unwrap();
+            let outside = tmp.path().join("outside");
+            fs::write(&outside, b"outside").unwrap();
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+            symlink(&outside, pkg.join("link")).unwrap();
+
+            let mut bin =
+                new_bin_file(&pkg, &install, "x86_64-unknown-linux-gnu", true, &[]).unwrap();
+            for source in [pkg.join("link"), pkg.clone()] {
+                bin.find_source(&mut |_| Some(source.clone())).unwrap();
+                let res = bin.install_bin();
+                assert!(
+                    matches!(res, Err(Error::InvalidSourceFilePath(_))),
+                    "{res:?}"
+                );
+            }
+
+            let mode = fs::metadata(&outside).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(fs::read_dir(&install).unwrap().count(), 0);
+        }
+
         /// Aliases are relative symlinks to the installed binary, so that the
         /// install dir can be moved or copied without breaking them.
         #[cfg(unix)]
         #[test]
         fn aliases_are_relative_symlinks() {
-            use std::fs;
-
             for (no_symlinks, target) in [(true, "mycrate"), (false, "mycrate-v1.2.3")] {
                 let tmp = binstalk_types::TempDir::new().unwrap();
                 let pkg = tmp.path().join("pkg");

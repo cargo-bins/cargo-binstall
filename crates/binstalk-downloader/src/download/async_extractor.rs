@@ -257,6 +257,9 @@ mod tests {
         }
     }
 
+    /// Room in the budget for the names of what is extracted.
+    const NAMES: u64 = 64;
+
     #[tokio::test]
     async fn tar_bomb_is_stopped() {
         // Two files of 1 MiB of zeros, so the cap covers the archive as a
@@ -292,7 +295,10 @@ mod tests {
         assert!(written <= 1 << 19, "{written}");
 
         fs::remove_dir_all(&path).unwrap();
-        let dir = ExtractDir::new(&path, UnpackBudget::new(UnpackLimit::new(2 << 20)));
+        let dir = ExtractDir::new(
+            &path,
+            UnpackBudget::new(UnpackLimit::new((2 << 20) + NAMES)),
+        );
         let extracted = extract_tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
             .await
             .unwrap()
@@ -320,7 +326,7 @@ mod tests {
             let written = fs::metadata(failed.join("0")).map_or(0, |m| m.len());
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
-            let dir = ExtractDir::new(&ok, UnpackBudget::new(UnpackLimit::new(4 << 20)));
+            let dir = ExtractDir::new(&ok, UnpackBudget::new(UnpackLimit::new((4 << 20) + NAMES)));
             let files = extract_compressed_bin(chunked(data), dir, Path::new("bin"), fmt)
                 .await
                 .unwrap()

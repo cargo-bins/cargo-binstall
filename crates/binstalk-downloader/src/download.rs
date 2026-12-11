@@ -379,7 +379,7 @@ impl Download<'_> {
         skip(self, path),
         fields(path = format_args!("{}", path.as_ref().display()))
     )]
-    pub async fn and_extract(
+    pub async fn and_extract_flat(
         self,
         fmt: PkgFmt,
         path: impl AsRef<Path>,
@@ -447,6 +447,10 @@ mod test {
     use binstalk_types::TempDir;
     use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16};
 
+    fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
+        dir.unwrap().collect()
+    }
+
     #[tokio::test]
     async fn test_and_extract() {
         let client = crate::remote::Client::new(
@@ -465,35 +469,36 @@ mod test {
 
         let extracted_files =
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
-                .and_extract(PkgFmt::Tgz, TempDir::new().unwrap())
+                .and_extract_flat(PkgFmt::Tgz, TempDir::new().unwrap())
                 .await
                 .unwrap();
 
         assert!(extracted_files.has_file(Path::new("cargo-binstall")));
         assert!(!extracted_files.has_file(Path::new("1234")));
 
-        let files = HashSet::from([OsStr::new("cargo-binstall").into()]);
-        assert_eq!(extracted_files.get_dir(Path::new(".")).unwrap(), &files);
-        assert_eq!(extracted_files.0.len(), 2);
+        assert_eq!(
+            names(extracted_files.get_dir(Path::new("."))),
+            HashSet::from([OsStr::new("cargo-binstall")])
+        );
 
         // cargo-watch
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";
 
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
-            .and_extract(PkgFmt::Txz, TempDir::new().unwrap())
+            .and_extract_flat(PkgFmt::Txz, TempDir::new().unwrap())
             .await
             .unwrap();
 
         let dir = Path::new("cargo-watch-v8.4.0-aarch64-unknown-linux-gnu");
 
         assert_eq!(
-            extracted_files.get_dir(Path::new(".")).unwrap(),
-            &HashSet::from([dir.as_os_str().into()])
+            names(extracted_files.get_dir(Path::new("."))),
+            HashSet::from([dir.as_os_str()])
         );
 
         assert_eq!(
-            extracted_files.get_dir(dir).unwrap(),
-            &HashSet::from_iter(
+            names(extracted_files.get_dir(dir)),
+            HashSet::from_iter(
                 [
                     "README.md",
                     "LICENSE",
@@ -503,13 +508,12 @@ mod test {
                 ]
                 .iter()
                 .map(OsStr::new)
-                .map(Box::<OsStr>::from)
             ),
         );
 
         assert_eq!(
-            extracted_files.get_dir(&dir.join("completions")).unwrap(),
-            &HashSet::from([OsStr::new("zsh").into()]),
+            names(extracted_files.get_dir(&dir.join("completions"))),
+            HashSet::from([OsStr::new("zsh")]),
         );
 
         assert!(extracted_files.has_file(&dir.join("cargo-watch")));
@@ -536,24 +540,23 @@ mod test {
 
         for (sccache_url, fmt) in sccache_config {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract(fmt, TempDir::new().unwrap())
+                .and_extract_flat(fmt, TempDir::new().unwrap())
                 .await
                 .unwrap();
 
             let dir = Path::new("sccache-v0.3.3-x86_64-pc-windows-msvc");
 
             assert_eq!(
-                extracted_files.get_dir(Path::new(".")).unwrap(),
-                &HashSet::from([dir.as_os_str().into()])
+                names(extracted_files.get_dir(Path::new("."))),
+                HashSet::from([dir.as_os_str()])
             );
 
             assert_eq!(
-                extracted_files.get_dir(dir).unwrap(),
-                &HashSet::from_iter(
+                names(extracted_files.get_dir(dir)),
+                HashSet::from_iter(
                     ["README.md", "LICENSE", "sccache.exe"]
                         .iter()
                         .map(OsStr::new)
-                        .map(Box::<OsStr>::from)
                 ),
             );
         }

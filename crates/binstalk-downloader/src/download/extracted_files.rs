@@ -1,6 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry as HashMapEntry},
+    collections::HashMap,
     ffi::OsStr,
+    fmt, mem,
     path::{Component, Path, PathBuf},
 };
 
@@ -8,151 +9,155 @@ use std::{
 const MAX_SYMLINKS: usize = 40;
 
 #[derive(Debug)]
-#[cfg_attr(test, derive(Eq, PartialEq))]
 pub(super) enum ExtractedFilesEntry {
-    Dir(HashSet<Box<OsStr>>),
-    /// A file, stored on disk at this path.
-    File(Box<Path>),
+    // Boxed so that every entry, most of them files, stays small.
+    #[allow(clippy::box_collection)]
+    Dir(Box<HashMap<Box<OsStr>, ExtractedFilesEntry>>),
+    /// A file, stored on disk as the `n`th file written.
+    File(u32),
     /// A symlink to this target, relative to the dir it is in.
     Symlink(Box<Path>),
 }
 
-impl ExtractedFilesEntry {
-    fn new_dir(file_name: Option<&OsStr>) -> Self {
-        ExtractedFilesEntry::Dir(
-            file_name
-                .map(|file_name| HashSet::from([file_name.into()]))
-                .unwrap_or_default(),
-        )
-    }
-}
-
 /// The tree of an extracted package.
 ///
-/// Only files are on disk, each under a name of its own, so dirs and
-/// symlinks are only here, and the lookups follow symlinks in it.
+/// Only files are on disk, each as a plain file of its own in the dir
+/// extracted to, so dirs and symlinks are only here, and the lookups follow
+/// symlinks in it.
 ///
 /// Paths looked up are relative to the root of the package, which is ".".
-#[derive(Debug)]
-pub struct ExtractedFiles(pub(super) HashMap<Box<Path>, ExtractedFilesEntry>);
+pub struct ExtractedFiles {
+    /// Where the files are stored.
+    dir: Box<Path>,
+    root: ExtractedFilesEntry,
+}
 
 impl ExtractedFiles {
-    pub(super) fn new() -> Self {
-        Self(Default::default())
-    }
-
-    /// * `path` - must be normalized and must not be empty
-    ///
-    /// Whatever is at `path` already is replaced.
-    pub(super) fn add_file(&mut self, path: &Path, stored_at: Box<Path>) {
-        self.0
-            .insert(path.into(), ExtractedFilesEntry::File(stored_at));
-        self.add_dir_if_has_parent(path);
-    }
-
-    /// * `path` - must be normalized and must not be empty
-    ///
-    /// Whatever is at `path` already is replaced.
-    pub(super) fn add_symlink(&mut self, path: &Path, target: &Path) {
-        self.0
-            .insert(path.into(), ExtractedFilesEntry::Symlink(target.into()));
-        self.add_dir_if_has_parent(path);
-    }
-
-    fn add_dir_if_has_parent(&mut self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                self.add_dir_inner(parent, path.file_name());
-                self.add_dir_if_has_parent(parent);
-            } else {
-                self.add_dir_inner(Path::new("."), path.file_name())
-            }
+    pub(super) fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.into(),
+            root: ExtractedFilesEntry::Dir(Default::default()),
         }
     }
 
-    /// * `path` - must be normalized and must not be empty
-    ///
-    /// NOTE that if the entry for the `path` is previously set to a dir,
-    /// it would be replaced with an empty Dir entry.
-    pub(super) fn add_dir(&mut self, path: &Path) {
-        self.add_dir_inner(path, None);
-        self.add_dir_if_has_parent(path);
+    /// Where the `n`th file written is stored.
+    pub(super) fn stored_at(&self, n: u32) -> PathBuf {
+        self.dir.join(n.to_string())
     }
 
-    /// * `path` - must be normalized and must not be empty
-    ///
-    /// NOTE that if the entry for the `path` is previously set to a dir,
-    /// it would be replaced with a Dir entry containing `file_name` if it
-    /// is `Some(..)`, or an empty Dir entry.
-    fn add_dir_inner(&mut self, path: &Path, file_name: Option<&OsStr>) {
-        match self.0.entry(path.into()) {
-            HashMapEntry::Vacant(entry) => {
-                entry.insert(ExtractedFilesEntry::new_dir(file_name));
-            }
-            HashMapEntry::Occupied(entry) => match entry.into_mut() {
-                ExtractedFilesEntry::Dir(hash_set) => {
-                    if let Some(file_name) = file_name {
-                        hash_set.insert(file_name.into());
+    /// Put `entry` at `path`, which must be normalized and must not be
+    /// empty, replacing whatever is there, and whatever on the way that is
+    /// not a dir with an empty one.
+    pub(super) fn add(&mut self, path: &Path, entry: ExtractedFilesEntry) {
+        let mut names = path.iter();
+        let last = names.next_back().expect("path is not empty");
+
+        let mut dir = &mut self.root;
+        for name in names {
+            let ExtractedFilesEntry::Dir(entries) = dir else {
+                unreachable!("only dirs are gone through")
+            };
+            dir = entries
+                .entry(name.into())
+                .and_modify(|entry| {
+                    if !matches!(entry, ExtractedFilesEntry::Dir(_)) {
+                        *entry = ExtractedFilesEntry::Dir(Default::default());
                     }
-                }
-                entry => *entry = ExtractedFilesEntry::new_dir(file_name),
-            },
+                })
+                .or_insert_with(|| ExtractedFilesEntry::Dir(Default::default()));
+        }
+
+        let ExtractedFilesEntry::Dir(entries) = dir else {
+            unreachable!("only dirs are gone through")
+        };
+        match (entries.get(last), entry) {
+            // An existing dir is kept, with what is in it.
+            (Some(ExtractedFilesEntry::Dir(_)), ExtractedFilesEntry::Dir(_)) => (),
+            (_, entry) => {
+                entries.insert(last.into(), entry);
+            }
         }
     }
 
     /// What `path` leads to, following symlinks, or `None` if nothing is
-    /// there, it leads outside of the root, or there are too many symlinks.
+    /// there, it leads outside of the root, goes through something other
+    /// than a dir, or there are too many symlinks.
     fn get_entry(&self, path: &Path) -> Option<&ExtractedFilesEntry> {
         // Names left to look up, the next one last.
         let mut names = Vec::new();
         push_names(&mut names, path)?;
 
-        let mut resolved = PathBuf::new();
+        // What is looked up so far, from the root.
+        let mut walked = vec![&self.root];
         let mut symlinks = 0;
         while let Some(name) = names.pop() {
+            let ExtractedFilesEntry::Dir(entries) = walked.last()? else {
+                return None;
+            };
             if name == ".." {
-                if !resolved.pop() {
+                walked.pop();
+                if walked.is_empty() {
                     return None;
                 }
                 continue;
             }
 
-            resolved.push(name);
-            if let Some(ExtractedFilesEntry::Symlink(target)) = self.0.get(&*resolved) {
-                symlinks += 1;
-                if symlinks > MAX_SYMLINKS {
-                    return None;
+            match entries.get(name)? {
+                ExtractedFilesEntry::Symlink(target) => {
+                    symlinks += 1;
+                    if symlinks > MAX_SYMLINKS {
+                        return None;
+                    }
+                    push_names(&mut names, target)?;
                 }
-                resolved.pop();
-                push_names(&mut names, target)?;
+                entry => walked.push(entry),
             }
         }
 
-        if resolved.as_os_str().is_empty() {
-            resolved.push(".");
-        }
-        self.0.get(&*resolved)
+        walked.pop()
     }
 
     /// The names in the dir `path`, following symlinks.
-    pub fn get_dir(&self, path: &Path) -> Option<&HashSet<Box<OsStr>>> {
+    pub fn get_dir(&self, path: &Path) -> Option<impl Iterator<Item = &OsStr> + use<'_>> {
         match self.get_entry(path)? {
-            ExtractedFilesEntry::Dir(file_names) => Some(file_names),
+            ExtractedFilesEntry::Dir(entries) => Some(entries.keys().map(|name| &**name)),
             _ => None,
         }
     }
 
     /// Where the file `path` is stored on disk, following symlinks.
-    pub fn get_file(&self, path: &Path) -> Option<&Path> {
+    pub fn get_file(&self, path: &Path) -> Option<PathBuf> {
         match self.get_entry(path)? {
-            ExtractedFilesEntry::File(stored_at) => Some(stored_at),
+            ExtractedFilesEntry::File(n) => Some(self.stored_at(*n)),
             _ => None,
         }
     }
 
     /// Whether `path` is a file, following symlinks.
     pub fn has_file(&self, path: &Path) -> bool {
-        self.get_file(path).is_some()
+        matches!(self.get_entry(path), Some(ExtractedFilesEntry::File(_)))
+    }
+}
+
+impl fmt::Debug for ExtractedFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not the tree, which may be as deep as a name is long.
+        f.debug_struct("ExtractedFiles")
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ExtractedFiles {
+    fn drop(&mut self) {
+        // One dir at a time, as dropping the tree as is would take as many
+        // nested calls as it is deep.
+        let mut entries = vec![mem::replace(&mut self.root, ExtractedFilesEntry::File(0))];
+        while let Some(entry) = entries.pop() {
+            if let ExtractedFilesEntry::Dir(dir) = entry {
+                entries.extend(dir.into_values());
+            }
+        }
     }
 }
 
@@ -179,19 +184,23 @@ fn push_names<'a>(names: &mut Vec<&'a OsStr>, path: &'a Path) -> Option<()> {
 mod tests {
     use super::*;
 
+    /// Files are numbered in the order they are listed.
     fn files(entries: &[(&str, Option<&str>)]) -> ExtractedFiles {
-        let mut files = ExtractedFiles::new();
-        for (path, target) in entries {
-            match target {
-                Some(target) => files.add_symlink(Path::new(path), Path::new(target)),
-                None => files.add_file(Path::new(path), Path::new(path).into()),
-            }
+        let mut files = ExtractedFiles::new(Path::new(""));
+        for (n, (path, target)) in (0..).zip(entries) {
+            let entry = match target {
+                Some(target) => ExtractedFilesEntry::Symlink(Path::new(target).into()),
+                None => ExtractedFilesEntry::File(n),
+            };
+            files.add(Path::new(path), entry);
         }
         files
     }
 
-    fn get_file<'a>(files: &'a ExtractedFiles, path: &str) -> Option<&'a str> {
-        files.get_file(Path::new(path)).map(|p| p.to_str().unwrap())
+    fn get_file(files: &ExtractedFiles, path: &str) -> Option<String> {
+        files
+            .get_file(Path::new(path))
+            .map(|p| p.into_os_string().into_string().unwrap())
     }
 
     #[test]
@@ -203,9 +212,9 @@ mod tests {
             ("up", Some("pkg/bin/../..")),
         ]);
 
-        assert_eq!(get_file(&files, "pkg/bin/foo"), Some("pkg-1.0/bin/foo"));
-        assert_eq!(get_file(&files, "pkg/bin/bar"), Some("pkg-1.0/bin/foo"));
-        assert_eq!(get_file(&files, "up/pkg/bin/bar"), Some("pkg-1.0/bin/foo"));
+        assert_eq!(get_file(&files, "pkg/bin/foo").as_deref(), Some("0"));
+        assert_eq!(get_file(&files, "pkg/bin/bar").as_deref(), Some("0"));
+        assert_eq!(get_file(&files, "up/pkg/bin/bar").as_deref(), Some("0"));
         assert!(files.get_dir(Path::new("pkg/bin")).is_some());
         assert!(files.get_dir(Path::new("up")).is_some());
         assert!(!files.has_file(Path::new("pkg")));
@@ -220,28 +229,41 @@ mod tests {
             ("empty", Some("")),
         ]);
 
-        assert_eq!(get_file(&files, "f"), Some("f"));
-        assert_eq!(get_file(&files, "../f"), None);
-        assert_eq!(get_file(&files, "/f"), None);
-        assert_eq!(get_file(&files, "a/up/f"), None);
-        assert_eq!(get_file(&files, "abs"), None);
-        assert_eq!(get_file(&files, "empty/f"), None);
+        assert!(files.has_file(Path::new("f")));
+        assert!(files.has_file(Path::new("./f")));
+        for path in ["../f", "/f", "a/up/f", "abs", "empty/f", ""] {
+            assert!(!files.has_file(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_dirs_are_gone_through() {
+        let mut files = files(&[("x/y", None), ("f", None), ("g", None)]);
+        files.add(Path::new("x"), ExtractedFilesEntry::File(3));
+
+        for path in ["x/y", "f/../g", "missing/../g"] {
+            assert!(!files.has_file(Path::new(path)), "{path}");
+        }
+        assert!(files.has_file(Path::new("x")));
     }
 
     #[test]
     fn symlink_loops_are_not_followed_forever() {
         let files = files(&[("a", Some("b")), ("b", Some("a")), ("c", Some("c/x"))]);
 
-        assert_eq!(get_file(&files, "a"), None);
-        assert_eq!(get_file(&files, "c"), None);
+        assert!(!files.has_file(Path::new("a")));
+        assert!(!files.has_file(Path::new("c")));
     }
 
     #[test]
     fn later_entry_replaces_earlier_one() {
         let mut files = files(&[("x", None), ("x", Some("y")), ("y", None)]);
-        assert_eq!(get_file(&files, "x"), Some("y"));
+        assert_eq!(get_file(&files, "x").as_deref(), Some("2"));
 
-        files.add_file(Path::new("x/z"), Path::new("z").into());
+        files.add(Path::new("x/z"), ExtractedFilesEntry::File(3));
         assert!(files.get_dir(Path::new("x")).is_some());
+
+        files.add(Path::new("x"), ExtractedFilesEntry::Dir(Default::default()));
+        assert!(files.has_file(Path::new("x/z")));
     }
 }

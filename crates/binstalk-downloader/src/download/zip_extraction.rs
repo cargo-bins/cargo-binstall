@@ -392,15 +392,17 @@ mod tests {
     fn non_utf8_target_is_supported() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-        use crate::download::extracted_files::ExtractedFilesEntry;
-
-        let sb = Sandbox::new();
         let target = [0xff, b'x'];
-        let files = sb.extract(&[TestEntry::symlink("l", target)]).unwrap();
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&build_zip(&[TestEntry::symlink("l", target)]))
+            .unwrap();
+
+        let mut mem = MemFs::default();
+        do_extract_zip(f, &mut mem).unwrap();
 
         assert_eq!(
-            files.0[Path::new("l")],
-            ExtractedFilesEntry::Symlink(Path::new(OsStr::from_bytes(&target)).into())
+            mem.0[Path::new("l")],
+            Node::Symlink(OsStr::from_bytes(&target).into())
         );
     }
 }

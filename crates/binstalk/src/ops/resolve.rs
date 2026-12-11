@@ -363,8 +363,7 @@ fn verify_bin_files(
             if !is_requested(bins, bin) {
                 return None;
             }
-            match bin_file.find_source(&mut |p| extracted_files.get_file(p).map(Path::to_path_buf))
-            {
+            match bin_file.find_source(&mut |p| extracted_files.get_file(p)) {
                 Ok(()) => Some(Ok(bin_file)),
 
                 // This binary is optional
@@ -435,7 +434,7 @@ fn collect_bin_files(
         .unwrap_or_else(|| {
             let sole_root_dir = extracted_files
                 .get_dir(Path::new("."))
-                .and_then(|names| names.iter().exactly_one().ok())
+                .and_then(|names| names.exactly_one().ok())
                 .filter(|name| extracted_files.get_dir(Path::new(name)).is_some())
                 .and_then(|name| name.to_str());
             bins::infer_bin_dir_template(

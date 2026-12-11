@@ -11,7 +11,10 @@ use std::{
 use normalize_path::NormalizePath;
 use tracing::warn;
 
-use super::{ExtractedFiles, UnpackBudget};
+use super::{
+    UnpackBudget,
+    extracted_files::{ExtractedFiles, ExtractedFilesEntry},
+};
 
 /// The file system an extractor writes to.
 ///
@@ -45,7 +48,7 @@ pub(super) trait ExtractFs {
 #[derive(Debug)]
 pub(super) struct ExtractDir {
     root: PathBuf,
-    files_written: usize,
+    files_written: u32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
 }
@@ -57,18 +60,35 @@ impl ExtractDir {
             root: root.to_owned(),
             files_written: 0,
             budget,
-            extracted_files: ExtractedFiles::new(),
+            extracted_files: ExtractedFiles::new(root),
         }
     }
 
     pub(super) fn into_extracted_files(self) -> ExtractedFiles {
         self.extracted_files
     }
+
+    /// Add `entry` as `name`, taking what that keeps in memory, about the
+    /// bytes of `name` and of `target`, from the budget.
+    fn add(&mut self, name: &Path, entry: ExtractedFilesEntry, target: &Path) -> io::Result<()> {
+        let mut budget = self.budget.writer(io::sink());
+        budget.write_all(name.as_os_str().as_encoded_bytes())?;
+        budget.write_all(target.as_os_str().as_encoded_bytes())?;
+        self.extracted_files.add(name, entry);
+        Ok(())
+    }
 }
 
 /// `path` relative to the extraction root, or `None` if it points outside
 /// or at the root itself.
 fn entry_name(path: &Path) -> Option<PathBuf> {
+    // Nothing on disk limits names any more, so keep to Linux's `PATH_MAX`,
+    // which also keeps the tree of `ExtractedFiles` from getting too deep.
+    if path.as_os_str().len() > 4096 {
+        warn!("Skip archive entry with a name longer than 4096 bytes");
+        return None;
+    }
+
     // Like tar does, take a rooted path as relative to the extraction root.
     let path: PathBuf = path
         .components()
@@ -88,10 +108,14 @@ fn entry_name(path: &Path) -> Option<PathBuf> {
 
 impl ExtractFs for ExtractDir {
     fn create_dir(&mut self, path: &Path) -> io::Result<()> {
-        if let Some(name) = entry_name(path) {
-            self.extracted_files.add_dir(&name);
+        match entry_name(path) {
+            Some(name) => self.add(
+                &name,
+                ExtractedFilesEntry::Dir(Default::default()),
+                Path::new(""),
+            ),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn write_file(&mut self, path: &Path, content: &mut dyn Read) -> io::Result<()> {
@@ -102,24 +126,25 @@ impl ExtractFs for ExtractDir {
         if self.files_written == 0 {
             fs::create_dir_all(&self.root)?;
         }
-        let stored_at = self.root.join(self.files_written.to_string());
-        self.files_written += 1;
+        let n = self.files_written;
+        self.files_written = n
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("too many files in the archive"))?;
 
-        let file = File::create_new(&stored_at)?;
+        let file = File::create_new(self.extracted_files.stored_at(n))?;
         let mut file = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file));
         io::copy(content, &mut file)?;
         file.flush()?;
+        drop(file);
 
-        self.extracted_files.add_file(&name, stored_at.into());
-
-        Ok(())
+        self.add(&name, ExtractedFilesEntry::File(n), Path::new(""))
     }
 
     fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()> {
-        if let Some(name) = entry_name(path) {
-            self.extracted_files.add_symlink(&name, target);
+        match entry_name(path) {
+            Some(name) => self.add(&name, ExtractedFilesEntry::Symlink(target.into()), target),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn spool(&mut self, content: &mut dyn Read) -> io::Result<File> {
@@ -271,5 +296,41 @@ mod tests {
         dir.spool(&mut &[0; 6][..]).unwrap();
         dir.write_file(Path::new("f"), &mut &[0; 5][..])
             .unwrap_err();
+    }
+
+    #[test]
+    fn names_and_symlink_targets_draw_from_the_budget() {
+        let tmp = TempDir::new().unwrap();
+        let mut dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(10)));
+
+        dir.create_dir(Path::new("dddd")).unwrap();
+        dir.symlink(Path::new("l"), Path::new("tttt")).unwrap();
+        dir.symlink(Path::new("m"), Path::new("t")).unwrap_err();
+    }
+
+    /// Nothing on disk limits how long and deep a name is, so one that is
+    /// too long is skipped, and one as deep as can be is quick to add, look
+    /// up and drop, even on a thread with a small stack.
+    #[test]
+    fn long_and_deep_names() {
+        let tmp = TempDir::new().unwrap();
+        let mut dir = extract_dir(tmp.path());
+
+        let too_long = "a/".repeat(2048) + "f";
+        dir.write_file(Path::new(&too_long), &mut &b"x"[..])
+            .unwrap();
+        let deep = "a/".repeat(2047) + "f";
+        dir.write_file(Path::new(&deep), &mut &b"x"[..]).unwrap();
+
+        let files = dir.into_extracted_files();
+        assert!(!files.has_file(Path::new(&too_long)));
+        assert!(files.has_file(Path::new(&deep)));
+
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || drop(files))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
