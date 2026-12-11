@@ -22,7 +22,8 @@ use std::io::{self, Write};
 
 use super::DownloadError;
 
-/// How many bytes extracting a download may write to disk.
+/// How many bytes extracting a download may write to disk, plus what it keeps
+/// in memory of the package's layout.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct UnpackLimit(u64);
 

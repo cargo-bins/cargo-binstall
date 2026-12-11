@@ -82,7 +82,12 @@ impl ExtractDir {
     /// Add `entry` as `name`, taking what that keeps in memory from the
     /// budget too, as nothing on disk limits it any more.
     fn add(&mut self, name: &Path, entry: ExtractedFilesEntry) -> io::Result<()> {
-        let added = self.extracted_files.add(name, entry)?;
+        let (added, replaced) = self.extracted_files.add(name, entry)?;
+        if let Some(n) = replaced {
+            // So that the same name over and over leaves one file, as when
+            // written in place.
+            fs::remove_file(self.extracted_files.stored_at(n))?;
+        }
         self.budget.take(added)
     }
 }
@@ -276,14 +281,18 @@ mod tests {
     }
 
     #[test]
-    fn later_file_replaces_earlier_one() {
+    fn replaced_files_are_removed() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
 
         dir.write_file(Path::new("f"), &mut &b"1"[..]).unwrap();
         dir.write_file(Path::new("f"), &mut &b"2"[..]).unwrap();
 
-        assert_eq!(read(&dir.into_extracted_files(), "f"), b"2");
+        dir.symlink(Path::new("f"), Path::new("g")).unwrap();
+
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        dir.write_file(Path::new("g"), &mut &b"3"[..]).unwrap();
+        assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
     }
 
     #[test]

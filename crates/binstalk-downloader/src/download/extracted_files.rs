@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    io,
+    io, mem,
     path::{Component, Path, PathBuf},
 };
 
@@ -58,8 +58,13 @@ impl ExtractedFiles {
     /// file or symlink, as with a tar appended to. Anything else, such as a
     /// file in what is a file already, is an error.
     ///
-    /// Returns about how many bytes of memory that takes up.
-    pub(super) fn add(&mut self, path: &Path, entry: ExtractedFilesEntry) -> io::Result<u64> {
+    /// Returns about how many bytes of memory that takes up, and the file
+    /// it replaced, if any, which is no longer needed.
+    pub(super) fn add(
+        &mut self,
+        path: &Path,
+        entry: ExtractedFilesEntry,
+    ) -> io::Result<(u64, Option<u32>)> {
         let target_len = match &entry {
             ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
             _ => 0,
@@ -68,14 +73,14 @@ impl ExtractedFiles {
         // What is already there has its dirs added already.
         if let Some(old) = self.entries.get_mut(path.as_os_str()) {
             return match (old, entry) {
-                (ExtractedFilesEntry::Dir, ExtractedFilesEntry::Dir) => Ok(0),
+                (ExtractedFilesEntry::Dir, ExtractedFilesEntry::Dir) => Ok((0, None)),
                 (ExtractedFilesEntry::Dir, _) | (_, ExtractedFilesEntry::Dir) => {
-                    Err(conflict(path, "both a dir and not one"))
+                    Err(conflict(path, "listed as a dir and as a file or symlink"))
                 }
-                (old, entry) => {
-                    *old = entry;
-                    Ok(target_len)
-                }
+                (old, entry) => match mem::replace(old, entry) {
+                    ExtractedFilesEntry::File(n) => Ok((target_len, Some(n))),
+                    _ => Ok((target_len, None)),
+                },
             };
         }
 
@@ -99,7 +104,7 @@ impl ExtractedFiles {
             self.entries
                 .insert(dir.as_os_str().into(), ExtractedFilesEntry::Dir);
         }
-        Ok(added)
+        Ok((added, None))
     }
 
     /// Where `path` leads, following symlinks, and what is there, or `None`
@@ -205,9 +210,19 @@ mod tests {
                 Some(target) => ExtractedFilesEntry::Symlink(Path::new(target).into()),
                 None => ExtractedFilesEntry::File(n),
             };
-            files.add(Path::new(path), entry).unwrap();
+            add(&mut files, path, entry).unwrap();
         }
         files
+    }
+
+    /// Add `entry` at `path`, normalized as `ExtractDir` does, so that it
+    /// uses the separator of the platform.
+    fn add(
+        files: &mut ExtractedFiles,
+        path: &str,
+        entry: ExtractedFilesEntry,
+    ) -> io::Result<(u64, Option<u32>)> {
+        files.add(&Path::new(path).try_normalize().unwrap(), entry)
     }
 
     fn get_file(files: &ExtractedFiles, path: &str) -> Option<String> {
@@ -283,7 +298,7 @@ mod tests {
     #[test]
     fn dirs_may_be_added_again() {
         let mut files = files(&[("d/f", None)]);
-        files.add(Path::new("d"), ExtractedFilesEntry::Dir).unwrap();
+        add(&mut files, "d", ExtractedFilesEntry::Dir).unwrap();
         assert!(files.has_file(Path::new("d/f")));
         assert_eq!(files.get_dir(Path::new(".")).unwrap().count(), 1);
     }
@@ -299,7 +314,7 @@ mod tests {
             ("d", ExtractedFilesEntry::File(3)),
             ("d", ExtractedFilesEntry::Symlink(Path::new("f").into())),
         ] {
-            files.add(Path::new(path), entry).unwrap_err();
+            add(&mut files, path, entry).unwrap_err();
         }
         assert!(files.has_file(Path::new("l/x")));
     }
