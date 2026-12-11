@@ -38,12 +38,11 @@ target = build_target()
 
 with HttpsServer(serve_dir, routes) as server:
 
-    def install(name, *args, check=True, env=None):
+    def install(name, *args, **kwargs):
         return binstall(
             "--force", "--manifest-path", "manifests/signing-Cargo.toml", "--no-confirm",
             "--strategies", "crate-meta-data", "--skip-signatures", "--targets", target,
-            "--pkg-url", f"{server.url}/{name}", *args, "signing-test",
-            check=check, env=env,
+            "--pkg-url", f"{server.url}/{name}", *args, "signing-test", **kwargs,
         ).returncode
 
     def expect_failure(name, *args):

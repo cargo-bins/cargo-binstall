@@ -125,7 +125,7 @@ class HttpsServer:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(*(os.path.join(cert_dir, f) for f in ["server.pem", "server.key"]))
 
-        handler = functools.partial(_Handler, self, directory=self.directory)
+        handler = functools.partial(_Handler, directory=self.directory)
         try:
             self._httpd = _Server6(self, tls, ("::", 0), handler)
         except OSError:
@@ -148,7 +148,8 @@ class HttpsServer:
         return [r for r in self._requests if path is None or r.path == path]
 
     def downloads(self, path):
-        """How often the whole body of PATH was sent for a GET.
+        """How often the whole body of PATH (or the rest of it, for a range)
+        was sent for a GET.
 
         That tells a download from a request whose response wasn't read: for
         a file larger than the socket buffers hold, that one doesn't count.
@@ -174,6 +175,8 @@ class HttpsServer:
 
 
 class _Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 128
+
     def __init__(self, https_server, tls, *args):
         self.https_server = https_server
         self.tls = tls
@@ -224,9 +227,9 @@ class _Server6(_Server):
 
 
 class _Handler(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, server, *args, **kwargs):
-        self.https_server = server
-        super().__init__(*args, **kwargs)
+    @property
+    def https_server(self):
+        return self.server.https_server
 
     def log_request(self, code="-", size="-"):
         """Leave it to next_action, which logs every request."""
