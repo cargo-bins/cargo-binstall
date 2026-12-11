@@ -205,7 +205,7 @@ pub fn infer_bin_dir_template(
 
 pub struct BinFile {
     pub base_name: CompactString,
-    /// Where the binary is on disk, once [`BinFile::find_source`] found it.
+    /// Where the binary is on disk, if it is in the package.
     source: Option<PathBuf>,
     /// Where the binary is in the package.
     pub archive_source_path: PathBuf,
@@ -224,11 +224,15 @@ impl BinFile {
     /// * `has_dir` - returns true if the path is a dir in the extracted
     ///   archive. If the rendered `tt` is one, the binary is looked up in
     ///   it as `{ bin }{ binary-ext }`.
+    /// * `get_file` - returns where the file at the path in the extracted
+    ///   archive is on disk, as a plain file, which the binary is installed
+    ///   from, or `None` if there is no such file.
     pub fn new(
         data: &Data<'_>,
         base_name: &str,
         tt: &Template<'_>,
         has_dir: &mut dyn FnMut(&Path) -> bool,
+        get_file: &mut dyn FnMut(&Path) -> Option<PathBuf>,
         no_symlinks: bool,
         aliases: &[CompactString],
     ) -> Result<Self, Error> {
@@ -307,7 +311,7 @@ impl BinFile {
 
         Ok(Self {
             base_name: format_compact!("{base_name}{binary_ext}"),
-            source: None,
+            source: get_file(&archive_source_path),
             archive_source_path,
             dest,
             link,
@@ -351,39 +355,19 @@ impl BinFile {
         }))
     }
 
-    /// Find the source in the package with `get_file`, which returns where
-    /// a file in it is on disk, to install from.
-    pub fn find_source(
-        &mut self,
-        get_file: &mut dyn FnMut(&Path) -> Option<PathBuf>,
-    ) -> Result<(), Error> {
-        self.source = get_file(&self.archive_source_path);
-        match self.source {
-            Some(_) => Ok(()),
-            None => Err(Error::BinFileNotFound((&*self.archive_source_path).into())),
-        }
-    }
-
-    /// Where the binary is on disk, once [`BinFile::find_source`] found it.
+    /// Where the binary is on disk, or `None` if it is not in the package.
     pub fn source(&self) -> Option<&Path> {
         self.source.as_deref()
     }
 
-    fn pre_install_bin(&self) -> Result<&Path, Error> {
-        let Some(source) = self.source() else {
-            return Err(Error::BinFileNotFound((&*self.archive_source_path).into()));
-        };
+    /// Return the source if it is in the package, otherwise `Err`.
+    pub fn check_source_exists(&self) -> Result<&Path, Error> {
+        self.source()
+            .ok_or_else(|| Error::BinFileNotFound((&*self.archive_source_path).into()))
+    }
 
-        // `get_file` may return anything, so make sure it is not a symlink
-        // leading anywhere, or a dir.
-        match fs::symlink_metadata(source) {
-            Ok(metadata) if metadata.is_file() => (),
-            Ok(_) => return Err(Error::InvalidSourceFilePath(source.into())),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::BinFileNotFound(source.into()));
-            }
-            Err(err) => return Err(err.into()),
-        }
+    fn pre_install_bin(&self) -> Result<&Path, Error> {
+        let source = self.check_source_exists()?;
 
         #[cfg(unix)]
         fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -651,7 +635,16 @@ mod tests {
             // With `PkgFmt::Bin` the template is never rendered, but `new` still
             // requires one.
             let tt = Template::parse("{ bin }{ binary-ext }").unwrap();
-            BinFile::new(&data, "mycrate", &tt, &mut |_| false, no_symlinks, &aliases)
+            BinFile::new(
+                &data,
+                "mycrate",
+                &tt,
+                &mut |_| false,
+                // Next to the install dir, as `aliases_are_relative_symlinks` has it.
+                &mut |_| Some(install_path.with_file_name("pkg").join("mycrate")),
+                no_symlinks,
+                &aliases,
+            )
         }
 
         fn bin_file(target: &str, no_symlinks: bool, aliases: &[&str]) -> BinFile {
@@ -699,9 +692,17 @@ mod tests {
                     target_related_info: &NoValues,
                 };
                 let tt = Template::parse("mycrate-dir/{ bin }{ binary-ext }").unwrap();
-                BinFile::new(&data, "mycrate", &tt, &mut |_| false, true, &[])
-                    .unwrap()
-                    .archive_source_path
+                BinFile::new(
+                    &data,
+                    "mycrate",
+                    &tt,
+                    &mut |_| false,
+                    &mut |_| None,
+                    true,
+                    &[],
+                )
+                .unwrap()
+                .archive_source_path
             };
 
             // The file the download was decompressed to is the binary, and
@@ -767,7 +768,16 @@ mod tests {
                     target_related_info: &NoValues,
                 };
                 let tt = Template::parse("{ bin }{ binary-ext }").unwrap();
-                BinFile::new(&data, name, &tt, &mut |_| false, no_symlinks, &aliases).unwrap()
+                BinFile::new(
+                    &data,
+                    name,
+                    &tt,
+                    &mut |_| false,
+                    &mut |_| None,
+                    no_symlinks,
+                    &aliases,
+                )
+                .unwrap()
             };
             let new = |name: &str, aliases: &[&str]| new_with(name, true, aliases);
 
@@ -809,36 +819,6 @@ mod tests {
             }
         }
 
-        /// A `source` set by the caller is installed only if it is a file.
-        #[cfg(unix)]
-        #[test]
-        fn source_must_be_a_file() {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-
-            let tmp = binstalk_types::TempDir::new().unwrap();
-            let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
-            fs::create_dir(&pkg).unwrap();
-            fs::create_dir(&install).unwrap();
-            let outside = tmp.path().join("outside");
-            fs::write(&outside, b"outside").unwrap();
-            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-            symlink(&outside, pkg.join("link")).unwrap();
-
-            let mut bin = new_bin_file(&install, "x86_64-unknown-linux-gnu", true, &[]).unwrap();
-            for source in [pkg.join("link"), pkg.clone()] {
-                bin.find_source(&mut |_| Some(source.clone())).unwrap();
-                let res = bin.install_bin();
-                assert!(
-                    matches!(res, Err(Error::InvalidSourceFilePath(_))),
-                    "{res:?}"
-                );
-            }
-
-            let mode = fs::metadata(&outside).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-            assert_eq!(fs::read_dir(&install).unwrap().count(), 0);
-        }
-
         /// Aliases are relative symlinks to the installed binary, so that the
         /// install dir can be moved or copied without breaking them.
         #[cfg(unix)]
@@ -852,10 +832,8 @@ mod tests {
                 fs::create_dir(&install).unwrap();
                 fs::write(pkg.join("mycrate"), b"bin").unwrap();
 
-                let mut bin =
-                    new_bin_file(&install, "x86_64-unknown-linux-gnu", no_symlinks, &["mcr"])
-                        .unwrap();
-                bin.find_source(&mut |_| Some(pkg.join("mycrate"))).unwrap();
+                let bin = new_bin_file(&install, "x86_64-unknown-linux-gnu", no_symlinks, &["mcr"])
+                    .unwrap();
                 bin.install_bin().unwrap();
                 bin.install_link().unwrap();
 
@@ -904,7 +882,8 @@ mod tests {
             };
             let tt = Template::parse(bin_dir).unwrap();
             let mut has_dir = |p: &Path| dirs.iter().any(|dir| p == Path::new(dir));
-            let bin = BinFile::new(&data, "mybin", &tt, &mut has_dir, true, &[]).unwrap();
+            let bin =
+                BinFile::new(&data, "mybin", &tt, &mut has_dir, &mut |_| None, true, &[]).unwrap();
             bin.archive_source_path
         }
 

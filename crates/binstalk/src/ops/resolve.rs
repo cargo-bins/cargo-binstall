@@ -313,13 +313,7 @@ async fn download_extract_and_verify(
             extracted.files(),
         )?;
 
-        bin_files.extend(verify_bin_files(
-            package_info,
-            &binaries,
-            files,
-            extracted.files(),
-            bins,
-        )?);
+        bin_files.extend(verify_bin_files(package_info, &binaries, files, bins)?);
     }
 
     bins::check_aliases_unique(&bin_files)?;
@@ -344,13 +338,11 @@ fn is_requested(bins: &Option<Vec<CompactString>>, bin: &Bin) -> bool {
         .is_none_or(|bins| bins.iter().any(|b| b == bin.name))
 }
 
-/// Verify that all non-optional `bin_files`, made for `binaries`, exist, and
-/// find where they are on disk.
+/// Verify that all non-optional `bin_files`, made for `binaries`, exist.
 fn verify_bin_files(
     package_info: &PackageInfo,
     binaries: &[&Bin],
     bin_files: Vec<bins::BinFile>,
-    extracted_files: &ExtractedFiles,
     bins: &Option<Vec<CompactString>>,
 ) -> Result<Vec<bins::BinFile>, BinstallError> {
     let name = &package_info.name;
@@ -358,13 +350,13 @@ fn verify_bin_files(
     binaries
         .iter()
         .zip(bin_files)
-        .filter_map(|(bin, mut bin_file)| {
+        .filter_map(|(bin, bin_file)| {
             // skip binaries that were not requested by user
             if !is_requested(bins, bin) {
                 return None;
             }
-            match bin_file.find_source(&mut |p| extracted_files.get_file(p)) {
-                Ok(()) => Some(Ok(bin_file)),
+            match bin_file.check_source_exists() {
+                Ok(_) => Some(Ok(bin_file)),
 
                 // This binary is optional
                 Err(err) => {
@@ -468,6 +460,7 @@ fn collect_bin_files(
                 bin.name.as_str(),
                 &template,
                 &mut |p| extracted_files.get_dir(p).is_some(),
+                &mut |p| extracted_files.get_file(p),
                 no_symlinks,
                 aliases,
             )
