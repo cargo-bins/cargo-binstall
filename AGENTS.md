@@ -44,5 +44,16 @@ before pushing.
 - Fewer HTTP requests is a goal; don't trade simplicity for micro-savings.
 - PR descriptions: `Closes #N` / `Fixes #N`, one keyword per issue, verify the issue exists.
 
+## Agent workflow
+
+- Don't comment on GitHub (comments, reviews, replies) on any PR or issue
+  where someone other than the maintainer takes part. Give the maintainer the
+  text instead; agents must not speak for them.
+- Before opening a PR: have the branch reviewed hard by a separate reviewer
+  session (bar in [.claude/docs/review.md](.claude/docs/review.md)) and fix
+  the findings. Then show the maintainer the diff locally in a PR-like view
+  (e.g. `plannotator review`) and address their comments. Open the PR only
+  after that.
+
 Code style: [.claude/docs/code-style.md](.claude/docs/code-style.md).
 Reviews (quality bar, tone, GitHub workflow): [.claude/docs/review.md](.claude/docs/review.md).
