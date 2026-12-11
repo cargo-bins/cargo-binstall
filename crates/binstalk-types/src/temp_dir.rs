@@ -91,12 +91,8 @@ impl TempDir {
     ///
     /// WARNING: This is a blocking operation.
     pub fn with_prefix_in_temp_dir(prefix: impl AsRef<OsStr>, dir: &TempDir) -> io::Result<Self> {
-        let outer = dir.0.as_ref().unwrap();
-        let inner = tempfile::TempDir::with_prefix_in(prefix, outer.path())?;
-        Ok(Self::with_outer(
-            inner,
-            Some(TempDir(Some(Arc::clone(outer)))),
-        ))
+        let inner = tempfile::TempDir::with_prefix_in(prefix, dir.path())?;
+        Ok(Self::with_outer(inner, Some(TempDir(dir.0.clone()))))
     }
 
     fn from_inner(dir: tempfile::TempDir) -> Self {
@@ -193,5 +189,23 @@ mod tests {
         dir.close().unwrap();
         assert!(!path.exists());
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn dropped_handles_do_not_defer_close() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Drops would go to the blocking pool, which is what used to defer close.
+        let _guard = rt.enter();
+        let outer = TempDir::new().unwrap();
+        let path = outer.path().to_owned();
+        drop(outer.downgrade().upgrade());
+        TempDir::with_prefix_in_temp_dir("inner", &outer)
+            .unwrap()
+            .keep();
+
+        outer.close().unwrap();
+        assert!(!path.exists());
     }
 }
