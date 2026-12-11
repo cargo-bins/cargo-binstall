@@ -111,6 +111,30 @@ fn weak_keys() {
     assert_eq!(weak(key!("nistp521")), [None]);
 }
 
+/// The warning names the (sub)key that verified the package, once it has.
+#[test]
+fn weak_key_warning() {
+    let verifier = OpenPgpVerifier::new(key!("dsa-primary"), fixture!("dsa-primary.sig")).unwrap();
+    assert_eq!(verifier.weak_key(), None);
+    let mut data_verifier = verifier.data_verifier();
+    data_verifier.update(&Bytes::from_static(MESSAGE));
+    assert!(data_verifier.validate());
+    drop(data_verifier);
+    // Made by the Ed25519 subkey, not the DSA primary key.
+    let subkey = verifier.certs[0].public_subkeys[0].fingerprint();
+    assert_eq!(
+        verifier.weak_key().unwrap(),
+        format!("an Ed25519 key {subkey:X}; a P-384, P-521 or Ed448 key is recommended")
+    );
+
+    let verifier = OpenPgpVerifier::new(key!("rsa3072"), fixture!("rsa3072.sig")).unwrap();
+    let mut data_verifier = verifier.data_verifier();
+    data_verifier.update(&Bytes::from_static(MESSAGE));
+    assert!(data_verifier.validate());
+    drop(data_verifier);
+    assert_eq!(verifier.weak_key(), None);
+}
+
 #[test]
 fn wrong_key() {
     assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("rsa3072.sig")).is_err());

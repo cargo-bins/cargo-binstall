@@ -36,8 +36,15 @@ pub struct OpenPgpVerifier {
     /// The certificates in the package's `pubkey` that aren't revoked.
     certs: Vec<SignedPublicKey>,
     signatures: Vec<Signature>,
-    /// Index in `certs` of the certificate that verified the package.
-    verified_by: OnceLock<usize>,
+    verified: OnceLock<Verified>,
+}
+
+/// What verified the package.
+struct Verified {
+    /// Index in `certs` of the certificate.
+    cert: usize,
+    /// What is weak about the (sub)key, see [`weak_key`].
+    weak_key: Option<String>,
 }
 
 impl OpenPgpVerifier {
@@ -101,7 +108,7 @@ impl OpenPgpVerifier {
         Ok(Self {
             certs,
             signatures,
-            verified_by: OnceLock::new(),
+            verified: OnceLock::new(),
         })
     }
 
@@ -124,8 +131,17 @@ impl OpenPgpVerifier {
         })
     }
 
+    /// What is weak about the key that verified the package, if anything,
+    /// and what to use instead.
+    pub fn weak_key(&self) -> Option<String> {
+        let weak = self.verified.get()?.weak_key.as_ref()?;
+        Some(format!(
+            "{weak}; a P-384, P-521 or Ed448 key is recommended"
+        ))
+    }
+
     pub fn info(&self) -> String {
-        let cert = &self.certs[self.verified_by.get().copied().unwrap_or_default()];
+        let cert = &self.certs[self.verified.get().map_or(0, |v| v.cert)];
         let fingerprint = cert.fingerprint();
         match cert.details.users.first() {
             Some(user) => format!(
@@ -233,8 +249,8 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     }
 }
 
-/// What `key` is, if it is of about 128-bit security or less: such keys are
-/// accepted with a warning.
+/// What `key` is, if it is an Ed25519, P-256, secp256k1 or under 3072-bit RSA
+/// or DSA key: such keys are accepted with a warning.
 fn weak_key(key: &dyn Key) -> Option<String> {
     match key.public_params() {
         PublicParams::RSA(params) => {
@@ -310,7 +326,7 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
         let OpenPgpVerifier {
             certs,
             signatures,
-            verified_by,
+            verified,
         } = self.verifier;
         for (signature, hasher) in signatures.iter().zip(hashers) {
             let (Some(config), Some(bytes)) = (signature.config(), signature.signature()) else {
@@ -319,7 +335,7 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             let Some(hash) = finish_hash(signature, hasher.into_inner()) else {
                 continue;
             };
-            let verified = certs.iter().enumerate().find_map(|(i, cert)| {
+            let signed_by = certs.iter().enumerate().find_map(|(i, cert)| {
                 signing_keys(cert)
                     .find(|k| {
                         may_be_made_by(signature, *k)
@@ -327,13 +343,10 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
                     })
                     .map(|k| (i, k))
             });
-            if let Some((i, key)) = verified {
-                if let Some(weak) = weak_key(key) {
-                    warn!(
-                        "Package is signed with {weak} key; a 3072-bit or larger RSA key, or an ECDSA P-384 or P-521 or Ed448 key, is recommended"
-                    );
-                }
-                let _ = verified_by.set(i);
+            if let Some((cert, key)) = signed_by {
+                let weak_key =
+                    weak_key(key).map(|weak| format!("{weak} key {:X}", key.fingerprint()));
+                let _ = verified.set(Verified { cert, weak_key });
                 return true;
             }
         }

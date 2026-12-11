@@ -54,6 +54,18 @@ impl SignatureVerifier {
         }
     }
 
+    /// What is weak about the key that made the signature, if anything, and
+    /// what to use instead: such keys are accepted with a warning. Only known
+    /// once the data verifier has validated the data.
+    pub fn weak_key(&self) -> Option<String> {
+        match self {
+            // Minisign offers no stronger classical key than Ed25519.
+            Self::Noop | Self::Minisign(_) => None,
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(v) => v.weak_key(),
+        }
+    }
+
     /// The signature's trusted comment. It is only authenticated once the
     /// data verifier has validated the data.
     pub fn trusted_comment(&self) -> Option<&str> {
