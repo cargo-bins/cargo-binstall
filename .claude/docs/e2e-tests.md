@@ -1,6 +1,7 @@
 # e2e tests
 
-Each `e2e-tests/<name>.sh` runs the built binary against real or local servers.
+Each `e2e-tests/<name>.sh` or `<name>.py` runs the built binary against real or
+local servers; `run_tests.sh` picks the `.py` one if it exists.
 `justfile` lists them (`e2e-test-<name>` recipes, `just e2e-tests` runs all in
 parallel, some are OS-specific).
 
@@ -23,21 +24,21 @@ bash e2e-tests/run_tests.sh http-faults target/debug/cargo-binstall
 `crates/bin` needs a toolchain >= its `rust-version`; if the local stable is
 older, `rustup toolchain install stable` (or the pinned version) first.
 
-Scripts that serve the packages from a local HTTPS server
-(`lib/https-server.sh`, needs python3) are quick to run while iterating:
-`http-faults`, `target-arch`, `signing`, `unpack-limit`, `mirror`,
-`per-bin-pkg-url`, `host-compat` (Linux) use a local manifest;
-`shared-package` and `candidate-repos` still resolve crates on crates.io.
-The rest hit crates.io / GitHub and may need `GITHUB_TOKEN` to avoid rate
-limits. `artifactory-mirror` needs docker and only runs in CI.
+Tests that serve the packages from a local HTTPS server (`HttpsServer` in `lib/e2e.py`,
+needs python3) are quick to run while
+iterating, e.g. `http-faults`, `target-arch`, `signing`, `unpack-limit`,
+`mirror`, `per-bin-pkg-url`, `host-compat` (Linux); `shared-package` and
+`candidate-repos` still resolve crates on crates.io. The rest hit crates.io /
+GitHub and may need `GITHUB_TOKEN` to avoid rate limits. `artifactory-mirror`
+needs docker and only runs in CI.
 
 ## What they assert on
 
 - **Log text.** Scripts grep cargo-binstall's output (e.g. `pkg-url-hint.sh`).
   Before changing a `debug!`/`info!`/`warn!` message, `grep -rn "<old text>" e2e-tests/`.
-- **Request sequences.** `http-faults.sh` writes `routes.json`: canned responses
-  per path, consumed one per request, so adding or dropping a request (e.g. a
-  probe before the download) shifts them. `target-arch.sh` counts requests per
-  path from the server log.
+- **Request sequences.** `http-faults` gives each path a list of canned
+  responses (`routes`), consumed one per request, so adding or dropping a
+  request (e.g. a probe before the download) shifts them. Other tests count
+  requests per path from the server's log (`HttpsServer.requests()`).
 
 Update the scripts in the same PR as the change.
