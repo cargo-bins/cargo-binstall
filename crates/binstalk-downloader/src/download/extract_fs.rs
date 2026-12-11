@@ -5,7 +5,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use normalize_path::NormalizePath;
@@ -123,18 +123,12 @@ impl ExtractDir {
     }
 }
 
-/// `path` relative to the extraction root, or `None` if it points outside
-/// or at the root itself.
+/// `path` normalized, or `None` if it is absolute, points outside of the
+/// extraction root or at the root itself.
 fn entry_name(path: &Path) -> Option<PathBuf> {
-    // Like tar does, take a rooted path as relative to the extraction root.
-    let path: PathBuf = path
-        .components()
-        .filter(|c| !matches!(c, Component::Prefix(_) | Component::RootDir))
-        .collect();
-
     let Some(name) = path.try_normalize() else {
         warn!(
-            "Skip archive entry {} pointing outside, report to packager please",
+            "Skip archive entry {} that is absolute or points outside, report to packager please",
             path.display()
         );
         return None;
@@ -319,9 +313,9 @@ mod tests {
         }
 
         let files = dir.into_extracted_files();
-        assert!(files.has_file(Path::new("abs/f")));
+        assert!(!files.has_file(Path::new("abs/f")));
         assert!(files.has_file(Path::new("b")));
-        assert!(root.join("abs/f").is_file());
+        assert!(!root.join("abs").exists());
         assert!(root.join("b").is_file());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
