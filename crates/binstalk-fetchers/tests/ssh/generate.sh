@@ -1,5 +1,6 @@
 #!/bin/bash
-# Regenerates the sshsig fixtures used by src/signing/ssh.rs with OpenSSH.
+# Regenerates the sshsig fixtures used by src/signing/ssh.rs with OpenSSH
+# 10.6 or newer (for mldsa44-ed25519 keys).
 
 set -euxo pipefail
 
@@ -24,10 +25,12 @@ gen ecdsa256 ecdsa -b 256
 gen ecdsa384 ecdsa -b 384
 gen ecdsa521 ecdsa -b 521
 gen rsa rsa -b 3072
+gen rsa8192 rsa -b 8192
+gen mldsa44-ed25519 mldsa44-ed25519
 # Too short to be trusted.
 gen rsa1024 rsa -b 1024
 
-for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa1024; do
+for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa8192 rsa1024 mldsa44-ed25519; do
     sign "$key" "$key" -n file
 done
 # The default message hash is sha512; cover sha256 too.
@@ -79,8 +82,28 @@ with open(sys.argv[1] + ".pub", "w") as out:
     out.write(f"{algo.decode()} {base64.b64encode(key).decode()} binstall-test-{sys.argv[1]}\n")
 EOF
 
+# An RSA key over the 8192-bit cap, crafted since ssh-keygen would take long:
+# it is refused before verification.
+python3 -I - rsa8200 <<'EOF'
+import base64, os, struct, sys
+
+s = lambda b: struct.pack(">I", len(b)) + b
+mpint = lambda b: s(b"\0" + b if b[0] & 0x80 else b)
+n = bytes([0x80 | os.urandom(1)[0]]) + os.urandom(1024)  # 8200 bits
+key = s(b"ssh-rsa") + mpint(b"\x01\x00\x01") + mpint(n)
+sig = s(b"rsa-sha2-512") + s(os.urandom(len(n)))
+blob = b"SSHSIG" + struct.pack(">I", 1) + s(key) + s(b"file") + s(b"") + s(b"sha512") + s(sig)
+b64 = base64.b64encode(blob).decode()
+with open(sys.argv[1] + ".sig", "w") as out:
+    out.write("-----BEGIN SSH SIGNATURE-----\n")
+    out.writelines(b64[i : i + 70] + "\n" for i in range(0, len(b64), 70))
+    out.write("-----END SSH SIGNATURE-----\n")
+with open(sys.argv[1] + ".pub", "w") as out:
+    out.write(f"ssh-rsa {base64.b64encode(key).decode()} binstall-test-{sys.argv[1]}\n")
+EOF
+
 # Cross-check against OpenSSH itself.
-for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa-sha256 rsa-short; do
+for key in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa rsa8192 rsa-sha256 rsa-short mldsa44-ed25519; do
     printf 'test %s\n' "$(cat "$key.pub")" >"$key_dir/allowed"
     ssh-keygen -Y verify -f "$key_dir/allowed" -I test -n file -s "$key.sig" <message
 done

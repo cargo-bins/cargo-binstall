@@ -63,12 +63,12 @@ impl SshVerifier {
 
         let mut sig = signature.signature().clone();
         match key.key_data() {
-            KeyData::Ed25519(_) | KeyData::Ecdsa(_) => (),
+            KeyData::Ed25519(_) | KeyData::Ecdsa(_) | KeyData::MlDsa44Ed25519(_) => (),
             KeyData::Rsa(rsa) => {
                 let bits = rsa_bits(rsa);
-                // The `rsa` crate verifies keys of at most 4096 bits.
-                if !(2048..=4096).contains(&bits) {
-                    error!("RSA key has {bits} bits, only 2048 to 4096 are supported");
+                // The `rsa` crate verifies keys of at most 8192 bits.
+                if !(2048..=8192).contains(&bits) {
+                    error!("RSA key has {bits} bits, only 2048 to 8192 are supported");
                     return Err(FetchError::InvalidSignature);
                 }
                 // Like OpenSSH, left-pad a signature shorter than the modulus.
@@ -108,7 +108,7 @@ impl SshVerifier {
     /// What is weak about the key, if anything, and what to use instead.
     pub fn weak_key(&self) -> Option<String> {
         weak_key(self.key.key_data())
-            .map(|weak| format!("{weak} key; a P-384 or P-521 key is recommended"))
+            .map(|weak| format!("{weak} key; a P-384, P-521 or post-quantum key is recommended"))
     }
 
     pub fn info(&self) -> String {
@@ -166,8 +166,8 @@ fn rewrap(signature: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn rsa_bits(rsa: &RsaPublicKey) -> usize {
-    match rsa.n.as_positive_bytes() {
-        Some(n @ [first, ..]) => n.len() * 8 - first.leading_zeros() as usize,
+    match rsa.n().as_bytes() {
+        n @ [first, ..] => n.len() * 8 - first.leading_zeros() as usize,
         _ => 0,
     }
 }
@@ -238,9 +238,12 @@ mod tests {
         fixture!("ecdsa384"),
         fixture!("ecdsa521"),
         fixture!("rsa"),
+        fixture!("rsa8192"),
         fixture!("rsa-sha256"),
         // An RSA signature one byte shorter than the modulus, left-padded.
         fixture!("rsa-short"),
+        // A post-quantum hybrid.
+        fixture!("mldsa44-ed25519"),
     ];
 
     #[test]
@@ -352,6 +355,7 @@ mod tests {
                 "ecdsa521" => include_str!("../../tests/ssh/ecdsa521.pub"),
                 "rsa" => include_str!("../../tests/ssh/rsa.pub"),
                 "rsa-short" => include_str!("../../tests/ssh/rsa-short.pub"),
+                "mldsa44-ed25519" => include_str!("../../tests/ssh/mldsa44-ed25519.pub"),
                 _ => unreachable!(),
             }
             .trim()
@@ -359,14 +363,15 @@ mod tests {
         assert_eq!(weak(key("ed25519")).as_deref(), Some("an Ed25519"));
         assert_eq!(weak(key("ecdsa256")).as_deref(), Some("a P-256"));
         assert_eq!(weak(key("rsa-short")).as_deref(), Some("a 2048-bit RSA"));
-        for name in ["ecdsa384", "ecdsa521", "rsa"] {
+        for name in ["ecdsa384", "ecdsa521", "rsa", "mldsa44-ed25519"] {
             assert_eq!(weak(key(name)), None, "{name}");
         }
     }
 
     #[test]
     fn rsa_key_size() {
-        let (key, sig) = fixture!("rsa1024");
-        assert!(SshVerifier::new(key, sig).is_err());
+        for (key, sig) in [fixture!("rsa1024"), fixture!("rsa8200")] {
+            assert!(SshVerifier::new(key, sig).is_err(), "{key}");
+        }
     }
 }
