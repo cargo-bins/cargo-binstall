@@ -262,8 +262,7 @@ impl BinFile {
         let is_single_file = data.meta.pkg_fmt.is_some_and(PkgFmt::is_single_file);
 
         let archive_source_path = if is_single_file {
-            // As `Download::and_extract_flat` names it.
-            data.bin_path.file_name().unwrap().into()
+            PkgFmt::SINGLE_FILE_NAME.into()
         } else {
             // Generate install paths
             // Source path is the download dir + the generated binary path
@@ -713,7 +712,11 @@ mod tests {
                 PkgFmt::Xz,
                 PkgFmt::Zst,
             ] {
-                assert_eq!(source(pkg_fmt), Path::new("bin-mycrate"), "{pkg_fmt}");
+                assert_eq!(
+                    source(pkg_fmt),
+                    Path::new(PkgFmt::SINGLE_FILE_NAME),
+                    "{pkg_fmt}"
+                );
             }
 
             assert_eq!(source(PkgFmt::Tgz), Path::new("mycrate-dir/mycrate"));

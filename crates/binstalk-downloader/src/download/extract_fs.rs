@@ -12,16 +12,17 @@ use normalize_path::NormalizePath;
 use tracing::warn;
 
 use super::{
-    UnpackBudget,
+    UnpackBudget, UnpackLimit,
     extracted_files::{ExtractedFiles, ExtractedFilesEntry},
 };
 
-/// The file system an extractor writes to.
+/// The file system [`Download::and_extract`](super::Download::and_extract)
+/// extracts to, such as [`ExtractDir`].
 ///
 /// Paths are the ones the archive names, relative to the extraction root. The
 /// implementation decides whether and where each one lands, and skips what it
 /// refuses, so an extractor doesn't check them itself.
-pub(super) trait ExtractFs {
+pub trait ExtractFs {
     /// Create the directory `path`, with its parents.
     fn create_dir(&mut self, path: &Path) -> io::Result<()>;
 
@@ -43,10 +44,10 @@ pub(super) trait ExtractFs {
 /// Only files are written to it, each as a plain file of its own, named in
 /// the order they come in, so nothing in the archive decides where on disk
 /// anything goes. The tree the archive describes, with its dirs and symlinks,
-/// is kept in [`ExtractedFiles`] instead. What it writes is taken from the
-/// download's [`UnpackBudget`].
+/// is kept in [`ExtractedFiles`] instead. What it writes, and keeps of that
+/// tree, is capped by an [`UnpackLimit`].
 #[derive(Debug)]
-pub(super) struct ExtractDir {
+pub struct ExtractDir {
     root: PathBuf,
     files_written: u32,
     budget: UnpackBudget,
@@ -54,17 +55,20 @@ pub(super) struct ExtractDir {
 }
 
 impl ExtractDir {
-    /// Extract to `root`, which is created when the first file is written.
-    pub(super) fn new(root: &Path, budget: UnpackBudget) -> Self {
+    /// Extract to `root`, which is created when the first file is written,
+    /// up to `limit`, such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
+    /// of the client downloading.
+    pub fn new(root: &Path, limit: UnpackLimit) -> Self {
         Self {
             root: root.to_owned(),
             files_written: 0,
-            budget,
+            budget: UnpackBudget::new(limit),
             extracted_files: ExtractedFiles::new(root),
         }
     }
 
-    pub(super) fn into_extracted_files(self) -> ExtractedFiles {
+    /// The tree of what was extracted.
+    pub fn into_extracted_files(self) -> ExtractedFiles {
         self.extracted_files
     }
 
@@ -209,7 +213,7 @@ mod tests {
     use crate::download::UnpackLimit;
 
     fn extract_dir(root: &Path) -> ExtractDir {
-        ExtractDir::new(root, UnpackBudget::new(UnpackLimit::DEFAULT))
+        ExtractDir::new(root, UnpackLimit::DEFAULT)
     }
 
     fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
@@ -288,7 +292,7 @@ mod tests {
     #[test]
     fn files_and_spool_share_the_budget() {
         let tmp = TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(10)));
+        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(10));
 
         dir.spool(&mut &[0; 6][..]).unwrap();
         dir.write_file(Path::new("f"), &mut &[0; 5][..])
@@ -298,7 +302,7 @@ mod tests {
     #[test]
     fn the_tree_draws_from_the_budget() {
         let tmp = TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(600)));
+        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(600));
 
         // About 256 bytes for each entry, plus its name and symlink target.
         dir.create_dir(Path::new("dddd")).unwrap();

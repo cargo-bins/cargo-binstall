@@ -69,7 +69,7 @@ mod tests {
 
     use super::*;
     use crate::download::{
-        ExtractedFiles, UnpackBudget, UnpackLimit,
+        ExtractedFiles, UnpackLimit,
         extract_fs::{
             ExtractDir,
             mem::{MemFs, Node},
@@ -207,7 +207,7 @@ mod tests {
 
             let out = self.out();
             fs::create_dir_all(&out).unwrap();
-            let mut dir = ExtractDir::new(&out, UnpackBudget::new(UnpackLimit::DEFAULT));
+            let mut dir = ExtractDir::new(&out, UnpackLimit::DEFAULT);
             do_extract_zip(f, &mut dir)?;
             Ok(dir.into_extracted_files())
         }

@@ -30,7 +30,7 @@ pub use extracted_files::ExtractedFiles;
 mod zip_extraction;
 
 mod extract_fs;
-use extract_fs::ExtractDir;
+pub use extract_fs::{ExtractDir, ExtractFs};
 
 mod resumable;
 use resumable::resumable_stream;
@@ -191,11 +191,6 @@ async fn collect_bytes(
     Ok(bytes.freeze())
 }
 
-/// The name a single binary is extracted as, in the dir `path`.
-fn bin_name(path: &Path) -> &Path {
-    Path::new(path.file_name().unwrap_or_default())
-}
-
 pub struct Download<'a> {
     content: DownloadContent,
     data_verifier: Option<&'a mut dyn DataVerifier>,
@@ -341,7 +336,7 @@ impl Download<'_> {
     /// and will ignore one if specified.
     ///
     /// NOTE that this API does not support gnu extension sparse file unlike
-    /// [`Download::and_extract_flat`].
+    /// [`Download::and_extract`].
     #[instrument(skip(self, visitor))]
     pub async fn and_visit_tar(
         self,
@@ -366,68 +361,41 @@ impl Download<'_> {
         res
     }
 
-    /// Download a file from the provided URL and extract it to the dir `path`.
+    /// Download a file from the provided URL and extract it to `fs`, such
+    /// as an [`ExtractDir`], which is returned.
     ///
-    /// Each file is stored there as a plain file of its own, so the returned
-    /// [`ExtractedFiles`] is where to look it up by its path in the package,
-    /// following the package's symlinks. A single binary is in it under the
-    /// file name of `path`.
+    /// A single binary ([`PkgFmt::is_single_file`]) is extracted as the file
+    /// [`PkgFmt::SINGLE_FILE_NAME`].
     ///
     /// NOTE that this will only extract directories, regular files and, from
     /// zip, symlinks.
-    #[instrument(
-        skip(self, path),
-        fields(path = format_args!("{}", path.as_ref().display()))
-    )]
-    pub async fn and_extract_flat(
-        self,
-        fmt: PkgFmt,
-        path: impl AsRef<Path>,
-    ) -> Result<ExtractedFiles, DownloadError> {
-        async fn inner(
-            this: Download<'_>,
-            fmt: PkgFmt,
-            path: &Path,
-        ) -> Result<ExtractedFiles, DownloadError> {
-            let has_data_verifier = this.data_verifier.is_some();
-            let budget = UnpackBudget::new(match &this.content {
-                DownloadContent::ToIssue { client, .. } => client.unpack_limit(),
-                DownloadContent::Got(response) => response.unpack_limit,
-                DownloadContent::Response(response) => response.unpack_limit,
-            });
-            let mut stream = this.get_stream().await?;
+    #[instrument(skip(self, fs))]
+    pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F, DownloadError>
+    where
+        F: ExtractFs + Send + Sync + 'static,
+    {
+        let has_data_verifier = self.data_verifier.is_some();
+        let mut stream = self.get_stream().await?;
 
-            debug!("Downloading and extracting to: '{}'", path.display());
-
-            let res = match fmt.decompose() {
-                PkgFmtDecomposed::Tar(fmt) => {
-                    extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
-                }
-                PkgFmtDecomposed::Bin => {
-                    extract_bin(&mut stream, ExtractDir::new(path, budget), bin_name(path)).await
-                }
-                PkgFmtDecomposed::CompressedBin(fmt) => {
-                    let dir = ExtractDir::new(path, budget);
-                    extract_compressed_bin(&mut stream, dir, bin_name(path), fmt).await
-                }
-                PkgFmtDecomposed::Zip => {
-                    extract_zip(&mut stream, ExtractDir::new(path, budget)).await
-                }
+        let name = Path::new(PkgFmt::SINGLE_FILE_NAME);
+        let res = match fmt.decompose() {
+            PkgFmtDecomposed::Tar(fmt) => extract_tar_based_stream(&mut stream, fs, fmt).await,
+            PkgFmtDecomposed::Bin => extract_bin(&mut stream, fs, name).await,
+            PkgFmtDecomposed::CompressedBin(fmt) => {
+                extract_compressed_bin(&mut stream, fs, name, fmt).await
             }
-            .map(ExtractDir::into_extracted_files);
+            PkgFmtDecomposed::Zip => extract_zip(&mut stream, fs).await,
+        };
 
-            if has_data_verifier {
-                consume_stream(&mut stream).await;
-            }
-
-            if res.is_ok() {
-                debug!("Download OK, extracted to: '{}'", path.display());
-            }
-
-            res
+        if has_data_verifier {
+            consume_stream(&mut stream).await;
         }
 
-        inner(self, fmt, path.as_ref()).await
+        if res.is_ok() {
+            debug!("Download and extraction OK");
+        }
+
+        res
     }
 
     #[instrument(skip(self))]
@@ -469,9 +437,13 @@ mod test {
 
         let extracted_files =
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
-                .and_extract_flat(PkgFmt::Tgz, TempDir::new().unwrap())
+                .and_extract(
+                    PkgFmt::Tgz,
+                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_extracted_files();
 
         assert!(extracted_files.has_file(Path::new("cargo-binstall")));
         assert!(!extracted_files.has_file(Path::new("1234")));
@@ -485,9 +457,13 @@ mod test {
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";
 
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
-            .and_extract_flat(PkgFmt::Txz, TempDir::new().unwrap())
+            .and_extract(
+                PkgFmt::Txz,
+                ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .into_extracted_files();
 
         let dir = Path::new("cargo-watch-v8.4.0-aarch64-unknown-linux-gnu");
 
@@ -540,9 +516,13 @@ mod test {
 
         for (sccache_url, fmt) in sccache_config {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract_flat(fmt, TempDir::new().unwrap())
+                .and_extract(
+                    fmt,
+                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_extracted_files();
 
             let dir = Path::new("sccache-v0.3.3-x86_64-pc-windows-msvc");
 

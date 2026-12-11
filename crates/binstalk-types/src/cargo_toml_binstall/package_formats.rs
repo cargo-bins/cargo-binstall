@@ -67,6 +67,10 @@ impl PkgFmt {
         )
     }
 
+    /// The name the binary of a [single file](Self::is_single_file) download
+    /// is extracted as, since the download holds no name.
+    pub const SINGLE_FILE_NAME: &str = "bin";
+
     /// List of possible file extensions for the format
     /// (with prefix `.`).
     ///
