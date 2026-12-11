@@ -1,20 +1,19 @@
 use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use binstalk_types::{SecretString, SecretUrl, redact_url_userinfo};
-use bytes::Bytes;
+use binstalk_types::{SecretString, SecretUrl, redact_url};
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
 use reqwest::{
     Request,
-    header::{AUTHORIZATION, HeaderValue, InvalidHeaderValue},
+    header::{AUTHORIZATION, HeaderValue},
 };
 use thiserror::Error as ThisError;
 use tracing::debug;
 use url::{Position, Url};
 use zeroize::Zeroizing;
 
-use super::{Error, Response, StatusCode};
+use super::{Error, Response, StatusCode, request_builder::sensitive_header};
 
 /// Sends the requests for urls under one prefix to another prefix instead,
 /// e.g. `https://github.com/` to an Artifactory remote repository that
@@ -63,10 +62,6 @@ pub enum MirrorError {
 
     #[error("`{0}` must not contain credentials, only the mirror may")]
     CredentialsInFrom(Box<str>),
-
-    /// The value is left out: it is a credential.
-    #[error("the mirror's credentials are not a valid `Authorization` header")]
-    InvalidAuthorization,
 }
 
 impl Mirror {
@@ -144,13 +139,13 @@ impl Mirror {
     }
 
     /// Sends `value` as the `Authorization` header to the mirror, e.g. a
-    /// cargo registry token, which cargo sends as is.
-    pub fn with_authorization(mut self, value: &SecretString) -> Result<Self, MirrorError> {
-        self.auth = Some(
-            sensitive_header(Zeroizing::new(value.as_bytes().to_vec()))
-                .map_err(|_| MirrorError::InvalidAuthorization)?,
-        );
-        Ok(self)
+    /// cargo registry token, which cargo sends as is, made with
+    /// [`sensitive_header_value`](super::sensitive_header_value). It is
+    /// marked [sensitive](HeaderValue::set_sensitive).
+    pub fn with_authorization(mut self, mut value: HeaderValue) -> Self {
+        value.set_sensitive(true);
+        self.auth = Some(value);
+        self
     }
 
     /// Sends `user` and `password` to the mirror as basic auth.
@@ -183,6 +178,25 @@ impl Mirror {
     }
 }
 
+/// From binstall.toml's `[mirrors]` `FROM = TO`.
+impl TryFrom<(String, SecretString)> for Mirror {
+    type Error = MirrorError;
+
+    fn try_from((from, to): (String, SecretString)) -> Result<Self, Self::Error> {
+        Self::parse(&from, &to)
+    }
+}
+
+/// Back to binstall.toml's `FROM = TO`, `TO` with its credentials.
+impl<'a> From<&'a Mirror> for (&'a str, &'a str) {
+    fn from(mirror: &'a Mirror) -> Self {
+        let to = mirror
+            .to_with_credentials()
+            .map_or(mirror.to.as_str(), |to| to.as_str());
+        (mirror.from.as_str(), to)
+    }
+}
+
 impl FromStr for Mirror {
     type Err = MirrorError;
 
@@ -194,7 +208,7 @@ impl FromStr for Mirror {
 }
 
 fn redact(url: &Url) -> Box<str> {
-    redact_url_userinfo(url.as_str()).to_string().into()
+    redact_url(url.as_str()).to_string().into()
 }
 
 /// The basic auth header for the credentials in `url`, if it has any.
@@ -236,18 +250,10 @@ fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
     sensitive_header(header).expect("base64 is a valid header value")
 }
 
-/// A sensitive header value, which keeps `value` without copying it and
-/// zeroes it once its last clone is dropped.
-fn sensitive_header(value: Zeroizing<Vec<u8>>) -> Result<HeaderValue, InvalidHeaderValue> {
-    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(value))?;
-    value.set_sensitive(true);
-    Ok(value)
-}
-
 impl fmt::Display for Mirror {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.to_with_credentials {
-            Some(to) => write!(f, "{}={}", self.from, redact_url_userinfo(to.as_str())),
+            Some(to) => write!(f, "{}={}", self.from, redact_url(to.as_str())),
             None => write!(f, "{}={}", self.from, self.to),
         }
     }
@@ -441,6 +447,55 @@ mod tests {
         ] {
             assert!(invalid.parse::<Mirror>().is_err(), "{invalid}");
         }
+
+        // The error shows which url is wrong, without the credentials, even
+        // where there is no `scheme://` to find them after.
+        for (invalid, expected, secret) in [
+            (
+                "https://github.com/=user:token@mirror.example.com/github/",
+                "`<redacted>@mirror.example.com/github/`",
+                "token",
+            ),
+            (
+                "https://github.com/=user:to/ken@mirror.example.com/",
+                "`<redacted>@mirror.example.com/`",
+                "ken",
+            ),
+            (
+                "https://github.com/=https://mirror.example.com/#access_token=abc",
+                "`https://mirror.example.com/#<redacted>`",
+                "abc",
+            ),
+            (
+                "https://github.com/=user:pa://ss@mirror.example.com/",
+                "`<redacted>@mirror.example.com/`",
+                "ss",
+            ),
+            (
+                "https://github.com/=user:token@m.example.com:1:https://x/",
+                "`<redacted>@m.example.com:1:https://x/`",
+                "token",
+            ),
+            (
+                "user:token@github.com/=https://mirror.example.com/",
+                "`<redacted>@github.com/`",
+                "token",
+            ),
+            (
+                "https://github.com/=https://mirror.example.com/?apiKey=key",
+                "`https://mirror.example.com/?<redacted>`",
+                "key",
+            ),
+            (
+                "https://u:pass@github.com/=https://mirror.example.com/",
+                "`https://<redacted>@github.com/`",
+                "pass",
+            ),
+        ] {
+            let err = invalid.parse::<Mirror>().unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+            assert!(!err.contains(secret), "{err}");
+        }
     }
 
     #[test]
@@ -559,8 +614,7 @@ mod tests {
         let secret = |s: &str| SecretString::from_string(s.into());
         let token = mirror
             .clone()
-            .with_authorization(&secret("Bearer secret"))
-            .unwrap();
+            .with_authorization(HeaderValue::from_static("Bearer secret"));
         assert!(token.has_credentials());
         assert_eq!(header(&token), "Bearer secret");
         assert!(header(&token).is_sensitive());
@@ -571,7 +625,5 @@ mod tests {
             .with_basic_auth(&secret("us:er"), Some(&secret("p@ss")));
         // base64("us:er:p@ss")
         assert_eq!(header(&basic), "Basic dXM6ZXI6cEBzcw==");
-
-        assert!(mirror.with_authorization(&secret("a\nb")).is_err());
     }
 }

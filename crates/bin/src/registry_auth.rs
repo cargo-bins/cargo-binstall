@@ -266,7 +266,7 @@ mod tests {
     use std::{env, io::Cursor, sync::Mutex};
 
     use super::*;
-    use tempfile::tempdir;
+    use binstalk_types::TempDir;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -544,7 +544,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -553,7 +553,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert!(!auth.token().is_empty());
+        assert!(!auth.header().is_empty());
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
@@ -571,7 +571,7 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         std::fs::write(
             tempdir.path().join("credentials.toml"),
             r#"
@@ -588,7 +588,7 @@ token = "secret-token"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert_eq!(auth.token().as_str(), "secret-token");
+        assert_eq!(auth.header(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
@@ -610,7 +610,7 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -619,7 +619,7 @@ credential-provider = "cargo:token"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert_eq!(auth.token().as_str(), "secret-token");
+        assert_eq!(auth.header(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other
@@ -646,7 +646,7 @@ token = "secret-token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -679,7 +679,7 @@ credential-provider = "cargo:libsecret"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();

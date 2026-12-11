@@ -99,7 +99,7 @@ impl From<toml_edit::TomlError> for CredentialsLoadError {
 mod tests {
     use std::{fs, io::Cursor};
 
-    use tempfile::tempdir;
+    use binstalk_types::TempDir;
 
     use super::*;
 
@@ -125,7 +125,7 @@ token = "private-token"
 
     #[test]
     fn test_load_from_home_prefers_toml_path() {
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let home = tempdir.path();
 
         fs::write(

@@ -1,0 +1,107 @@
+"""How cargo-binstall copes with a flaky server: error statuses it should
+retry, redirects, and a download cut short. The package is
+signing/signing-test.tar, installed with --skip-signatures since signing is
+tested in signing.py.
+"""
+
+import os
+import re
+import shutil
+import tempfile
+
+from lib.e2e import HttpsServer, binstall, build_target
+
+serve_dir = tempfile.mkdtemp(prefix="http-faults")
+for name in [
+    "retry", "bad-gateway", "ratelimit", "down", "moved-to",
+    "truncated", "truncated-no-range", "silent", "stalled",
+]:
+    shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, f"{name}.tar"))
+
+# The responses to give to the first requests for each path, before it is
+# served normally.
+routes = {
+    "/retry.tar": [{"status": 503}, {"status": 503}],
+    "/bad-gateway.tar": [{"status": 502}, {"status": 500}],
+    "/ratelimit.tar": [{"status": 429, "headers": {"Retry-After": "1"}}],
+    "/down.tar": [{"status": 503}] * 6,
+    "/moved.tar": [{"redirect": "/moved-to.tar"}] * 2,
+    "/truncated.tar": [{"truncate": 1000}],
+    "/truncated-no-range.tar": [{"truncate": 1000}] + [{"ignore_range": True}] * 6,
+    "/silent.tar": [{"hang": True}],
+    "/stalled.tar": [{"truncate": 1000, "hang": True}],
+}
+
+# One target, so that the number of requests doesn't depend on how many
+# targets the host has.
+target = build_target()
+
+with HttpsServer(serve_dir, routes) as server:
+
+    def install(name, *args, **kwargs):
+        return binstall(
+            "--force", "--manifest-path", "manifests/signing-Cargo.toml", "--no-confirm",
+            "--strategies", "crate-meta-data", "--skip-signatures", "--targets", target,
+            "--pkg-url", f"{server.url}/{name}", *args, "signing-test", **kwargs,
+        ).returncode
+
+    def expect_failure(name, *args):
+        exit_code = install(name, *args, check=False)
+        assert exit_code == 94, f"Expected {name} to fail with exit code 94, got {exit_code}"
+
+    def requests_for(name):
+        return server.requests(f"/{name}")
+
+    def assert_resumed(name):
+        """The download of NAME was continued with a Range request."""
+        assert any(
+            r.method == "GET" and re.fullmatch(r"bytes=[1-9][0-9]*-", r.headers.get("Range", ""))
+            for r in requests_for(name)
+        ), f"No Range request for {name}"
+
+    # 503 twice, then 200: retried, and installed.
+    install("retry.tar")
+    assert len(requests_for("retry.tar")) >= 3
+
+    # 502, 500, then 200: transient server errors are retried too.
+    install("bad-gateway.tar")
+    assert len(requests_for("bad-gateway.tar")) >= 3
+
+    # 429 with Retry-After, then 200.
+    install("ratelimit.tar")
+    assert len(requests_for("ratelimit.tar")) >= 2
+
+    # 503 every time: give up after a bounded number of attempts, don't hang.
+    expect_failure("down.tar")
+    down_requests = len(requests_for("down.tar"))
+    print(f"down.tar was requested {down_requests} times")
+    assert 2 <= down_requests <= 6
+
+    # A redirect is followed.
+    install("moved.tar")
+    assert len(requests_for("moved-to.tar")) >= 1
+
+    # A download cut short is continued with a Range request. The GET that
+    # found the package is the download, so that is the only other request.
+    install("truncated.tar")
+    assert_resumed("truncated.tar")
+    assert len(requests_for("truncated.tar")) == 2
+
+    # One that can't be continued, since the server answers the Range request
+    # with the whole file again, fails, and installs nothing.
+    root = tempfile.mkdtemp(prefix="http-faults-root")
+    expect_failure("truncated-no-range.tar", "--root", root)
+    bin_dir = os.path.join(root, "bin")
+    installed_files = os.listdir(bin_dir) if os.path.isdir(bin_dir) else []
+    assert not installed_files, f"A truncated download installed something: {installed_files}"
+
+    # A server that accepts the request and never answers it, and one that
+    # stops sending partway through the body: given up on after
+    # `--http-timeout` (or `CARGO_HTTP_TIMEOUT`) instead of waiting forever,
+    # then retried, and installed.
+    install("silent.tar", "--http-timeout", "2")
+    assert len(requests_for("silent.tar")) == 2
+
+    install("stalled.tar", env={"CARGO_HTTP_TIMEOUT": "2"})
+    assert_resumed("stalled.tar")
+    assert len(requests_for("stalled.tar")) == 2
