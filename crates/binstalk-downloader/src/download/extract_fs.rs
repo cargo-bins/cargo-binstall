@@ -68,13 +68,14 @@ impl ExtractDir {
         self.extracted_files
     }
 
-    /// Add `entry` as `name`, taking what that keeps in memory, about the
-    /// bytes of `name` and of `target`, from the budget.
-    fn add(&mut self, name: &Path, entry: ExtractedFilesEntry, target: &Path) -> io::Result<()> {
-        let mut budget = self.budget.writer(io::sink());
-        budget.write_all(name.as_os_str().as_encoded_bytes())?;
-        budget.write_all(target.as_os_str().as_encoded_bytes())?;
-        self.extracted_files.add(name, entry);
+    /// Add `entry` as `name`, taking what that keeps in memory from the
+    /// budget too, as nothing on disk limits it any more.
+    fn add(&mut self, name: &Path, entry: ExtractedFilesEntry) -> io::Result<()> {
+        let added = self.extracted_files.add(name, entry);
+        io::copy(
+            &mut io::repeat(0).take(added),
+            &mut self.budget.writer(io::sink()),
+        )?;
         Ok(())
     }
 }
@@ -109,11 +110,7 @@ fn entry_name(path: &Path) -> Option<PathBuf> {
 impl ExtractFs for ExtractDir {
     fn create_dir(&mut self, path: &Path) -> io::Result<()> {
         match entry_name(path) {
-            Some(name) => self.add(
-                &name,
-                ExtractedFilesEntry::Dir(Default::default()),
-                Path::new(""),
-            ),
+            Some(name) => self.add(&name, ExtractedFilesEntry::Dir(Default::default())),
             None => Ok(()),
         }
     }
@@ -137,12 +134,12 @@ impl ExtractFs for ExtractDir {
         file.flush()?;
         drop(file);
 
-        self.add(&name, ExtractedFilesEntry::File(n), Path::new(""))
+        self.add(&name, ExtractedFilesEntry::File(n))
     }
 
     fn symlink(&mut self, path: &Path, target: &Path) -> io::Result<()> {
         match entry_name(path) {
-            Some(name) => self.add(&name, ExtractedFilesEntry::Symlink(target.into()), target),
+            Some(name) => self.add(&name, ExtractedFilesEntry::Symlink(target.into())),
             None => Ok(()),
         }
     }
@@ -299,13 +296,16 @@ mod tests {
     }
 
     #[test]
-    fn names_and_symlink_targets_draw_from_the_budget() {
+    fn the_tree_draws_from_the_budget() {
         let tmp = TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(10)));
+        let mut dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(600)));
 
+        // About 256 bytes for each entry, plus its name and symlink target.
+        dir.create_dir(Path::new("dddd")).unwrap();
         dir.create_dir(Path::new("dddd")).unwrap();
         dir.symlink(Path::new("l"), Path::new("tttt")).unwrap();
-        dir.symlink(Path::new("m"), Path::new("t")).unwrap_err();
+        dir.symlink(Path::new("m"), Path::new(&"t".repeat(100)))
+            .unwrap_err();
     }
 
     /// Nothing on disk limits how long and deep a name is, so one that is

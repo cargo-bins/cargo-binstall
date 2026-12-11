@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry as HashMapEntry},
     ffi::OsStr,
     fmt, mem,
     path::{Component, Path, PathBuf},
@@ -47,36 +47,54 @@ impl ExtractedFiles {
 
     /// Put `entry` at `path`, which must be normalized and must not be
     /// empty, replacing whatever is there, and whatever on the way that is
-    /// not a dir with an empty one.
-    pub(super) fn add(&mut self, path: &Path, entry: ExtractedFilesEntry) {
+    /// not a dir, such as a symlink, with an empty dir.
+    ///
+    /// Returns about how many bytes of memory that takes up.
+    pub(super) fn add(&mut self, path: &Path, entry: ExtractedFilesEntry) -> u64 {
         let mut names = path.iter();
         let last = names.next_back().expect("path is not empty");
+        let mut added = match &entry {
+            ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
+            _ => 0,
+        };
 
         let mut dir = &mut self.root;
         for name in names {
             let ExtractedFilesEntry::Dir(entries) = dir else {
                 unreachable!("only dirs are gone through")
             };
-            dir = entries
-                .entry(name.into())
-                .and_modify(|entry| {
+            dir = match entries.entry(name.into()) {
+                HashMapEntry::Occupied(entry) => {
+                    let entry = entry.into_mut();
                     if !matches!(entry, ExtractedFilesEntry::Dir(_)) {
                         *entry = ExtractedFilesEntry::Dir(Default::default());
                     }
-                })
-                .or_insert_with(|| ExtractedFilesEntry::Dir(Default::default()));
+                    entry
+                }
+                HashMapEntry::Vacant(entry) => {
+                    added += entry_size(name);
+                    entry.insert(ExtractedFilesEntry::Dir(Default::default()))
+                }
+            };
         }
 
         let ExtractedFilesEntry::Dir(entries) = dir else {
             unreachable!("only dirs are gone through")
         };
-        match (entries.get(last), entry) {
+        match (entries.entry(last.into()), entry) {
             // An existing dir is kept, with what is in it.
-            (Some(ExtractedFilesEntry::Dir(_)), ExtractedFilesEntry::Dir(_)) => (),
-            (_, entry) => {
-                entries.insert(last.into(), entry);
+            (HashMapEntry::Occupied(old), ExtractedFilesEntry::Dir(_))
+                if matches!(old.get(), ExtractedFilesEntry::Dir(_)) => {}
+            (HashMapEntry::Occupied(mut old), entry) => {
+                old.insert(entry);
+            }
+            (HashMapEntry::Vacant(vacant), entry) => {
+                added += entry_size(last);
+                vacant.insert(entry);
             }
         }
+
+        added
     }
 
     /// What `path` leads to, following symlinks, or `None` if nothing is
@@ -159,6 +177,12 @@ impl Drop for ExtractedFiles {
             }
         }
     }
+}
+
+/// About how many bytes of memory an entry named `name` takes up: its name
+/// and what goes with it in the dir it is in, or the dir it is.
+fn entry_size(name: &OsStr) -> u64 {
+    256 + name.len() as u64
 }
 
 /// Push the names in `path` to `names`, the first one last, or return `None`

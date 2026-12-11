@@ -257,8 +257,8 @@ mod tests {
         }
     }
 
-    /// Room in the budget for the names of what is extracted.
-    const NAMES: u64 = 64;
+    /// Room in the budget for the tree of what is extracted.
+    const NAMES: u64 = 1024;
 
     #[tokio::test]
     async fn tar_bomb_is_stopped() {
