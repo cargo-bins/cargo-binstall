@@ -16,6 +16,7 @@ internet won't give, and then check what was requested:
 
 import functools
 import http.server
+import io
 import os
 import shlex
 import socket
@@ -23,6 +24,7 @@ import socketserver
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -31,12 +33,29 @@ from email.utils import formatdate
 
 CARGO_BINSTALL = sys.argv[1]
 CARGO_HOME = os.environ["CARGO_HOME"]
+# What `{ binary-ext }` is for the host.
+EXE = ".exe" if os.name == "nt" else ""
 
 
-def run(*args, check=True, **kwargs):
-    """Run a command, printing it first like bash's `set -x`."""
-    print("+", shlex.join(map(str, args)))
-    return subprocess.run(args, check=check, **kwargs)
+def run(*args, check=True, env=None, capture=False, **kwargs):
+    """Run a command, printing it first like bash's `set -x`.
+
+    ENV is added to the environment. With CAPTURE, what it prints (stdout
+    and stderr together) is printed once it exits, and returned as the
+    result's stdout too.
+    """
+    prefix = [f"{name}={value}" for name, value in (env or {}).items()]
+    print("+", shlex.join(prefix + [str(arg) for arg in args]))
+    if env:
+        kwargs["env"] = {**os.environ, **env}
+    if capture:
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    result = subprocess.run(args, check=False, **kwargs)
+    if capture:
+        print(result.stdout, end="")
+    if check:
+        result.check_returncode()
+    return result
 
 
 def binstall(*args, **kwargs):
@@ -55,9 +74,33 @@ def build_target():
     raise RuntimeError(f"no build-target in `cargo-binstall -vV`:\n{out}")
 
 
-def installed(name):
-    """Whether binary NAME is in $CARGO_HOME/bin, with or without `.exe`."""
-    return any(os.path.exists(os.path.join(CARGO_HOME, "bin", name + ext)) for ext in ["", ".exe"])
+def installed(name, root=CARGO_HOME):
+    """Whether binary NAME is in ROOT/bin, with the host's `.exe` if any."""
+    return os.path.exists(os.path.join(root, "bin", name + EXE))
+
+
+def write_tar(path, files):
+    """Write a tarball, gzipped if PATH ends in `.tgz`, of FILES.
+
+    FILES maps a name, which may have `/` in it, to its bytes, written as an
+    executable file. The directories above it get an entry each too.
+    """
+    with tarfile.open(path, "w:gz" if path.endswith(".tgz") else "w") as tar:
+        dirs = set()
+        for name, data in files.items():
+            parts = name.split("/")
+            for i in range(1, len(parts)):
+                dir = "/".join(parts[:i])
+                if dir not in dirs:
+                    dirs.add(dir)
+                    info = tarfile.TarInfo(dir)
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    tar.addfile(info)
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(data))
 
 
 @dataclass(repr=False)

@@ -10,6 +10,6 @@ name = "unpack-limit-test"
 path = "src/main.rs"
 
 [package.metadata.binstall]
-# pkg-url and pkg-fmt are passed by unpack-limit.sh, since the local server
+# pkg-url and pkg-fmt are passed by unpack-limit.py, since the local server
 # picks its port. bin-dir is where the zip and tgz hold the binary.
 bin-dir = "payload"
