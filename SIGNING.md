@@ -97,7 +97,8 @@ file = "{ url }.minisig2"
 
 The `pubkey` is the public key line of a `.pub` file (an `authorized_keys` line without options), for example `"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... comment"`.
 `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa` (2048 to 4096 bits) keys are supported.
-Ed25519, P-256 and RSA keys under 3072 bits work, but Binstall warns about them: prefer an RSA key of 3072 bits or more, or a P-384 or P-521 key.
+Ed25519, P-256 and RSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384 or P-521 key.
+(Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Security keys (`sk-*`) and SSH certificates are not.
 
 Sign each package with the `file` namespace:

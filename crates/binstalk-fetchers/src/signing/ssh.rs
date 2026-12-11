@@ -11,7 +11,7 @@ use ssh_key::{
     public::{KeyData, RsaPublicKey},
     sha2::{Sha256, Sha512, digest::DynDigest},
 };
-use tracing::{error, trace, warn};
+use tracing::{error, trace};
 
 use crate::FetchError;
 
@@ -85,11 +85,6 @@ impl SshVerifier {
                 return Err(FetchError::InvalidSignature);
             }
         }
-        if let Some(weak) = weak_key(key.key_data()) {
-            warn!(
-                "Package is signed with {weak} key; a 3072-bit or larger RSA key, or an ECDSA P-384 or P-521 key, is recommended"
-            );
-        }
 
         Ok(Self {
             key,
@@ -108,6 +103,12 @@ impl SshVerifier {
             verifier: self,
             hasher: Some(hasher),
         })
+    }
+
+    /// What is weak about the key, if anything, and what to use instead.
+    pub fn weak_key(&self) -> Option<String> {
+        weak_key(self.key.key_data())
+            .map(|weak| format!("{weak} key; a P-384 or P-521 key is recommended"))
     }
 
     pub fn info(&self) -> String {
@@ -171,8 +172,8 @@ fn rsa_bits(rsa: &RsaPublicKey) -> usize {
     }
 }
 
-/// What `key` is, if it is of about 128-bit security or less: such keys are
-/// accepted with a warning.
+/// What `key` is, if it is an Ed25519, P-256 or under 3072-bit RSA key: such
+/// keys are accepted with a warning.
 fn weak_key(key: &KeyData) -> Option<String> {
     match key {
         KeyData::Ed25519(_) => Some("an Ed25519".into()),
@@ -342,7 +343,7 @@ mod tests {
 
     #[test]
     fn weak_keys() {
-        let weak = |name| weak_key(PublicKey::from_openssh(name).unwrap().key_data());
+        let weak = |pubkey| weak_key(PublicKey::from_openssh(pubkey).unwrap().key_data());
         let key = |name: &str| {
             match name {
                 "ed25519" => include_str!("../../tests/ssh/ed25519.pub"),

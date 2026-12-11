@@ -631,6 +631,9 @@ impl GhCrateMetaFound {
                     ),
                 }
             }
+            if let Some(weak) = verifier.weak_key() {
+                warn!("Package '{}' is signed with {weak}", fetcher.data.name);
+            }
             Ok(files)
         } else {
             Err(FetchError::InvalidSignature)

@@ -46,7 +46,9 @@ with HttpsServer(serve_dir) as server:
         assert result.returncode == 94, f"Expected exit code 94, got {result.returncode}"
         assert reason in result.stdout, f"Expected {reason!r} in the output"
 
-    install("signing-test.tar")
+    result = install("signing-test.tar", capture=True)
+    # Minisign keys get no weak key warning.
+    assert "is signed with" not in result.stdout
     install("signing-test.tar", "--only-signed")
     install("signing-test.tar", "--skip-signatures")
 
@@ -64,6 +66,7 @@ with HttpsServer(serve_dir) as server:
     manifest = "manifests/signing-ssh-Cargo.toml"
     result = install("ssh.tar", capture=True)
     assert "Verified signature for package 'signing-test': ssh-ed25519 key SHA256:" in result.stdout
+    assert "Package 'signing-test' is signed with an Ed25519 key;" in result.stdout
     install("ssh.tar", "--only-signed")
     expect_failure("SSH signature does not match the package", "ssh-tampered.tar")
     # A minisign signature is not an SSH signature.
