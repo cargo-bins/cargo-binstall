@@ -76,7 +76,7 @@ def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_f
     from email.utils import formatdate
 
     # The number of requests being answered, in BUSY_FILE too.
-    busy = [0]
+    busy = 0
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, routes, lock, request_log, sent_log, **kwargs):
@@ -87,13 +87,13 @@ def serve(sock, directory, cert, key, request_log, sent_log, busy_file, routes_f
             super().__init__(*args, **kwargs)
 
         def count_busy(self, n):
+            nonlocal busy
             with self.lock:
-                busy[0] += n
+                busy += n
                 with open(busy_file, "w") as f:
-                    f.write(str(busy[0]))
+                    f.write(str(busy))
 
         def log_sent(self):
-            import time; time.sleep(3)
             with self.lock:
                 with open(self.sent_log, "a", newline="\n") as f:
                     f.write(f"{self.path.split('?', 1)[0]}\n")
