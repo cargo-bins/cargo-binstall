@@ -266,16 +266,22 @@ async fn exec_from_memfd(target: &str, executable: &[u8]) -> Option<io::Result<O
 /// was tested.
 async fn exec_from_tempdir(target: &str, executable: Vec<u8>) -> io::Result<io::Result<Output>> {
     let progdir = tempfile::tempdir()?;
-    let prog = progdir.path().join(target);
+    let res = exec_from(&progdir.path().join(target), executable).await;
+    // Removing it is blocking I/O.
+    let _ = tokio::task::spawn_blocking(move || drop(progdir)).await;
+    res
+}
 
+/// Write `executable` to `prog` and run it, see [`exec_from_tempdir`].
+async fn exec_from(prog: &Path, executable: Vec<u8>) -> io::Result<io::Result<Output>> {
     let spawned = {
         let _guard = EXEC_LOCK.write().await;
 
         // `tokio::fs` runs these on the blocking pool, and closes the
         // file before returning, so the spawn below can't race with our
         // own write fd.
-        fs::write(&prog, executable).await?;
-        fs::set_permissions(&prog, Permissions::from_mode(0o755)).await?;
+        fs::write(prog, executable).await?;
+        fs::set_permissions(prog, Permissions::from_mode(0o755)).await?;
 
         // The lock does not cover forks performed elsewhere in the
         // process, so a residual ETXTBSY is still possible; it resolves
@@ -283,7 +289,7 @@ async fn exec_from_tempdir(target: &str, executable: Vec<u8>) -> io::Result<io::
         // Memfd probes don't need this, as `EXEC_LOCK` explains.
         let mut attempts = 0;
         loop {
-            match spawn(&prog) {
+            match spawn(prog) {
                 // ETXTBSY
                 Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
                     attempts += 1;

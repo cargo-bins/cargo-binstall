@@ -201,7 +201,13 @@ elif [ "${OS-}" = "Windows_NT" ]; then
     target="${machine}-pc-windows-msvc"
     fetch "cargo-binstall-${target}.zip"
     verify_attestation "cargo-binstall-${target}.zip"
-    unzip "cargo-binstall-${target}.zip"
+    # Windows runner images since 20261207 have no unzip, but Windows' own
+    # tar.exe (bsdtar) extracts zip files.
+    if command -v unzip >/dev/null; then
+        unzip "cargo-binstall-${target}.zip"
+    else
+        "$(cygpath -S)/tar.exe" -xvf "cargo-binstall-${target}.zip"
+    fi
 else
     echo "Unsupported OS ${os}"
     exit 1

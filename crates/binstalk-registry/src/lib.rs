@@ -11,7 +11,7 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
     maybe_owned::MaybeOwned,
-    redact_url_userinfo,
+    redact_url,
 };
 use cargo_toml_workspace::cargo_toml::{Error as CargoTomlError, Manifest};
 use compact_str::CompactString;
@@ -119,7 +119,7 @@ pub enum RegistryError {
 
     #[error(
         "registry requires authentication: {}",
-        redact_url_userinfo(.0.as_str())
+        redact_url(.0.as_str())
     )]
     #[diagnostic(help(
         "Configure Cargo credentials for this registry, for example with `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN` when `cargo:token` is active."
@@ -368,6 +368,14 @@ mod test {
     }
 
     #[test]
+    fn registry_auth_needs_a_valid_header() {
+        let auth = |token: &str| RegistryAuth::new(None, SecretString::from_string(token.into()));
+        assert_eq!(auth("Bearer t").unwrap().header(), "Bearer t");
+        assert!(auth("").is_none());
+        assert!(auth("a\nb").is_none());
+    }
+
+    #[test]
     fn authentication_required_hides_credentials() {
         let url = Url::parse("https://user:fake-secret@example.com/index/config.json").unwrap();
         let err = RegistryError::AuthenticationRequired(Box::new(url));
@@ -440,10 +448,10 @@ mod test {
     /// in CI, nearly all of the unit tests' time, and is a network flake
     /// risk; the git registry code path is the same for a local index.
     #[cfg(feature = "git")]
-    fn create_local_git_index() -> tempfile::TempDir {
+    fn create_local_git_index() -> binstalk_types::TempDir {
         use std::{fs, process::Command};
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path();
 
         fs::write(

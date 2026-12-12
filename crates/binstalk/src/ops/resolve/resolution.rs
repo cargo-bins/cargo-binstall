@@ -10,7 +10,7 @@ use std::{
 };
 
 use binstalk_bins::BinFile;
-use binstalk_types::redact_url_userinfo;
+use binstalk_types::redact_url;
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
@@ -490,11 +490,18 @@ fn format_cmd(cmd: &Command) -> impl fmt::Display + '_ {
 
     let program = Either::Left(Path::new(cmd.get_program()).display());
 
-    // An index passed to cargo may hold a token.
-    let program_args = cmd
-        .get_args()
-        .map(|arg| redact_url_userinfo(arg.to_string_lossy()))
-        .map(Either::Right);
+    // Only the url after `--index` or `--git` may hold a token.
+    let program_args = iter::once(OsStr::new(""))
+        .chain(cmd.get_args())
+        .zip(cmd.get_args())
+        .map(|(prev, arg)| {
+            let arg = arg.to_string_lossy();
+            Either::Right(if prev == "--index" || prev == "--git" {
+                Either::Left(redact_url(arg))
+            } else {
+                Either::Right(arg)
+            })
+        });
 
     iter::once(program).chain(program_args).format(" ")
 }
@@ -532,6 +539,21 @@ mod tests {
         assert_eq!(
             format_cmd(&cmd).to_string(),
             "cargo install a --index sparse+https://<redacted>@registry.example.com/index/"
+        );
+
+        // Other args are not urls, and are kept as they are.
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "install",
+            "a",
+            "--tag",
+            "a@1.2.3",
+            "--root",
+            "C:\\me@corp\\x?y",
+        ]);
+        assert_eq!(
+            format_cmd(&cmd).to_string(),
+            "cargo install a --tag a@1.2.3 --root C:\\me@corp\\x?y"
         );
     }
 
@@ -655,7 +677,7 @@ mod shadowing_tests {
 
     #[test]
     fn shadowing_file_is_found_before_the_install_path() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binstalk_types::TempDir::new().unwrap();
         let [early, install, late] = ["early", "install", "late"].map(|dir| {
             let dir = tmp.path().join(dir);
             fs::create_dir(&dir).unwrap();
@@ -698,7 +720,7 @@ mod shadowing_tests {
     #[cfg(unix)]
     #[test]
     fn non_executable_file_does_not_shadow() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binstalk_types::TempDir::new().unwrap();
         let [early, install] = ["early", "install"].map(|dir| {
             let dir = tmp.path().join(dir);
             fs::create_dir(&dir).unwrap();
@@ -718,7 +740,7 @@ mod shadowing_tests {
     #[cfg(windows)]
     #[test]
     fn other_pathext_extensions_shadow() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binstalk_types::TempDir::new().unwrap();
         let [early, install] = ["early", "install"].map(|dir| {
             let dir = tmp.path().join(dir);
             fs::create_dir(&dir).unwrap();

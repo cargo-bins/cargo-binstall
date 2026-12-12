@@ -10,10 +10,12 @@ This feature requires adding to the Cargo.toml metadata: no autodiscovery here!
 Generate a [minisign](https://jedisct1.github.io/minisign/) keypair:
 
 ```console
-minisign -G -W -p signing.pub -s signing.key
+# -E picks Ed25519 on minisign 2.0+ / rsign2 0.7+ (see Post-quantum below);
+# older versions only make Ed25519 keys and don't know -E, so drop it there.
+minisign -G -E -W -p signing.pub -s signing.key
 
 # or with rsign2:
-rsign generate -W -p signing.pub -s signing.key
+rsign generate -E -W -p signing.pub -s signing.key
 ```
 
 In your Cargo.toml, put:
@@ -54,10 +56,10 @@ rage -d -i age.key -o signing.key signing.key.age
 ```
 
 For just-in-time or "keyless" schemes, securely generating and passing the ephemeral key to other jobs or workflows presents subtle issues.
-`cargo-binstall` has an implementation in [its own release process][`release.yml`] that you can use as example.
+`cargo-binstall` has an implementation in [its own release process][`release-cli.yml`] that you can use as example.
 
 [`expect`]: https://linux.die.net/man/1/expect
-[`release.yml`]: https://github.com/cargo-bins/cargo-binstall/blob/main/.github/workflows/release.yml
+[`release-cli.yml`]: https://github.com/cargo-bins/cargo-binstall/blob/main/.github/workflows/release-cli.yml
 
 ## Reference
 
@@ -73,6 +75,46 @@ The legacy signature format is not supported.
 
 The `pubkey` must be in the same format as minisign generates.
 It may or may not include the untrusted comment; it's ignored by Binstall so we recommend not.
+
+#### Post-quantum (Minisign 2) keys
+
+Minisign 2 adds post-quantum SLH-DSA keys, and minisign 2.0 (`minisign -G`) and rsign2 0.7 (`rsign generate`) create them by default.
+Binstall verifies them since v1.30.0, but v1.29.0 and older reject them, so their users fall back to other strategies.
+The examples above pass `-E` to create an Ed25519 key instead; drop it once your users run v1.30.0 or newer.
+
+SLH-DSA signatures are about 10 KB instead of about 300 bytes, and Minisign 2 tools write them to `.minisig2` by default.
+Either pass `-x package-name.tar.zst.sig` when signing, or tell binstall where to look:
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "..."
+file = "{ url }.minisig2"
+```
+
+To serve both older and newer binstall, sign each package with both an Ed25519 and an SLH-DSA key,
+upload both signatures, and put the SLH-DSA key behind [`binstall_version_at_least`](./SUPPORT.md#using-features-of-newer-cargo-binstall-versions).
+v1.30.0 and newer only download and check the `.minisig2`; v1.29.0 and older keep using the `.sig`:
+
+```console
+rsign sign -W -s ed25519.key -x package-name.tar.zst.sig package-name.tar.zst
+rsign sign -W -s slh-dsa.key -x package-name.tar.zst.minisig2 package-name.tar.zst
+```
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "RW..." # Ed25519
+
+[package.metadata.binstall.overrides.'cfg(binstall_version_at_least = "1.30")'.signing]
+algorithm = "minisign"
+pubkey = "U0..." # SLH-DSA
+file = "{ url }.minisig2"
+```
+
+An exact-target override, or an earlier matching `cfg` override, that has its own `signing` wins over this one.
+
+Binstall's own releases are signed this way, with two just-in-time keys.
 
 ## Just-in-time signing
 

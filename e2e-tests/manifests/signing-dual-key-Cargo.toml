@@ -1,0 +1,27 @@
+[package]
+name = "signing-test"
+description = "Rust binary package installer for CI integration"
+version = "0.1.0"
+authors = ["ryan <ryan@kurte.nz>"]
+edition = "2021"
+license = "GPL-3.0"
+
+[[bin]]
+name = "signing-test"
+path = "src/main.rs"
+
+[package.metadata.binstall]
+# pkg-url is passed by signing.py, since the local server picks its port.
+pkg-fmt = "tar"
+
+# Like binstall's own releases: Ed25519 for versions without SLH-DSA support,
+# SLH-DSA (Minisign 2) for the rest. The releases gate it on "1.30"; this
+# uses "1.29", the version on main until the 1.30.0 release bump.
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "RWRnmBcLmQbXVcEPWo2OOKMI36kki4GiI7gcBgIaPLwvxe14Wtxm9acX"
+
+[package.metadata.binstall.overrides.'cfg(binstall_version_at_least = "1.29")'.signing]
+algorithm = "minisign"
+pubkey = "U0x2UvXkpYHOkG9eb5ETLdH2IF1GJzqhdPIZ0JIPAp8+8yfF6x8oGkKA"
+file = "{ url }.minisig2"
