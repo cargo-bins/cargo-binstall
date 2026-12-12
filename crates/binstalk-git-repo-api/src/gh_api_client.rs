@@ -1006,7 +1006,7 @@ mod test {
                 &[
                     "cargo-c-0.10.26+cargo-0.100.0-aarch64-unknown-linux-gnu.tar.gz",
                     "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz",
-                    "cargo-c-0.10.26+cargo-0.100.0-x86_64-apple-darwin.tar.gz.sig",
+                    "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz.sig",
                 ]
             )
             .await,
