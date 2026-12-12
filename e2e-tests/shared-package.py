@@ -6,31 +6,24 @@ of both.
 """
 
 import glob
-import io
 import os
-import tarfile
 import tempfile
 
-from lib.e2e import CARGO_HOME, HttpsServer, binstall, build_target, installed
+from lib.e2e import CARGO_HOME, HttpsServer, binstall, build_target, installed, write_tar
 
 BINS = ["b3sum", "cargo-watch"]
 
 serve_dir = tempfile.mkdtemp(prefix="shared-package")
-with tarfile.open(os.path.join(serve_dir, "shared.tgz"), "w:gz", compresslevel=1) as tar:
-
-    def add(name, data, mode):
-        info = tarfile.TarInfo(name)
-        info.size = len(data)
-        info.mode = mode
-        tar.addfile(info, io.BytesIO(data))
-
-    for bin in BINS:
-        # `.exe` too, so that `{ binary-ext }` finds it on Windows.
-        for name in [bin, f"{bin}.exe"]:
-            add(name, f"#!/bin/sh\necho {bin}\n".encode(), 0o755)
-    # Random, so that it doesn't compress: much more than the socket buffers
-    # hold, so that the server only counts it as downloaded if it was read.
-    add("padding", os.urandom(16 << 20), 0o644)
+files = {
+    # `.exe` too, so that `{ binary-ext }` finds it on Windows.
+    name: f"#!/bin/sh\necho {bin}\n".encode()
+    for bin in BINS
+    for name in [bin, f"{bin}.exe"]
+}
+# Random, so that it doesn't compress: much more than the socket buffers
+# hold, so that the server only counts it as downloaded if it was read.
+files["padding"] = os.urandom(16 << 20)
+write_tar(os.path.join(serve_dir, "shared.tgz"), files)
 
 # One target, so that the number of requests doesn't depend on how many
 # targets the host has.
