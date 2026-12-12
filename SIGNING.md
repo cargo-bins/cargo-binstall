@@ -55,10 +55,10 @@ rage -d -i age.key -o signing.key signing.key.age
 ```
 
 For just-in-time or "keyless" schemes, securely generating and passing the ephemeral key to other jobs or workflows presents subtle issues.
-`cargo-binstall` has an implementation in [its own release process][`release.yml`] that you can use as example.
+`cargo-binstall` has an implementation in [its own release process][`release-cli.yml`] that you can use as example.
 
 [`expect`]: https://linux.die.net/man/1/expect
-[`release.yml`]: https://github.com/cargo-bins/cargo-binstall/blob/main/.github/workflows/release.yml
+[`release-cli.yml`]: https://github.com/cargo-bins/cargo-binstall/blob/main/.github/workflows/release-cli.yml
 
 ## Reference
 
@@ -93,6 +93,30 @@ algorithm = "minisign"
 pubkey = "..."
 file = "{ url }.minisig2"
 ```
+
+To serve both older and newer binstall, sign each package with both an Ed25519 and an SLH-DSA key,
+upload both signatures, and put the SLH-DSA key behind [`binstall_version_at_least`](./SUPPORT.md#using-features-of-newer-cargo-binstall-versions).
+v1.30.0 and newer only download and check the `.minisig2`; v1.29.0 and older keep using the `.sig`:
+
+```console
+rsign sign -W -s ed25519.key -x package-name.tar.zst.sig package-name.tar.zst
+rsign sign -W -s slh-dsa.key -x package-name.tar.zst.minisig2 package-name.tar.zst
+```
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "RW..." # Ed25519
+
+[package.metadata.binstall.overrides.'cfg(binstall_version_at_least = "1.30")'.signing]
+algorithm = "minisign"
+pubkey = "U0..." # SLH-DSA
+file = "{ url }.minisig2"
+```
+
+An exact-target override, or an earlier matching `cfg` override, that has its own `signing` wins over this one.
+
+Binstall's own releases are signed this way, with two just-in-time keys.
 
 ### GitHub artifact attestations
 
