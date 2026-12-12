@@ -167,8 +167,9 @@ issuer = "https://token.actions.githubusercontent.com"
 Both must match exactly: for a CI workflow, the identity usually ends with the git ref the workflow ran on, hence the template.
 Some common issuers are `https://token.actions.githubusercontent.com` (GitHub Actions), `https://gitlab.com` (GitLab CI), `https://accounts.google.com` and `https://github.com/login/oauth` (people signing with their account).
 
-Bundles are verified against the Sigstore public-good and GitHub trusted roots built into Binstall; no other request is made.
-These roots go stale: Sigstore adds transparency log shards and GitHub rotates its certificate authority about every six months, so a bundle made with a newer shard or authority fails to verify until Binstall is updated.
+Bundles are verified against the trusted root of the Sigstore public-good instance or of GitHub's, which Binstall keeps up to date with [TUF](https://theupdateframework.io/), as `cosign` and `gh attestation verify` do.
+The root is cached in `~/.cache/cargo-binstall/sigstore-tuf` (or `$XDG_CACHE_HOME/cargo-binstall/sigstore-tuf`; `~/Library/Caches/cargo-binstall/sigstore-tuf` on macOS, `%LOCALAPPDATA%\cargo-binstall\cache\sigstore-tuf` on Windows), and is updated from `tuf-repo-cdn.sigstore.dev` or `tuf-repo.github.com` only once its metadata expires, about once a week: five requests per root the first time, usually two or three after that.
+Unlike those tools, if updating fails or takes over 10 seconds (on every run, until the update succeeds), Binstall warns and uses the root built into it, which goes stale: Sigstore adds transparency log shards and GitHub rotates its certificate authority about every six months, so a bundle made with a newer shard or authority fails to verify until Binstall is updated.
 
 Sigstore verification is part of the `sigstore-signing` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "sigstore"` as an unsupported algorithm.
@@ -188,8 +189,7 @@ After downloading a package, Binstall looks up the [attestations](https://docs.g
 - the release attestation GitHub makes for every asset of an [immutable release](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases), for this repository and release tag, or
 - [SLSA provenance](https://slsa.dev/provenance/v1) signed by a GitHub Actions workflow of this repository, for example with [`actions/attest`](https://github.com/actions/attest) (`actions/attest-build-provenance`). Other attestations, such as SBOMs, are not accepted, as `gh attestation verify` does by default.
 
-Bundles are verified against the Sigstore public-good and GitHub trusted roots built into Binstall; no other request is made.
-They go stale, see [Sigstore](#sigstore).
+Bundles are verified against the GitHub or Sigstore public-good trusted root, kept up to date as for [Sigstore](#sigstore).
 For private repositories, a GitHub token is needed, as for downloading the package itself.
 
 Crates without a `[...signing]` section can be verified this way too: with `--only-signed`, Binstall checks the GitHub attestations of packages downloaded from GitHub releases instead of refusing them.
