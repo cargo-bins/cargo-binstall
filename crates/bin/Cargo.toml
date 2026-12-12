@@ -46,6 +46,7 @@ home = "0.5.9"
 itertools = "0.15.0"
 log = { version = "0.4.22", features = ["std"] }
 miette = "7.0.0"
+rlimit = "0.12.0"
 mimalloc = { version = "0.1.39", default-features = false, optional = true, features = ["v3", "override"] }
 semver = "1.0.28"
 serde_json = "1.0.149"

@@ -3,10 +3,10 @@
 //! what the archive holds.
 
 use std::{
-    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use normalize_path::NormalizePath;
@@ -51,18 +51,20 @@ pub trait ExtractFs {
 
 /// [`ExtractFs`] for a directory on disk.
 ///
-/// Only files are written to it, each as a plain file of its own, named in
-/// the order they come in, so nothing in the archive decides where on disk
-/// anything goes. The tree the archive describes, with its dirs and symlinks,
-/// is kept in [`ExtractedFiles`] instead. What it writes, and keeps of that
-/// tree, is capped by an [`UnpackLimit`].
+/// Only files are written to it, each as a temporary file of its own with a
+/// random name, held open and removed once it has no name in the archive
+/// left, so nothing in the archive decides where on disk anything goes. The
+/// tree the archive describes, with its dirs and symlinks, is kept in
+/// [`ExtractedFiles`] instead. What it writes, and keeps of that tree, is
+/// capped by an [`UnpackLimit`].
+///
+/// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
+/// an archive of more files than may be open fails to extract.
 #[derive(Debug)]
 pub struct ExtractDir {
     root: PathBuf,
-    files_written: u32,
-    /// How many names the files with more than one, through hard links,
-    /// have.
-    names: HashMap<u32, u32>,
+    root_created: bool,
+    keep: bool,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
 }
@@ -74,11 +76,18 @@ impl ExtractDir {
     pub fn new(root: &Path, limit: UnpackLimit) -> Self {
         Self {
             root: root.to_owned(),
-            files_written: 0,
-            names: HashMap::new(),
+            root_created: false,
+            keep: false,
             budget: UnpackBudget::new(limit),
-            extracted_files: ExtractedFiles::new(root),
+            extracted_files: ExtractedFiles::new(),
         }
+    }
+
+    /// Keep the files written when they are dropped or replaced, such as for
+    /// `--no-cleanup`.
+    pub fn keep(mut self, keep: bool) -> Self {
+        self.keep = keep;
+        self
     }
 
     /// The tree of what was extracted.
@@ -89,18 +98,7 @@ impl ExtractDir {
     /// Add `entry` as `name`, taking what that keeps in memory from the
     /// budget too, as nothing on disk limits it any more.
     fn add(&mut self, name: &EntryName, entry: ExtractedFilesEntry) -> io::Result<()> {
-        let (added, replaced) = self.extracted_files.add(name, entry)?;
-        if let Some(n) = replaced {
-            // So that the same name over and over leaves one file, as when
-            // written in place, once the file has no other name.
-            match self.names.get_mut(&n) {
-                Some(names) if *names > 1 => *names -= 1,
-                _ => {
-                    self.names.remove(&n);
-                    fs::remove_file(self.extracted_files.stored_at(n))?;
-                }
-            }
-        }
+        let added = self.extracted_files.add(name, entry)?;
         self.budget.take(added)
     }
 }
@@ -184,21 +182,20 @@ impl ExtractFs for ExtractDir {
     }
 
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
-        if self.files_written == 0 {
+        if !self.root_created {
             fs::create_dir_all(&self.root)?;
+            self.root_created = true;
         }
-        let n = self.files_written;
-        self.files_written = n
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("too many files in the archive"))?;
+        let mut file = tempfile::Builder::new()
+            .disable_cleanup(self.keep)
+            .tempfile_in(&self.root)?;
+        let mut writer =
+            io::BufWriter::with_capacity(64 << 10, self.budget.writer(file.as_file_mut()));
+        io::copy(content, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
 
-        let file = File::create_new(self.extracted_files.stored_at(n))?;
-        let mut file = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file));
-        io::copy(content, &mut file)?;
-        file.flush()?;
-        drop(file);
-
-        self.add(name, ExtractedFilesEntry::File(n))
+        self.add(name, ExtractedFilesEntry::File(Arc::new(file)))
     }
 
     fn symlink(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()> {
@@ -210,11 +207,7 @@ impl ExtractFs for ExtractDir {
         // symlinks, which would make each hard link cost a lookup the archive
         // can make slow.
         let entry = match self.extracted_files.entry(target.as_path()) {
-            Some(&ExtractedFilesEntry::File(n)) => {
-                // Counted before `add`, which may replace the same file at `name`.
-                *self.names.entry(n).or_insert(1) += 1;
-                ExtractedFilesEntry::File(n)
-            }
+            Some(ExtractedFilesEntry::File(file)) => ExtractedFilesEntry::File(file.clone()),
             Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
             _ => {
                 warn!(
@@ -313,7 +306,7 @@ mod tests {
     }
 
     fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
-        fs::read(files.get_file(Path::new(path)).unwrap()).unwrap()
+        fs::read(files.get_file(Path::new(path)).unwrap().path()).unwrap()
     }
 
     #[test]
@@ -342,8 +335,8 @@ mod tests {
         let files = dir.into_extracted_files();
         assert_eq!(read(&files, "b"), b"x");
         assert_eq!(
-            files.get_file(Path::new("l")),
-            files.get_file(Path::new("b"))
+            files.get_file(Path::new("l")).map(|file| file.path()),
+            files.get_file(Path::new("b")).map(|file| file.path())
         );
         assert!(files.get_dir(Path::new("d")).is_some());
 
@@ -385,11 +378,14 @@ mod tests {
         fs::write(&outside, b"original").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("0")).unwrap();
 
-        extract_dir(&root)
-            .write_file(&name("f"), &mut &b"x"[..])
-            .unwrap_err();
+        let mut dir = extract_dir(&root);
+        dir.write_file(&name("f"), &mut &b"x"[..]).unwrap();
 
         assert_eq!(fs::read(&outside).unwrap(), b"original");
+        let files = dir.into_extracted_files();
+        let file = files.get_file(Path::new("f")).unwrap();
+        assert!(fs::symlink_metadata(file.path()).unwrap().is_file());
+        assert_eq!(fs::read(file.path()).unwrap(), b"x");
     }
 
     #[test]
@@ -405,6 +401,19 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
         dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
+    }
+
+    #[test]
+    fn files_are_removed_when_dropped_unless_kept() {
+        for keep in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut dir = extract_dir(tmp.path()).keep(keep);
+            dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
+            dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
+            drop(dir.into_extracted_files());
+            let left = fs::read_dir(tmp.path()).unwrap().count();
+            assert_eq!(left, if keep { 2 } else { 0 }, "{keep}");
+        }
     }
 
     #[test]

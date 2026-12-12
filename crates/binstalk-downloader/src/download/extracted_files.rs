@@ -1,11 +1,13 @@
 use std::{
     collections::{HashMap, hash_map::Entry as HashMapEntry},
     ffi::OsStr,
-    io, mem,
+    io,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use normalize_path::NormalizePath;
+use tempfile::NamedTempFile;
 
 use super::EntryName;
 
@@ -16,23 +18,22 @@ const MAX_SYMLINKS: usize = 40;
 pub(super) enum ExtractedFilesEntry {
     /// A dir, named in the archive or with something in it.
     Dir,
-    /// A file, stored on disk as the `n`th file written.
-    File(u32),
+    /// A file, stored on disk as a temporary file, removed once it has no
+    /// name left, unless kept. Tar hard links share it.
+    File(Arc<NamedTempFile>),
     /// A symlink to the entry at this path.
     Symlink(Box<Path>),
 }
 
 /// The tree of an extracted package.
 ///
-/// Only files are on disk, each as a plain file of its own in the dir
-/// extracted to, so dirs and symlinks are only here, and the lookups follow
-/// symlinks in it.
+/// Only files are on disk, each as a temporary file of its own in the dir
+/// extracted to, held open, so dirs and symlinks are only here, and the
+/// lookups follow symlinks in it.
 ///
 /// Paths looked up are relative to the root of the package, which is ".".
 #[derive(Debug)]
 pub struct ExtractedFiles {
-    /// Where the files are stored.
-    dir: Box<Path>,
     /// Every entry by its normalized path, with the dirs it is in.
     ///
     /// Keyed by the bytes of the path, which are quicker to hash and compare
@@ -41,16 +42,10 @@ pub struct ExtractedFiles {
 }
 
 impl ExtractedFiles {
-    pub(super) fn new(dir: &Path) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            dir: dir.into(),
             entries: HashMap::new(),
         }
-    }
-
-    /// Where the `n`th file written is stored.
-    pub(super) fn stored_at(&self, n: u32) -> PathBuf {
-        self.dir.join(n.to_string())
     }
 
     /// Put `entry` at `name`, along with the dirs it is in.
@@ -59,31 +54,30 @@ impl ExtractedFiles {
     /// file or symlink, as with a tar appended to. Anything else, such as a
     /// file in what is a file already, is an error.
     ///
-    /// Returns about how many bytes of memory that takes up, and the file
-    /// it replaced, if any, which is no longer needed. On an error, some of
-    /// the dirs may have been added already, so extraction stops there.
-    pub(super) fn add(
-        &mut self,
-        name: &EntryName,
-        entry: ExtractedFilesEntry,
-    ) -> io::Result<(u64, Option<u32>)> {
+    /// A file replaced is removed from disk once it has no other name.
+    ///
+    /// Returns about how many bytes of memory that takes up. On an error,
+    /// some of the dirs may have been added already, so extraction stops
+    /// there.
+    pub(super) fn add(&mut self, name: &EntryName, entry: ExtractedFilesEntry) -> io::Result<u64> {
         let path = name.as_path();
         let target_len = match &entry {
             ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
-            _ => 0,
+            ExtractedFilesEntry::File(file) => file.path().as_os_str().len() as u64,
+            ExtractedFilesEntry::Dir => 0,
         };
 
         // What is already there has its dirs added already.
         if let Some(old) = self.entries.get_mut(path.as_os_str()) {
             return match (old, entry) {
-                (ExtractedFilesEntry::Dir, ExtractedFilesEntry::Dir) => Ok((0, None)),
+                (ExtractedFilesEntry::Dir, ExtractedFilesEntry::Dir) => Ok(0),
                 (ExtractedFilesEntry::Dir, _) | (_, ExtractedFilesEntry::Dir) => {
                     Err(conflict(path, "listed as a dir and as a file or symlink"))
                 }
-                (old, entry) => match mem::replace(old, entry) {
-                    ExtractedFilesEntry::File(n) => Ok((target_len, Some(n))),
-                    _ => Ok((target_len, None)),
-                },
+                (old, entry) => {
+                    *old = entry;
+                    Ok(target_len)
+                }
             };
         }
 
@@ -107,7 +101,7 @@ impl ExtractedFiles {
             }
         }
         self.entries.insert(path.as_os_str().into(), entry);
-        Ok((added, None))
+        Ok(added)
     }
 
     /// Where `path` leads, following symlinks, and what is there, or `None`
@@ -165,10 +159,10 @@ impl ExtractedFiles {
         self.entries.get(name.as_os_str())
     }
 
-    /// Where the file `path` is stored on disk, following symlinks.
-    pub fn get_file(&self, path: &Path) -> Option<PathBuf> {
+    /// The file `path`, as stored on disk, following symlinks.
+    pub fn get_file(&self, path: &Path) -> Option<&Arc<NamedTempFile>> {
         match self.get_entry(path)?.1 {
-            ExtractedFilesEntry::File(n) => Some(self.stored_at(*n)),
+            ExtractedFilesEntry::File(file) => Some(file),
             _ => None,
         }
     }
@@ -212,12 +206,21 @@ fn normalize(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use super::*;
+
+    /// A file holding `n`, which `get_file` reads back.
+    fn file(n: usize) -> ExtractedFilesEntry {
+        let mut file = NamedTempFile::new().unwrap();
+        write!(file, "{n}").unwrap();
+        ExtractedFilesEntry::File(Arc::new(file))
+    }
 
     /// Files are numbered in the order they are listed. Symlinks whose
     /// target `EntryName::resolve` refuses are skipped, as extractors do.
     fn files(entries: &[(&str, Option<&str>)]) -> ExtractedFiles {
-        let mut files = ExtractedFiles::new(Path::new(""));
+        let mut files = ExtractedFiles::new();
         for (n, (path, target)) in (0..).zip(entries) {
             let entry = match target {
                 Some(target) => {
@@ -227,7 +230,7 @@ mod tests {
                     };
                     ExtractedFilesEntry::Symlink(target.as_path().into())
                 }
-                None => ExtractedFilesEntry::File(n),
+                None => file(n),
             };
             add(&mut files, path, entry).unwrap();
         }
@@ -236,18 +239,15 @@ mod tests {
 
     /// Add `entry` at `path`, made an `EntryName`, which uses the separator
     /// of the platform.
-    fn add(
-        files: &mut ExtractedFiles,
-        path: &str,
-        entry: ExtractedFilesEntry,
-    ) -> io::Result<(u64, Option<u32>)> {
+    fn add(files: &mut ExtractedFiles, path: &str, entry: ExtractedFilesEntry) -> io::Result<u64> {
         files.add(&EntryName::new(Path::new(path)).unwrap(), entry)
     }
 
     fn get_file(files: &ExtractedFiles, path: &str) -> Option<String> {
-        files
-            .get_file(Path::new(path))
-            .map(|p| p.into_os_string().into_string().unwrap())
+        let mut n = String::new();
+        let mut file = files.get_file(Path::new(path))?.reopen().unwrap();
+        file.read_to_string(&mut n).unwrap();
+        Some(n)
     }
 
     #[test]
@@ -343,10 +343,10 @@ mod tests {
         let mut files = files(&[("f", None), ("l", Some("d")), ("d/x", None)]);
 
         for (path, entry) in [
-            ("f/x", ExtractedFilesEntry::File(3)),
+            ("f/x", file(3)),
             ("l/x", ExtractedFilesEntry::Dir),
             ("f", ExtractedFilesEntry::Dir),
-            ("d", ExtractedFilesEntry::File(3)),
+            ("d", file(3)),
             ("d", ExtractedFilesEntry::Symlink(Path::new("f").into())),
         ] {
             add(&mut files, path, entry).unwrap_err();

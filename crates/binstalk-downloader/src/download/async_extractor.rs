@@ -351,7 +351,7 @@ mod tests {
                 .unwrap()
                 .into_extracted_files();
             let bin = files.get_file(Path::new("bin")).unwrap();
-            assert_eq!(fs::metadata(bin).unwrap().len(), 4 << 20, "{fmt}");
+            assert_eq!(fs::metadata(bin.path()).unwrap().len(), 4 << 20, "{fmt}");
         }
     }
 
@@ -458,8 +458,7 @@ mod tests {
         let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);
         extract_bin(chunks, out, bin()).await.unwrap_err();
 
-        // Nothing writes to `bin`, stored as the first file, any more, so it
-        // can be removed.
-        assert_eq!(fs::metadata(dir.path().join("0")).unwrap().len(), 2 << 20);
+        // Nothing writes to `bin` any more, so it was dropped, and removed.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

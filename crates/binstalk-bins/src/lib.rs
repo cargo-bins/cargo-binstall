@@ -4,6 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt, io, iter,
     path::{self, Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use atomic_file_install::{
@@ -16,6 +17,7 @@ use itertools::Itertools;
 use leon::Template;
 use miette::Diagnostic;
 use normalize_path::NormalizePath;
+use tempfile::NamedTempFile;
 use thiserror::Error as ThisError;
 use tracing::debug;
 
@@ -205,8 +207,8 @@ pub fn infer_bin_dir_template(
 
 pub struct BinFile {
     pub base_name: CompactString,
-    /// Where the binary is on disk.
-    source: PathBuf,
+    /// The binary, on disk.
+    source: Arc<NamedTempFile>,
     /// Where the binary is in the package.
     pub archive_source_path: PathBuf,
     pub dest: PathBuf,
@@ -233,7 +235,7 @@ impl BinFile {
         base_name: &str,
         tt: &Template<'_>,
         has_dir: &mut dyn FnMut(&Path) -> bool,
-        get_file: &mut dyn FnMut(&Path) -> Option<PathBuf>,
+        get_file: &mut dyn FnMut(&Path) -> Option<Arc<NamedTempFile>>,
         no_symlinks: bool,
         aliases: &[CompactString],
     ) -> Result<Self, Error> {
@@ -359,16 +361,16 @@ impl BinFile {
 
     /// Where the binary is on disk.
     pub fn source(&self) -> &Path {
-        &self.source
+        self.source.path()
     }
 
     fn pre_install_bin(&self) -> Result<&Path, Error> {
-        let source = self.source();
-
         #[cfg(unix)]
-        std::fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        self.source
+            .as_file()
+            .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
 
-        Ok(source)
+        Ok(self.source())
     }
 
     /// The source is left where it is, as it may be installed by other
@@ -514,6 +516,16 @@ impl fmt::Display for OptionalLazyFormat<'_> {
 mod tests {
     use super::*;
 
+    /// The file at `path` if there is one, else an empty temporary file.
+    fn source_file(path: &Path) -> Arc<NamedTempFile> {
+        Arc::new(match std::fs::File::open(path) {
+            Ok(file) => {
+                NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(path).unwrap())
+            }
+            Err(_) => NamedTempFile::new().unwrap(),
+        })
+    }
+
     #[test]
     fn infer_bin_dir() {
         let data = Data {
@@ -637,7 +649,11 @@ mod tests {
                 &tt,
                 &mut |_| false,
                 // Next to the install dir, as `aliases_are_relative_symlinks` has it.
-                &mut |_| Some(install_path.with_file_name("pkg").join("mycrate")),
+                &mut |_| {
+                    Some(source_file(
+                        &install_path.with_file_name("pkg").join("mycrate"),
+                    ))
+                },
                 no_symlinks,
                 &aliases,
             )
@@ -693,7 +709,7 @@ mod tests {
                     "mycrate",
                     &tt,
                     &mut |_| false,
-                    &mut |p| Some(p.to_owned()),
+                    &mut |p| Some(source_file(p)),
                     true,
                     &[],
                 )
@@ -769,7 +785,7 @@ mod tests {
                     name,
                     &tt,
                     &mut |_| false,
-                    &mut |p| Some(p.to_owned()),
+                    &mut |p| Some(source_file(p)),
                     no_symlinks,
                     &aliases,
                 )
@@ -885,7 +901,7 @@ mod tests {
                 "mybin",
                 &tt,
                 &mut has_dir,
-                &mut |p| Some(p.to_owned()),
+                &mut |p| Some(source_file(p)),
                 true,
                 &[],
             )

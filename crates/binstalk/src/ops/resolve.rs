@@ -412,7 +412,7 @@ fn collect_bin_files(
             bin.name.as_str(),
             &template,
             &mut |p| extracted_files.get_dir(p).is_some(),
-            &mut |p| extracted_files.get_file(p),
+            &mut |p| extracted_files.get_file(p).cloned(),
             no_symlinks,
             aliases,
         );
