@@ -63,12 +63,12 @@ impl SshVerifier {
 
         let mut sig = signature.signature().clone();
         match key.key_data() {
-            KeyData::Ed25519(_) | KeyData::Ecdsa(_) => (),
+            KeyData::Ed25519(_) | KeyData::Ecdsa(_) | KeyData::MlDsa44Ed25519(_) => (),
             KeyData::Rsa(rsa) => {
                 let bits = rsa_bits(rsa);
-                // The `rsa` crate verifies keys of at most 4096 bits.
-                if !(2048..=4096).contains(&bits) {
-                    error!("RSA key has {bits} bits, only 2048 to 4096 are supported");
+                // The `rsa` crate verifies keys of at most 8192 bits.
+                if !(2048..=8192).contains(&bits) {
+                    error!("RSA key has {bits} bits, only 2048 to 8192 are supported");
                     return Err(FetchError::InvalidSignature);
                 }
                 // Like OpenSSH, left-pad a signature shorter than the modulus.
@@ -108,7 +108,7 @@ impl SshVerifier {
     /// What is weak about the key, if anything, and what to use instead.
     pub fn weak_key(&self) -> Option<String> {
         weak_key(self.key.key_data())
-            .map(|weak| format!("{weak} key; a P-384 or P-521 key is recommended"))
+            .map(|weak| format!("{weak} key; a P-384, P-521 or post-quantum key is recommended"))
     }
 
     pub fn info(&self) -> String {
@@ -166,8 +166,8 @@ fn rewrap(signature: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn rsa_bits(rsa: &RsaPublicKey) -> usize {
-    match rsa.n.as_positive_bytes() {
-        Some(n @ [first, ..]) => n.len() * 8 - first.leading_zeros() as usize,
+    match rsa.n().as_bytes() {
+        n @ [first, ..] => n.len() * 8 - first.leading_zeros() as usize,
         _ => 0,
     }
 }
@@ -214,9 +214,10 @@ mod tests {
         sync::LazyLock,
     };
 
-    use ssh_encoding::{Decode, Encode};
     use ssh_key::{
         Algorithm, LineEnding,
+        encoding::{Decode, Decoder, Encode},
+        private::MlDsa44Ed25519Keypair,
         public::{Ed25519PublicKey, SkEd25519},
     };
 
@@ -388,7 +389,7 @@ mod tests {
         }
         assert_eq!(blob[pos..pos + 4], [0; 4], "reserved is not empty");
         blob.splice(pos..pos + 4, *b"\0\0\0\x01x");
-        let sig = SshSig::decode(&mut blob.as_slice()).unwrap();
+        let sig = SshSig::decode(&mut Decoder::new(blob.as_slice()).unwrap()).unwrap();
         assert_eq!(sig.reserved(), b"x");
         let sig = sig.to_pem(LineEnding::LF).unwrap();
         assert!(verify(key, sig.as_bytes(), MESSAGE).unwrap());
@@ -484,9 +485,99 @@ mod tests {
         }
     }
 
+    /// An RSA key and signature of `bits`, refused or not before
+    /// verification, so the signature is not a real one.
+    fn crafted_rsa(bits: usize) -> (String, String) {
+        let mut n = vec![0xff; bits / 8];
+        n[0] = 0x80;
+        let key = KeyData::Rsa(
+            RsaPublicKey::new(
+                ssh_key::Mpint::from_bytes(&[1, 0, 1]).unwrap(),
+                ssh_key::Mpint::from_bytes(&[&[0][..], &n].concat()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let sig = Signature::new(
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            n,
+        )
+        .unwrap();
+        let sig = SshSig::new(key.clone(), NAMESPACE, HashAlg::Sha512, sig)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap();
+        (PublicKey::new(key, "").to_openssh().unwrap(), sig)
+    }
+
     #[test]
     fn rsa_key_size() {
         let (key, sig) = fixture("rsa1024");
         assert!(SshVerifier::new(key, sig).is_err());
+        let (key, sig) = crafted_rsa(8192);
+        assert!(SshVerifier::new(&key, sig.as_bytes()).is_ok());
+        let (key, sig) = crafted_rsa(8200);
+        assert!(SshVerifier::new(&key, sig.as_bytes()).is_err());
+    }
+
+    /// The largest RSA keys are verified too. Not a fixture, as making the key
+    /// takes seconds.
+    #[test]
+    fn rsa8192() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("key")
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        ssh_keygen(
+            &["-q", "-N", "", "-t", "rsa", "-b", "8192", "-f", &path],
+            b"",
+        );
+        let key = std::fs::read_to_string(format!("{path}.pub")).unwrap();
+        let sig = ssh_keygen(&["-Y", "sign", "-n", "file", "-f", &path], MESSAGE);
+        assert!(verify(&key, sig.as_bytes(), MESSAGE).unwrap());
+        assert!(!verify(&key, sig.as_bytes(), b"tampered").unwrap());
+    }
+
+    /// The post-quantum hybrid. Signed with `ssh-key`, since only OpenSSH 10.6
+    /// and newer make these keys; with `ssh-keygen` too where it can.
+    #[test]
+    fn mldsa44_ed25519() {
+        let keypair = MlDsa44Ed25519Keypair::from_seed(&[42; 64]).unwrap();
+        let key_data = KeyData::from(keypair.public.clone());
+        let key = PublicKey::new(key_data.clone(), "").to_openssh().unwrap();
+        let sig = ssh_key::PrivateKey::from(keypair)
+            .sign(NAMESPACE, HashAlg::Sha512, MESSAGE)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap();
+        assert!(verify(&key, sig.as_bytes(), MESSAGE).unwrap());
+        assert!(!verify(&key, sig.as_bytes(), b"tampered").unwrap());
+        assert_eq!(weak_key(&key_data), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("key")
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-N", "", "-t", "mldsa44-ed25519", "-f", &path])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if made {
+            let key = std::fs::read_to_string(format!("{path}.pub")).unwrap();
+            let sig = ssh_keygen(&["-Y", "sign", "-n", "file", "-f", &path], MESSAGE);
+            assert!(verify(&key, sig.as_bytes(), MESSAGE).unwrap());
+        } else {
+            eprintln!("ssh-keygen can't make mldsa44-ed25519 keys, skipped it");
+        }
     }
 }

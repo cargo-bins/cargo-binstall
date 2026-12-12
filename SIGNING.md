@@ -120,10 +120,13 @@ Binstall's own releases are signed this way, with two just-in-time keys.
 `algorithm` must be `"ssh"`.
 
 The `pubkey` is the public key line of a `.pub` file (an `authorized_keys` line without options), for example `"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... comment"`.
-`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa` (2048 to 4096 bits) keys are supported.
-Ed25519, P-256 and RSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384 or P-521 key.
+`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa` (2048 to 8192 bits) keys are supported, and so are post-quantum hybrid `ssh-mldsa44-ed25519` keys.
+Ed25519, P-256 and RSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384, P-521 or post-quantum key.
 (Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Security keys (`sk-*`) and SSH certificates are not.
+
+OpenSSH 10.6 and newer make `ssh-mldsa44-ed25519` keys with `ssh-keygen -t mldsa44-ed25519`; the experimental ones of OpenSSH 10.4 and 10.5 don't work, so regenerate them.
+These keys are big: the `pubkey` line is about 1.9 KB, and each signature about 5.4 KB.
 
 Sign each package with the `file` namespace:
 
