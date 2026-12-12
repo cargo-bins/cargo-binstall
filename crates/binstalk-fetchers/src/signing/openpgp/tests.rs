@@ -1,6 +1,6 @@
 use super::*;
 
-/// Fixtures made by `tests/openpgp/generate.sh`, with GnuPG and Sequoia.
+/// Fixtures made by `tests/openpgp/generate.py`, with GnuPG and Sequoia.
 const MESSAGE: &[u8] = include_bytes!("../../../tests/openpgp/message");
 
 macro_rules! fixture {
