@@ -582,7 +582,7 @@ mod tests {
         let url: GitUrl = "https://token:secret@example.com/index.git"
             .parse()
             .unwrap();
-        assert_eq!(url.to_string(), "https://redacted@example.com/index.git");
+        assert_eq!(url.to_string(), "https://<redacted>@example.com/index.git");
 
         let registry = GitRegistry::new(url);
         assert_eq!(
