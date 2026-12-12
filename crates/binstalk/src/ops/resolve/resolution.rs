@@ -80,19 +80,35 @@ impl ResolutionFetch {
 
     fn install_inner(self, opts: &Options) -> Result<CrateInfo, BinstallError> {
         type InstallFp = fn(&bins::BinFile) -> Result<(), bins::Error>;
+        type InstallLikeFp = fn(&bins::BinFile, &bins::BinFile) -> Result<(), bins::Error>;
 
-        let (install_bin, install_link): (InstallFp, InstallFp) = match (opts.no_track, opts.force)
-        {
-            (true, true) | (false, _) => (bins::BinFile::install_bin, bins::BinFile::install_link),
-            (true, false) => (
-                bins::BinFile::install_bin_noclobber,
-                bins::BinFile::install_link_noclobber,
-            ),
-        };
+        let (install_bin, install_bin_like, install_link): (InstallFp, InstallLikeFp, InstallFp) =
+            match (opts.no_track, opts.force) {
+                (true, true) | (false, _) => (
+                    bins::BinFile::install_bin,
+                    bins::BinFile::install_bin_like,
+                    bins::BinFile::install_link,
+                ),
+                (true, false) => (
+                    bins::BinFile::install_bin_noclobber,
+                    bins::BinFile::install_bin_like_noclobber,
+                    bins::BinFile::install_link_noclobber,
+                ),
+            };
 
         info!("Installing binaries...");
-        for file in &self.bin_files {
-            install_bin(file)?;
+        // Bins of one file in the package, such as a multicall binary under
+        // several names, are installed from the first one, so that they are
+        // links to it rather than copies. Bins that are symlinks in the
+        // package come last, to be symlinks to one that is not.
+        let mut bin_files: Vec<_> = self.bin_files.iter().collect();
+        bin_files.sort_by_key(|file| file.symlink_in_package);
+        for (i, file) in bin_files.iter().enumerate() {
+            let earlier = &bin_files[..i];
+            match earlier.iter().find(|first| first.source() == file.source()) {
+                Some(first) => install_bin_like(file, first)?,
+                None => install_bin(file)?,
+            }
         }
 
         // Generate symlinks: `link` is only set without `--no-symlinks`, but

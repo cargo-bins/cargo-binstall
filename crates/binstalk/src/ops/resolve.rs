@@ -417,7 +417,9 @@ fn collect_bin_files(
             aliases,
         );
         let err = match res {
-            Ok(bin_file) => {
+            Ok(mut bin_file) => {
+                bin_file.symlink_in_package =
+                    extracted_files.is_symlink(&bin_file.archive_source_path);
                 bin_files.push(bin_file);
                 continue;
             }
