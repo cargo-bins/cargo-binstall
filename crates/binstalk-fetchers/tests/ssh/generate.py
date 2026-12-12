@@ -1,6 +1,8 @@
-"""Regenerates the sshsig fixtures used by src/signing/ssh.rs with OpenSSH's
-ssh-keygen 10.6 or newer (for mldsa44-ed25519 keys), and checks them with it. The rsa-short fixture also needs the
-`cryptography` package (`pip install cryptography`).
+"""Regenerates the sshsig fixtures used by src/signing/ssh.rs that the tests
+don't make at run time: ones `ssh-keygen` can't make, is slow to make, or
+only makes from OpenSSH 10.6 (mldsa44-ed25519). Checks them with OpenSSH's
+ssh-keygen. The rsa-short fixture also needs the `cryptography` package
+(`pip install cryptography`).
 """
 
 import base64
@@ -80,34 +82,18 @@ def verify(key, sig):
     )
 
 
-keygen("ed25519", "-t", "ed25519")
-keygen("ecdsa256", "-t", "ecdsa", "-b", "256")
-keygen("ecdsa384", "-t", "ecdsa", "-b", "384")
-keygen("ecdsa521", "-t", "ecdsa", "-b", "521")
-keygen("rsa", "-t", "rsa", "-b", "3072")
+keygen("ed25519-reserved", "-t", "ed25519")
+sign("ed25519-reserved", "ed25519-reserved", "-n", "file")
+# Too slow to make in every test run.
 keygen("rsa8192", "-t", "rsa", "-b", "8192")
+sign("rsa8192", "rsa8192", "-n", "file")
+# Older ssh-keygen versions, as on CI, can't make it.
 keygen("mldsa44-ed25519", "-t", "mldsa44-ed25519")
-# Too short to be trusted.
-keygen("rsa1024", "-t", "rsa", "-b", "1024")
-
-for key in ["ed25519", "ecdsa256", "ecdsa384", "ecdsa521", "rsa", "rsa8192", "rsa1024", "mldsa44-ed25519"]:
-    sign(key, key, "-n", "file")
-# The default message hash is sha512; cover sha256 too.
-sign("rsa", "rsa-sha256", "-n", "file", "-O", "hashalg=sha256")
-with open("rsa.pub") as src, open("rsa-sha256.pub", "w") as dst:
-    dst.write(src.read())
-# A signature for another purpose must not be accepted.
-sign("ed25519", "ed25519-git-namespace", "-n", "git")
-
-fingerprint = subprocess.run(
-    ["ssh-keygen", "-l", "-f", "ed25519.pub"], check=True, stdout=subprocess.PIPE, text=True
-).stdout.split()[1]
-with open("ed25519.fingerprint", "w") as f:
-    f.write(fingerprint + "\n")
+sign("mldsa44-ed25519", "mldsa44-ed25519", "-n", "file")
 
 # The reserved field is not signed: OpenSSH accepts a signature whatever it
 # holds, so set it to `x`.
-with open("ed25519.sig") as f:
+with open("ed25519-reserved.sig") as f:
     blob = base64.b64decode("".join(f.read().split()[3:-3]))  # drop the armor
 pos = 6 + 4  # magic, version
 for _ in range(2):  # public key, namespace
@@ -151,6 +137,6 @@ key = string(b"ssh-rsa") + mpint(65537) + mpint(int.from_bytes(n, "big"))
 write("rsa8200", key, sshsig(key, string(b"rsa-sha2-512") + string(os.urandom(len(n)))))
 
 # Cross-check against OpenSSH itself.
-for key in ["ed25519", "ecdsa256", "ecdsa384", "ecdsa521", "rsa", "rsa8192", "rsa-sha256", "rsa-short", "mldsa44-ed25519"]:
+for key in ["rsa-short", "rsa8192", "mldsa44-ed25519"]:
     verify(key, f"{key}.sig")
-verify("ed25519", "ed25519-reserved.sig")
+verify("ed25519-reserved", "ed25519-reserved.sig")
