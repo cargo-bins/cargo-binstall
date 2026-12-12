@@ -1050,8 +1050,13 @@ mod tests {
                 .unwrap()
             };
             let (multi, ls, cat) = (bin("multi"), bin("ls"), bin("cat"));
+            let ino = |path: &Path| fs::metadata(path).unwrap().ino();
 
+            // Hard links to the package's file, the first time, too.
             multi.install_bin().unwrap();
+            bin("mv").install_bin_noclobber().unwrap();
+            assert_eq!(ino(&install.join("mv")), ino(&pkg.join("multi")));
+
             // So that a bin installed from the package again would differ.
             fs::remove_file(pkg.join("multi")).unwrap();
             fs::write(pkg.join("multi"), b"new").unwrap();
@@ -1064,10 +1069,13 @@ mod tests {
                 "{res:?}"
             );
 
-            let ino = |name| fs::metadata(install.join(name)).unwrap().ino();
             for name in ["ls", "cat"] {
                 assert_eq!(fs::read(install.join(name)).unwrap(), b"bin", "{name}");
-                assert_eq!(ino(name), ino("multi"), "{name}");
+                assert_eq!(
+                    ino(&install.join(name)),
+                    ino(&install.join("multi")),
+                    "{name}"
+                );
             }
         }
     }

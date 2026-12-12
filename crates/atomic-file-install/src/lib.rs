@@ -79,6 +79,9 @@ pub fn atomic_install_noclobber(src: &Path, dst: &Path) -> io::Result<()> {
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install_noclobber_keep_src(src: &Path, dst: &Path) -> io::Result<()> {
+    // A hard link to a symlink would be the symlink itself, which may be
+    // relative to where `src` is.
+    let src = &fs::canonicalize(src)?;
     debug!("Hard linking '{}' to '{}'", src.display(), dst.display());
     // A hard link is made in one step and never replaces anything.
     match fs::hard_link(src, dst) {
@@ -135,6 +138,9 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install_keep_src(src: &Path, dst: &Path) -> io::Result<()> {
+    // A hard link to a symlink would be the symlink itself, which may be
+    // relative to where `src` is.
+    let src = &fs::canonicalize(src)?;
     let parent = parent(src)?;
     // Removed when dropped, if `atomic_install` copied it rather than
     // moved it.
@@ -259,5 +265,41 @@ mod win {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use super::*;
+
+    /// A symlink as `src` is installed as the file it leads to, not as a
+    /// link to it, which may be relative and lead nowhere from `dst`.
+    #[test]
+    fn keep_src_installs_what_a_symlink_leads_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
+        fs::create_dir_all(pkg.join("bin")).unwrap();
+        fs::create_dir(&install).unwrap();
+        fs::write(pkg.join("real"), b"bin").unwrap();
+        symlink("../real", pkg.join("bin/link")).unwrap();
+
+        atomic_install_keep_src(&pkg.join("bin/link"), &install.join("a")).unwrap();
+        atomic_install_noclobber_keep_src(&pkg.join("bin/link"), &install.join("b")).unwrap();
+
+        let ino = fs::metadata(pkg.join("real")).unwrap().ino();
+        for name in ["a", "b"] {
+            let dst = install.join(name);
+            assert!(fs::symlink_metadata(&dst).unwrap().is_file(), "{name}");
+            assert_eq!(fs::read(&dst).unwrap(), b"bin", "{name}");
+            assert_eq!(fs::metadata(&dst).unwrap().ino(), ino, "{name}");
+        }
+        assert_eq!(
+            atomic_install_noclobber_keep_src(&pkg.join("real"), &install.join("b"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
     }
 }
