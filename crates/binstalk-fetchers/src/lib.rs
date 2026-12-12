@@ -92,6 +92,9 @@ pub enum FetchError {
     #[error("Signing algorithm not supported: {0:?}")]
     UnsupportedSigningAlgorithm(SigningAlgorithm),
 
+    #[error("Package is signed with an algorithm from a newer Binstall, please upgrade Binstall")]
+    UnknownSigningAlgorithm,
+
     #[error("No signature present")]
     MissingSignature,
 

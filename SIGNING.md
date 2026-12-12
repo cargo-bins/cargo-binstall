@@ -1,6 +1,6 @@
 # Signature support
 
-Binstall supports verifying signatures of downloaded files, made with [minisign](#minisign) or [SSH keys](#ssh).
+Binstall supports verifying signatures of downloaded files, made with [minisign](#minisign), [SSH keys](#ssh) or keyless with [Sigstore](#sigstore), and [GitHub artifact attestations](#github-artifact-attestations) of GitHub release assets.
 
 This feature requires adding to the Cargo.toml metadata: no autodiscovery here!
 
@@ -63,6 +63,9 @@ For just-in-time or "keyless" schemes, securely generating and passing the ephem
 ## Reference
 
 - `algorithm`: required, see below.
+  Binstall 1.29 and older can't read the `[package.metadata.binstall]` of a crate using an algorithm added later (anything but `"minisign"`) and fail to install it.
+  Binstall 1.30 and newer skip the signature of an algorithm they don't know, or refuse the package with `--only-signed`.
+  A misspelled algorithm is unknown too, so after adding the section, install the package once with `--only-signed` to check that the signature is verified.
 - `pubkey`: required, must be the public key.
 - `file`: optional, a template to specify the URL of the signature file. Defaults to `{ url }.sig` where `{ url }` is the download URL of the package.
 
@@ -137,6 +140,65 @@ At install time, it prints the SHA256 fingerprint of the key, the same as `ssh-k
 
 SSH verification is part of the `ssh-signing` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "ssh"` as an unsupported algorithm.
+### Sigstore
+
+`algorithm` must be `"sigstore"`; `pubkey` is not used, `identity` and `issuer` are required.
+
+Sigstore signs with a short-lived certificate issued to an OIDC identity, such as a CI workflow or an email address, so there is no key to keep.
+Sign each package with [cosign](https://github.com/sigstore/cosign), which writes a bundle with the signature, the certificate and the transparency log entry:
+
+```console
+cosign sign-blob --new-bundle-format --bundle package-name.tar.zst.sigstore.json package-name.tar.zst
+```
+
+`package-name.tar.zst.sigstore.json` is the default signature file name for this algorithm.
+DSSE bundles of [SLSA provenance](https://slsa.dev/provenance/v1), as made by `actions/attest-build-provenance` or `cosign attest-blob --new-bundle-format --type slsaprovenance1`, work too; other attestations, such as SBOMs, are refused, as `gh attestation verify` does by default.
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "sigstore"
+# The certificate's identity (its subject alternative name). This is a
+# template, with the same variables as `pkg-url`.
+identity = "https://github.com/owner/repo/.github/workflows/release.yml@refs/tags/v{ version }"
+# The OIDC issuer of the certificate.
+issuer = "https://token.actions.githubusercontent.com"
+```
+
+Both must match exactly: for a CI workflow, the identity usually ends with the git ref the workflow ran on, hence the template.
+Some common issuers are `https://token.actions.githubusercontent.com` (GitHub Actions), `https://gitlab.com` (GitLab CI), `https://accounts.google.com` and `https://github.com/login/oauth` (people signing with their account).
+
+Bundles are verified against the Sigstore public-good and GitHub trusted roots built into Binstall; no other request is made.
+These roots go stale: Sigstore adds transparency log shards and GitHub rotates its certificate authority about every six months, so a bundle made with a newer shard or authority fails to verify until Binstall is updated.
+
+Sigstore verification is part of the `sigstore-signing` cargo feature of cargo-binstall, which is on by default.
+A build without it treats `algorithm = "sigstore"` as an unsupported algorithm.
+
+### GitHub artifact attestations
+
+`algorithm` must be `"github-attestations"`; `pubkey` and `file` are not used.
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "github-attestations"
+```
+
+Only packages downloaded from a GitHub release can be verified this way.
+After downloading a package, Binstall looks up the [attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) that the repository hosting the release has for its SHA-256 digest, with one GitHub API request, and accepts the package if one of them verifies and is either:
+
+- the release attestation GitHub makes for every asset of an [immutable release](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases), for this repository and release tag, or
+- [SLSA provenance](https://slsa.dev/provenance/v1) signed by a GitHub Actions workflow of this repository, for example with [`actions/attest`](https://github.com/actions/attest) (`actions/attest-build-provenance`). Other attestations, such as SBOMs, are not accepted, as `gh attestation verify` does by default.
+
+Bundles are verified against the Sigstore public-good and GitHub trusted roots built into Binstall; no other request is made.
+They go stale, see [Sigstore](#sigstore).
+For private repositories, a GitHub token is needed, as for downloading the package itself.
+
+Crates without a `[...signing]` section can be verified this way too: with `--only-signed`, Binstall checks the GitHub attestations of packages downloaded from GitHub releases instead of refusing them.
+Without `--only-signed`, attestations are not looked up for such crates, to save the API request.
+Attestations are found by the package's digest, so they are looked up after the package is downloaded and extracted.
+A crate whose releases have no attestations is therefore downloaded before `--only-signed` rejects it and Binstall moves on to the next source.
+
+Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
+A build without it treats `algorithm = "github-attestations"` as an unsupported algorithm.
 
 ## Just-in-time signing
 
@@ -157,10 +219,10 @@ The solution here is either:
 - Omit the `[...signing]` section in the source, and write the entire section on publish instead of just filling in the `pubkey`; signatures won't be checked for `--git` installs. Binstall uses this approach.
 - Instruct your users to use `--skip-signatures` if they want to install with `--git`.
 
-## Why not X? (Sigstore, GPG, signify, ...)
+## Why not X? (GPG, signify, ...)
 
 We're open to pull requests adding algorithms!
-We're especially interested in Sigstore for a better implementation of "just-in-time" signing (which it calls "keyless").
+Sigstore's "keyless" signing is supported, both [generally](#sigstore) and through [GitHub artifact attestations](#github-artifact-attestations).
 We chose minisign as the first supported algorithm as it's lightweight, fairly popular, and has zero options to choose from.
 
 ## There's a competing project that does package signature verification differently!
