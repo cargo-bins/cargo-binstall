@@ -66,7 +66,7 @@ impl SshVerifier {
             KeyData::Ed25519(_) | KeyData::Ecdsa(_) => (),
             KeyData::Rsa(rsa) => {
                 let bits = rsa_bits(rsa);
-                // The `rsa` crate verifies keys of at most 4096 bits.
+                // SIGNING.md promises 2048 to 4096 bits; `rsa` would take up to 8192.
                 if !(2048..=4096).contains(&bits) {
                     error!("RSA key has {bits} bits, only 2048 to 4096 are supported");
                     return Err(FetchError::InvalidSignature);
@@ -166,8 +166,8 @@ fn rewrap(signature: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn rsa_bits(rsa: &RsaPublicKey) -> usize {
-    match rsa.n.as_positive_bytes() {
-        Some(n @ [first, ..]) => n.len() * 8 - first.leading_zeros() as usize,
+    match rsa.n().as_bytes() {
+        n @ [first, ..] => n.len() * 8 - first.leading_zeros() as usize,
         _ => 0,
     }
 }
@@ -214,9 +214,9 @@ mod tests {
         sync::LazyLock,
     };
 
-    use ssh_encoding::{Decode, Encode};
     use ssh_key::{
         Algorithm, LineEnding,
+        encoding::{Decode, Decoder, Encode},
         public::{Ed25519PublicKey, SkEd25519},
     };
 
@@ -388,7 +388,7 @@ mod tests {
         }
         assert_eq!(blob[pos..pos + 4], [0; 4], "reserved is not empty");
         blob.splice(pos..pos + 4, *b"\0\0\0\x01x");
-        let sig = SshSig::decode(&mut blob.as_slice()).unwrap();
+        let sig = SshSig::decode(&mut Decoder::new(blob.as_slice()).unwrap()).unwrap();
         assert_eq!(sig.reserved(), b"x");
         let sig = sig.to_pem(LineEnding::LF).unwrap();
         assert!(verify(key, sig.as_bytes(), MESSAGE).unwrap());
