@@ -130,7 +130,7 @@ impl OpenPgpVerifier {
     pub fn weak_key(&self) -> Option<String> {
         let weak = self.verified.get()?.weak_key.as_ref()?;
         Some(format!(
-            "{weak}; a P-384, P-521 or Ed448 key is recommended"
+            "{weak}; a P-384, P-521, Ed448 or post-quantum key is recommended"
         ))
     }
 
