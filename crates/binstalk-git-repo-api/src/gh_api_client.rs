@@ -17,6 +17,7 @@ use tracing::{Level, instrument, warn};
 use url::Url;
 use zeroize::Zeroizing;
 
+mod attestations;
 mod common;
 mod error;
 mod graphql;
@@ -380,6 +381,46 @@ impl GhApiClient {
             });
         }
         Ok(results)
+    }
+
+    /// Get the [sigstore bundles] of the [artifact attestations] that `repo`
+    /// has for the artifact with the hex-encoded `sha256` digest.
+    /// `is_private` says whether `repo` is private, so a rejected token isn't
+    /// retried without it when that can't work.
+    ///
+    /// Bundles GitHub only serves compressed from a separate URL are left
+    /// out.
+    ///
+    /// [sigstore bundles]: https://docs.sigstore.dev/about/bundle/
+    /// [artifact attestations]: https://docs.github.com/en/rest/repos/attestations
+    #[instrument(skip(self))]
+    pub async fn get_attestations<T: serde::de::DeserializeOwned>(
+        &self,
+        repo: &GhRepo,
+        sha256: &str,
+        is_private: bool,
+    ) -> Result<Vec<T>, GhApiError> {
+        self.check_retry_after()?;
+
+        let fetch = |auth_token| {
+            attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256, auth_token)
+        };
+        let auth_token = self.get_auth_token();
+        let mut res = fetch(auth_token).await;
+        // A public repository answers without the token, as in `do_fetch`.
+        if auth_token.is_some() && !is_private && matches!(res, Err(GhApiError::Unauthorized)) {
+            self.0.is_auth_token_valid.store(false, Relaxed);
+            res = fetch(None).await;
+        }
+
+        match res {
+            Ok(bundles) => Ok(bundles),
+            Err(GhApiError::NotFound) => Ok(Vec::new()),
+            Err(err) => {
+                self.note_error(&err);
+                Err(err.context("Restful API"))
+            }
+        }
     }
 
     /// Remember what an error says about the token and the rate limit.
@@ -968,7 +1009,7 @@ mod test {
                 &[
                     "cargo-c-0.10.26+cargo-0.100.0-aarch64-unknown-linux-gnu.tar.gz",
                     "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz",
-                    "cargo-c-0.10.26+cargo-0.100.0-x86_64-apple-darwin.tar.gz.sig",
+                    "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz.sig",
                 ]
             )
             .await,
