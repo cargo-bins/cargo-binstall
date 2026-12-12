@@ -216,6 +216,10 @@ pub struct BinFile {
     ///
     /// They are created whether or not `link` is.
     pub aliases: Vec<PathBuf>,
+    /// Whether the binary is a symlink in the package, so that
+    /// [`BinFile::install_bin_like`] makes it a symlink too. `false` from
+    /// [`BinFile::new`].
+    pub symlink_in_package: bool,
 }
 
 impl BinFile {
@@ -318,6 +322,7 @@ impl BinFile {
             dest,
             link,
             aliases,
+            symlink_in_package: false,
         })
     }
 
@@ -404,31 +409,48 @@ impl BinFile {
     }
 
     /// Install the binary from `installed`, a bin of the same source that is
-    /// installed already, rather than from the package: as a hard link to
-    /// it where the file system allows, or else a copy, so that a binary
+    /// installed already, rather than from the package, so that a binary
     /// installed under several names, such as a multicall one, is stored
-    /// once even if the package is on another file system.
+    /// once even if the package is on another file system: as a symlink to
+    /// it if the binary is one in the package ([`BinFile::symlink_in_package`]),
+    /// or else as a hard link, each falling back to the next, then a copy.
     pub fn install_bin_like(&self, installed: &BinFile) -> Result<(), Error> {
-        debug!(
-            "Atomically install '{}' as '{}', a hard link if possible",
-            installed.dest.display(),
-            self.dest.display()
-        );
-
-        atomic_install_keep_src(&installed.dest, &self.dest)?;
-
-        Ok(())
+        self.install_bin_like_with(installed, atomic_symlink_file, atomic_install_keep_src, "")
     }
 
     /// Like [`BinFile::install_bin_like`], failing if `dest` exists.
     pub fn install_bin_like_noclobber(&self, installed: &BinFile) -> Result<(), Error> {
-        debug!(
-            "Install '{}' as '{}', a hard link if possible, only if dst not exists",
-            installed.dest.display(),
-            self.dest.display()
-        );
+        self.install_bin_like_with(
+            installed,
+            atomic_symlink_file_noclobber,
+            atomic_install_noclobber_keep_src,
+            " only if dst not exists",
+        )
+    }
 
-        atomic_install_noclobber_keep_src(&installed.dest, &self.dest)?;
+    fn install_bin_like_with(
+        &self,
+        installed: &BinFile,
+        symlink: SymlinkFp,
+        hard_link: SymlinkFp,
+        extra_msg: &str,
+    ) -> Result<(), Error> {
+        if self.symlink_in_package {
+            let to = installed.link_dest();
+            debug!(
+                "Create symlink '{}' pointing to '{}'{extra_msg}",
+                self.dest.display(),
+                to.display()
+            );
+            symlink(to, &self.dest)?;
+        } else {
+            debug!(
+                "Install '{}' as '{}', a hard link if possible{extra_msg}",
+                installed.dest.display(),
+                self.dest.display()
+            );
+            hard_link(&installed.dest, &self.dest)?;
+        }
 
         Ok(())
     }
@@ -1076,6 +1098,22 @@ mod tests {
                     ino(&install.join("multi")),
                     "{name}"
                 );
+            }
+
+            // A symlink in the package is a symlink to the installed bin.
+            for (name, install_like) in [
+                ("rm", BinFile::install_bin_like as fn(&_, &_) -> _),
+                ("cp", BinFile::install_bin_like_noclobber),
+            ] {
+                let mut bin = bin(name);
+                bin.symlink_in_package = true;
+                install_like(&bin, &multi).unwrap();
+                assert_eq!(
+                    fs::read_link(install.join(name)).unwrap(),
+                    Path::new("multi"),
+                    "{name}"
+                );
+                assert_eq!(fs::read(install.join(name)).unwrap(), b"bin", "{name}");
             }
         }
     }

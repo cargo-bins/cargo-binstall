@@ -1,0 +1,59 @@
+"""Bins of one file in the package, such as a multicall binary installed
+under several names, are stored once: a bin that is a symlink in the package
+is installed as a symlink to the bin installed from the file.
+"""
+
+import io
+import os
+import stat
+import tarfile
+import tempfile
+
+from lib.e2e import CARGO_HOME, EXE, HttpsServer, binstall, build_target
+
+serve_dir = tempfile.mkdtemp(prefix="multicall-bins")
+data = b"#!/bin/sh\necho multi\n"
+with tarfile.open(os.path.join(serve_dir, "multi.tgz"), "w:gz") as tar:
+    info = tarfile.TarInfo("bin")
+    info.type, info.mode = tarfile.DIRTYPE, 0o755
+    tar.addfile(info)
+    info = tarfile.TarInfo(f"bin/multi{EXE}")
+    info.size, info.mode = len(data), 0o755
+    tar.addfile(info, io.BytesIO(data))
+    # Before `multi` in the crate's bins, so that it would be installed first.
+    info = tarfile.TarInfo(f"bin/ls{EXE}")
+    info.type, info.linkname = tarfile.SYMTYPE, f"multi{EXE}"
+    tar.addfile(info)
+    info = tarfile.TarInfo(f"bin/cat{EXE}")
+    info.size, info.mode = len(data), 0o755
+    tar.addfile(info, io.BytesIO(data))
+
+manifest_dir = tempfile.mkdtemp(prefix="multicall-bins-manifest")
+with open(os.path.join(manifest_dir, "Cargo.toml"), "w") as f:
+    f.write(
+        '[package]\nname = "multicall"\nversion = "0.1.0"\n'
+        + "".join(f'[[bin]]\nname = "{bin}"\npath = "main.rs"\n' for bin in ["ls", "cat", "multi"])
+    )
+
+bin_dir = os.path.join(CARGO_HOME, "bin")
+target = build_target()
+
+with HttpsServer(serve_dir) as server:
+    # --no-track without --force installs without replacing anything.
+    for args in [["--force"], ["--no-track"]]:
+        for name in os.listdir(bin_dir):
+            os.remove(os.path.join(bin_dir, name))
+        binstall(
+            "--no-confirm", "--strategies", "crate-meta-data", "--targets", target,
+            "--manifest-path", manifest_dir, "--pkg-url", f"{server.url}/multi.tgz",
+            "--pkg-fmt", "tgz", "--bin-dir", "bin/{ bin }{ binary-ext }", *args, "multicall",
+        )
+
+        multi, ls, cat = (os.path.join(bin_dir, bin + EXE) for bin in ["multi", "ls", "cat"])
+        for path in [multi, ls, cat]:
+            with open(path, "rb") as f:
+                assert f.read() == data, f"{path} {args}"
+        if os.name != "nt":
+            assert stat.S_ISREG(os.lstat(multi).st_mode), args
+            assert os.readlink(ls) == "multi", f"ls is not a symlink to multi {args}"
+            assert os.stat(cat).st_ino != os.stat(multi).st_ino, f"cat is multi {args}"

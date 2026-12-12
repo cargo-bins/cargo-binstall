@@ -99,9 +99,12 @@ impl ResolutionFetch {
         info!("Installing binaries...");
         // Bins of one file in the package, such as a multicall binary under
         // several names, are installed from the first one, so that they are
-        // hard links to it rather than copies.
-        for (i, file) in self.bin_files.iter().enumerate() {
-            let earlier = &self.bin_files[..i];
+        // links to it rather than copies. Bins that are symlinks in the
+        // package come last, to be symlinks to one that is not.
+        let mut bin_files: Vec<_> = self.bin_files.iter().collect();
+        bin_files.sort_by_key(|file| file.symlink_in_package);
+        for (i, file) in bin_files.iter().enumerate() {
+            let earlier = &bin_files[..i];
             match earlier.iter().find(|first| first.source() == file.source()) {
                 Some(first) => install_bin_like(file, first)?,
                 None => install_bin(file)?,

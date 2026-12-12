@@ -168,6 +168,29 @@ impl ExtractedFiles {
         }
     }
 
+    /// Whether `path` itself is a symlink, following symlinks only in the
+    /// dirs it is in.
+    pub fn is_symlink(&self, path: &Path) -> bool {
+        let Some(path) = normalize(path) else {
+            return false;
+        };
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let path = if parent.as_os_str().is_empty() {
+            path
+        } else {
+            match self.get_entry(parent) {
+                Some((parent, ExtractedFilesEntry::Dir)) => parent.join(name),
+                _ => return false,
+            }
+        };
+        matches!(
+            self.entries.get(path.as_os_str()),
+            Some(ExtractedFilesEntry::Symlink(_))
+        )
+    }
+
     /// Whether `path` is a file, following symlinks.
     pub fn has_file(&self, path: &Path) -> bool {
         matches!(
@@ -260,6 +283,28 @@ mod tests {
         assert!(files.get_dir(Path::new("pkg/bin")).is_some());
         assert!(files.get_dir(Path::new("up")).is_some());
         assert!(!files.has_file(Path::new("pkg")));
+    }
+
+    #[test]
+    fn only_the_last_component_is_checked_for_a_symlink() {
+        let files = files(&[
+            ("pkg-1.0/bin/foo", None),
+            ("pkg", Some("pkg-1.0")),
+            ("pkg-1.0/bin/bar", Some("foo")),
+        ]);
+
+        assert!(files.is_symlink(Path::new("pkg")));
+        assert!(files.is_symlink(Path::new("pkg/bin/bar")));
+        assert!(files.is_symlink(Path::new("./pkg-1.0/bin/bar")));
+        for path in [
+            "pkg/bin/foo",
+            "pkg/bin",
+            "pkg/bin/missing",
+            "missing/bar",
+            "",
+        ] {
+            assert!(!files.is_symlink(Path::new(path)), "{path}");
+        }
     }
 
     #[test]
