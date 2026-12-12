@@ -1,4 +1,4 @@
-use std::{future::Future, io, path::Path, pin::Pin};
+use std::{future::Future, io, pin::Pin};
 
 use async_compression::tokio::bufread;
 use bytes::Bytes;
@@ -123,13 +123,12 @@ where
                 }
                 // Its target, unlike a symlink's, is relative to the root.
                 tar::EntryType::Link => {
-                    let target = entry.link_name()?;
-                    match target.as_deref().and_then(EntryName::normalize) {
+                    let target = entry.link_name()?.unwrap_or_default();
+                    match EntryName::normalize(&target) {
                         Some(target) => fs.hard_link(&name, &target)?,
                         None => warn!(
-                            "Skip archive hard link {} to {:?}, which is empty, absolute or points outside, report to packager please",
+                            "Skip archive hard link {} to {target:?}, which is empty, too long, absolute or points outside, report to packager please",
                             name.as_path().display(),
-                            target.as_deref().unwrap_or(Path::new(""))
                         ),
                     }
                 }
