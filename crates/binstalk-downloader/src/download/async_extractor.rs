@@ -89,7 +89,7 @@ where
     .await
 }
 
-/// Extract the regular files and directories of a tar archive.
+/// Extract the regular files, directories and symlinks of a tar archive.
 pub async fn extract_tar_based_stream<S, F>(
     stream: S,
     fs: F,
@@ -107,15 +107,17 @@ where
         for entry in tar.entries()? {
             let mut entry = entry?;
 
+            let Some(name) = EntryName::new(&entry.path()?) else {
+                continue;
+            };
+
             match entry.header().entry_type() {
-                tar::EntryType::Regular => {
-                    if let Some(name) = EntryName::new(&entry.path()?) {
-                        fs.write_file(&name, &mut entry)?;
-                    }
-                }
-                tar::EntryType::Directory => {
-                    if let Some(name) = EntryName::new(&entry.path()?) {
-                        fs.create_dir(&name)?;
+                tar::EntryType::Regular => fs.write_file(&name, &mut entry)?,
+                tar::EntryType::Directory => fs.create_dir(&name)?,
+                tar::EntryType::Symlink => {
+                    let target = entry.link_name()?;
+                    if let Some(target) = target.and_then(|target| name.resolve(&target)) {
+                        fs.symlink(&name, &target)?;
                     }
                 }
                 _ => (),
@@ -339,6 +341,31 @@ mod tests {
             let bin = files.get_file(Path::new("bin")).unwrap();
             assert_eq!(fs::metadata(bin).unwrap().len(), 4 << 20, "{fmt}");
         }
+    }
+
+    #[tokio::test]
+    async fn tar_symlinks_are_passed_on_resolved() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, target) in [("d/l", "../f"), ("up", ".."), ("abs", "/f"), ("e", "")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            // Set by hand, as the builder refuses some of these.
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.as_old_mut().linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            builder.append(&header, &b""[..]).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+
+        let mem = extract_tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            mem.0.into_iter().collect::<Vec<_>>(),
+            [("d/l".into(), Node::Symlink("f".into()))]
+        );
     }
 
     #[tokio::test]

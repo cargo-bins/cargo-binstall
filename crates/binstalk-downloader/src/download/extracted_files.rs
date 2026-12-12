@@ -18,7 +18,7 @@ pub(super) enum ExtractedFilesEntry {
     Dir,
     /// A file, stored on disk as the `n`th file written.
     File(u32),
-    /// A symlink to this target, relative to the dir it is in.
+    /// A symlink to the entry at this path.
     Symlink(Box<Path>),
 }
 
@@ -117,37 +117,30 @@ impl ExtractedFiles {
     /// `..` is resolved by name, before any symlink is followed.
     fn get_entry(&self, path: &Path) -> Option<(PathBuf, &ExtractedFilesEntry)> {
         let mut path = normalize(path)?;
-        let mut symlinks = 0;
-        'lookup: loop {
-            // What is looked up so far, from the root.
-            let mut walked = PathBuf::new();
-            let mut entry = &ExtractedFilesEntry::Dir;
-            let mut names = path.components();
-            while let Some(name) = names.next() {
-                // The only other component is the "." of the root.
-                let Component::Normal(name) = name else {
-                    continue;
-                };
-                if !matches!(entry, ExtractedFilesEntry::Dir) {
-                    return None;
-                }
-                walked.push(name);
-                entry = self.entries.get(walked.as_os_str())?;
-
-                if let ExtractedFilesEntry::Symlink(target) = entry {
-                    symlinks += 1;
-                    if symlinks > MAX_SYMLINKS || target.as_os_str().is_empty() {
-                        return None;
-                    }
-                    walked.pop();
-                    walked.push(target);
-                    walked.push(names.as_path());
-                    path = normalize(&walked)?;
-                    continue 'lookup;
-                }
+        for _ in 0..=MAX_SYMLINKS {
+            if path.as_os_str().is_empty() {
+                return Some((path, &ExtractedFilesEntry::Dir));
             }
-            return Some((walked, entry));
+            // The deepest entry on the way, `path` itself if it is there.
+            // Every entry is in dirs, so only a symlink can be on the way.
+            let (found, entry) = path
+                .ancestors()
+                .find_map(|found| Some((found, self.entries.get(found.as_os_str())?)))?;
+            match entry {
+                // Its target is from the root already.
+                ExtractedFilesEntry::Symlink(target) => {
+                    let rest = path.strip_prefix(found).ok()?;
+                    path = if rest.as_os_str().is_empty() {
+                        target.to_path_buf()
+                    } else {
+                        target.join(rest)
+                    };
+                }
+                entry if found == path => return Some((path, entry)),
+                _ => return None,
+            }
         }
+        None
     }
 
     /// The names in the dir `path`, following symlinks.
@@ -191,26 +184,39 @@ fn conflict(path: &Path, what: &str) -> io::Error {
     )
 }
 
-/// `path` normalized, or `None` if it is empty, absolute or leads outside of
-/// the root.
+/// `path` normalized, empty for the root, or `None` if it is empty, absolute
+/// or leads outside of the root.
 fn normalize(path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
-        None
-    } else {
-        path.try_normalize()
+        return None;
     }
+    let path = path.try_normalize()?;
+    if path == Path::new(".") {
+        return Some(PathBuf::new());
+    }
+    // As in `EntryName::new`, for a name in the middle such as `C:y`.
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then_some(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Files are numbered in the order they are listed.
+    /// Files are numbered in the order they are listed. Symlinks whose
+    /// target `EntryName::resolve` refuses are skipped, as extractors do.
     fn files(entries: &[(&str, Option<&str>)]) -> ExtractedFiles {
         let mut files = ExtractedFiles::new(Path::new(""));
         for (n, (path, target)) in (0..).zip(entries) {
             let entry = match target {
-                Some(target) => ExtractedFilesEntry::Symlink(Path::new(target).into()),
+                Some(target) => {
+                    let name = EntryName::new(Path::new(path)).unwrap();
+                    let Some(target) = name.resolve(Path::new(target)) else {
+                        continue;
+                    };
+                    ExtractedFilesEntry::Symlink(target.as_path().into())
+                }
                 None => ExtractedFilesEntry::File(n),
             };
             add(&mut files, path, entry).unwrap();
@@ -240,12 +246,12 @@ mod tests {
             ("pkg-1.0/bin/foo", None),
             ("pkg", Some("pkg-1.0")),
             ("pkg-1.0/bin/bar", Some("foo")),
-            ("up", Some("pkg/bin/../..")),
+            ("up", Some("pkg/bin/..")),
         ]);
 
         assert_eq!(get_file(&files, "pkg/bin/foo").as_deref(), Some("0"));
         assert_eq!(get_file(&files, "pkg/bin/bar").as_deref(), Some("0"));
-        assert_eq!(get_file(&files, "up/pkg/bin/bar").as_deref(), Some("0"));
+        assert_eq!(get_file(&files, "up/bin/bar").as_deref(), Some("0"));
         assert!(files.get_dir(Path::new("pkg/bin")).is_some());
         assert!(files.get_dir(Path::new("up")).is_some());
         assert!(!files.has_file(Path::new("pkg")));

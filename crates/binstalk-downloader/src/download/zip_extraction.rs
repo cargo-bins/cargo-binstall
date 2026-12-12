@@ -41,6 +41,9 @@ pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<(), Dow
                     );
                     continue;
                 };
+                let Some(target) = name.resolve(&target) else {
+                    continue;
+                };
 
                 fs.symlink(&name, &target)?;
             }

@@ -19,10 +19,8 @@ use super::{
 /// The file system [`Download::and_extract`](super::Download::and_extract)
 /// extracts to, such as [`ExtractDir`].
 ///
-/// Entries are named by an [`EntryName`], which is always inside the
-/// extraction root. Symlink targets are the ones the archive names, relative
-/// to the dir the symlink is in, and are NOT checked: they may contain `..`
-/// or be absolute, and the implementation decides how to follow them.
+/// Entries, and what symlinks lead to, are named by an [`EntryName`], which
+/// is always inside the extraction root.
 ///
 /// The methods are called on a blocking thread. An error made with
 /// `io::Error::other(DownloadError::UnpackLimitExceeded { .. })` is returned
@@ -35,9 +33,9 @@ pub trait ExtractFs {
     /// already there, and fill it with `content`.
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()>;
 
-    /// Create `name` as a symlink to `target`, which is relative to the
-    /// directory `name` is in, replacing a file or symlink already there.
-    fn symlink(&mut self, name: &EntryName, target: &Path) -> io::Result<()>;
+    /// Create `name` as a symlink to `target`, as [`EntryName::resolve`]
+    /// gives it, replacing a file or symlink already there.
+    fn symlink(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()>;
 
     /// Copy `content` to an unnamed temporary file outside the extracted tree,
     /// for an archive that has to be read out of order.
@@ -125,6 +123,21 @@ impl EntryName {
         (name != Path::new(".")).then_some(Self(name))
     }
 
+    /// The entry a symlink named `self` leads to, with `target` relative to
+    /// the dir it is in, or `None`, with a warning, if `target` is empty or
+    /// leads to the root or outside of it.
+    pub fn resolve(&self, target: &Path) -> Option<Self> {
+        if target.as_os_str().is_empty() {
+            warn!(
+                "Skip archive symlink {} with an empty target",
+                self.0.display()
+            );
+            return None;
+        }
+        // An entry is never the root, so it always has a parent.
+        Self::new(&self.0.parent()?.join(target))
+    }
+
     pub fn as_path(&self) -> &Path {
         &self.0
     }
@@ -159,8 +172,8 @@ impl ExtractFs for ExtractDir {
         self.add(name, ExtractedFilesEntry::File(n))
     }
 
-    fn symlink(&mut self, name: &EntryName, target: &Path) -> io::Result<()> {
-        self.add(name, ExtractedFilesEntry::Symlink(target.into()))
+    fn symlink(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()> {
+        self.add(name, ExtractedFilesEntry::Symlink(target.as_path().into()))
     }
 
     fn spool(&mut self, content: &mut dyn Read) -> io::Result<File> {
@@ -207,9 +220,11 @@ pub(super) mod mem {
             Ok(())
         }
 
-        fn symlink(&mut self, name: &EntryName, target: &Path) -> io::Result<()> {
-            self.0
-                .insert(name.as_path().into(), Node::Symlink(target.into()));
+        fn symlink(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()> {
+            self.0.insert(
+                name.as_path().into(),
+                Node::Symlink(target.as_path().into()),
+            );
             Ok(())
         }
 
@@ -261,7 +276,7 @@ mod tests {
         let mut dir = extract_dir(&root);
         dir.write_file(&name("a/./../b"), &mut &b"x"[..]).unwrap();
         dir.create_dir(&name("d")).unwrap();
-        dir.symlink(&name("l"), Path::new("b")).unwrap();
+        dir.symlink(&name("l"), &name("b")).unwrap();
 
         let files = dir.into_extracted_files();
         assert_eq!(read(&files, "b"), b"x");
@@ -324,7 +339,7 @@ mod tests {
         dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
         dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
 
-        dir.symlink(&name("f"), Path::new("g")).unwrap();
+        dir.symlink(&name("f"), &name("g")).unwrap();
 
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
         dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
@@ -348,8 +363,8 @@ mod tests {
         // About 256 bytes for each entry, plus its name and symlink target.
         dir.create_dir(&name("dddd")).unwrap();
         dir.create_dir(&name("dddd")).unwrap();
-        dir.symlink(&name("l"), Path::new("tttt")).unwrap();
-        dir.symlink(&name("m"), Path::new(&"t".repeat(100)))
+        dir.symlink(&name("l"), &name("tttt")).unwrap();
+        dir.symlink(&name("m"), &name(&"t".repeat(100)))
             .unwrap_err();
     }
 
