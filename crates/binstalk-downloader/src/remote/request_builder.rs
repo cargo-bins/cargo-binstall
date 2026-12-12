@@ -12,7 +12,7 @@ use reqwest::{
 };
 use zeroize::Zeroizing;
 
-use super::{Client, Error, HttpError, HttpErrorKind, StatusCode, UnpackLimit, Url, header};
+use super::{Client, Error, HttpError, HttpErrorKind, StatusCode, Url, header};
 
 pub use reqwest::Body;
 
@@ -112,8 +112,6 @@ pub struct Response {
     /// The url asked for, if the request was sent to a mirror instead: the
     /// url of `inner` is then the mirror's.
     asked_url: Option<Box<Url>>,
-    /// The [`Client::unpack_limit`] of the client that got it.
-    pub(crate) unpack_limit: UnpackLimit,
 }
 
 impl Response {
@@ -122,8 +120,6 @@ impl Response {
             inner,
             method,
             asked_url: asked_url.map(Box::new),
-            // Set to the client's by `Client::send_request`.
-            unpack_limit: UnpackLimit::DEFAULT,
         }
     }
 

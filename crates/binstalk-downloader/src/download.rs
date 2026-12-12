@@ -25,12 +25,12 @@ pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
 mod extractor;
 
 mod extracted_files;
-pub use extracted_files::{ExtractedFiles, ExtractedFilesEntry};
+pub use extracted_files::ExtractedFiles;
 
 mod zip_extraction;
 
 mod extract_fs;
-use extract_fs::ExtractDir;
+pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
 
 mod resumable;
 use resumable::resumable_stream;
@@ -48,8 +48,8 @@ pub enum DownloadError {
     #[error("Failed to download from remote: {0}")]
     Remote(#[from] RemoteError),
 
-    /// Extraction would have written more than the download's
-    /// [`UnpackLimit`] allows, which is most likely a decompression bomb.
+    /// Extraction would have written more than the [`UnpackLimit`] of the
+    /// [`ExtractDir`] allows, which is most likely a decompression bomb.
     #[error(
         "Extraction would write more than {} MiB, refusing to extract further (possible decompression bomb)",
         *limit as f64 / (1024.0 * 1024.0)
@@ -189,19 +189,6 @@ async fn collect_bytes(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes.freeze())
-}
-
-/// Where a single binary goes: the file `path`, in the dir it is in.
-fn bin_dir_and_name(path: &Path, budget: UnpackBudget) -> (ExtractDir, &Path) {
-    (
-        ExtractDir::new(
-            path.parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-            budget,
-        ),
-        Path::new(path.file_name().unwrap_or_default()),
-    )
 }
 
 pub struct Download<'a> {
@@ -348,8 +335,7 @@ impl Download<'_> {
     /// This does not support verifying a checksum due to the partial extraction
     /// and will ignore one if specified.
     ///
-    /// NOTE that this API does not support gnu extension sparse file unlike
-    /// [`Download::and_extract`].
+    /// NOTE that this API does not support gnu extension sparse file.
     #[instrument(skip(self, visitor))]
     pub async fn and_visit_tar(
         self,
@@ -374,63 +360,41 @@ impl Download<'_> {
         res
     }
 
-    /// Download a file from the provided URL and extract it to the provided path.
+    /// Download a file from the provided URL and extract it to `fs`, such
+    /// as an [`ExtractDir`], which is returned.
     ///
-    /// NOTE that this will only extract directory and regular files.
-    #[instrument(
-        skip(self, path),
-        fields(path = format_args!("{}", path.as_ref().display()))
-    )]
-    pub async fn and_extract(
-        self,
-        fmt: PkgFmt,
-        path: impl AsRef<Path>,
-    ) -> Result<ExtractedFiles, DownloadError> {
-        async fn inner(
-            this: Download<'_>,
-            fmt: PkgFmt,
-            path: &Path,
-        ) -> Result<ExtractedFiles, DownloadError> {
-            let has_data_verifier = this.data_verifier.is_some();
-            let budget = UnpackBudget::new(match &this.content {
-                DownloadContent::ToIssue { client, .. } => client.unpack_limit(),
-                DownloadContent::Got(response) => response.unpack_limit,
-                DownloadContent::Response(response) => response.unpack_limit,
-            });
-            let mut stream = this.get_stream().await?;
+    /// A single binary ([`PkgFmt::is_single_file`]) is extracted as the file
+    /// [`PkgFmt::SINGLE_FILE_NAME`].
+    ///
+    /// NOTE that this will only extract directories, regular files and
+    /// symlinks.
+    #[instrument(skip(self, fs))]
+    pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F, DownloadError>
+    where
+        F: ExtractFs + Send + 'static,
+    {
+        let has_data_verifier = self.data_verifier.is_some();
+        let mut stream = self.get_stream().await?;
 
-            debug!("Downloading and extracting to: '{}'", path.display());
-
-            let res = match fmt.decompose() {
-                PkgFmtDecomposed::Tar(fmt) => {
-                    extract_tar_based_stream(&mut stream, ExtractDir::new(path, budget), fmt).await
-                }
-                PkgFmtDecomposed::Bin => {
-                    let (dir, name) = bin_dir_and_name(path, budget);
-                    extract_bin(&mut stream, dir, name).await
-                }
-                PkgFmtDecomposed::CompressedBin(fmt) => {
-                    let (dir, name) = bin_dir_and_name(path, budget);
-                    extract_compressed_bin(&mut stream, dir, name, fmt).await
-                }
-                PkgFmtDecomposed::Zip => {
-                    extract_zip(&mut stream, ExtractDir::new(path, budget)).await
-                }
+        let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
+        let res = match fmt.decompose() {
+            PkgFmtDecomposed::Tar(fmt) => extract_tar_based_stream(&mut stream, fs, fmt).await,
+            PkgFmtDecomposed::Bin => extract_bin(&mut stream, fs, name).await,
+            PkgFmtDecomposed::CompressedBin(fmt) => {
+                extract_compressed_bin(&mut stream, fs, name, fmt).await
             }
-            .map(ExtractDir::into_extracted_files);
+            PkgFmtDecomposed::Zip => extract_zip(&mut stream, fs).await,
+        };
 
-            if has_data_verifier {
-                consume_stream(&mut stream).await;
-            }
-
-            if res.is_ok() {
-                debug!("Download OK, extracted to: '{}'", path.display());
-            }
-
-            res
+        if has_data_verifier {
+            consume_stream(&mut stream).await;
         }
 
-        inner(self, fmt, path.as_ref()).await
+        if res.is_ok() {
+            debug!("Download and extraction OK");
+        }
+
+        res
     }
 
     #[instrument(skip(self))]
@@ -448,20 +412,10 @@ mod test {
     use super::*;
 
     use binstalk_types::TempDir;
-    use std::{
-        collections::{HashMap, HashSet},
-        ffi::OsStr,
-        num::NonZeroU16,
-    };
+    use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16};
 
-    #[test]
-    fn bin_is_extracted_in_the_dir_it_is_in() {
-        let budget = || UnpackBudget::new(UnpackLimit::DEFAULT);
-        for (path, dir) in [("foo", "."), ("/a/b", "/a"), ("a/b", "a")] {
-            let (extract_dir, name) = bin_dir_and_name(Path::new(path), budget());
-            assert_eq!(extract_dir.root(), Path::new(dir), "{path}");
-            assert_eq!(name, Path::new(path).file_name().unwrap(), "{path}");
-        }
+    fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
+        dir.unwrap().collect()
     }
 
     #[tokio::test]
@@ -482,48 +436,44 @@ mod test {
 
         let extracted_files =
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
-                .and_extract(PkgFmt::Tgz, TempDir::new().unwrap())
+                .and_extract(
+                    PkgFmt::Tgz,
+                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_extracted_files();
 
         assert!(extracted_files.has_file(Path::new("cargo-binstall")));
         assert!(!extracted_files.has_file(Path::new("1234")));
 
-        let files = HashSet::from([OsStr::new("cargo-binstall").into()]);
-        assert_eq!(extracted_files.get_dir(Path::new(".")).unwrap(), &files);
-
         assert_eq!(
-            extracted_files.0,
-            HashMap::from([
-                (
-                    Path::new("cargo-binstall").into(),
-                    ExtractedFilesEntry::File
-                ),
-                (
-                    Path::new(".").into(),
-                    ExtractedFilesEntry::Dir(Box::new(files))
-                )
-            ])
+            names(extracted_files.get_dir(Path::new("."))),
+            HashSet::from([OsStr::new("cargo-binstall")])
         );
 
         // cargo-watch
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";
 
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
-            .and_extract(PkgFmt::Txz, TempDir::new().unwrap())
+            .and_extract(
+                PkgFmt::Txz,
+                ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .into_extracted_files();
 
         let dir = Path::new("cargo-watch-v8.4.0-aarch64-unknown-linux-gnu");
 
         assert_eq!(
-            extracted_files.get_dir(Path::new(".")).unwrap(),
-            &HashSet::from([dir.as_os_str().into()])
+            names(extracted_files.get_dir(Path::new("."))),
+            HashSet::from([dir.as_os_str()])
         );
 
         assert_eq!(
-            extracted_files.get_dir(dir).unwrap(),
-            &HashSet::from_iter(
+            names(extracted_files.get_dir(dir)),
+            HashSet::from_iter(
                 [
                     "README.md",
                     "LICENSE",
@@ -533,13 +483,12 @@ mod test {
                 ]
                 .iter()
                 .map(OsStr::new)
-                .map(Box::<OsStr>::from)
             ),
         );
 
         assert_eq!(
-            extracted_files.get_dir(&dir.join("completions")).unwrap(),
-            &HashSet::from([OsStr::new("zsh").into()]),
+            names(extracted_files.get_dir(&dir.join("completions"))),
+            HashSet::from([OsStr::new("zsh")]),
         );
 
         assert!(extracted_files.has_file(&dir.join("cargo-watch")));
@@ -566,24 +515,27 @@ mod test {
 
         for (sccache_url, fmt) in sccache_config {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract(fmt, TempDir::new().unwrap())
+                .and_extract(
+                    fmt,
+                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_extracted_files();
 
             let dir = Path::new("sccache-v0.3.3-x86_64-pc-windows-msvc");
 
             assert_eq!(
-                extracted_files.get_dir(Path::new(".")).unwrap(),
-                &HashSet::from([dir.as_os_str().into()])
+                names(extracted_files.get_dir(Path::new("."))),
+                HashSet::from([dir.as_os_str()])
             );
 
             assert_eq!(
-                extracted_files.get_dir(dir).unwrap(),
-                &HashSet::from_iter(
+                names(extracted_files.get_dir(dir)),
+                HashSet::from_iter(
                     ["README.md", "LICENSE", "sccache.exe"]
                         .iter()
                         .map(OsStr::new)
-                        .map(Box::<OsStr>::from)
                 ),
             );
         }

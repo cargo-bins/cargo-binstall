@@ -47,7 +47,6 @@ impl Extracted {
             None => TempDir::with_prefix_in(name, parent),
         }
         .map_err(DownloadError::from)?;
-        // A package of a single binary is extracted to the file `dir`.
         let dir = temp_dir.path().join(name);
         let res = extract(&dir).await;
         if res.is_ok() || context.keep_extracted {
