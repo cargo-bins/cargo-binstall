@@ -366,8 +366,8 @@ impl Download<'_> {
     /// A single binary ([`PkgFmt::is_single_file`]) is extracted as the file
     /// [`PkgFmt::SINGLE_FILE_NAME`].
     ///
-    /// NOTE that this will only extract directories, regular files and
-    /// symlinks.
+    /// NOTE that this will only extract directories, regular files, symlinks
+    /// and (from tar) hard links.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F, DownloadError>
     where

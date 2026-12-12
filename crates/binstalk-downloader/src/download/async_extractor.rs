@@ -89,7 +89,8 @@ where
     .await
 }
 
-/// Extract the regular files, directories and symlinks of a tar archive.
+/// Extract the regular files, directories, symlinks and hard links of a tar
+/// archive.
 pub async fn extract_tar_based_stream<S, F>(
     stream: S,
     fs: F,
@@ -121,10 +122,12 @@ where
                     }
                 }
                 // Its target, unlike a symlink's, is relative to the root.
-                tar::EntryType::Link => debug!(
-                    "Skip tar hard link {}, which is not supported",
-                    name.as_path().display()
-                ),
+                tar::EntryType::Link => {
+                    let target = entry.link_name()?;
+                    if let Some(target) = target.and_then(|target| EntryName::new(&target)) {
+                        fs.hard_link(&name, &target)?;
+                    }
+                }
                 _ => (),
             }
         }
@@ -370,6 +373,38 @@ mod tests {
         assert_eq!(
             mem.0.into_iter().collect::<Vec<_>>(),
             [("d/l".into(), Node::Symlink("f".into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn tar_hard_links_are_passed_on_from_the_root() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (entry_type, name, target) in [
+            (tar::EntryType::Regular, "d/bin", ""),
+            (tar::EntryType::Link, "d/link", "d/bin"),
+            (tar::EntryType::Link, "out", "../x"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(entry_type);
+            header.set_size(0);
+            // Set by hand, as the builder refuses some of these.
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.as_old_mut().linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            builder.append(&header, &b""[..]).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+
+        let mem = extract_tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            mem.0.into_iter().collect::<Vec<_>>(),
+            [
+                ("d/bin".into(), Node::File(Vec::new())),
+                ("d/link".into(), Node::HardLink("d/bin".into())),
+            ]
         );
     }
 

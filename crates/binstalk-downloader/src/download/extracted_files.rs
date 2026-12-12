@@ -160,12 +160,17 @@ impl ExtractedFiles {
         })
     }
 
-    /// Where the file `path` is stored on disk, following symlinks.
-    pub fn get_file(&self, path: &Path) -> Option<PathBuf> {
+    /// The number of the file `path`, following symlinks.
+    pub(super) fn file_number(&self, path: &Path) -> Option<u32> {
         match self.get_entry(path)?.1 {
-            ExtractedFilesEntry::File(n) => Some(self.stored_at(*n)),
+            ExtractedFilesEntry::File(n) => Some(*n),
             _ => None,
         }
+    }
+
+    /// Where the file `path` is stored on disk, following symlinks.
+    pub fn get_file(&self, path: &Path) -> Option<PathBuf> {
+        self.file_number(path).map(|n| self.stored_at(n))
     }
 
     /// Whether `path` is a file, following symlinks.
