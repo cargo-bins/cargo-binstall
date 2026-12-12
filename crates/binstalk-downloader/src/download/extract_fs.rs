@@ -3,13 +3,14 @@
 //! what the archive holds.
 
 use std::{
-    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use normalize_path::NormalizePath;
+use tempfile::NamedTempFile;
 use tracing::warn;
 
 use super::{
@@ -51,34 +52,54 @@ pub trait ExtractFs {
 
 /// [`ExtractFs`] for a directory on disk.
 ///
-/// Only files are written to it, each as a plain file of its own, named in
-/// the order they come in, so nothing in the archive decides where on disk
-/// anything goes. The tree the archive describes, with its dirs and symlinks,
-/// is kept in [`ExtractedFiles`] instead. What it writes, and keeps of that
-/// tree, is capped by an [`UnpackLimit`].
+/// Only files are written to it, each as a temporary file of its own with a
+/// random name, held open and removed once it has no name in the archive
+/// left, so nothing in the archive decides where on disk anything goes. The
+/// tree the archive describes, with its dirs and symlinks, is kept in
+/// [`ExtractedFiles`] instead. What it writes, and keeps of that tree, is
+/// capped by an [`UnpackLimit`].
+///
+/// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
+/// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
+/// to extract with [`DownloadError::TooManyFiles`](super::DownloadError::TooManyFiles).
+/// That is more than the default soft limit on open files (1024 on Linux, 256
+/// on macOS), which a caller should raise, as cargo-binstall does with
+/// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
 #[derive(Debug)]
 pub struct ExtractDir {
     root: PathBuf,
+    root_created: bool,
+    keep: bool,
     files_written: u32,
-    /// How many names the files with more than one, through hard links,
-    /// have.
-    names: HashMap<u32, u32>,
+    pub(super) max_files: u32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
 }
 
 impl ExtractDir {
+    /// How many files are written at most, far more than packages have.
+    pub const MAX_FILES: u32 = 10_000;
+
     /// Extract to `root`, which is created when the first file is written,
     /// up to `limit`, such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
     /// of the client downloading.
     pub fn new(root: &Path, limit: UnpackLimit) -> Self {
         Self {
             root: root.to_owned(),
+            root_created: false,
+            keep: false,
             files_written: 0,
-            names: HashMap::new(),
+            max_files: Self::MAX_FILES,
             budget: UnpackBudget::new(limit),
-            extracted_files: ExtractedFiles::new(root),
+            extracted_files: ExtractedFiles::new(),
         }
+    }
+
+    /// Keep the files written when they are dropped or replaced, such as for
+    /// `--no-cleanup`.
+    pub fn keep(mut self, keep: bool) -> Self {
+        self.keep = keep;
+        self
     }
 
     /// The tree of what was extracted.
@@ -89,18 +110,7 @@ impl ExtractDir {
     /// Add `entry` as `name`, taking what that keeps in memory from the
     /// budget too, as nothing on disk limits it any more.
     fn add(&mut self, name: &EntryName, entry: ExtractedFilesEntry) -> io::Result<()> {
-        let (added, replaced) = self.extracted_files.add(name, entry)?;
-        if let Some(n) = replaced {
-            // So that the same name over and over leaves one file, as when
-            // written in place, once the file has no other name.
-            match self.names.get_mut(&n) {
-                Some(names) if *names > 1 => *names -= 1,
-                _ => {
-                    self.names.remove(&n);
-                    fs::remove_file(self.extracted_files.stored_at(n))?;
-                }
-            }
-        }
+        let added = self.extracted_files.add(name, entry)?;
         self.budget.take(added)
     }
 }
@@ -184,21 +194,33 @@ impl ExtractFs for ExtractDir {
     }
 
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
-        if self.files_written == 0 {
-            fs::create_dir_all(&self.root)?;
+        if self.files_written == self.max_files {
+            return Err(io::Error::other(super::DownloadError::TooManyFiles {
+                limit: self.max_files,
+            }));
         }
-        let n = self.files_written;
-        self.files_written = n
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("too many files in the archive"))?;
+        self.files_written += 1;
+        if !self.root_created {
+            fs::create_dir_all(&self.root)?;
+            self.root_created = true;
+        }
+        // A plain file, which `tempfile` would mark temporary on Windows,
+        // for the bin installed as a hard link to it.
+        let file = tempfile::Builder::new()
+            .disable_cleanup(self.keep)
+            .make_in(&self.root, |path| File::create_new(path))?;
+        let mut writer = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file.as_file()));
+        io::copy(content, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
 
-        let file = File::create_new(self.extracted_files.stored_at(n))?;
-        let mut file = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file));
-        io::copy(content, &mut file)?;
-        file.flush()?;
+        // Held open only for reading, or a bin installed as a hard link to
+        // it can't be run while it is (ETXTBSY).
+        let (file, path) = file.into_parts();
         drop(file);
+        let file = NamedTempFile::from_parts(File::open(&path)?, path);
 
-        self.add(name, ExtractedFilesEntry::File(n))
+        self.add(name, ExtractedFilesEntry::File(Arc::new(file)))
     }
 
     fn symlink(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()> {
@@ -210,11 +232,7 @@ impl ExtractFs for ExtractDir {
         // symlinks, which would make each hard link cost a lookup the archive
         // can make slow.
         let entry = match self.extracted_files.entry(target.as_path()) {
-            Some(&ExtractedFilesEntry::File(n)) => {
-                // Counted before `add`, which may replace the same file at `name`.
-                *self.names.entry(n).or_insert(1) += 1;
-                ExtractedFilesEntry::File(n)
-            }
+            Some(ExtractedFilesEntry::File(file)) => ExtractedFilesEntry::File(file.clone()),
             Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
             _ => {
                 warn!(
@@ -313,7 +331,7 @@ mod tests {
     }
 
     fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
-        fs::read(files.get_file(Path::new(path)).unwrap()).unwrap()
+        fs::read(files.get_file(Path::new(path)).unwrap().path()).unwrap()
     }
 
     #[test]
@@ -342,8 +360,8 @@ mod tests {
         let files = dir.into_extracted_files();
         assert_eq!(read(&files, "b"), b"x");
         assert_eq!(
-            files.get_file(Path::new("l")),
-            files.get_file(Path::new("b"))
+            files.get_file(Path::new("l")).map(|file| file.path()),
+            files.get_file(Path::new("b")).map(|file| file.path())
         );
         assert!(files.get_dir(Path::new("d")).is_some());
 
@@ -374,24 +392,6 @@ mod tests {
         }
     }
 
-    /// Should the root have something in it already, such as a symlink
-    /// leading out, nothing is written through it.
-    #[cfg(unix)]
-    #[test]
-    fn nothing_is_written_through_what_is_in_the_root() {
-        let tmp = TempDir::new().unwrap();
-        let (root, outside) = (tmp.path().join("out"), tmp.path().join("outside"));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(&outside, b"original").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("0")).unwrap();
-
-        extract_dir(&root)
-            .write_file(&name("f"), &mut &b"x"[..])
-            .unwrap_err();
-
-        assert_eq!(fs::read(&outside).unwrap(), b"original");
-    }
-
     #[test]
     fn replaced_files_are_removed() {
         let tmp = TempDir::new().unwrap();
@@ -405,6 +405,37 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
         dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
+    }
+
+    #[test]
+    fn too_many_files_is_a_bomb() {
+        let tmp = TempDir::new().unwrap();
+        let mut dir = ExtractDir {
+            max_files: 3,
+            ..extract_dir(tmp.path())
+        };
+        for n in 0..3 {
+            dir.write_file(&name(&n.to_string()), &mut &b""[..])
+                .unwrap();
+        }
+        let err = dir.write_file(&name("3"), &mut &b""[..]).unwrap_err();
+        assert!(matches!(
+            err.downcast::<crate::download::DownloadError>(),
+            Ok(crate::download::DownloadError::TooManyFiles { limit: 3 })
+        ));
+    }
+
+    #[test]
+    fn files_are_removed_when_dropped_unless_kept() {
+        for keep in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut dir = extract_dir(tmp.path()).keep(keep);
+            dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
+            dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
+            drop(dir.into_extracted_files());
+            let left = fs::read_dir(tmp.path()).unwrap().count();
+            assert_eq!(left, if keep { 2 } else { 0 }, "{keep}");
+        }
     }
 
     #[test]

@@ -304,7 +304,7 @@ mod tests {
         let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path().join("out");
 
-        let dir = ExtractDir::new(&path, UnpackLimit::new((1 << 20) + (1 << 19)));
+        let dir = ExtractDir::new(&path, UnpackLimit::new((1 << 20) + (1 << 19))).keep(true);
         let err = extract_tar_based_stream(chunked(tgz.clone()), dir, TarBasedFmt::Tgz)
             .await
             .unwrap_err();
@@ -312,9 +312,9 @@ mod tests {
             matches!(err, DownloadError::UnpackLimitExceeded { .. }),
             "{err:?}"
         );
-        // `b` is the second file written.
-        let written = fs::metadata(path.join("1")).map_or(0, |m| m.len());
-        assert!(written <= 1 << 19, "{written}");
+        // `a` whole, and no more of `b` than is left.
+        let written = stored(&path);
+        assert!(written <= (1 << 20) + (1 << 19), "{written}");
 
         fs::remove_dir_all(&path).unwrap();
         let dir = ExtractDir::new(&path, UnpackLimit::new((2 << 20) + NAMES));
@@ -323,6 +323,38 @@ mod tests {
             .unwrap()
             .into_extracted_files();
         assert!(extracted.has_file(Path::new("b")));
+    }
+
+    /// The bytes of the files in `dir`, which kept them.
+    fn stored(dir: &Path) -> u64 {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn too_many_files_in_a_tar_is_a_bomb() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for name in ["a", "b", "c"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, &[][..]).unwrap();
+        }
+        let tgz = compress(CompressionFmt::Gz, &builder.into_inner().unwrap());
+
+        let tmp = binstalk_types::TempDir::new().unwrap();
+        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::DEFAULT);
+        dir.max_files = 2;
+        let err = extract_tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DownloadError::TooManyFiles { limit: 2 }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -334,7 +366,7 @@ mod tests {
             let tmp = binstalk_types::TempDir::new().unwrap();
             let (failed, ok) = (tmp.path().join("failed"), tmp.path().join("ok"));
 
-            let dir = ExtractDir::new(&failed, UnpackLimit::new(1 << 20));
+            let dir = ExtractDir::new(&failed, UnpackLimit::new(1 << 20)).keep(true);
             let err = extract_compressed_bin(chunked(data.clone()), dir, bin(), fmt)
                 .await
                 .unwrap_err();
@@ -342,7 +374,7 @@ mod tests {
                 matches!(err, DownloadError::UnpackLimitExceeded { limit } if limit == 1 << 20),
                 "{fmt}: {err:?}"
             );
-            let written = fs::metadata(failed.join("0")).map_or(0, |m| m.len());
+            let written = stored(&failed);
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
             let dir = ExtractDir::new(&ok, UnpackLimit::new((4 << 20) + NAMES));
@@ -351,7 +383,7 @@ mod tests {
                 .unwrap()
                 .into_extracted_files();
             let bin = files.get_file(Path::new("bin")).unwrap();
-            assert_eq!(fs::metadata(bin).unwrap().len(), 4 << 20, "{fmt}");
+            assert_eq!(fs::metadata(bin.path()).unwrap().len(), 4 << 20, "{fmt}");
         }
     }
 
@@ -458,8 +490,7 @@ mod tests {
         let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);
         extract_bin(chunks, out, bin()).await.unwrap_err();
 
-        // Nothing writes to `bin`, stored as the first file, any more, so it
-        // can be removed.
-        assert_eq!(fs::metadata(dir.path().join("0")).unwrap().len(), 2 << 20);
+        // Nothing writes to `bin` any more, so it was dropped, and removed.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
