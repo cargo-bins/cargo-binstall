@@ -59,6 +59,7 @@ binstalk-bins = { version = "0.9.0", path = "../binstalk-bins" }
 binstalk-downloader = { version = "0.15.0", path = "../binstalk-downloader", features = [
     "__test-server",
 ] }
+# The rand version rPGP takes, to make test keys.
 rand = "0.8.5"
 ssh-encoding = { version = "0.2.0", features = ["alloc"] }
 tempfile = "3.5.0"

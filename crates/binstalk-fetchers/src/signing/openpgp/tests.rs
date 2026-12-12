@@ -19,8 +19,18 @@ use super::*;
 
 const MESSAGE: &[u8] = b"cargo-binstall OpenPGP test message\n";
 
-fn rng() -> StdRng {
-    StdRng::seed_from_u64(0)
+/// A fixed seed per key, so that keys of the same type differ.
+fn rng(name: &str) -> StdRng {
+    let mut seed = [0; 32];
+    for (i, b) in name.bytes().enumerate() {
+        seed[i % 32] ^= b;
+    }
+    StdRng::from_seed(seed)
+}
+
+/// When the keys were made.
+fn created() -> Timestamp {
+    Timestamp::from_secs(1_700_000_000)
 }
 
 /// A key named `name`, with a signing subkey of `subkey` if any.
@@ -34,6 +44,7 @@ fn generate(
     params
         .version(version)
         .key_type(key_type)
+        .created_at(created())
         .can_certify(true)
         .can_sign(subkey.is_none())
         .primary_user_id(format!("binstall-test-{name} <{name}@example.com>"));
@@ -42,12 +53,13 @@ fn generate(
             SubkeyParamsBuilder::default()
                 .version(version)
                 .key_type(key_type)
+                .created_at(created())
                 .can_sign(true)
                 .build()
                 .unwrap(),
         );
     }
-    params.build().unwrap().generate(rng()).unwrap()
+    params.build().unwrap().generate(rng(name)).unwrap()
 }
 
 /// A key of `key_type`, which rPGP refuses to make keys of because it is
@@ -55,16 +67,11 @@ fn generate(
 /// self-signature come from an Ed25519 key.
 fn generate_weak(name: &str, key_type: KeyType) -> SignedSecretKey {
     let mut secret = generate(name, KeyVersion::V4, KeyType::Ed25519Legacy, None);
-    let (public, private) = key_type.generate(rng()).unwrap();
-    let public = pgp::packet::PubKeyInner::new(
-        KeyVersion::V4,
-        key_type.to_alg(),
-        Timestamp::now(),
-        None,
-        public,
-    )
-    .and_then(pgp::packet::PublicKey::from_inner)
-    .unwrap();
+    let (public, private) = key_type.generate(rng(name)).unwrap();
+    let public =
+        pgp::packet::PubKeyInner::new(KeyVersion::V4, key_type.to_alg(), created(), None, public)
+            .and_then(pgp::packet::PublicKey::from_inner)
+            .unwrap();
     secret.primary_key = pgp::packet::SecretKey::new(public, private).unwrap();
     secret
 }
@@ -80,7 +87,7 @@ fn sign_with(
     data: &[u8],
     edit: impl FnOnce(&mut SignatureConfig),
 ) -> Vec<u8> {
-    let mut config = SignatureConfig::from_key(rng(), key, SignatureType::Binary).unwrap();
+    let mut config = SignatureConfig::from_key(rng(""), key, SignatureType::Binary).unwrap();
     config.hashed_subpackets = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
         Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint())).unwrap(),
@@ -94,34 +101,55 @@ fn sign(key: &impl SigningKey) -> Vec<u8> {
     sign_with(key, MESSAGE, |_| {})
 }
 
-/// A certificate and a signature of [`MESSAGE`] by it.
+/// A revocation signature of type `typ` by `key`.
+fn revocation(key: &impl SigningKey, typ: SignatureType) -> SignatureConfig {
+    let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
+    config.hashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::SignatureCreationTime(created())).unwrap()];
+    config
+}
+
+/// A key, its certificate and a signature of [`MESSAGE`] by its signing
+/// subkey if it has one, else by its primary key.
 struct Fixture {
+    secret: SignedSecretKey,
     key: String,
     sig: Vec<u8>,
 }
 
 impl Fixture {
-    fn new(secret: &SignedSecretKey) -> Self {
+    fn new(secret: SignedSecretKey) -> Self {
+        Self::with_cert(secret.to_public_key(), secret)
+    }
+
+    /// With `cert` as its certificate, e.g. with a revocation added.
+    fn with_cert(cert: SignedPublicKey, secret: SignedSecretKey) -> Self {
         let sig = match secret.secret_subkeys.first() {
             Some(subkey) => sign(&subkey.key),
             None => sign(&secret.primary_key),
         };
         Self {
-            key: armored(&secret.to_public_key()),
+            key: armored(&cert),
+            secret,
             sig,
         }
+    }
+
+    /// A signature by the primary key, changed by `edit`.
+    fn sign_with(&self, edit: impl FnOnce(&mut SignatureConfig)) -> Vec<u8> {
+        sign_with(&self.secret.primary_key, MESSAGE, edit)
     }
 }
 
 struct Fixtures {
     ed25519: Fixture,
-    ed25519_secret: SignedSecretKey,
     rsa3072: Fixture,
-    rsa3072_secret: SignedSecretKey,
     nistp256: Fixture,
-    nistp256_sha512: Vec<u8>,
     nistp384: Fixture,
     nistp521: Fixture,
+    secp256k1: Fixture,
+    ed448: Fixture,
+    ed448_v6: Fixture,
     /// Signed by its Ed25519 subkey; the primary key is a 2048-bit RSA one.
     subkey: Fixture,
     v6: Fixture,
@@ -136,11 +164,14 @@ struct Fixtures {
 static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
     use KeyVersion::{V4, V6};
 
-    let ed25519_secret = generate("ed25519", V4, KeyType::Ed25519Legacy, None);
-    let nistp256 = generate("nistp256", V4, KeyType::ECDSA(ECCCurve::P256), None);
-    let rsa3072 = generate("rsa3072", V4, KeyType::Rsa(3072), None);
+    let key = |name, key_type| Fixture::new(generate(name, V4, key_type, None));
+    let ed25519 = key("ed25519", KeyType::Ed25519Legacy);
+    let rsa3072 = key("rsa3072", KeyType::Rsa(3072));
     let two_certs = {
-        let certs = vec![ed25519_secret.to_public_key(), rsa3072.to_public_key()];
+        let certs = vec![
+            ed25519.secret.to_public_key(),
+            rsa3072.secret.to_public_key(),
+        ];
         let mut armored = Vec::new();
         armor::write(&certs, BlockType::PublicKey, &mut armored, None, true).unwrap();
         String::from_utf8(armored).unwrap()
@@ -148,21 +179,13 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
 
     let revoked = {
         let secret = generate("revoked", V4, KeyType::Ed25519Legacy, None);
-        let mut public = secret.to_public_key();
+        let mut cert = secret.to_public_key();
         let key = &secret.primary_key;
-        let mut config =
-            SignatureConfig::from_key(rng(), key, SignatureType::KeyRevocation).unwrap();
-        config.hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
-        ];
-        let revocation = config
-            .sign_key(key, &Password::empty(), &public.primary_key)
+        let revocation = revocation(key, SignatureType::KeyRevocation)
+            .sign_key(key, &Password::empty(), &cert.primary_key)
             .unwrap();
-        public.details.revocation_signatures.push(revocation);
-        Fixture {
-            key: armored(&public),
-            sig: sign(key),
-        }
+        cert.details.revocation_signatures.push(revocation);
+        Fixture::with_cert(cert, secret)
     };
     let revoked_subkey = {
         let secret = generate(
@@ -171,59 +194,34 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
             KeyType::Ed25519Legacy,
             Some(KeyType::Ed25519Legacy),
         );
-        let mut public = secret.to_public_key();
+        let mut cert = secret.to_public_key();
         let key = &secret.primary_key;
-        let mut config =
-            SignatureConfig::from_key(rng(), key, SignatureType::SubkeyRevocation).unwrap();
-        config.hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
-        ];
-        let subkey = &mut public.public_subkeys[0];
-        let revocation = config
-            .sign_subkey_binding(key, &public.primary_key, &Password::empty(), &subkey.key)
+        let subkey = &mut cert.public_subkeys[0];
+        let revocation = revocation(key, SignatureType::SubkeyRevocation)
+            .sign_subkey_binding(key, &cert.primary_key, &Password::empty(), &subkey.key)
             .unwrap();
         subkey.signatures.push(revocation);
-        Fixture {
-            key: armored(&public),
-            sig: sign(&secret.secret_subkeys[0].key),
-        }
+        Fixture::with_cert(cert, secret)
     };
 
     Fixtures {
-        ed25519: Fixture::new(&ed25519_secret),
-        rsa3072: Fixture::new(&rsa3072),
-        nistp256_sha512: sign_with(&nistp256.primary_key, MESSAGE, |c| {
-            c.hash_alg = HashAlgorithm::Sha512
-        }),
-        nistp256: Fixture::new(&nistp256),
-        nistp384: Fixture::new(&generate(
-            "nistp384",
-            V4,
-            KeyType::ECDSA(ECCCurve::P384),
-            None,
-        )),
-        nistp521: Fixture::new(&generate(
-            "nistp521",
-            V4,
-            KeyType::ECDSA(ECCCurve::P521),
-            None,
-        )),
-        subkey: Fixture::new(&generate(
+        ed25519,
+        rsa3072,
+        nistp256: key("nistp256", KeyType::ECDSA(ECCCurve::P256)),
+        nistp384: key("nistp384", KeyType::ECDSA(ECCCurve::P384)),
+        nistp521: key("nistp521", KeyType::ECDSA(ECCCurve::P521)),
+        secp256k1: key("secp256k1", KeyType::ECDSA(ECCCurve::Secp256k1)),
+        ed448: key("ed448", KeyType::Ed448),
+        ed448_v6: Fixture::new(generate("ed448-v6", V6, KeyType::Ed448, None)),
+        subkey: Fixture::new(generate(
             "subkey",
             V4,
             KeyType::Rsa(2048),
             Some(KeyType::Ed25519Legacy),
         )),
-        v6: Fixture::new(&generate("v6", V6, KeyType::Ed25519, None)),
-        rsa1024: Fixture::new(&generate_weak("rsa1024", KeyType::Rsa(1024))),
-        dsa1024: Fixture::new(&generate(
-            "dsa1024",
-            V4,
-            KeyType::Dsa(DsaKeySize::B1024),
-            None,
-        )),
-        ed25519_secret,
-        rsa3072_secret: rsa3072,
+        v6: Fixture::new(generate("v6", V6, KeyType::Ed25519, None)),
+        rsa1024: Fixture::new(generate_weak("rsa1024", KeyType::Rsa(1024))),
+        dsa1024: key("dsa1024", KeyType::Dsa(DsaKeySize::B1024)),
         revoked,
         revoked_subkey,
         two_certs,
@@ -242,7 +240,7 @@ fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchErro
 
 /// A signature by the Ed25519 key, changed by `edit`.
 fn ed25519_sig(edit: impl FnOnce(&mut SignatureConfig)) -> Vec<u8> {
-    sign_with(&FIXTURES.ed25519_secret.primary_key, MESSAGE, edit)
+    FIXTURES.ed25519.sign_with(edit)
 }
 
 fn valid() -> Vec<(&'static str, Vec<u8>)> {
@@ -267,10 +265,19 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         ),
         (&f.rsa3072.key, f.rsa3072.sig.clone()),
         (&f.nistp256.key, f.nistp256.sig.clone()),
-        (&f.nistp256.key, f.nistp256_sha512.clone()),
+        (
+            &f.nistp256.key,
+            f.nistp256.sign_with(|c| c.hash_alg = HashAlgorithm::Sha512),
+        ),
         (&f.nistp384.key, f.nistp384.sig.clone()),
         (&f.nistp521.key, f.nistp521.sig.clone()),
+        (&f.secp256k1.key, f.secp256k1.sig.clone()),
+        (&f.ed448.key, f.ed448.sig.clone()),
+        (&f.ed448_v6.key, f.ed448_v6.sig.clone()),
         (&f.subkey.key, f.subkey.sig.clone()),
+        // 2048 bits is the least accepted for RSA, as the primary key that
+        // signs here. Key flags aren't checked.
+        (&f.subkey.key, f.subkey.sign_with(|_| {})),
         (&f.v6.key, f.v6.sig.clone()),
         // Two signatures in one file: either key verifies it.
         (
@@ -310,7 +317,7 @@ fn post_quantum() {
         ("mldsa87-ed448", KeyType::MlDsa87Ed448),
         ("slhdsa-shake128s", KeyType::SlhDsaShake128s),
     ] {
-        let Fixture { key, sig } = Fixture::new(&generate(name, KeyVersion::V6, key_type, None));
+        let Fixture { key, sig, .. } = Fixture::new(generate(name, KeyVersion::V6, key_type, None));
         assert!(verify(&key, &sig, MESSAGE).unwrap(), "{name}");
         assert!(!verify(&key, &sig, &tampered).unwrap(), "{name}");
         let certs = parse_certs(&key).unwrap();
@@ -371,6 +378,7 @@ fn weak_keys() {
     assert_eq!(weak(&f.ed25519.key), [some("an Ed25519")]);
     assert_eq!(weak(&f.v6.key), [some("an Ed25519")]);
     assert_eq!(weak(&f.nistp256.key), [some("a P-256")]);
+    assert_eq!(weak(&f.secp256k1.key), [some("a secp256k1")]);
     assert_eq!(weak(&f.rsa1024.key), [some("a 1024-bit RSA")]);
     assert_eq!(weak(&f.dsa1024.key), [some("a 1024-bit DSA")]);
     assert_eq!(
@@ -380,6 +388,8 @@ fn weak_keys() {
     assert_eq!(weak(&f.rsa3072.key), [None]);
     assert_eq!(weak(&f.nistp384.key), [None]);
     assert_eq!(weak(&f.nistp521.key), [None]);
+    assert_eq!(weak(&f.ed448.key), [None]);
+    assert_eq!(weak(&f.ed448_v6.key), [None]);
 }
 
 /// The warning names the (sub)key that verified the package, once it has.
@@ -423,9 +433,7 @@ fn rejected_signatures() {
     let rejected = |sig: Vec<u8>| OpenPgpVerifier::new(&f.ed25519.key, &sig).is_err();
     assert!(!rejected(ed25519_sig(|_| {})));
     // SHA-1 (which rPGP only makes with RSA) and text mode.
-    let sha1 = sign_with(&f.rsa3072_secret.primary_key, MESSAGE, |c| {
-        c.hash_alg = HashAlgorithm::Sha1
-    });
+    let sha1 = f.rsa3072.sign_with(|c| c.hash_alg = HashAlgorithm::Sha1);
     assert!(OpenPgpVerifier::new(&f.rsa3072.key, &sha1).is_err());
     assert!(rejected(ed25519_sig(|c| c.typ = SignatureType::Text)));
     // No creation time.
@@ -533,24 +541,39 @@ fn gnupg() {
     let message = home.path().join("message");
     std::fs::write(&message, MESSAGE).unwrap();
     let message = message.to_str().unwrap();
-    for algo in ["ed25519", "nistp384", "rsa3072"] {
-        let uid = format!("{algo}@example.com");
-        let run = |args: &[&str]| {
-            let output = gpg(args).unwrap();
-            assert!(output.status.success(), "{output:?}");
-            output.stdout
-        };
-        run(&["--quick-gen-key", &uid, algo, "sign", "never"]);
-        let key = String::from_utf8(run(&["--armor", "--export", &uid])).unwrap();
+    let run = |args: &[&str]| {
+        let output = gpg(args).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let check = |uid: &str| {
+        let key = String::from_utf8(run(&["--armor", "--export", uid])).unwrap();
         let sig = run(&[
             "--local-user",
-            &uid,
+            uid,
             "--detach-sign",
             "--output",
             "-",
             message,
         ]);
-        assert!(verify(&key, &sig, MESSAGE).unwrap(), "{algo}");
-        assert!(!verify(&key, &sig, b"tampered").unwrap(), "{algo}");
+        assert!(verify(&key, &sig, MESSAGE).unwrap(), "{uid}");
+        assert!(!verify(&key, &sig, b"tampered").unwrap(), "{uid}");
+    };
+    for algo in ["ed25519", "nistp384", "rsa3072"] {
+        let uid = format!("{algo}@example.com");
+        run(&["--quick-gen-key", &uid, algo, "sign", "never"]);
+        check(&uid);
     }
+
+    // A certification-only primary key with a signing subkey.
+    let uid = "subkey@example.com";
+    run(&["--quick-gen-key", uid, "nistp384", "cert", "never"]);
+    let colons = String::from_utf8(run(&["--with-colons", "--list-keys", uid])).unwrap();
+    let fingerprint = colons
+        .lines()
+        .find_map(|line| line.strip_prefix("fpr:"))
+        .unwrap()
+        .trim_matches(':');
+    run(&["--quick-add-key", fingerprint, "ed25519", "sign", "never"]);
+    check(uid);
 }

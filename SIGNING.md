@@ -1,6 +1,6 @@
 # Signature support
 
-Binstall supports verifying signatures of downloaded files, made with [minisign](#minisign), [OpenPGP (GnuPG)](#openpgp-gnupg) or [SSH keys](#ssh) or keyless with [Sigstore](#sigstore), and [GitHub artifact attestations](#github-artifact-attestations) of GitHub release assets.
+Binstall supports verifying signatures of downloaded files, made with [minisign](#minisign), [OpenPGP (GnuPG)](#openpgp-gnupg) or [SSH keys](#ssh), keyless with [Sigstore](#sigstore), and [GitHub artifact attestations](#github-artifact-attestations) of GitHub release assets.
 
 This feature requires adding to the Cargo.toml metadata: no autodiscovery here!
 
