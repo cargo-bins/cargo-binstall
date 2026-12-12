@@ -1,6 +1,5 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, hash_map::Entry},
     env,
     ffi::OsStr,
     fmt, fs, iter,
@@ -101,14 +100,11 @@ impl ResolutionFetch {
         // Bins of one file in the package, such as a multicall binary under
         // several names, are installed from the first one, so that they are
         // hard links to it rather than copies.
-        let mut installed: HashMap<&Path, &BinFile> = HashMap::new();
-        for file in &self.bin_files {
-            match installed.entry(file.source()) {
-                Entry::Occupied(first) => install_bin_like(file, first.get())?,
-                Entry::Vacant(vacant) => {
-                    install_bin(file)?;
-                    vacant.insert(file);
-                }
+        for (i, file) in self.bin_files.iter().enumerate() {
+            let earlier = &self.bin_files[..i];
+            match earlier.iter().find(|first| first.source() == file.source()) {
+                Some(first) => install_bin_like(file, first)?,
+                None => install_bin(file)?,
             }
         }
 

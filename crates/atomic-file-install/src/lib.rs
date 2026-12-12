@@ -74,6 +74,23 @@ pub fn atomic_install_noclobber(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Install `src` at `dst` as a hard link to it, or as a copy if that fails,
+/// keeping `src`. This fails if `dst` already exists.
+///
+/// This is a blocking function, must be called in `block_in_place` mode.
+pub fn atomic_install_noclobber_keep_src(src: &Path, dst: &Path) -> io::Result<()> {
+    debug!("Hard linking '{}' to '{}'", src.display(), dst.display());
+    // A hard link is made in one step and never replaces anything.
+    match fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(err) => {
+            debug!("Hard linking failed: {err}, fallback to reflink or copy");
+            atomic_install_noclobber(src, dst)
+        }
+    }
+}
+
 /// Atomically install a file, this atomically replace `dst` if it exists.
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.

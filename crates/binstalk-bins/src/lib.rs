@@ -2,12 +2,12 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fmt, fs, io, iter,
+    fmt, io, iter,
     path::{self, Component, Path, PathBuf},
 };
 
 use atomic_file_install::{
-    atomic_install_keep_src, atomic_install_noclobber, atomic_symlink_file,
+    atomic_install_keep_src, atomic_install_noclobber_keep_src, atomic_symlink_file,
     atomic_symlink_file_noclobber,
 };
 use binstalk_types::cargo_toml_binstall::{PkgFmt, PkgMeta};
@@ -366,7 +366,7 @@ impl BinFile {
         let source = self.source();
 
         #[cfg(unix)]
-        fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        std::fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
 
         Ok(source)
     }
@@ -398,7 +398,7 @@ impl BinFile {
             self.dest.display()
         );
 
-        atomic_install_noclobber(source, &self.dest)?;
+        atomic_install_noclobber_keep_src(source, &self.dest)?;
 
         Ok(())
     }
@@ -420,6 +420,7 @@ impl BinFile {
         Ok(())
     }
 
+    /// Like [`BinFile::install_bin_like`], failing if `dest` exists.
     pub fn install_bin_like_noclobber(&self, installed: &BinFile) -> Result<(), Error> {
         debug!(
             "Install '{}' as '{}', a hard link if possible, only if dst not exists",
@@ -427,13 +428,7 @@ impl BinFile {
             self.dest.display()
         );
 
-        // A hard link is made in one step and never replaces anything.
-        if let Err(err) = fs::hard_link(&installed.dest, &self.dest) {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                return Err(err.into());
-            }
-            atomic_install_noclobber(&installed.dest, &self.dest)?;
-        }
+        atomic_install_noclobber_keep_src(&installed.dest, &self.dest)?;
 
         Ok(())
     }
@@ -850,54 +845,6 @@ mod tests {
             }
         }
 
-        /// A bin of the same source as one installed already is a hard link
-        /// to it, clobbering or not.
-        #[cfg(unix)]
-        #[test]
-        fn bins_of_one_source_are_stored_once() {
-            use std::{fs, os::unix::fs::MetadataExt};
-
-            let tmp = binstalk_types::TempDir::new().unwrap();
-            let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
-            fs::create_dir(&pkg).unwrap();
-            fs::create_dir(&install).unwrap();
-            fs::write(pkg.join("multi"), b"bin").unwrap();
-
-            let data = Data {
-                name: "mycrate",
-                target: "x86_64-unknown-linux-gnu",
-                version: "1.2.3",
-                repo: None,
-                meta: PkgMeta::default(),
-                install_path: &install,
-                target_related_info: &NoValues,
-            };
-            let tt = Template::parse("{ bin }").unwrap();
-            let bin = |name| {
-                BinFile::new(
-                    &data,
-                    name,
-                    &tt,
-                    &mut |_| false,
-                    &mut |_| Some(pkg.join("multi")),
-                    true,
-                    &[],
-                )
-                .unwrap()
-            };
-            let (multi, ls, cat) = (bin("multi"), bin("ls"), bin("cat"));
-
-            multi.install_bin().unwrap();
-            ls.install_bin_like(&multi).unwrap();
-            cat.install_bin_like_noclobber(&multi).unwrap();
-            cat.install_bin_like_noclobber(&multi).unwrap_err();
-
-            let ino = |name| fs::metadata(install.join(name)).unwrap().ino();
-            assert_eq!(ino("ls"), ino("multi"));
-            assert_eq!(ino("cat"), ino("multi"));
-            assert_eq!(fs::read(install.join("cat")).unwrap(), b"bin");
-        }
-
         /// Aliases are relative symlinks to the installed binary, so that the
         /// install dir can be moved or copied without breaking them.
         #[cfg(unix)]
@@ -1052,6 +999,76 @@ mod tests {
                 source_path("{ name }-{ target }", LINUX, &[]),
                 Path::new("mycrate-x86_64-unknown-linux-gnu")
             );
+        }
+    }
+
+    #[cfg(unix)]
+    mod install {
+        use super::*;
+        use binstalk_types::cargo_toml_binstall::PkgMeta;
+
+        struct NoValues;
+        impl leon::Values for NoValues {
+            fn get_value(&self, _key: &str) -> Option<Cow<'_, str>> {
+                None
+            }
+        }
+
+        /// A bin of the same source as one installed already is a hard link
+        /// to that one, clobbering or not, rather than another copy of the
+        /// package's file.
+        #[test]
+        fn bins_of_one_source_are_stored_once() {
+            use std::{fs, os::unix::fs::MetadataExt};
+
+            let tmp = binstalk_types::TempDir::new().unwrap();
+            let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
+            fs::create_dir(&pkg).unwrap();
+            fs::create_dir(&install).unwrap();
+            fs::write(pkg.join("multi"), b"bin").unwrap();
+
+            let data = Data {
+                name: "mycrate",
+                target: "x86_64-unknown-linux-gnu",
+                version: "1.2.3",
+                repo: None,
+                meta: PkgMeta::default(),
+                install_path: &install,
+                target_related_info: &NoValues,
+            };
+            let tt = Template::parse("{ bin }").unwrap();
+            let bin = |name| {
+                BinFile::new(
+                    &data,
+                    name,
+                    &tt,
+                    &mut |_| false,
+                    &mut |_| Some(pkg.join("multi")),
+                    true,
+                    &[],
+                )
+                .unwrap()
+            };
+            let (multi, ls, cat) = (bin("multi"), bin("ls"), bin("cat"));
+
+            multi.install_bin().unwrap();
+            // So that a bin installed from the package again would differ.
+            fs::remove_file(pkg.join("multi")).unwrap();
+            fs::write(pkg.join("multi"), b"new").unwrap();
+
+            ls.install_bin_like(&multi).unwrap();
+            cat.install_bin_like_noclobber(&multi).unwrap();
+            let res = cat.install_bin_like_noclobber(&multi);
+            assert!(
+                matches!(&res, Err(Error::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists),
+                "{res:?}"
+            );
+
+            let ino = |name| fs::metadata(install.join(name)).unwrap().ino();
+            for name in ["ls", "cat"] {
+                assert_eq!(fs::read(install.join(name)).unwrap(), b"bin", "{name}");
+                assert_eq!(ino(name), ino("multi"), "{name}");
+            }
         }
     }
 }
