@@ -60,17 +60,23 @@ pub trait ExtractFs {
 /// capped by an [`UnpackLimit`].
 ///
 /// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
-/// an archive of more files than may be open fails to extract.
+/// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
+/// to extract with [`DownloadError::TooManyFiles`](super::DownloadError::TooManyFiles).
 #[derive(Debug)]
 pub struct ExtractDir {
     root: PathBuf,
     root_created: bool,
     keep: bool,
+    files_written: u32,
+    max_files: u32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
 }
 
 impl ExtractDir {
+    /// How many files are written at most, far more than packages have.
+    pub const MAX_FILES: u32 = 10_000;
+
     /// Extract to `root`, which is created when the first file is written,
     /// up to `limit`, such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
     /// of the client downloading.
@@ -79,6 +85,8 @@ impl ExtractDir {
             root: root.to_owned(),
             root_created: false,
             keep: false,
+            files_written: 0,
+            max_files: Self::MAX_FILES,
             budget: UnpackBudget::new(limit),
             extracted_files: ExtractedFiles::new(),
         }
@@ -183,6 +191,12 @@ impl ExtractFs for ExtractDir {
     }
 
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
+        if self.files_written == self.max_files {
+            return Err(io::Error::other(super::DownloadError::TooManyFiles {
+                limit: self.max_files,
+            }));
+        }
+        self.files_written += 1;
         if !self.root_created {
             fs::create_dir_all(&self.root)?;
             self.root_created = true;
@@ -388,6 +402,24 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
         dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
+    }
+
+    #[test]
+    fn too_many_files_is_a_bomb() {
+        let tmp = TempDir::new().unwrap();
+        let mut dir = ExtractDir {
+            max_files: 3,
+            ..extract_dir(tmp.path())
+        };
+        for n in 0..3 {
+            dir.write_file(&name(&n.to_string()), &mut &b""[..])
+                .unwrap();
+        }
+        let err = dir.write_file(&name("3"), &mut &b""[..]).unwrap_err();
+        assert!(matches!(
+            err.downcast::<super::super::DownloadError>(),
+            Ok(super::super::DownloadError::TooManyFiles { limit: 3 })
+        ),);
     }
 
     #[test]
