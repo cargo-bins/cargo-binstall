@@ -120,6 +120,11 @@ where
                         fs.symlink(&name, &target)?;
                     }
                 }
+                // Its target, unlike a symlink's, is relative to the root.
+                tar::EntryType::Link => debug!(
+                    "Skip tar hard link {}, which is not supported",
+                    name.as_path().display()
+                ),
                 _ => (),
             }
         }

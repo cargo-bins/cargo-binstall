@@ -444,8 +444,6 @@ But since it requires features {features}, this bin is ignored."
         );
     }
 
-    bins::check_aliases_unique(&bin_files)?;
-
     let mut source_set = BTreeSet::new();
 
     for bin in &bin_files {

@@ -34,7 +34,8 @@ pub trait ExtractFs {
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()>;
 
     /// Create `name` as a symlink to `target`, as [`EntryName::resolve`]
-    /// gives it, replacing a file or symlink already there.
+    /// gives it (so `..` in it is resolved by name, not through symlinks),
+    /// replacing a file or symlink already there.
     fn symlink(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()>;
 
     /// Copy `content` to an unnamed temporary file outside the extracted tree,
@@ -99,43 +100,55 @@ impl EntryName {
     /// or is too long. Also `None` for the root itself, such as tar's `./`,
     /// which needs nothing done.
     pub fn new(path: &Path) -> Option<Self> {
+        let name = Self::normalize(path);
+        if name.is_none() && path.try_normalize().is_none_or(|p| p != Path::new(".")) {
+            warn!(
+                "Skip archive entry {} that is too long, absolute or points outside, report to packager please",
+                path.display()
+            );
+        }
+        name
+    }
+
+    /// `path` normalized, or `None` if it is not an entry name.
+    fn normalize(path: &Path) -> Option<Self> {
         // Nothing on disk limits names any more, so keep to Linux's
         // `PATH_MAX`, which also keeps the dirs `ExtractedFiles` adds for one
         // in check.
         if path.as_os_str().len() > 4096 {
-            warn!("Skip archive entry with a name longer than 4096 bytes");
             return None;
         }
 
         // On Windows, a name in the middle such as `C:y` is a drive once
         // pushed, which replaces the whole path, so check what comes out too.
-        let normalized = path.try_normalize().filter(|name| {
+        let name = path.try_normalize().filter(|name| {
             name.components()
                 .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-        });
-        let Some(name) = normalized else {
-            warn!(
-                "Skip archive entry {} that is absolute or points outside, report to packager please",
-                path.display()
-            );
-            return None;
-        };
+        })?;
         (name != Path::new(".")).then_some(Self(name))
     }
 
     /// The entry a symlink named `self` leads to, with `target` relative to
-    /// the dir it is in, or `None`, with a warning, if `target` is empty or
-    /// leads to the root or outside of it.
+    /// the dir it is in, or `None`, with a warning, if `target` is empty,
+    /// too long, or leads to the root or outside of it.
+    ///
+    /// `..` in `target` is resolved by name, so `s/../f` is `f` even if `s`
+    /// is a symlink.
     pub fn resolve(&self, target: &Path) -> Option<Self> {
-        if target.as_os_str().is_empty() {
-            warn!(
-                "Skip archive symlink {} with an empty target",
-                self.0.display()
-            );
-            return None;
-        }
         // An entry is never the root, so it always has a parent.
-        Self::new(&self.0.parent()?.join(target))
+        let resolved = self
+            .0
+            .parent()
+            .filter(|_| !target.as_os_str().is_empty())
+            .and_then(|dir| Self::normalize(&dir.join(target)));
+        if resolved.is_none() {
+            warn!(
+                "Skip archive symlink {} to {} that is empty, too long, or leads to the root or outside, report to packager please",
+                self.0.display(),
+                target.display()
+            );
+        }
+        resolved
     }
 
     pub fn as_path(&self) -> &Path {

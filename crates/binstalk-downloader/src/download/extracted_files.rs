@@ -118,6 +118,11 @@ impl ExtractedFiles {
     fn get_entry(&self, path: &Path) -> Option<(PathBuf, &ExtractedFilesEntry)> {
         let mut path = normalize(path)?;
         for _ in 0..=MAX_SYMLINKS {
+            // Keep to `PATH_MAX`, as `EntryName` does, or a symlink leading
+            // into itself makes each hop longer, and `ancestors` quadratic.
+            if path.as_os_str().len() > 4096 {
+                return None;
+            }
             if path.as_os_str().is_empty() {
                 return Some((path, &ExtractedFilesEntry::Dir));
             }
@@ -288,6 +293,22 @@ mod tests {
 
         assert_eq!(get_file(&files, "l/../f").as_deref(), Some("0"));
         assert_eq!(get_file(&files, "l/f").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn symlinks_into_themselves_stop_quickly() {
+        let target = vec!["b"; 2047].join("/");
+        let files = files(&[("b", Some(&target))]);
+
+        let start = std::time::Instant::now();
+        assert!(files.get_dir(Path::new("b/x")).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn symlinks_to_the_root_are_skipped() {
+        let files = files(&[("f", None), ("d/up", Some(".."))]);
+        assert!(!files.has_file(Path::new("d/up/f")));
     }
 
     #[test]
