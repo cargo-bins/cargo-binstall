@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::{HashMap, hash_map::Entry},
     env,
     ffi::OsStr,
     fmt, fs, iter,
@@ -80,19 +81,35 @@ impl ResolutionFetch {
 
     fn install_inner(self, opts: &Options) -> Result<CrateInfo, BinstallError> {
         type InstallFp = fn(&bins::BinFile) -> Result<(), bins::Error>;
+        type InstallLikeFp = fn(&bins::BinFile, &bins::BinFile) -> Result<(), bins::Error>;
 
-        let (install_bin, install_link): (InstallFp, InstallFp) = match (opts.no_track, opts.force)
-        {
-            (true, true) | (false, _) => (bins::BinFile::install_bin, bins::BinFile::install_link),
-            (true, false) => (
-                bins::BinFile::install_bin_noclobber,
-                bins::BinFile::install_link_noclobber,
-            ),
-        };
+        let (install_bin, install_bin_like, install_link): (InstallFp, InstallLikeFp, InstallFp) =
+            match (opts.no_track, opts.force) {
+                (true, true) | (false, _) => (
+                    bins::BinFile::install_bin,
+                    bins::BinFile::install_bin_like,
+                    bins::BinFile::install_link,
+                ),
+                (true, false) => (
+                    bins::BinFile::install_bin_noclobber,
+                    bins::BinFile::install_bin_like_noclobber,
+                    bins::BinFile::install_link_noclobber,
+                ),
+            };
 
         info!("Installing binaries...");
+        // Bins of one file in the package, such as a multicall binary under
+        // several names, are installed from the first one, so that they are
+        // hard links to it rather than copies.
+        let mut installed: HashMap<&Path, &BinFile> = HashMap::new();
         for file in &self.bin_files {
-            install_bin(file)?;
+            match installed.entry(file.source()) {
+                Entry::Occupied(first) => install_bin_like(file, first.get())?,
+                Entry::Vacant(vacant) => {
+                    install_bin(file)?;
+                    vacant.insert(file);
+                }
+            }
         }
 
         // Generate symlinks: `link` is only set without `--no-symlinks`, but

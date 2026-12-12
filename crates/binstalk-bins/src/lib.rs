@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fmt, io, iter,
+    fmt, fs, io, iter,
     path::{self, Component, Path, PathBuf},
 };
 
@@ -366,7 +366,7 @@ impl BinFile {
         let source = self.source();
 
         #[cfg(unix)]
-        std::fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
 
         Ok(source)
     }
@@ -399,6 +399,41 @@ impl BinFile {
         );
 
         atomic_install_noclobber(source, &self.dest)?;
+
+        Ok(())
+    }
+
+    /// Install the binary from `installed`, a bin of the same source that is
+    /// installed already, rather than from the package: as a hard link to
+    /// it where the file system allows, or else a copy, so that a binary
+    /// installed under several names, such as a multicall one, is stored
+    /// once even if the package is on another file system.
+    pub fn install_bin_like(&self, installed: &BinFile) -> Result<(), Error> {
+        debug!(
+            "Atomically install '{}' as '{}', a hard link if possible",
+            installed.dest.display(),
+            self.dest.display()
+        );
+
+        atomic_install_keep_src(&installed.dest, &self.dest)?;
+
+        Ok(())
+    }
+
+    pub fn install_bin_like_noclobber(&self, installed: &BinFile) -> Result<(), Error> {
+        debug!(
+            "Install '{}' as '{}', a hard link if possible, only if dst not exists",
+            installed.dest.display(),
+            self.dest.display()
+        );
+
+        // A hard link is made in one step and never replaces anything.
+        if let Err(err) = fs::hard_link(&installed.dest, &self.dest) {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Err(err.into());
+            }
+            atomic_install_noclobber(&installed.dest, &self.dest)?;
+        }
 
         Ok(())
     }
@@ -813,6 +848,54 @@ mod tests {
                     res.map(|bin| bin.aliases)
                 );
             }
+        }
+
+        /// A bin of the same source as one installed already is a hard link
+        /// to it, clobbering or not.
+        #[cfg(unix)]
+        #[test]
+        fn bins_of_one_source_are_stored_once() {
+            use std::{fs, os::unix::fs::MetadataExt};
+
+            let tmp = binstalk_types::TempDir::new().unwrap();
+            let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
+            fs::create_dir(&pkg).unwrap();
+            fs::create_dir(&install).unwrap();
+            fs::write(pkg.join("multi"), b"bin").unwrap();
+
+            let data = Data {
+                name: "mycrate",
+                target: "x86_64-unknown-linux-gnu",
+                version: "1.2.3",
+                repo: None,
+                meta: PkgMeta::default(),
+                install_path: &install,
+                target_related_info: &NoValues,
+            };
+            let tt = Template::parse("{ bin }").unwrap();
+            let bin = |name| {
+                BinFile::new(
+                    &data,
+                    name,
+                    &tt,
+                    &mut |_| false,
+                    &mut |_| Some(pkg.join("multi")),
+                    true,
+                    &[],
+                )
+                .unwrap()
+            };
+            let (multi, ls, cat) = (bin("multi"), bin("ls"), bin("cat"));
+
+            multi.install_bin().unwrap();
+            ls.install_bin_like(&multi).unwrap();
+            cat.install_bin_like_noclobber(&multi).unwrap();
+            cat.install_bin_like_noclobber(&multi).unwrap_err();
+
+            let ino = |name| fs::metadata(install.join(name)).unwrap().ino();
+            assert_eq!(ino("ls"), ino("multi"));
+            assert_eq!(ino("cat"), ino("multi"));
+            assert_eq!(fs::read(install.join("cat")).unwrap(), b"bin");
         }
 
         /// Aliases are relative symlinks to the installed binary, so that the
