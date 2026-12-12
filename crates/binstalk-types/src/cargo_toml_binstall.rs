@@ -323,6 +323,11 @@ pub struct PkgSigning {
     /// [`SigningAlgorithm::Sigstore`].
     #[serde(default)]
     pub issuer: Option<String>,
+
+    /// Also require a [GitHub attestation](SigningAlgorithm::GithubAttestations)
+    /// of the package, besides the signature checked with `algorithm`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub github_attestations: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -370,6 +375,26 @@ mod tests {
                 format!(r#""{}""#, strategy.to_str())
             )
         });
+    }
+
+    #[test]
+    fn test_signing_github_attestations() {
+        let signing = |extra: serde_json::Value| {
+            let mut json = json!({ "algorithm": "minisign", "pubkey": "key" });
+            json.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<PkgSigning>(json).unwrap()
+        };
+        let plain = signing(json!({}));
+        assert!(!plain.github_attestations);
+        // Not written out unless set, as before.
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("github-attestations")
+        );
+        assert!(signing(json!({ "github-attestations": true })).github_attestations);
     }
 
     #[test]
