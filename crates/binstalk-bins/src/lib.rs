@@ -516,11 +516,14 @@ impl fmt::Display for OptionalLazyFormat<'_> {
 mod tests {
     use super::*;
 
-    /// The file at `path` if there is one, else an empty temporary file.
+    /// The file at `path`, which is kept, if there is one, else an empty
+    /// temporary file.
     fn source_file(path: &Path) -> Arc<NamedTempFile> {
         Arc::new(match std::fs::File::open(path) {
             Ok(file) => {
-                NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(path).unwrap())
+                let mut path = tempfile::TempPath::try_from_path(path).unwrap();
+                path.disable_cleanup(true);
+                NamedTempFile::from_parts(file, path)
             }
             Err(_) => NamedTempFile::new().unwrap(),
         })

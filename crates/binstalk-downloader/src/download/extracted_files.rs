@@ -217,7 +217,7 @@ mod tests {
         ExtractedFilesEntry::File(Arc::new(file))
     }
 
-    /// Files are numbered in the order they are listed. Symlinks whose
+    /// Files hold their place in the list. Symlinks whose
     /// target `EntryName::resolve` refuses are skipped, as extractors do.
     fn files(entries: &[(&str, Option<&str>)]) -> ExtractedFiles {
         let mut files = ExtractedFiles::new();

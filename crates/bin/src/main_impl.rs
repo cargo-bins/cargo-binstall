@@ -59,6 +59,7 @@ rustc-llvm-version: {rustc_llvm_version}"#
         let start = Instant::now();
 
         // Each file extracted is held open until installed.
+        #[cfg(unix)]
         match rlimit::increase_nofile_limit(u64::MAX) {
             Ok(limit) => debug!("open files limit: {limit}"),
             Err(err) => debug!("failed to raise the open files limit: {err}"),

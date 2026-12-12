@@ -46,7 +46,6 @@ home = "0.5.9"
 itertools = "0.15.0"
 log = { version = "0.4.22", features = ["std"] }
 miette = "7.0.0"
-rlimit = "0.12.0"
 mimalloc = { version = "0.1.39", default-features = false, optional = true, features = ["v3", "override"] }
 semver = "1.0.28"
 serde_json = "1.0.149"
@@ -60,6 +59,9 @@ tracing-core = "0.1.32"
 tracing-log = { version = "0.2.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "json", "ansi"], default-features = false }
 zeroize = "1.9.1"
+
+[target.'cfg(unix)'.dependencies]
+rlimit = "0.12.0"
 
 [build-dependencies]
 embed-resource = "3.0.9"

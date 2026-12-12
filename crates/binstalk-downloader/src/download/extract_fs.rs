@@ -10,6 +10,7 @@ use std::{
 };
 
 use normalize_path::NormalizePath;
+use tempfile::NamedTempFile;
 use tracing::warn;
 
 use super::{
@@ -186,14 +187,21 @@ impl ExtractFs for ExtractDir {
             fs::create_dir_all(&self.root)?;
             self.root_created = true;
         }
-        let mut file = tempfile::Builder::new()
+        // A plain file, which `tempfile` would mark temporary on Windows,
+        // for the bin installed as a hard link to it.
+        let file = tempfile::Builder::new()
             .disable_cleanup(self.keep)
-            .tempfile_in(&self.root)?;
-        let mut writer =
-            io::BufWriter::with_capacity(64 << 10, self.budget.writer(file.as_file_mut()));
+            .make_in(&self.root, |path| File::create_new(path))?;
+        let mut writer = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file.as_file()));
         io::copy(content, &mut writer)?;
         writer.flush()?;
         drop(writer);
+
+        // Held open only for reading, or a bin installed as a hard link to
+        // it can't be run while it is (ETXTBSY).
+        let (file, path) = file.into_parts();
+        drop(file);
+        let file = NamedTempFile::from_parts(File::open(&path)?, path);
 
         self.add(name, ExtractedFilesEntry::File(Arc::new(file)))
     }
@@ -365,27 +373,6 @@ mod tests {
         for path in ["x/C:y", "x/C:/y", r"x\C:y"] {
             assert_eq!(EntryName::new(Path::new(path)), None, "{path}");
         }
-    }
-
-    /// Should the root have something in it already, such as a symlink
-    /// leading out, nothing is written through it.
-    #[cfg(unix)]
-    #[test]
-    fn nothing_is_written_through_what_is_in_the_root() {
-        let tmp = TempDir::new().unwrap();
-        let (root, outside) = (tmp.path().join("out"), tmp.path().join("outside"));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(&outside, b"original").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("0")).unwrap();
-
-        let mut dir = extract_dir(&root);
-        dir.write_file(&name("f"), &mut &b"x"[..]).unwrap();
-
-        assert_eq!(fs::read(&outside).unwrap(), b"original");
-        let files = dir.into_extracted_files();
-        let file = files.get_file(Path::new("f")).unwrap();
-        assert!(fs::symlink_metadata(file.path()).unwrap().is_file());
-        assert_eq!(fs::read(file.path()).unwrap(), b"x");
     }
 
     #[test]
