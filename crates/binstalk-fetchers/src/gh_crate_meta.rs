@@ -645,7 +645,10 @@ impl GhCrateMetaFound {
             // Without a signing section, a GitHub release asset can still be
             // attested by its repository.
             (SignaturePolicy::Require, None) => {
-                match SignatureVerifier::github_attestations(&resolved.url) {
+                match SignatureVerifier::github_attestations(
+                    &resolved.url,
+                    resolved.is_repo_private,
+                ) {
                     Some(verifier) => verifier,
                     None => return Err(FetchError::MissingSignature),
                 }
@@ -667,13 +670,14 @@ impl GhCrateMetaFound {
             }
             #[cfg(feature = "github-attestations")]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                SignatureVerifier::github_attestations(&resolved.url).ok_or_else(|| {
-                    error!(
-                        url=%resolved.url,
-                        "Only GitHub release assets can have GitHub attestations"
-                    );
-                    FetchError::MissingSignature
-                })?
+                SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private)
+                    .ok_or_else(|| {
+                        error!(
+                            url=%resolved.url,
+                            "Only GitHub release assets can have GitHub attestations"
+                        );
+                        FetchError::MissingSignature
+                    })?
             }
             #[cfg(not(feature = "sigstore-signing"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {

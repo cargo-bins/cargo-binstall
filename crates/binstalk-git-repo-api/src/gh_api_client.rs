@@ -385,6 +385,8 @@ impl GhApiClient {
 
     /// Get the [sigstore bundles] of the [artifact attestations] that `repo`
     /// has for the artifact with the hex-encoded `sha256` digest.
+    /// `is_private` says whether `repo` is private, so a rejected token isn't
+    /// retried without it when that can't work.
     ///
     /// Bundles GitHub only serves compressed from a separate URL are left
     /// out.
@@ -396,6 +398,7 @@ impl GhApiClient {
         &self,
         repo: &GhRepo,
         sha256: &str,
+        is_private: bool,
     ) -> Result<Vec<T>, GhApiError> {
         self.check_retry_after()?;
 
@@ -405,7 +408,7 @@ impl GhApiClient {
         let auth_token = self.get_auth_token();
         let mut res = fetch(auth_token).await;
         // A public repository answers without the token, as in `do_fetch`.
-        if auth_token.is_some() && matches!(res, Err(GhApiError::Unauthorized)) {
+        if auth_token.is_some() && !is_private && matches!(res, Err(GhApiError::Unauthorized)) {
             self.0.is_auth_token_valid.store(false, Relaxed);
             res = fetch(None).await;
         }

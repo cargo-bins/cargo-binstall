@@ -44,13 +44,15 @@ const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/"
 
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
+    is_repo_private: bool,
     digest: OnceLock<Sha256Hash>,
 }
 
 impl GithubAttestationsVerifier {
-    pub fn new(release: GhRelease) -> Self {
+    pub fn new(release: GhRelease, is_repo_private: bool) -> Self {
         Self {
             release,
+            is_repo_private,
             digest: OnceLock::new(),
         }
     }
@@ -72,7 +74,10 @@ impl GithubAttestationsVerifier {
         let repo = &self.release.repo;
 
         let bundles: Vec<Value> = loop {
-            match gh_api_client.get_attestations(repo, &digest.to_hex()).await {
+            match gh_api_client
+                .get_attestations(repo, &digest.to_hex(), self.is_repo_private)
+                .await
+            {
                 Err(GhApiError::RateLimit { retry_after }) => {
                     match gh_api_rate_limit_wait(retry_after) {
                         Some(wait) => sleep(wait).await,
@@ -248,13 +253,16 @@ mod tests {
     }
 
     fn verifier(owner: &str, repo: &str, tag: &str) -> GithubAttestationsVerifier {
-        GithubAttestationsVerifier::new(GhRelease {
-            repo: GhRepo {
-                owner: owner.into(),
-                repo: repo.into(),
+        GithubAttestationsVerifier::new(
+            GhRelease {
+                repo: GhRepo {
+                    owner: owner.into(),
+                    repo: repo.into(),
+                },
+                tag: tag.into(),
             },
-            tag: tag.into(),
-        })
+            false,
+        )
     }
 
     fn digest() -> Sha256Hash {

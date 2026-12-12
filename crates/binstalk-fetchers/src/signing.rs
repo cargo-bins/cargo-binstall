@@ -40,21 +40,21 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the GitHub attestations of the package at `url`, if it
-    /// is a GitHub release asset.
+    /// is a GitHub release asset of a repository private or not.
     #[cfg(feature = "github-attestations")]
-    pub fn github_attestations(url: &url::Url) -> Option<Self> {
+    pub fn github_attestations(url: &url::Url, is_repo_private: bool) -> Option<Self> {
         use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
 
         let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
         Some(Self::GithubAttestations(Box::new(
-            GithubAttestationsVerifier::new(artifact.release),
+            GithubAttestationsVerifier::new(artifact.release, is_repo_private),
         )))
     }
 
     /// GitHub attestations cannot be verified without the
     /// `github-attestations` feature.
     #[cfg(not(feature = "github-attestations"))]
-    pub fn github_attestations(_url: &url::Url) -> Option<Self> {
+    pub fn github_attestations(_url: &url::Url, _is_repo_private: bool) -> Option<Self> {
         None
     }
 
@@ -70,7 +70,7 @@ impl SignatureVerifier {
     /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
     /// the package at `url`.
     pub fn has_github_attestations(url: &url::Url) -> bool {
-        Self::github_attestations(url).is_some()
+        Self::github_attestations(url, false).is_some()
     }
 
     pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
