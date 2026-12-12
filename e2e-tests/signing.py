@@ -21,6 +21,13 @@ with open(os.path.join(serve_dir, "tampered.tar"), "wb") as f:
     f.write(package + b"tampered")
 shutil.copy("signing/signing-test.tar.sig", os.path.join(serve_dir, "tampered.tar.sig"))
 shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "unsigned.tar"))
+# The same package signed with `ssh-keygen -Y sign -n file` by the key in
+# signing/ssh.pub.
+shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "ssh.tar"))
+shutil.copy("signing/signing-test.tar.sshsig", os.path.join(serve_dir, "ssh.tar.sig"))
+with open(os.path.join(serve_dir, "ssh-tampered.tar"), "wb") as f:
+    f.write(package + b"tampered")
+shutil.copy("signing/signing-test.tar.sshsig", os.path.join(serve_dir, "ssh-tampered.tar.sig"))
 # The same package signed with `gpg --detach-sign` by the key in
 # signing/openpgp.asc.
 shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "openpgp.tar"))
@@ -62,6 +69,28 @@ with HttpsServer(serve_dir) as server:
     expect_failure(not_found, "unsigned.tar")
     expect_failure(not_found, "unsigned.tar", "--only-signed")
     install("unsigned.tar", "--skip-signatures")
+
+    # Signed with an algorithm this Binstall doesn't know: skipped with a
+    # warning, refused with --only-signed before any request, and no
+    # signature is asked for either way.
+    manifest = "manifests/signing-unknown-Cargo.toml"
+    server.clear()
+    result = install("unsigned.tar", capture=True)
+    assert "skipping signature verification" in result.stdout
+    sig_requests = [r for r in server.requests() if r.path.endswith(".sig")]
+    assert not sig_requests, f"No signature should be requested: {sig_requests}"
+    server.clear()
+    expect_failure("algorithm from a newer Binstall", "unsigned.tar", "--only-signed")
+    assert not server.requests(), f"--only-signed should refuse before any request: {server.requests()}"
+
+    manifest = "manifests/signing-ssh-Cargo.toml"
+    result = install("ssh.tar", capture=True)
+    assert "Verified signature for package 'signing-test': ssh-ed25519 key SHA256:" in result.stdout
+    assert "Package 'signing-test' is signed with an Ed25519 key;" in result.stdout
+    install("ssh.tar", "--only-signed")
+    expect_failure("SSH signature does not match the package", "ssh-tampered.tar")
+    # A minisign signature is not an SSH signature.
+    expect_failure("Signature file is not a valid SSH signature", "signing-test.tar")
 
     manifest = "manifests/signing-openpgp-Cargo.toml"
     result = install("openpgp.tar", capture=True)

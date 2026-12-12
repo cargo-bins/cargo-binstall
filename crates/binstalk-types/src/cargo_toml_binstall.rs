@@ -304,12 +304,25 @@ pub struct PkgSigning {
     /// Signing algorithm supported by Binstall.
     pub algorithm: SigningAlgorithm,
 
-    /// Signing public key
+    /// Signing public key, not used by [`SigningAlgorithm::GithubAttestations`]
+    /// and [`SigningAlgorithm::Sigstore`]
+    #[serde(default)]
     pub pubkey: Cow<'static, str>,
 
     /// Signature file override template (url to download)
     #[serde(default)]
     pub file: Option<String>,
+
+    /// Template of the identity the signing certificate must be issued to,
+    /// for [`SigningAlgorithm::Sigstore`]: an email address or a URI, such as
+    /// a CI workflow's.
+    #[serde(default)]
+    pub identity: Option<String>,
+
+    /// OIDC issuer that must have issued the signing certificate, for
+    /// [`SigningAlgorithm::Sigstore`].
+    #[serde(default)]
+    pub issuer: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -319,10 +332,28 @@ pub enum SigningAlgorithm {
     /// [minisign](https://jedisct1.github.io/minisign/)
     Minisign,
 
+    /// [GitHub artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
+    /// of the release asset, made by the repository hosting the release
+    GithubAttestations,
+
     /// Detached [OpenPGP](https://www.rfc-editor.org/rfc/rfc9580) signatures,
     /// as made by `gpg --detach-sign`
     #[serde(rename = "openpgp", alias = "gpg")]
     OpenPgp,
+
+    /// [Sigstore](https://www.sigstore.dev/) bundles of keyless signatures,
+    /// as made by `cosign sign-blob --new-bundle-format --bundle`, or of SLSA
+    /// provenance
+    Sigstore,
+
+    /// SSH signatures made by `ssh-keygen -Y sign -n file`
+    /// ([sshsig](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig))
+    Ssh,
+
+    /// An algorithm added in a newer Binstall: its signatures are not
+    /// verified, and a package that must be signed is refused.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]

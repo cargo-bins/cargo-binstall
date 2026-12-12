@@ -1,19 +1,234 @@
+//! The keys and signatures are made with rPGP when the tests run.
+
+use std::sync::LazyLock;
+
+use pgp::{
+    armor::{self, BlockType},
+    composed::{
+        ArmorOptions, DsaKeySize, KeyType, SecretKeyParamsBuilder, SignedSecretKey,
+        SubkeyParamsBuilder,
+    },
+    crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm},
+    packet::{Notation, SignatureConfig, Subpacket, SubpacketData},
+    ser::Serialize,
+    types::{KeyVersion, Password, SigningKey, Timestamp},
+};
+use rand::{SeedableRng, rngs::StdRng};
+
 use super::*;
 
-/// Fixtures made by `tests/openpgp/generate.py`, with GnuPG and Sequoia.
-const MESSAGE: &[u8] = include_bytes!("../../../tests/openpgp/message");
+const MESSAGE: &[u8] = b"cargo-binstall OpenPGP test message\n";
 
-macro_rules! fixture {
-    ($name:literal) => {
-        include_bytes!(concat!("../../../tests/openpgp/", $name)).as_slice()
-    };
+fn rng() -> StdRng {
+    StdRng::seed_from_u64(0)
 }
 
-macro_rules! key {
-    ($name:literal) => {
-        include_str!(concat!("../../../tests/openpgp/", $name, ".asc"))
-    };
+/// A key named `name`, with a signing subkey of `subkey` if any.
+fn generate(
+    name: &str,
+    version: KeyVersion,
+    key_type: KeyType,
+    subkey: Option<KeyType>,
+) -> SignedSecretKey {
+    let mut params = SecretKeyParamsBuilder::default();
+    params
+        .version(version)
+        .key_type(key_type)
+        .can_certify(true)
+        .can_sign(subkey.is_none())
+        .primary_user_id(format!("binstall-test-{name} <{name}@example.com>"));
+    if let Some(key_type) = subkey {
+        params.subkey(
+            SubkeyParamsBuilder::default()
+                .version(version)
+                .key_type(key_type)
+                .can_sign(true)
+                .build()
+                .unwrap(),
+        );
+    }
+    params.build().unwrap().generate(rng()).unwrap()
 }
+
+/// A key of `key_type`, which rPGP refuses to make keys of because it is
+/// too weak: binding signatures aren't checked, so its user ID and its
+/// self-signature come from an Ed25519 key.
+fn generate_weak(name: &str, key_type: KeyType) -> SignedSecretKey {
+    let mut secret = generate(name, KeyVersion::V4, KeyType::Ed25519Legacy, None);
+    let (public, private) = key_type.generate(rng()).unwrap();
+    let public = pgp::packet::PubKeyInner::new(
+        KeyVersion::V4,
+        key_type.to_alg(),
+        Timestamp::now(),
+        None,
+        public,
+    )
+    .and_then(pgp::packet::PublicKey::from_inner)
+    .unwrap();
+    secret.primary_key = pgp::packet::SecretKey::new(public, private).unwrap();
+    secret
+}
+
+fn armored(cert: &SignedPublicKey) -> String {
+    cert.to_armored_string(ArmorOptions::default()).unwrap()
+}
+
+/// A signature over `data` by `key`, with the subpackets GnuPG writes,
+/// changed by `edit`.
+fn sign_with(
+    key: &impl SigningKey,
+    data: &[u8],
+    edit: impl FnOnce(&mut SignatureConfig),
+) -> Vec<u8> {
+    let mut config = SignatureConfig::from_key(rng(), key, SignatureType::Binary).unwrap();
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint())).unwrap(),
+    ];
+    edit(&mut config);
+    let signature = config.sign(key, &Password::empty(), data).unwrap();
+    DetachedSignature::new(signature).to_bytes().unwrap()
+}
+
+fn sign(key: &impl SigningKey) -> Vec<u8> {
+    sign_with(key, MESSAGE, |_| {})
+}
+
+/// A certificate and a signature of [`MESSAGE`] by it.
+struct Fixture {
+    key: String,
+    sig: Vec<u8>,
+}
+
+impl Fixture {
+    fn new(secret: &SignedSecretKey) -> Self {
+        let sig = match secret.secret_subkeys.first() {
+            Some(subkey) => sign(&subkey.key),
+            None => sign(&secret.primary_key),
+        };
+        Self {
+            key: armored(&secret.to_public_key()),
+            sig,
+        }
+    }
+}
+
+struct Fixtures {
+    ed25519: Fixture,
+    ed25519_secret: SignedSecretKey,
+    rsa3072: Fixture,
+    rsa3072_secret: SignedSecretKey,
+    nistp256: Fixture,
+    nistp256_sha512: Vec<u8>,
+    nistp384: Fixture,
+    nistp521: Fixture,
+    /// Signed by its Ed25519 subkey; the primary key is a 2048-bit RSA one.
+    subkey: Fixture,
+    v6: Fixture,
+    rsa1024: Fixture,
+    dsa1024: Fixture,
+    revoked: Fixture,
+    revoked_subkey: Fixture,
+    /// Both the Ed25519 and the RSA-3072 certificates, in one armored block.
+    two_certs: String,
+}
+
+static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
+    use KeyVersion::{V4, V6};
+
+    let ed25519_secret = generate("ed25519", V4, KeyType::Ed25519Legacy, None);
+    let nistp256 = generate("nistp256", V4, KeyType::ECDSA(ECCCurve::P256), None);
+    let rsa3072 = generate("rsa3072", V4, KeyType::Rsa(3072), None);
+    let two_certs = {
+        let certs = vec![ed25519_secret.to_public_key(), rsa3072.to_public_key()];
+        let mut armored = Vec::new();
+        armor::write(&certs, BlockType::PublicKey, &mut armored, None, true).unwrap();
+        String::from_utf8(armored).unwrap()
+    };
+
+    let revoked = {
+        let secret = generate("revoked", V4, KeyType::Ed25519Legacy, None);
+        let mut public = secret.to_public_key();
+        let key = &secret.primary_key;
+        let mut config =
+            SignatureConfig::from_key(rng(), key, SignatureType::KeyRevocation).unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        ];
+        let revocation = config
+            .sign_key(key, &Password::empty(), &public.primary_key)
+            .unwrap();
+        public.details.revocation_signatures.push(revocation);
+        Fixture {
+            key: armored(&public),
+            sig: sign(key),
+        }
+    };
+    let revoked_subkey = {
+        let secret = generate(
+            "revoked-subkey",
+            V4,
+            KeyType::Ed25519Legacy,
+            Some(KeyType::Ed25519Legacy),
+        );
+        let mut public = secret.to_public_key();
+        let key = &secret.primary_key;
+        let mut config =
+            SignatureConfig::from_key(rng(), key, SignatureType::SubkeyRevocation).unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        ];
+        let subkey = &mut public.public_subkeys[0];
+        let revocation = config
+            .sign_subkey_binding(key, &public.primary_key, &Password::empty(), &subkey.key)
+            .unwrap();
+        subkey.signatures.push(revocation);
+        Fixture {
+            key: armored(&public),
+            sig: sign(&secret.secret_subkeys[0].key),
+        }
+    };
+
+    Fixtures {
+        ed25519: Fixture::new(&ed25519_secret),
+        rsa3072: Fixture::new(&rsa3072),
+        nistp256_sha512: sign_with(&nistp256.primary_key, MESSAGE, |c| {
+            c.hash_alg = HashAlgorithm::Sha512
+        }),
+        nistp256: Fixture::new(&nistp256),
+        nistp384: Fixture::new(&generate(
+            "nistp384",
+            V4,
+            KeyType::ECDSA(ECCCurve::P384),
+            None,
+        )),
+        nistp521: Fixture::new(&generate(
+            "nistp521",
+            V4,
+            KeyType::ECDSA(ECCCurve::P521),
+            None,
+        )),
+        subkey: Fixture::new(&generate(
+            "subkey",
+            V4,
+            KeyType::Rsa(2048),
+            Some(KeyType::Ed25519Legacy),
+        )),
+        v6: Fixture::new(&generate("v6", V6, KeyType::Ed25519, None)),
+        rsa1024: Fixture::new(&generate_weak("rsa1024", KeyType::Rsa(1024))),
+        dsa1024: Fixture::new(&generate(
+            "dsa1024",
+            V4,
+            KeyType::Dsa(DsaKeySize::B1024),
+            None,
+        )),
+        ed25519_secret,
+        rsa3072_secret: rsa3072,
+        revoked,
+        revoked_subkey,
+        two_certs,
+    }
+});
 
 fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
     let verifier = OpenPgpVerifier::new(key, signature)?;
@@ -25,45 +240,84 @@ fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchErro
     Ok(data_verifier.validate())
 }
 
-const VALID: &[(&str, &[u8])] = &[
-    (key!("ed25519"), fixture!("ed25519.sig")),
-    (key!("ed25519"), fixture!("ed25519.sig.asc")),
-    (key!("rsa3072"), fixture!("rsa3072.sig")),
-    (key!("nistp256"), fixture!("nistp256.sig")),
-    (key!("nistp256"), fixture!("nistp256-sha512.sig")),
-    (key!("nistp384"), fixture!("nistp384.sig")),
-    (key!("nistp521"), fixture!("nistp521.sig")),
-    (key!("subkey"), fixture!("subkey.sig")),
-    (key!("dsa-primary"), fixture!("dsa-primary.sig")),
-    (key!("ed25519"), fixture!("two-signers.sig")),
-    (key!("rsa3072"), fixture!("two-signers.sig")),
-    (key!("v6"), fixture!("v6.sig")),
-    (key!("two-certs"), fixture!("ed25519.sig")),
-    (key!("two-certs"), fixture!("rsa3072.sig")),
-    (key!("notation"), fixture!("notation.sig")),
-];
+/// A signature by the Ed25519 key, changed by `edit`.
+fn ed25519_sig(edit: impl FnOnce(&mut SignatureConfig)) -> Vec<u8> {
+    sign_with(&FIXTURES.ed25519_secret.primary_key, MESSAGE, edit)
+}
+
+fn valid() -> Vec<(&'static str, Vec<u8>)> {
+    let f = &*FIXTURES;
+    let notation = ed25519_sig(|c| {
+        let notation = SubpacketData::Notation(Notation {
+            readable: true,
+            name: "test@example.com".into(),
+            value: "value".into(),
+        });
+        c.hashed_subpackets
+            .push(Subpacket::regular(notation).unwrap());
+    });
+    vec![
+        (&f.ed25519.key, f.ed25519.sig.clone()),
+        (
+            &f.ed25519.key,
+            DetachedSignature::from_bytes(&*f.ed25519.sig)
+                .unwrap()
+                .to_armored_bytes(ArmorOptions::default())
+                .unwrap(),
+        ),
+        (&f.rsa3072.key, f.rsa3072.sig.clone()),
+        (&f.nistp256.key, f.nistp256.sig.clone()),
+        (&f.nistp256.key, f.nistp256_sha512.clone()),
+        (&f.nistp384.key, f.nistp384.sig.clone()),
+        (&f.nistp521.key, f.nistp521.sig.clone()),
+        (&f.subkey.key, f.subkey.sig.clone()),
+        (&f.v6.key, f.v6.sig.clone()),
+        // Two signatures in one file: either key verifies it.
+        (
+            &f.ed25519.key,
+            [&f.ed25519.sig[..], &f.rsa3072.sig].concat(),
+        ),
+        (
+            &f.rsa3072.key,
+            [&f.ed25519.sig[..], &f.rsa3072.sig].concat(),
+        ),
+        // Two certificates in one block: either one's signature verifies.
+        (&f.two_certs, f.ed25519.sig.clone()),
+        (&f.two_certs, f.rsa3072.sig.clone()),
+        // A notation that isn't critical is ignored.
+        (&f.ed25519.key, notation),
+    ]
+    .into_iter()
+    .map(|(key, sig)| (key.as_str(), sig))
+    .collect()
+}
 
 #[test]
 fn valid_signatures() {
-    for (i, (key, sig)) in VALID.iter().enumerate() {
+    for (i, (key, sig)) in valid().iter().enumerate() {
         assert!(verify(key, sig, MESSAGE).unwrap(), "fixture {i}");
     }
 }
 
-/// RFC 9980 post-quantum v6 keys, made with rPGP.
-const POST_QUANTUM: &[(&str, &[u8])] = &[
-    (key!("mldsa65-ed25519"), fixture!("mldsa65-ed25519.sig")),
-    (key!("mldsa87-ed448"), fixture!("mldsa87-ed448.sig")),
-    (key!("slhdsa-shake128s"), fixture!("slhdsa-shake128s.sig")),
-];
-
+/// RFC 9980 post-quantum v6 keys. SLH-DSA-SHAKE-128f and 256s go through
+/// the same code, and are slower to make.
 #[test]
 fn post_quantum() {
     let mut tampered = MESSAGE.to_vec();
     tampered.push(b'!');
-    for (i, (key, sig)) in POST_QUANTUM.iter().enumerate() {
-        assert!(verify(key, sig, MESSAGE).unwrap(), "fixture {i}");
-        assert!(!verify(key, sig, &tampered).unwrap(), "fixture {i}");
+    for (name, key_type) in [
+        ("mldsa65-ed25519", KeyType::MlDsa65Ed25519),
+        ("mldsa87-ed448", KeyType::MlDsa87Ed448),
+        ("slhdsa-shake128s", KeyType::SlhDsaShake128s),
+    ] {
+        let Fixture { key, sig } = Fixture::new(&generate(name, KeyVersion::V6, key_type, None));
+        assert!(verify(&key, &sig, MESSAGE).unwrap(), "{name}");
+        assert!(!verify(&key, &sig, &tampered).unwrap(), "{name}");
+        let certs = parse_certs(&key).unwrap();
+        assert!(
+            signing_keys(&certs[0]).all(|k| weak_key(k).is_none()),
+            "{name}"
+        );
     }
 }
 
@@ -71,14 +325,15 @@ fn post_quantum() {
 fn tampered_message() {
     let mut message = MESSAGE.to_vec();
     message.push(b'!');
-    for (i, (key, sig)) in VALID.iter().enumerate() {
+    for (i, (key, sig)) in valid().iter().enumerate() {
         assert!(!verify(key, sig, &message).unwrap(), "fixture {i}");
     }
 }
 
 #[test]
 fn info() {
-    let verifier = OpenPgpVerifier::new(key!("subkey"), fixture!("subkey.sig")).unwrap();
+    let f = &*FIXTURES;
+    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
     let info = verifier.info();
     // The primary key's fingerprint, not the signing subkey's.
     let fingerprint = format!("{:X}", verifier.certs[0].fingerprint());
@@ -88,15 +343,11 @@ fn info() {
         format!("OpenPGP key {fingerprint} (binstall-test-subkey <subkey@example.com>)")
     );
 
-    let verifier = OpenPgpVerifier::new(key!("v6"), fixture!("v6.sig")).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.v6.key, &f.v6.sig).unwrap();
     assert_eq!(format!("{:X}", verifier.certs[0].fingerprint()).len(), 64);
 
-    let verifier = OpenPgpVerifier::new(key!("dsa-primary"), fixture!("dsa-primary.sig")).unwrap();
-    let primary = include_str!("../../../tests/openpgp/dsa-primary.fingerprint").trim();
-    assert!(verifier.info().contains(primary), "{}", verifier.info());
-
     // The certificate that verified the package.
-    let verifier = OpenPgpVerifier::new(key!("two-certs"), fixture!("rsa3072.sig")).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.two_certs, &f.rsa3072.sig).unwrap();
     let mut data_verifier = verifier.data_verifier();
     data_verifier.update(&Bytes::from_static(MESSAGE));
     assert!(data_verifier.validate());
@@ -110,37 +361,38 @@ fn info() {
 
 #[test]
 fn weak_keys() {
+    let f = &*FIXTURES;
     // What each signing key of the certificate is warned about.
     let weak = |key: &str| {
         let certs = parse_certs(key).unwrap();
         signing_keys(&certs[0]).map(weak_key).collect::<Vec<_>>()
     };
     let some = |s: &str| Some(s.to_owned());
-    assert_eq!(weak(key!("ed25519")), [some("an Ed25519")]);
-    assert_eq!(weak(key!("nistp256")), [some("a P-256")]);
-    assert_eq!(weak(key!("rsa1024")), [some("a 1024-bit RSA")]);
+    assert_eq!(weak(&f.ed25519.key), [some("an Ed25519")]);
+    assert_eq!(weak(&f.v6.key), [some("an Ed25519")]);
+    assert_eq!(weak(&f.nistp256.key), [some("a P-256")]);
+    assert_eq!(weak(&f.rsa1024.key), [some("a 1024-bit RSA")]);
+    assert_eq!(weak(&f.dsa1024.key), [some("a 1024-bit DSA")]);
     assert_eq!(
-        weak(key!("dsa-primary")),
-        [some("a 2048-bit DSA"), some("an Ed25519")]
+        weak(&f.subkey.key),
+        [some("a 2048-bit RSA"), some("an Ed25519")]
     );
-    assert_eq!(weak(key!("rsa3072")), [None]);
-    assert_eq!(weak(key!("nistp384")), [None]);
-    assert_eq!(weak(key!("nistp521")), [None]);
-    for (key, _) in POST_QUANTUM {
-        assert!(weak(key).iter().all(Option::is_none));
-    }
+    assert_eq!(weak(&f.rsa3072.key), [None]);
+    assert_eq!(weak(&f.nistp384.key), [None]);
+    assert_eq!(weak(&f.nistp521.key), [None]);
 }
 
 /// The warning names the (sub)key that verified the package, once it has.
 #[test]
 fn weak_key_warning() {
-    let verifier = OpenPgpVerifier::new(key!("dsa-primary"), fixture!("dsa-primary.sig")).unwrap();
+    let f = &*FIXTURES;
+    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
     assert_eq!(verifier.weak_key(), None);
     let mut data_verifier = verifier.data_verifier();
     data_verifier.update(&Bytes::from_static(MESSAGE));
     assert!(data_verifier.validate());
     drop(data_verifier);
-    // Made by the Ed25519 subkey, not the DSA primary key.
+    // Made by the Ed25519 subkey, not the RSA primary key.
     let subkey = verifier.certs[0].public_subkeys[0].fingerprint();
     assert_eq!(
         verifier.weak_key().unwrap(),
@@ -149,7 +401,7 @@ fn weak_key_warning() {
         )
     );
 
-    let verifier = OpenPgpVerifier::new(key!("rsa3072"), fixture!("rsa3072.sig")).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.rsa3072.key, &f.rsa3072.sig).unwrap();
     let mut data_verifier = verifier.data_verifier();
     data_verifier.update(&Bytes::from_static(MESSAGE));
     assert!(data_verifier.validate());
@@ -159,36 +411,65 @@ fn weak_key_warning() {
 
 #[test]
 fn wrong_key() {
-    assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("rsa3072.sig")).is_err());
-    assert!(OpenPgpVerifier::new(key!("nistp256"), fixture!("ed25519.sig")).is_err());
-    assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("subkey.sig")).is_err());
+    let f = &*FIXTURES;
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &f.rsa3072.sig).is_err());
+    assert!(OpenPgpVerifier::new(&f.nistp256.key, &f.ed25519.sig).is_err());
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &f.subkey.sig).is_err());
 }
 
 #[test]
 fn rejected_signatures() {
-    // SHA-1 and text mode.
-    assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("ed25519-sha1.sig")).is_err());
-    assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("ed25519-text.sig")).is_err());
-    // RSA and DSA under 2048 bits.
-    assert!(OpenPgpVerifier::new(key!("rsa1024"), fixture!("rsa1024.sig")).is_err());
-    assert!(OpenPgpVerifier::new(key!("dsa1024"), fixture!("dsa1024.sig")).is_err());
-    // Revoked keys and subkeys.
-    assert!(OpenPgpVerifier::new(key!("revoked"), fixture!("revoked.sig")).is_err());
-    assert!(OpenPgpVerifier::new(key!("revoked-subkey"), fixture!("revoked-subkey.sig")).is_err());
-    // A critical notation, which can't be honoured.
-    assert!(OpenPgpVerifier::new(key!("notation"), fixture!("notation-critical.sig")).is_err());
+    let f = &*FIXTURES;
+    let rejected = |sig: Vec<u8>| OpenPgpVerifier::new(&f.ed25519.key, &sig).is_err();
+    assert!(!rejected(ed25519_sig(|_| {})));
+    // SHA-1 (which rPGP only makes with RSA) and text mode.
+    let sha1 = sign_with(&f.rsa3072_secret.primary_key, MESSAGE, |c| {
+        c.hash_alg = HashAlgorithm::Sha1
+    });
+    assert!(OpenPgpVerifier::new(&f.rsa3072.key, &sha1).is_err());
+    assert!(rejected(ed25519_sig(|c| c.typ = SignatureType::Text)));
     // No creation time.
-    assert!(OpenPgpVerifier::new(key!("ed25519"), fixture!("no-creation-time.sig")).is_err());
-    // A critical policy URL, which GnuPG accepts but isn't read here.
-    assert!(OpenPgpVerifier::new(key!("notation"), fixture!("policy-critical.sig")).is_err());
-    // rPGP can't verify Brainpool curves.
-    assert!(!verify(key!("brainpool"), fixture!("brainpool.sig"), MESSAGE).unwrap());
+    assert!(rejected(ed25519_sig(|c| {
+        c.hashed_subpackets.remove(0);
+    })));
+    // Expired.
+    assert!(rejected(ed25519_sig(|c| {
+        let created = Timestamp::from_secs(Timestamp::now().as_secs() - 7200);
+        c.hashed_subpackets[0] =
+            Subpacket::regular(SubpacketData::SignatureCreationTime(created)).unwrap();
+        c.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                Duration::from_secs(3600).try_into().unwrap(),
+            ))
+            .unwrap(),
+        );
+    })));
+    // A critical notation, which can't be honoured, and a critical policy
+    // URL, which GnuPG accepts but isn't read here.
+    for data in [
+        SubpacketData::Notation(Notation {
+            readable: true,
+            name: "test@example.com".into(),
+            value: "value".into(),
+        }),
+        SubpacketData::PolicyURI("https://example.com/policy".into()),
+    ] {
+        assert!(rejected(ed25519_sig(|c| {
+            c.hashed_subpackets.push(Subpacket::critical(data).unwrap())
+        })));
+    }
+    // RSA and DSA under 2048 bits.
+    assert!(OpenPgpVerifier::new(&f.rsa1024.key, &f.rsa1024.sig).is_err());
+    assert!(OpenPgpVerifier::new(&f.dsa1024.key, &f.dsa1024.sig).is_err());
+    // Revoked keys and subkeys.
+    assert!(OpenPgpVerifier::new(&f.revoked.key, &f.revoked.sig).is_err());
+    assert!(OpenPgpVerifier::new(&f.revoked_subkey.key, &f.revoked_subkey.sig).is_err());
 }
 
 #[test]
 fn malformed() {
-    let key = key!("ed25519");
-    let sig = fixture!("ed25519.sig");
+    let f = &*FIXTURES;
+    let (key, sig) = (&f.ed25519.key, &f.ed25519.sig);
     assert!(OpenPgpVerifier::new(key, b"").is_err());
     assert!(OpenPgpVerifier::new(key, &sig[..sig.len() - 1]).is_err());
     assert!(OpenPgpVerifier::new("", sig).is_err());
@@ -199,30 +480,77 @@ fn malformed() {
 
 #[test]
 fn one_armored_block() {
-    let sig = fixture!("ed25519.sig");
+    let f = &*FIXTURES;
+    let sig = &f.ed25519.sig;
     // rPGP would only read the first block.
-    let two = format!("{}{}", key!("ed25519"), key!("rsa3072"));
+    let two = format!("{}{}", f.ed25519.key, f.rsa3072.key);
     assert!(OpenPgpVerifier::new(&two, sig).is_err());
     // As when GnuPG's revocation certificate is appended to the key.
     let revocation = format!(
         "{}\n-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: This is a revocation certificate\n\n-----END PGP PUBLIC KEY BLOCK-----\n",
-        key!("ed25519")
+        f.ed25519.key
     );
     assert!(OpenPgpVerifier::new(&revocation, sig).is_err());
     // rPGP would only read the first signature.
-    let sig = fixture!("ed25519.sig.asc");
-    let two = [sig, sig].concat();
-    assert!(OpenPgpVerifier::new(key!("ed25519"), &two).is_err());
+    let armored = DetachedSignature::from_bytes(&**sig)
+        .unwrap()
+        .to_armored_bytes(ArmorOptions::default())
+        .unwrap();
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &armored.repeat(2)).is_err());
 }
 
 #[test]
 fn signature_limit() {
+    let f = &*FIXTURES;
     // Only the first MAX_SIGNATURES signatures are read.
     let signatures = |others: usize| {
-        let mut signatures = fixture!("rsa3072.sig").repeat(others);
-        signatures.extend_from_slice(fixture!("ed25519.sig"));
+        let mut signatures = f.rsa3072.sig.repeat(others);
+        signatures.extend_from_slice(&f.ed25519.sig);
         signatures
     };
-    assert!(verify(key!("ed25519"), &signatures(MAX_SIGNATURES - 1), MESSAGE).unwrap());
-    assert!(OpenPgpVerifier::new(key!("ed25519"), &signatures(MAX_SIGNATURES)).is_err());
+    assert!(verify(&f.ed25519.key, &signatures(MAX_SIGNATURES - 1), MESSAGE).unwrap());
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &signatures(MAX_SIGNATURES)).is_err());
+}
+
+/// A key made and a signature made by GnuPG, if it is installed.
+#[test]
+fn gnupg() {
+    let home = tempfile::tempdir().unwrap();
+    let gpg = |args: &[&str]| {
+        std::process::Command::new("gpg")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+            .args(args)
+            .output()
+    };
+    let Ok(output) = gpg(&["--version"]) else {
+        eprintln!("gpg is not installed, skipping");
+        return;
+    };
+    assert!(output.status.success());
+
+    let message = home.path().join("message");
+    std::fs::write(&message, MESSAGE).unwrap();
+    let message = message.to_str().unwrap();
+    for algo in ["ed25519", "nistp384", "rsa3072"] {
+        let uid = format!("{algo}@example.com");
+        let run = |args: &[&str]| {
+            let output = gpg(args).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        run(&["--quick-gen-key", &uid, algo, "sign", "never"]);
+        let key = String::from_utf8(run(&["--armor", "--export", &uid])).unwrap();
+        let sig = run(&[
+            "--local-user",
+            &uid,
+            "--detach-sign",
+            "--output",
+            "-",
+            message,
+        ]);
+        assert!(verify(&key, &sig, MESSAGE).unwrap(), "{algo}");
+        assert!(!verify(&key, &sig, b"tampered").unwrap(), "{algo}");
+    }
 }

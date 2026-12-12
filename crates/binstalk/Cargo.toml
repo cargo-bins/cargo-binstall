@@ -46,10 +46,27 @@ url = { version = "2.5.8", features = ["serde"] }
 zeroize = "1.9.1"
 
 [features]
-default = ["static", "rustls", "git", "openpgp-signing"]
+default = [
+    "static",
+    "rustls",
+    "git",
+    "github-attestations",
+    "openpgp-signing",
+    "sigstore-signing",
+    "ssh-signing",
+]
+
+# Verify GitHub artifact attestations of GitHub release assets.
+github-attestations = ["binstalk-fetchers/github-attestations"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
 openpgp-signing = ["binstalk-fetchers/openpgp-signing"]
+
+# Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
+sigstore-signing = ["binstalk-fetchers/sigstore-signing"]
+
+# Verify SSH signatures (sshsig) of packages.
+ssh-signing = ["binstalk-fetchers/ssh-signing"]
 
 git = ["binstalk-registry/git", "simple-git"]
 git-max-perf = ["git", "simple-git/git-max-perf-safe", "zlib-rs"]

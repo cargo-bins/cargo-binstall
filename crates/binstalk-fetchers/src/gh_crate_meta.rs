@@ -2,15 +2,16 @@ use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
-    cargo_toml_binstall::Strategy,
+    cargo_toml_binstall::{PkgSigning, SigningAlgorithm, Strategy},
     crate_info::{PkgUrlHint, RenderedWith},
 };
+use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
 use itertools::Itertools;
 use leon::Template;
 use strum::IntoEnumIterator;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::{
@@ -183,6 +184,16 @@ impl super::Fetcher for GhCrateMeta {
 
     async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>, FetchError> {
         let meta = &self.target_data.meta;
+        // Signed with an algorithm from a newer Binstall: refuse before any
+        // request.
+        if self.signature_policy == SignaturePolicy::Require
+            && meta
+                .signing
+                .as_ref()
+                .is_some_and(|signing| signing.algorithm == SigningAlgorithm::Unknown)
+        {
+            return Err(FetchError::UnknownSigningAlgorithm);
+        }
         let pkg_url = meta.pkg_url.as_deref().map(Template::parse).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
@@ -529,6 +540,60 @@ But since the bin is optional, it is ignored.",
     }
 }
 
+/// The context that templates other than `pkg-url` are rendered in, with
+/// `{ url }` the package's.
+fn context<'c>(fetcher: &'c GhCrateMeta, resolved: &'c Resolved) -> Context<'c> {
+    let mut ctx = Context::from_data_with_repo(
+        &fetcher.data,
+        &fetcher.target_data.target,
+        &fetcher.target_data.target_related_info,
+        resolved.archive_suffix.as_deref(),
+        resolved.repo.as_deref(),
+        resolved.subcrate.as_deref(),
+    );
+    ctx.target_arch = resolved.target_arch;
+    ctx.bin = resolved.bin.as_deref();
+    ctx.with_url(&resolved.url);
+    ctx
+}
+
+/// The identity, rendered, and the issuer that a Sigstore signature of
+/// `resolved` must be made by.
+fn sigstore_signer<'a>(
+    fetcher: &GhCrateMeta,
+    resolved: &Resolved,
+    config: &'a PkgSigning,
+) -> Result<(String, &'a str), FetchError> {
+    let (Some(identity), Some(issuer)) = (&config.identity, &config.issuer) else {
+        error!("Sigstore signing requires both `identity` and `issuer`");
+        return Err(FetchError::InvalidSignature);
+    };
+    let identity = Template::parse(identity)?.render(&context(fetcher, resolved))?;
+    Ok((identity, issuer))
+}
+
+/// Download the signature file of `resolved`: `config.file`, or `default`.
+async fn download_signature<'a>(
+    fetcher: &GhCrateMeta,
+    resolved: &Resolved,
+    config: &'a PkgSigning,
+    default: Template<'a>,
+) -> Result<Bytes, FetchError> {
+    let template = match config.file.as_deref() {
+        Some(file) => Template::parse(file)?,
+        None => default,
+    };
+    trace!(?template, "parsed signature file template");
+    let sign_url = context(fetcher, resolved).render_url_with(&template)?;
+
+    debug!(?sign_url, "Downloading signature");
+    let signature = Download::new(fetcher.client.clone(), sign_url)
+        .into_bytes()
+        .await?;
+    trace!(?signature, "got signature contents");
+    Ok(signature)
+}
+
 /// The package [`GhCrateMeta`] found.
 struct GhCrateMetaFound {
     fetcher: Arc<GhCrateMeta>,
@@ -543,7 +608,23 @@ impl GhCrateMetaFound {
         // The same verifier as `download_and_extract`.
         let signing = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => None,
-            (SignaturePolicy::Require, None) => return Err(FetchError::MissingSignature),
+            (SignaturePolicy::Require, None) => {
+                if !SignatureVerifier::has_github_attestations(&resolved.url) {
+                    return Err(FetchError::MissingSignature);
+                }
+                Some((SigningAlgorithm::GithubAttestations, "".into()))
+            }
+            (SignaturePolicy::IfPresent, Some(config))
+                if config.algorithm == SigningAlgorithm::Unknown =>
+            {
+                None
+            }
+            // A Sigstore signature is checked against an identity and an
+            // issuer instead of a public key.
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+                let (identity, issuer) = sigstore_signer(fetcher, resolved, config)?;
+                Some((config.algorithm, format!("{identity}\n{issuer}").into()))
+            }
             (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
         Ok(PackageId {
@@ -561,36 +642,69 @@ impl GhCrateMetaFound {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => {
                 SignatureVerifier::Noop
             }
+            // Without a signing section, a GitHub release asset can still be
+            // attested by its repository.
             (SignaturePolicy::Require, None) => {
-                return Err(FetchError::MissingSignature);
+                match SignatureVerifier::github_attestations(
+                    &resolved.url,
+                    resolved.is_repo_private,
+                ) {
+                    Some(verifier) => verifier,
+                    None => return Err(FetchError::MissingSignature),
+                }
+            }
+            // Signed with an algorithm from a newer Binstall; `find` refuses
+            // it under `Require`.
+            (SignaturePolicy::IfPresent, Some(config))
+                if config.algorithm == SigningAlgorithm::Unknown =>
+            {
+                warn!(
+                    "Package is signed with an algorithm this version of Binstall doesn't know, skipping signature verification"
+                );
+                SignatureVerifier::Noop
+            }
+            #[cfg(not(feature = "github-attestations"))]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
+                error!("Built without the `github-attestations` feature");
+                return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
+            }
+            #[cfg(feature = "github-attestations")]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
+                SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private)
+                    .ok_or_else(|| {
+                        error!(
+                            url=%resolved.url,
+                            "Only GitHub release assets can have GitHub attestations"
+                        );
+                        FetchError::MissingSignature
+                    })?
+            }
+            #[cfg(not(feature = "sigstore-signing"))]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+                error!("Built without the `sigstore-signing` feature");
+                return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
+            }
+            #[cfg(feature = "sigstore-signing")]
+            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+                // Check the configuration before downloading anything.
+                let (identity, issuer) = sigstore_signer(fetcher, resolved, config)?;
+                let bundle = download_signature(
+                    fetcher,
+                    resolved,
+                    config,
+                    leon_macros::template!("{ url }.sigstore.json"),
+                )
+                .await?;
+                SignatureVerifier::sigstore(&bundle, identity, issuer.to_owned())?
             }
             (_, Some(config)) => {
-                let template = match config.file.as_deref() {
-                    Some(file) => Template::parse(file)?,
-                    None => leon_macros::template!("{ url }.sig"),
-                };
-                trace!(?template, "parsed signature file template");
-
-                let sign_url = {
-                    let mut ctx = Context::from_data_with_repo(
-                        &fetcher.data,
-                        &fetcher.target_data.target,
-                        &fetcher.target_data.target_related_info,
-                        resolved.archive_suffix.as_deref(),
-                        resolved.repo.as_deref(),
-                        resolved.subcrate.as_deref(),
-                    );
-                    ctx.target_arch = resolved.target_arch;
-                    ctx.bin = resolved.bin.as_deref();
-                    ctx.with_url(&resolved.url).render_url_with(&template)?
-                };
-
-                debug!(?sign_url, "Downloading signature");
-                let signature = Download::new(fetcher.client.clone(), sign_url)
-                    .into_bytes()
-                    .await?;
-                trace!(?signature, "got signature contents");
-
+                let signature = download_signature(
+                    fetcher,
+                    resolved,
+                    config,
+                    leon_macros::template!("{ url }.sig"),
+                )
+                .await?;
                 SignatureVerifier::new(config, &signature)?
             }
         };
@@ -618,32 +732,33 @@ impl GhCrateMetaFound {
         .and_extract(resolved.pkg_fmt, dst)
         .await?;
         trace!("validating signature (if any)");
-        if data_verifier.validate() {
-            if let Some(info) = verifier.info() {
-                match &resolved.bin {
-                    Some(bin) => info!(
-                        "Verified signature for package of '{}' bin '{bin}': {info}",
-                        fetcher.data.name
-                    ),
-                    None => info!(
-                        "Verified signature for package '{}': {info}",
-                        fetcher.data.name
-                    ),
-                }
-            }
-            if let Some(weak) = verifier.weak_key() {
-                match &resolved.bin {
-                    Some(bin) => warn!(
-                        "Package of '{}' bin '{bin}' is signed with {weak}",
-                        fetcher.data.name
-                    ),
-                    None => warn!("Package '{}' is signed with {weak}", fetcher.data.name),
-                }
-            }
-            Ok(files)
-        } else {
-            Err(FetchError::InvalidSignature)
+        if !data_verifier.validate() {
+            return Err(FetchError::InvalidSignature);
         }
+        drop(data_verifier);
+
+        if let Some(info) = verifier.verify(&fetcher.gh_api_client).await? {
+            match &resolved.bin {
+                Some(bin) => info!(
+                    "Verified signature for package of '{}' bin '{bin}': {info}",
+                    fetcher.data.name
+                ),
+                None => info!(
+                    "Verified signature for package '{}': {info}",
+                    fetcher.data.name
+                ),
+            }
+        }
+        if let Some(weak) = verifier.weak_key() {
+            match &resolved.bin {
+                Some(bin) => warn!(
+                    "Package of '{}' bin '{bin}' is signed with {weak}",
+                    fetcher.data.name
+                ),
+                None => warn!("Package '{}' is signed with {weak}", fetcher.data.name),
+            }
+        }
+        Ok(files)
     }
 }
 
@@ -723,10 +838,10 @@ impl Found for GhCrateMetaFound {
 }
 
 /// Whether the crate's repository is needed: for the default templates, and
-/// to render `{ repo }` and `{ subcrate }` in `pkg-url` or the signature
-/// file, which go by the URL it redirects to. A `pkg-url` pointing elsewhere,
-/// e.g. at cargo-quickinstall, needs no request for it: each candidate is
-/// checked in its own repository, see [`Probe`].
+/// to render `{ repo }` and `{ subcrate }` in `pkg-url`, the signature file
+/// or a Sigstore identity, which go by the URL it redirects to. A `pkg-url`
+/// pointing elsewhere, e.g. at cargo-quickinstall, needs no request for it:
+/// each candidate is checked in its own repository, see [`Probe`].
 fn needs_repo_info(pkg_url: Option<&Template<'_>>, meta: &PkgMeta) -> Result<bool, FetchError> {
     let uses_repo = |template: &Template<'_>| template.has_any_of_keys(&["repo", "subcrate"]);
     let Some(pkg_url) = pkg_url else {
@@ -735,14 +850,16 @@ fn needs_repo_info(pkg_url: Option<&Template<'_>>, meta: &PkgMeta) -> Result<boo
     if uses_repo(pkg_url) {
         return Ok(true);
     }
-    match meta
-        .signing
-        .as_ref()
-        .and_then(|signing| signing.file.as_deref())
-    {
-        Some(file) => Ok(uses_repo(&Template::parse(file)?)),
-        None => Ok(false),
+    // The signature file and a Sigstore identity are templates too.
+    let Some(signing) = &meta.signing else {
+        return Ok(false);
+    };
+    for template in [&signing.file, &signing.identity].into_iter().flatten() {
+        if uses_repo(&Template::parse(template)?) {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// The packages [`GhCrateMeta`] found when each binary is in its own
@@ -1234,6 +1351,8 @@ mod test {
                     algorithm: SigningAlgorithm::Minisign,
                     pubkey: "".into(),
                     file: Some(file.to_owned()),
+                    identity: None,
+                    issuer: None,
                 }),
                 ..Default::default()
             };
@@ -1255,6 +1374,107 @@ mod test {
             Some(QUICKINSTALL),
             Some("{ repo }/releases/download/a.sig")
         ));
+
+        // A Sigstore identity naming the repository's workflow.
+        let sigstore = |identity: &str| PkgMeta {
+            signing: Some(PkgSigning {
+                algorithm: SigningAlgorithm::Sigstore,
+                pubkey: "".into(),
+                file: None,
+                identity: Some(identity.to_owned()),
+                issuer: Some("https://token.actions.githubusercontent.com".to_owned()),
+            }),
+            ..Default::default()
+        };
+        let quickinstall = Template::parse(QUICKINSTALL).unwrap();
+        assert!(
+            needs_repo_info(
+                Some(&quickinstall),
+                &sigstore("{ repo }/.github/workflows/release.yml@refs/tags/v{ version }")
+            )
+            .unwrap()
+        );
+        assert!(
+            !needs_repo_info(
+                Some(&quickinstall),
+                &sigstore(
+                    "https://github.com/a/b/.github/workflows/release.yml@refs/tags/v{ version }"
+                )
+            )
+            .unwrap()
+        );
+    }
+
+    /// Two crates sharing a package share its extraction only if their
+    /// rendered Sigstore identity is the same, as that is what the bundle is
+    /// checked against.
+    #[test]
+    fn sigstore_package_id_uses_the_rendered_identity() {
+        use std::sync::Arc;
+
+        use binstalk_types::cargo_toml_binstall::{PkgMeta, PkgSigning, SigningAlgorithm};
+
+        use super::{GhCrateMeta, GhCrateMetaFound, Resolved};
+        use crate::{SignaturePolicy, TargetData, common::GhApiClient};
+
+        let client = super::probe::test::client();
+        let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
+        let package_id = |name: &str, issuer: &str| {
+            let signing = PkgSigning {
+                algorithm: SigningAlgorithm::Sigstore,
+                pubkey: "".into(),
+                file: None,
+                identity: Some(
+                    "https://github.com/o/r/.github/workflows/{ name }.yml@refs/tags/v{ version }"
+                        .into(),
+                ),
+                issuer: Some(issuer.into()),
+            };
+            let fetcher = Arc::new(GhCrateMeta {
+                client: client.clone(),
+                gh_api_client: GhApiClient::new(client.clone(), None),
+                data: Arc::new(Data::new(
+                    Default::default(),
+                    name.into(),
+                    "1.0.0".into(),
+                    None,
+                )),
+                target_data: Arc::new(TargetData {
+                    target: "x86_64-unknown-linux-musl".into(),
+                    meta: PkgMeta {
+                        signing: Some(signing),
+                        ..Default::default()
+                    },
+                    target_related_info: leon::vals(|_| None),
+                }),
+                signature_policy: SignaturePolicy::IfPresent,
+            });
+            let resolved = Resolved {
+                url: url.clone(),
+                pkg_fmt: PkgFmt::Tgz,
+                archive_suffix: None,
+                repo: None,
+                subcrate: None,
+                gh_release_artifact_url: None,
+                is_repo_private: false,
+                target_arch: None,
+                pkg_url: "".into(),
+                response: None,
+                bin: None,
+                name: None,
+            };
+            GhCrateMetaFound { fetcher, resolved }.package_id().unwrap()
+        };
+
+        let issuer = "https://token.actions.githubusercontent.com";
+        let a = package_id("a", issuer);
+        assert_eq!(
+            a.signing.as_ref().unwrap().1.as_ref(),
+            format!("https://github.com/o/r/.github/workflows/a.yml@refs/tags/v1.0.0\n{issuer}")
+        );
+        assert_eq!(a, package_id("a", issuer));
+        assert_ne!(a, package_id("b", issuer));
+        assert_ne!(a, package_id("a", "https://accounts.google.com"));
     }
 
     /// A crate whose packages are named after its binary, not after it, is
