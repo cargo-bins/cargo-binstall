@@ -4,30 +4,52 @@
 //!
 //! The signing certificate must be issued to the `identity` and by the OIDC
 //! `issuer` of the crate's signing section. Bundles are verified against the
-//! trusted roots embedded in `sigstore-trust-root`: no request is made.
+//! trusted roots of [`trusted_root`].
 //!
 //! [Sigstore]: https://www.sigstore.dev/
 
 use aws_lc_rs::digest;
-use binstalk_downloader::download::DataVerifier;
+use binstalk_downloader::{download::DataVerifier, remote};
 use bytes::Bytes;
 use sigstore_verify::{
     VerificationPolicy,
+    trust_root::TrustedRoot,
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
 use tracing::error;
 
-use super::sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle};
+use super::sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle};
 use crate::FetchError;
 
 pub struct SigstoreVerifier {
     bundle: Bundle,
     identity: String,
     issuer: String,
+    root: &'static TrustedRoot,
 }
 
 impl SigstoreVerifier {
-    pub fn new(bundle: &[u8], identity: String, issuer: String) -> Result<Self, FetchError> {
+    /// A verifier of `bundle`, fetching its trusted root through `client`.
+    pub async fn new(
+        bundle: &[u8],
+        identity: String,
+        issuer: String,
+        client: &remote::Client,
+    ) -> Result<Self, FetchError> {
+        let bundle = Self::parse(bundle)?;
+        let root = trusted_root(&bundle, client).await.map_err(|err| {
+            error!("No trusted root for the Sigstore bundle: {err}");
+            FetchError::InvalidSignature
+        })?;
+        Ok(Self {
+            bundle,
+            identity,
+            issuer,
+            root,
+        })
+    }
+
+    fn parse(bundle: &[u8]) -> Result<Bundle, FetchError> {
         let bundle: Bundle = serde_json::from_slice(bundle).map_err(|err| {
             error!("Signature file is not a valid Sigstore bundle: {err}");
             FetchError::InvalidSignature
@@ -46,11 +68,7 @@ impl SigstoreVerifier {
                 return Err(FetchError::InvalidSignature);
             }
         }
-        Ok(Self {
-            bundle,
-            identity,
-            issuer,
-        })
+        Ok(bundle)
     }
 
     pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
@@ -66,7 +84,7 @@ impl SigstoreVerifier {
 
     fn verify(&self, digest: &Sha256Hash) -> bool {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
-        verify_bundle(&self.bundle, digest, policy)
+        verify_bundle(&self.bundle, digest, policy, self.root)
             .inspect_err(|err| error!("Sigstore bundle does not verify: {err}"))
             .is_ok()
     }
@@ -93,7 +111,7 @@ impl DataVerifier for SigstoreDataVerifier<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::sigstore_common::instance, *};
 
     /// `cosign sign-blob --bundle` of `cosign-v3-blob.txt`, from
     /// sigstore-rust's test data.
@@ -113,8 +131,24 @@ mod tests {
         serde_json::to_vec(&response["attestations"][i]["bundle"]).unwrap()
     }
 
+    /// A verifier with the trusted root embedded in Binstall.
+    fn verifier(
+        bundle: &[u8],
+        identity: &str,
+        issuer: &str,
+    ) -> Result<SigstoreVerifier, FetchError> {
+        let bundle = SigstoreVerifier::parse(bundle)?;
+        let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
+        Ok(SigstoreVerifier {
+            bundle,
+            identity: identity.into(),
+            issuer: issuer.into(),
+            root: Box::leak(Box::new(root)),
+        })
+    }
+
     fn verify(bundle: &[u8], identity: &str, issuer: &str, data: &[u8]) -> bool {
-        let verifier = SigstoreVerifier::new(bundle, identity.into(), issuer.into()).unwrap();
+        let verifier = verifier(bundle, identity, issuer).unwrap();
         let mut data_verifier = verifier.data_verifier();
         let (a, b) = data.split_at(data.len() / 2);
         data_verifier.update(&Bytes::copy_from_slice(a));
@@ -141,7 +175,7 @@ mod tests {
         let issuer = "https://token.actions.githubusercontent.com";
         let bundle = attestation(1);
         // The digest is all that's checked, not the bytes behind it.
-        let verifier = SigstoreVerifier::new(&bundle, identity.into(), issuer.into()).unwrap();
+        let verifier = verifier(&bundle, identity, issuer).unwrap();
         let digest = Sha256Hash::from_hex(
             "dad3d904258f50b0cc5ac34e6a6e8cefbada8bf65ab3da063faa1d6b534ad28a",
         )
@@ -154,12 +188,12 @@ mod tests {
     /// Only SLSA provenance is accepted from DSSE bundles.
     #[test]
     fn other_predicate() {
-        assert!(SigstoreVerifier::new(&attestation(0), IDENTITY.into(), ISSUER.into()).is_err());
+        assert!(verifier(&attestation(0), IDENTITY, ISSUER).is_err());
     }
 
     #[test]
     fn malformed() {
-        assert!(SigstoreVerifier::new(b"{}", IDENTITY.into(), ISSUER.into()).is_err());
-        assert!(SigstoreVerifier::new(b"", IDENTITY.into(), ISSUER.into()).is_err());
+        assert!(verifier(b"{}", IDENTITY, ISSUER).is_err());
+        assert!(verifier(b"", IDENTITY, ISSUER).is_err());
     }
 }
