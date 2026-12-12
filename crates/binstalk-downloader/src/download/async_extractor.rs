@@ -334,6 +334,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn too_many_files_in_a_tar_is_a_bomb() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for name in ["a", "b", "c"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, &[][..]).unwrap();
+        }
+        let tgz = compress(CompressionFmt::Gz, &builder.into_inner().unwrap());
+
+        let tmp = binstalk_types::TempDir::new().unwrap();
+        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::DEFAULT);
+        dir.max_files = 2;
+        let err = extract_tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DownloadError::TooManyFiles { limit: 2 }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn compressed_bin_bomb_is_stopped() {
         let zeros = vec![0; 4 << 20];
 

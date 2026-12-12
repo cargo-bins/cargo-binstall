@@ -62,13 +62,16 @@ pub trait ExtractFs {
 /// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
 /// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
 /// to extract with [`DownloadError::TooManyFiles`](super::DownloadError::TooManyFiles).
+/// That is more than the default soft limit on open files (1024 on Linux, 256
+/// on macOS), which a caller should raise, as cargo-binstall does with
+/// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
 #[derive(Debug)]
 pub struct ExtractDir {
     root: PathBuf,
     root_created: bool,
     keep: bool,
     files_written: u32,
-    max_files: u32,
+    pub(super) max_files: u32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
 }
@@ -417,9 +420,9 @@ mod tests {
         }
         let err = dir.write_file(&name("3"), &mut &b""[..]).unwrap_err();
         assert!(matches!(
-            err.downcast::<super::super::DownloadError>(),
-            Ok(super::super::DownloadError::TooManyFiles { limit: 3 })
-        ),);
+            err.downcast::<crate::download::DownloadError>(),
+            Ok(crate::download::DownloadError::TooManyFiles { limit: 3 })
+        ));
     }
 
     #[test]
