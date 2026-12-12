@@ -9,7 +9,7 @@
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
 
 use std::{
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -21,7 +21,6 @@ use pgp::{
     types::{EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, VerifyingKey},
 };
 use rsa::traits::PublicKeyParts;
-use sync_wrapper::SyncWrapper;
 use tracing::{error, trace, warn};
 
 use crate::FetchError;
@@ -54,19 +53,14 @@ impl OpenPgpVerifier {
             error!("Package public key is invalid: {err}");
             FetchError::InvalidSignature
         })?;
-        // `pubkey` is trusted, so a revocation in it is enough.
+        // `pubkey` is trusted, so a revocation in it is enough. Revoked
+        // subkeys are skipped by `signing_keys`.
         certs.retain(|cert| {
-            if !cert.details.revocation_signatures.is_empty() {
+            let revoked = !cert.details.revocation_signatures.is_empty();
+            if revoked {
                 warn!("Package public key {:X} is revoked", cert.fingerprint());
-                return false;
             }
-            for subkey in cert.public_subkeys.iter().filter(|k| is_revoked(k)) {
-                warn!(
-                    "Package public subkey {:X} is revoked",
-                    subkey.fingerprint()
-                );
-            }
-            true
+            !revoked
         });
         if certs.is_empty() {
             error!("All of the package's public keys are revoked");
@@ -125,7 +119,7 @@ impl OpenPgpVerifier {
                     if let SignatureVersionSpecific::V6 { salt } = &config.version_specific {
                         hasher.update(salt);
                     }
-                    SyncWrapper::new(hasher)
+                    Mutex::new(hasher)
                 })
                 .collect(),
         })
@@ -310,14 +304,14 @@ fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
 struct OpenPgpDataVerifier<'a> {
     verifier: &'a OpenPgpVerifier,
     /// One per signature, empty once validated. The hashers aren't `Sync`,
-    /// but are only ever used through `&mut self`.
-    hashers: Vec<SyncWrapper<Hasher>>,
+    /// hence the uncontended mutexes.
+    hashers: Vec<Mutex<Hasher>>,
 }
 
 impl DataVerifier for OpenPgpDataVerifier<'_> {
     fn update(&mut self, data: &Bytes) {
         for hasher in &mut self.hashers {
-            hasher.get_mut().update(data);
+            hasher.get_mut().unwrap().update(data);
         }
     }
 
@@ -332,7 +326,7 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             let (Some(config), Some(bytes)) = (signature.config(), signature.signature()) else {
                 continue;
             };
-            let Some(hash) = finish_hash(signature, hasher.into_inner()) else {
+            let Some(hash) = finish_hash(signature, hasher.into_inner().unwrap()) else {
                 continue;
             };
             let signed_by = certs.iter().enumerate().find_map(|(i, cert)| {
