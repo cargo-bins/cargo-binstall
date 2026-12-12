@@ -1,10 +1,10 @@
-use std::{future::Future, io, pin::Pin};
+use std::{future::Future, io, path::Path, pin::Pin};
 
 use async_compression::tokio::bufread;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use tokio_util::io::{ReaderStream, StreamReader};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{
     CompressionFmt, DownloadError, TarBasedFmt,
@@ -124,8 +124,13 @@ where
                 // Its target, unlike a symlink's, is relative to the root.
                 tar::EntryType::Link => {
                     let target = entry.link_name()?;
-                    if let Some(target) = target.and_then(|target| EntryName::new(&target)) {
-                        fs.hard_link(&name, &target)?;
+                    match target.as_deref().and_then(EntryName::normalize) {
+                        Some(target) => fs.hard_link(&name, &target)?,
+                        None => warn!(
+                            "Skip archive hard link {} to {:?}, which is empty, absolute or points outside, report to packager please",
+                            name.as_path().display(),
+                            target.as_deref().unwrap_or(Path::new(""))
+                        ),
                     }
                 }
                 _ => (),

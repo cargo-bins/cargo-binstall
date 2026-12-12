@@ -39,9 +39,9 @@ pub trait ExtractFs {
     /// replacing a file or symlink already there.
     fn symlink(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()>;
 
-    /// Create `name` as another name of the file `target`, which is
-    /// extracted already, replacing a file or symlink already there, as a
-    /// tar hard link does.
+    /// Create `name` as another name of the file or symlink `target` itself
+    /// (not what a symlink leads to), which is extracted already, replacing
+    /// a file or symlink already there, as a tar hard link does.
     fn hard_link(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()>;
 
     /// Copy `content` to an unnamed temporary file outside the extracted tree,
@@ -127,7 +127,7 @@ impl EntryName {
     }
 
     /// `path` normalized, or `None` if it is not an entry name.
-    fn normalize(path: &Path) -> Option<Self> {
+    pub(super) fn normalize(path: &Path) -> Option<Self> {
         // Nothing on disk limits names any more, so keep to Linux's
         // `PATH_MAX`, which also keeps the dirs `ExtractedFiles` adds for one
         // in check.
@@ -206,17 +206,27 @@ impl ExtractFs for ExtractDir {
     }
 
     fn hard_link(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()> {
-        let Some(n) = self.extracted_files.file_number(target.as_path()) else {
-            warn!(
-                "Skip archive hard link {} to {}, which is not a file extracted before, report to packager please",
-                name.as_path().display(),
-                target.as_path().display()
-            );
-            return Ok(());
+        // `target` itself, as `link(2)` does on Linux, without following
+        // symlinks, which would make each hard link cost a lookup the archive
+        // can make slow.
+        let entry = match self.extracted_files.entry(target.as_path()) {
+            Some(ExtractedFilesEntry::File(n)) => {
+                let n = *n;
+                // Counted before `add`, which may replace the same file at `name`.
+                *self.names.entry(n).or_insert(1) += 1;
+                ExtractedFilesEntry::File(n)
+            }
+            Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
+            _ => {
+                warn!(
+                    "Skip archive hard link {} to {}, which is not a file or symlink extracted before, report to packager please",
+                    name.as_path().display(),
+                    target.as_path().display()
+                );
+                return Ok(());
+            }
         };
-        // Counted before `add`, which may replace the same file at `name`.
-        *self.names.entry(n).or_insert(1) += 1;
-        self.add(name, ExtractedFilesEntry::File(n))
+        self.add(name, entry)
     }
 
     fn spool(&mut self, content: &mut dyn Read) -> io::Result<File> {
@@ -413,17 +423,16 @@ mod tests {
         dir.hard_link(&name("g"), &name("g")).unwrap();
         assert_eq!(stored(), 1);
 
-        // Other names keep it.
+        // Its other name keeps it, and `h` is a symlink to `f` too.
         dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
-        dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
-        assert_eq!(stored(), 3);
+        assert_eq!(stored(), 2);
         // Its last name does not.
-        dir.write_file(&name("h"), &mut &b"4"[..]).unwrap();
-        assert_eq!(stored(), 3);
+        dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
+        assert_eq!(stored(), 2);
 
         let files = dir.into_extracted_files();
-        assert_eq!(read(&files, "l"), b"2");
-        assert_eq!(read(&files, "h"), b"4");
+        assert_eq!(read(&files, "h"), b"2");
+        assert_eq!(read(&files, "g"), b"3");
         assert!(!files.has_file(Path::new("x")));
     }
 
