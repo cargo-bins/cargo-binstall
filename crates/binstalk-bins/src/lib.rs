@@ -205,8 +205,8 @@ pub fn infer_bin_dir_template(
 
 pub struct BinFile {
     pub base_name: CompactString,
-    /// Where the binary is on disk, if it is in the package.
-    source: Option<PathBuf>,
+    /// Where the binary is on disk.
+    source: PathBuf,
     /// Where the binary is in the package.
     pub archive_source_path: PathBuf,
     pub dest: PathBuf,
@@ -226,7 +226,8 @@ impl BinFile {
     ///   it as `{ bin }{ binary-ext }`.
     /// * `get_file` - returns where the file at the path in the extracted
     ///   archive is on disk, as a plain file, which the binary is installed
-    ///   from, or `None` if there is no such file.
+    ///   from, or `None` if there is no such file, which makes this return
+    ///   [`Error::BinFileNotFound`].
     pub fn new(
         data: &Data<'_>,
         base_name: &str,
@@ -311,7 +312,8 @@ impl BinFile {
 
         Ok(Self {
             base_name: format_compact!("{base_name}{binary_ext}"),
-            source: get_file(&archive_source_path),
+            source: get_file(&archive_source_path)
+                .ok_or_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?,
             archive_source_path,
             dest,
             link,
@@ -355,19 +357,13 @@ impl BinFile {
         }))
     }
 
-    /// Where the binary is on disk, or `None` if it is not in the package.
-    pub fn source(&self) -> Option<&Path> {
-        self.source.as_deref()
-    }
-
-    /// Return the source if it is in the package, otherwise `Err`.
-    pub fn check_source_exists(&self) -> Result<&Path, Error> {
-        self.source()
-            .ok_or_else(|| Error::BinFileNotFound((&*self.archive_source_path).into()))
+    /// Where the binary is on disk.
+    pub fn source(&self) -> &Path {
+        &self.source
     }
 
     fn pre_install_bin(&self) -> Result<&Path, Error> {
-        let source = self.check_source_exists()?;
+        let source = self.source();
 
         #[cfg(unix)]
         std::fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -697,7 +693,7 @@ mod tests {
                     "mycrate",
                     &tt,
                     &mut |_| false,
-                    &mut |_| None,
+                    &mut |p| Some(p.to_owned()),
                     true,
                     &[],
                 )
@@ -773,7 +769,7 @@ mod tests {
                     name,
                     &tt,
                     &mut |_| false,
-                    &mut |_| None,
+                    &mut |p| Some(p.to_owned()),
                     no_symlinks,
                     &aliases,
                 )
@@ -884,9 +880,45 @@ mod tests {
             };
             let tt = Template::parse(bin_dir).unwrap();
             let mut has_dir = |p: &Path| dirs.iter().any(|dir| p == Path::new(dir));
-            let bin =
-                BinFile::new(&data, "mybin", &tt, &mut has_dir, &mut |_| None, true, &[]).unwrap();
+            let bin = BinFile::new(
+                &data,
+                "mybin",
+                &tt,
+                &mut has_dir,
+                &mut |p| Some(p.to_owned()),
+                true,
+                &[],
+            )
+            .unwrap();
             bin.archive_source_path
+        }
+
+        #[test]
+        fn missing_source_is_an_error() {
+            let data = Data {
+                name: "mycrate",
+                target: LINUX,
+                version: "1.2.3",
+                repo: None,
+                meta: PkgMeta::default(),
+                install_path: Path::new("/home/user/.cargo/bin"),
+                target_related_info: &NoValues,
+            };
+            let tt = Template::parse("bin/{ bin }").unwrap();
+            let res = BinFile::new(
+                &data,
+                "mybin",
+                &tt,
+                &mut |_| false,
+                &mut |_| None,
+                true,
+                &[],
+            );
+            assert!(
+                matches!(&res, Err(Error::BinFileNotFound(path)) if **path == *Path::new("bin/mybin")),
+                "{:?}",
+                res.map(|bin| bin.archive_source_path)
+            );
         }
 
         const LINUX: &str = "x86_64-unknown-linux-gnu";
