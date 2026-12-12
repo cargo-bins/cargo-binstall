@@ -31,6 +31,12 @@ fi
 install "$1" manifests/github-attestations-minisign-Cargo.toml
 grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F ", GitHub"
 
+# With "if-present", they are checked too since it has some.
+sed 's/^github-attestations = true$/github-attestations = "if-present"/' \
+    manifests/github-attestations-minisign-Cargo.toml >"$root/if-present-Cargo.toml"
+install "$1" "$root/if-present-Cargo.toml"
+grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F ", GitHub"
+
 # v1.15.0 predates attestations.
 mkdir "$root/v1.15.0"
 sed 's/^version = "1.28.0"$/version = "1.15.0"/' manifests/github-attestations-Cargo.toml \
@@ -60,3 +66,13 @@ if [ "$exit_code" != 94 ]; then
     exit 1
 fi
 grep -F "cargo-bins/cargo-binstall has no GitHub attestation for this package" "$log"
+
+# With "if-present", only its signature is checked.
+sed -i.bak 's/^github-attestations = true$/github-attestations = "if-present"/' \
+    "$root/v1.15.0/Cargo.toml"
+install "$1" "$root/v1.15.0/Cargo.toml"
+grep -F "Verified signature for package 'cargo-binstall': " "$log"
+if grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F ", GitHub"; then
+    echo "v1.15.0 has no GitHub attestation to verify"
+    exit 1
+fi

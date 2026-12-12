@@ -29,7 +29,7 @@ use url::Url;
 
 use binstalk_types::{
     TempDir, WeakTempDir,
-    cargo_toml_binstall::{PkgFmt, SigningAlgorithm},
+    cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
 };
 
 use crate::{Extracted, FetchError, RepoInfo};
@@ -175,7 +175,7 @@ pub(crate) struct PackageId {
     /// For Sigstore, the rendered identity and the issuer, on two lines.
     pub(crate) signing: Option<(SigningAlgorithm, Box<str>)>,
     /// Whether its GitHub attestations are checked too.
-    pub(crate) github_attestations: bool,
+    pub(crate) github_attestations: GithubAttestations,
 }
 
 /// Which release tags exist, from the repository's git server.
@@ -272,7 +272,7 @@ mod test {
             url: Url::parse("https://example.com/pkg.tgz").unwrap(),
             pkg_fmt: PkgFmt::Tgz,
             signing: None,
-            github_attestations: false,
+            github_attestations: GithubAttestations::No,
         };
         let dst = root.path().join("a");
 
@@ -318,7 +318,7 @@ mod test {
                     url: Url::parse("https://example.com/pkg.tgz").unwrap(),
                     pkg_fmt: PkgFmt::Tgz,
                     signing: None,
-                    github_attestations: false,
+                    github_attestations: GithubAttestations::No,
                 };
                 context
                     .extract_once(id, &dst, async |dir| {

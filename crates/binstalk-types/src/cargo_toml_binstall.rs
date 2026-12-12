@@ -2,13 +2,16 @@
 //!
 //! This manifest defines how a particular binary crate may be installed by Binstall.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use cargo_platform::{Cfg, CfgExpr, Platform};
 use compact_str::CompactString;
 use indexmap::IndexMap;
 use semver::{Comparator, Op, Version};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, Unexpected, Visitor},
+};
 use strum_macros::{EnumCount, VariantArray};
 
 mod package_formats;
@@ -324,10 +327,68 @@ pub struct PkgSigning {
     #[serde(default)]
     pub issuer: Option<String>,
 
-    /// Also require a [GitHub attestation](SigningAlgorithm::GithubAttestations)
-    /// of the package, besides the signature checked with `algorithm`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub github_attestations: bool,
+    /// Whether to also check the package's
+    /// [GitHub attestations](SigningAlgorithm::GithubAttestations), besides
+    /// the signature checked with `algorithm`.
+    #[serde(default, skip_serializing_if = "GithubAttestations::is_no")]
+    pub github_attestations: GithubAttestations,
+}
+
+/// Whether to check a package's GitHub attestations: `false` (the default),
+/// `true` to require one, or `"if-present"` to check them if it has any.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum GithubAttestations {
+    #[default]
+    No,
+    IfPresent,
+    Required,
+}
+
+impl GithubAttestations {
+    pub fn is_no(&self) -> bool {
+        *self == Self::No
+    }
+}
+
+impl Serialize for GithubAttestations {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::No => serializer.serialize_bool(false),
+            Self::IfPresent => serializer.serialize_str("if-present"),
+            Self::Required => serializer.serialize_bool(true),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GithubAttestations {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct GithubAttestationsVisitor;
+
+        impl Visitor<'_> for GithubAttestationsVisitor {
+            type Value = GithubAttestations;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(r#"true, false or "if-present""#)
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v {
+                    GithubAttestations::Required
+                } else {
+                    GithubAttestations::No
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "if-present" => Ok(GithubAttestations::IfPresent),
+                    _ => Err(E::invalid_value(Unexpected::Str(v), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(GithubAttestationsVisitor)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -387,14 +448,28 @@ mod tests {
             serde_json::from_value::<PkgSigning>(json).unwrap()
         };
         let plain = signing(json!({}));
-        assert!(!plain.github_attestations);
+        assert_eq!(plain.github_attestations, GithubAttestations::No);
         // Not written out unless set, as before.
         assert!(
             !serde_json::to_string(&plain)
                 .unwrap()
                 .contains("github-attestations")
         );
-        assert!(signing(json!({ "github-attestations": true })).github_attestations);
+        for (value, expected) in [
+            (json!(false), GithubAttestations::No),
+            (json!(true), GithubAttestations::Required),
+            (json!("if-present"), GithubAttestations::IfPresent),
+        ] {
+            let parsed = signing(json!({ "github-attestations": value })).github_attestations;
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+        }
+        let err = serde_json::from_value::<PkgSigning>(json!({
+            "algorithm": "minisign",
+            "github-attestations": "yes",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains(r#"true, false or "if-present""#));
     }
 
     #[test]

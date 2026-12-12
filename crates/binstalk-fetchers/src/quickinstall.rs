@@ -1,7 +1,9 @@
 use std::{borrow::Cow, path::Path, sync::Arc};
 
 use binstalk_downloader::remote::Method;
-use binstalk_types::cargo_toml_binstall::{PkgFmt, PkgMeta, PkgSigning, Strategy};
+use binstalk_types::cargo_toml_binstall::{
+    GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy,
+};
 use tokio::sync::OnceCell;
 use tracing::{error, info, trace};
 use url::Url;
@@ -120,7 +122,7 @@ impl QuickInstall {
                             file: None,
                             identity: None,
                             issuer: None,
-                            github_attestations: false,
+                            github_attestations: GithubAttestations::No,
                         };
                         let verifier = SignatureVerifier::new(&config, &signature)?;
                         self.check_signed_file_name(&verifier)?;

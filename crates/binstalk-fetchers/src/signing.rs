@@ -58,21 +58,30 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the GitHub attestations of the package at `url`, if it
-    /// is a GitHub release asset of a repository private or not.
+    /// is a GitHub release asset of a repository private or not. Unless
+    /// `required`, they are only checked if it has any.
     #[cfg(feature = "github-attestations")]
-    pub fn github_attestations(url: &url::Url, is_repo_private: bool) -> Option<Self> {
+    pub fn github_attestations(
+        url: &url::Url,
+        is_repo_private: bool,
+        required: bool,
+    ) -> Option<Self> {
         use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
 
         let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
         Some(Self::GithubAttestations(Box::new(
-            GithubAttestationsVerifier::new(artifact.release, is_repo_private),
+            GithubAttestationsVerifier::new(artifact.release, is_repo_private, required),
         )))
     }
 
     /// GitHub attestations cannot be verified without the
     /// `github-attestations` feature.
     #[cfg(not(feature = "github-attestations"))]
-    pub fn github_attestations(_url: &url::Url, _is_repo_private: bool) -> Option<Self> {
+    pub fn github_attestations(
+        _url: &url::Url,
+        _is_repo_private: bool,
+        _required: bool,
+    ) -> Option<Self> {
         None
     }
 
@@ -93,7 +102,7 @@ impl SignatureVerifier {
     /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
     /// the package at `url`.
     pub fn has_github_attestations(url: &url::Url) -> bool {
-        Self::github_attestations(url, false).is_some()
+        Self::github_attestations(url, false, true).is_some()
     }
 
     pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
@@ -132,7 +141,7 @@ impl SignatureVerifier {
     pub async fn verify(&self, gh_api_client: &GhApiClient) -> Result<Option<String>, FetchError> {
         match self {
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.verify(gh_api_client).await.map(Some),
+            Self::GithubAttestations(v) => v.verify(gh_api_client).await,
             Self::And(v) => {
                 let mut infos = Vec::new();
                 for verifier in v.iter() {

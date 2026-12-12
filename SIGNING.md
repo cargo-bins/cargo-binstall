@@ -211,8 +211,12 @@ It does not help if the crate's metadata on crates.io is compromised, since that
 With `algorithm = "github-attestations"`, the setting changes nothing.
 Binstall older than 1.30 ignores `github-attestations` and checks only the signature.
 
+With `github-attestations = "if-present"`, the attestations are checked only if the package has any: if it has none, or they can't be looked up, only the signature is checked.
+If it has some, one of them must verify.
+This lets a crate start making attestations, or stop, without a new release of its metadata, but an attacker who can replace the package and its signature can also drop its attestations.
+
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
-A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm.
+A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.
 
 ## Just-in-time signing
 

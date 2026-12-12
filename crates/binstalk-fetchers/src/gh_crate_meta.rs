@@ -2,7 +2,7 @@ use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
-    cargo_toml_binstall::{PkgSigning, SigningAlgorithm, Strategy},
+    cargo_toml_binstall::{GithubAttestations, PkgSigning, SigningAlgorithm, Strategy},
     crate_info::{PkgUrlHint, RenderedWith},
 };
 use bytes::Bytes;
@@ -602,15 +602,14 @@ fn github_attestations(resolved: &Resolved) -> Result<SignatureVerifier, FetchEr
             SigningAlgorithm::GithubAttestations,
         ));
     }
-    SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private).ok_or_else(
-        || {
+    SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private, true)
+        .ok_or_else(|| {
             error!(
                 url=%resolved.url,
                 "Only GitHub release assets can have GitHub attestations"
             );
             FetchError::MissingSignature
-        },
-    )
+        })
 }
 
 /// The package [`GhCrateMeta`] found.
@@ -650,26 +649,35 @@ impl GhCrateMetaFound {
             url: resolved.url.clone(),
             pkg_fmt: resolved.pkg_fmt,
             signing,
-            github_attestations: self.requires_github_attestations(),
+            github_attestations: self.github_attestations(),
         })
     }
 
-    /// Whether the signing section also requires GitHub attestations, on top
+    /// Whether the signing section also checks GitHub attestations, on top
     /// of its own signature.
-    fn requires_github_attestations(&self) -> bool {
-        let signing = self.fetcher.target_data.meta.signing.as_ref();
-        self.fetcher.signature_policy != SignaturePolicy::Ignore
-            && signing.is_some_and(|config| {
+    fn github_attestations(&self) -> GithubAttestations {
+        match &self.fetcher.target_data.meta.signing {
+            Some(config)
+                if self.fetcher.signature_policy != SignaturePolicy::Ignore
+                    && config.algorithm != SigningAlgorithm::GithubAttestations =>
+            {
                 config.github_attestations
-                    && config.algorithm != SigningAlgorithm::GithubAttestations
-            })
+            }
+            _ => GithubAttestations::No,
+        }
     }
 
     async fn download_and_extract(&mut self, dst: &Path) -> Result<ExtractedFiles, FetchError> {
-        let attestations = self
-            .requires_github_attestations()
-            .then(|| github_attestations(&self.resolved))
-            .transpose()?;
+        let attestations = match self.github_attestations() {
+            GithubAttestations::No => None,
+            // Only GitHub release assets can have any.
+            GithubAttestations::IfPresent => SignatureVerifier::github_attestations(
+                &self.resolved.url,
+                self.resolved.is_repo_private,
+                false,
+            ),
+            GithubAttestations::Required => Some(github_attestations(&self.resolved)?),
+        };
         let Self { fetcher, resolved } = self;
         trace!(?resolved, "preparing to fetch");
 
@@ -683,6 +691,7 @@ impl GhCrateMetaFound {
                 match SignatureVerifier::github_attestations(
                     &resolved.url,
                     resolved.is_repo_private,
+                    true,
                 ) {
                     Some(verifier) => verifier,
                     None => return Err(FetchError::MissingSignature),
@@ -1369,7 +1378,9 @@ mod test {
     #[test]
     fn repo_info_is_needed() {
         use crate::gh_crate_meta::{PkgMeta, needs_repo_info};
-        use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
+        use binstalk_types::cargo_toml_binstall::{
+            GithubAttestations, PkgSigning, SigningAlgorithm,
+        };
 
         let needs = |pkg_url: Option<&str>, sig_file: Option<&str>| {
             let meta = PkgMeta {
@@ -1379,7 +1390,7 @@ mod test {
                     file: Some(file.to_owned()),
                     identity: None,
                     issuer: None,
-                    github_attestations: false,
+                    github_attestations: GithubAttestations::No,
                 }),
                 ..Default::default()
             };
@@ -1410,7 +1421,7 @@ mod test {
                 file: None,
                 identity: Some(identity.to_owned()),
                 issuer: Some("https://token.actions.githubusercontent.com".to_owned()),
-                github_attestations: false,
+                github_attestations: GithubAttestations::No,
             }),
             ..Default::default()
         };
@@ -1440,14 +1451,17 @@ mod test {
     fn sigstore_package_id_uses_the_rendered_identity() {
         use std::sync::Arc;
 
-        use binstalk_types::cargo_toml_binstall::{PkgMeta, PkgSigning, SigningAlgorithm};
+        use binstalk_types::cargo_toml_binstall::{
+            GithubAttestations::{self, IfPresent, No, Required},
+            PkgMeta, PkgSigning, SigningAlgorithm,
+        };
 
         use super::{GhCrateMeta, GhCrateMetaFound, Resolved};
         use crate::{SignaturePolicy, TargetData, common::GhApiClient};
 
         let client = super::probe::test::client();
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
-        let package_id = |name: &str, issuer: &str, github_attestations: bool| {
+        let package_id = |name: &str, issuer: &str, github_attestations: GithubAttestations| {
             let signing = PkgSigning {
                 algorithm: SigningAlgorithm::Sigstore,
                 pubkey: "".into(),
@@ -1496,15 +1510,16 @@ mod test {
         };
 
         let issuer = "https://token.actions.githubusercontent.com";
-        let a = package_id("a", issuer, false);
+        let a = package_id("a", issuer, No);
         assert_eq!(
             a.signing.as_ref().unwrap().1.as_ref(),
             format!("https://github.com/o/r/.github/workflows/a.yml@refs/tags/v1.0.0\n{issuer}")
         );
-        assert_eq!(a, package_id("a", issuer, false));
-        assert_ne!(a, package_id("b", issuer, false));
-        assert_ne!(a, package_id("a", "https://accounts.google.com", false));
-        assert_ne!(a, package_id("a", issuer, true));
+        assert_eq!(a, package_id("a", issuer, No));
+        assert_ne!(a, package_id("b", issuer, No));
+        assert_ne!(a, package_id("a", "https://accounts.google.com", No));
+        assert_ne!(a, package_id("a", issuer, Required));
+        assert_ne!(a, package_id("a", issuer, IfPresent));
     }
 
     /// A crate whose packages are named after its binary, not after it, is
