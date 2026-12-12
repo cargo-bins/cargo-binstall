@@ -1,5 +1,6 @@
-"""Regenerates the sshsig fixtures used by src/signing/ssh.rs with OpenSSH's
-ssh-keygen, and checks them with it. The rsa-short fixture also needs the
+"""Regenerates the sshsig fixtures used by src/signing/ssh.rs that `ssh-keygen`
+can't make (the tests make the others at run time), and checks them with
+OpenSSH's ssh-keygen. The rsa-short fixture also needs the
 `cryptography` package (`pip install cryptography`).
 """
 
@@ -80,32 +81,12 @@ def verify(key, sig):
     )
 
 
-keygen("ed25519", "-t", "ed25519")
-keygen("ecdsa256", "-t", "ecdsa", "-b", "256")
-keygen("ecdsa384", "-t", "ecdsa", "-b", "384")
-keygen("ecdsa521", "-t", "ecdsa", "-b", "521")
-keygen("rsa", "-t", "rsa", "-b", "3072")
-# Too short to be trusted.
-keygen("rsa1024", "-t", "rsa", "-b", "1024")
-
-for key in ["ed25519", "ecdsa256", "ecdsa384", "ecdsa521", "rsa", "rsa1024"]:
-    sign(key, key, "-n", "file")
-# The default message hash is sha512; cover sha256 too.
-sign("rsa", "rsa-sha256", "-n", "file", "-O", "hashalg=sha256")
-with open("rsa.pub") as src, open("rsa-sha256.pub", "w") as dst:
-    dst.write(src.read())
-# A signature for another purpose must not be accepted.
-sign("ed25519", "ed25519-git-namespace", "-n", "git")
-
-fingerprint = subprocess.run(
-    ["ssh-keygen", "-l", "-f", "ed25519.pub"], check=True, stdout=subprocess.PIPE, text=True
-).stdout.split()[1]
-with open("ed25519.fingerprint", "w") as f:
-    f.write(fingerprint + "\n")
+keygen("ed25519-reserved", "-t", "ed25519")
+sign("ed25519-reserved", "ed25519-reserved", "-n", "file")
 
 # The reserved field is not signed: OpenSSH accepts a signature whatever it
 # holds, so set it to `x`.
-with open("ed25519.sig") as f:
+with open("ed25519-reserved.sig") as f:
     blob = base64.b64decode("".join(f.read().split()[3:-3]))  # drop the armor
 pos = 6 + 4  # magic, version
 for _ in range(2):  # public key, namespace
@@ -143,6 +124,5 @@ sig = string(algorithm) + string(os.urandom(64)) + b"\x01" + struct.pack(">I", 1
 write("sk-ed25519", key, sshsig(key, sig))
 
 # Cross-check against OpenSSH itself.
-for key in ["ed25519", "ecdsa256", "ecdsa384", "ecdsa521", "rsa", "rsa-sha256", "rsa-short"]:
-    verify(key, f"{key}.sig")
-verify("ed25519", "ed25519-reserved.sig")
+verify("rsa-short", "rsa-short.sig")
+verify("ed25519-reserved", "ed25519-reserved.sig")

@@ -207,11 +207,99 @@ impl DataVerifier for SshDataVerifier<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        io::Write,
+        process::{Command, Stdio},
+        sync::LazyLock,
+    };
+
     use super::*;
 
-    /// Fixtures made with OpenSSH's `ssh-keygen -Y sign -n file`, see
-    /// `tests/ssh/generate.py`.
     const MESSAGE: &[u8] = include_bytes!("../../tests/ssh/message");
+
+    /// Runs the `ssh-keygen` on `PATH` with `stdin`, and returns its output.
+    fn ssh_keygen(args: &[&str], stdin: &[u8]) -> String {
+        let mut child = Command::new("ssh-keygen")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("ssh-keygen is needed to run these tests");
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "ssh-keygen {args:?} failed");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Public keys and signatures of [`MESSAGE`], by name. Most are made once
+    /// by `ssh-keygen -Y sign`, as a package author would. The others can't be
+    /// made with `ssh-keygen`, and are crafted by `tests/ssh/generate.py`.
+    static FIXTURES: LazyLock<HashMap<&str, (String, String)>> = LazyLock::new(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| {
+            dir.path()
+                .join(name)
+                .into_os_string()
+                .into_string()
+                .unwrap()
+        };
+        let sign = |name: &str, args: &[&str]| {
+            let path = path(name);
+            ssh_keygen(&[&["-Y", "sign", "-f", &path], args].concat(), MESSAGE)
+        };
+
+        let mut fixtures = HashMap::new();
+        for (name, args) in [
+            ("ed25519", &["-t", "ed25519"][..]),
+            ("ecdsa256", &["-t", "ecdsa", "-b", "256"]),
+            ("ecdsa384", &["-t", "ecdsa", "-b", "384"]),
+            ("ecdsa521", &["-t", "ecdsa", "-b", "521"]),
+            ("rsa", &["-t", "rsa", "-b", "3072"]),
+            // Too short to be trusted.
+            ("rsa1024", &["-t", "rsa", "-b", "1024"]),
+        ] {
+            let path = path(name);
+            ssh_keygen(&[&["-q", "-N", "", "-f", &path], args].concat(), b"");
+            let pubkey = std::fs::read_to_string(format!("{path}.pub")).unwrap();
+            fixtures.insert(name, (pubkey, sign(name, &["-n", "file"])));
+        }
+        let pubkey = |name| fixtures[name].0.clone();
+        let extra = [
+            // The default message hash is sha512; cover sha256 too.
+            (
+                "rsa-sha256",
+                (
+                    pubkey("rsa"),
+                    sign("rsa", &["-n", "file", "-O", "hashalg=sha256"]),
+                ),
+            ),
+            // A signature for another purpose must not be accepted.
+            (
+                "ed25519-git-namespace",
+                (pubkey("ed25519"), sign("ed25519", &["-n", "git"])),
+            ),
+        ];
+        fixtures.extend(extra);
+
+        macro_rules! crafted {
+            ($($name:literal),*) => {
+                $(fixtures.insert($name, (
+                    include_str!(concat!("../../tests/ssh/", $name, ".pub")).to_owned(),
+                    include_str!(concat!("../../tests/ssh/", $name, ".sig")).to_owned(),
+                ));)*
+            };
+        }
+        // An RSA signature one byte shorter than the modulus, left-padded;
+        // a signature with its reserved field set; a security key signature.
+        crafted!("rsa-short", "ed25519-reserved", "sk-ed25519");
+        fixtures
+    });
+
+    fn fixture(name: &str) -> (&'static str, &'static [u8]) {
+        let (key, sig) = &FIXTURES[name];
+        (key, sig.as_bytes())
+    }
 
     fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
         let verifier = SshVerifier::new(key, signature)?;
@@ -223,73 +311,21 @@ mod tests {
         Ok(data_verifier.validate())
     }
 
-    macro_rules! fixture {
-        ($name:literal) => {
-            (
-                include_str!(concat!("../../tests/ssh/", $name, ".pub")),
-                include_bytes!(concat!("../../tests/ssh/", $name, ".sig")).as_slice(),
-            )
-        };
-    }
-
-    const FIXTURES: &[(&str, &[u8])] = &[
-        fixture!("ed25519"),
-        fixture!("ecdsa256"),
-        fixture!("ecdsa384"),
-        fixture!("ecdsa521"),
-        fixture!("rsa"),
-        fixture!("rsa-sha256"),
-        // An RSA signature one byte shorter than the modulus, left-padded.
-        fixture!("rsa-short"),
+    const VALID: &[&str] = &[
+        "ed25519",
+        "ecdsa256",
+        "ecdsa384",
+        "ecdsa521",
+        "rsa",
+        "rsa-sha256",
+        "rsa-short",
     ];
 
     #[test]
     fn valid_signatures() {
-        for (key, sig) in FIXTURES {
-            assert!(verify(key, sig, MESSAGE).unwrap(), "{key}");
-        }
-    }
-
-    /// Keys and signatures made now by the `ssh-keygen` on `PATH`, as a
-    /// package author would.
-    #[test]
-    fn ssh_keygen() {
-        use std::process::{Command, Stdio};
-
-        let dir = tempfile::tempdir().unwrap();
-        let message = dir.path().join("message");
-        std::fs::write(&message, MESSAGE).unwrap();
-        for (name, args) in [
-            ("ed25519", &["-t", "ed25519"][..]),
-            ("ecdsa256", &["-t", "ecdsa", "-b", "256"]),
-            ("ecdsa384", &["-t", "ecdsa", "-b", "384"]),
-            ("ecdsa521", &["-t", "ecdsa", "-b", "521"]),
-            ("rsa", &["-t", "rsa", "-b", "3072"]),
-        ] {
-            let key = dir.path().join(name);
-            let run = |command: &mut Command| {
-                let status = command.stdin(Stdio::null()).status().unwrap();
-                assert!(status.success(), "{name}: {command:?} failed");
-            };
-            run(Command::new("ssh-keygen")
-                .args(["-q", "-N", ""])
-                .args(args)
-                .arg("-f")
-                .arg(&key));
-            run(Command::new("ssh-keygen")
-                .args(["-q", "-Y", "sign", "-n", "file", "-f"])
-                .arg(&key)
-                .arg(&message));
-
-            let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
-            // Taken out, or the next key's `ssh-keygen` would ask to overwrite it.
-            let sig_path = message.with_extension("sig");
-            let sig = std::fs::read(&sig_path).unwrap();
-            std::fs::remove_file(sig_path).unwrap();
-            assert!(verify(&pubkey, &sig, MESSAGE).unwrap(), "{name}");
-            let mut tampered = MESSAGE.to_vec();
-            tampered.push(b'!');
-            assert!(!verify(&pubkey, &sig, &tampered).unwrap(), "{name}");
+        for name in VALID {
+            let (key, sig) = fixture(name);
+            assert!(verify(key, sig, MESSAGE).unwrap(), "{name}");
         }
     }
 
@@ -297,43 +333,44 @@ mod tests {
     fn tampered_message() {
         let mut message = MESSAGE.to_vec();
         message.push(b'!');
-        for (key, sig) in FIXTURES {
-            assert!(!verify(key, sig, &message).unwrap(), "{key}");
+        for name in VALID {
+            let (key, sig) = fixture(name);
+            assert!(!verify(key, sig, &message).unwrap(), "{name}");
         }
     }
 
     #[test]
     fn info() {
-        let (key, sig) = fixture!("ed25519");
+        let (key, sig) = fixture("ed25519");
         let info = SshVerifier::new(key, sig).unwrap().info();
-        let expected = include_str!("../../tests/ssh/ed25519.fingerprint");
-        assert_eq!(info, format!("ssh-ed25519 key {}", expected.trim()));
+        let fingerprint = ssh_keygen(&["-l", "-f", "-"], key.as_bytes());
+        let fingerprint = fingerprint.split_whitespace().nth(1).unwrap();
+        assert_eq!(info, format!("ssh-ed25519 key {fingerprint}"));
     }
 
     #[test]
     fn wrong_key() {
-        let (key, _) = fixture!("ed25519");
-        let (_, sig) = fixture!("ecdsa256");
+        let (key, _) = fixture("ed25519");
+        let (_, sig) = fixture("ecdsa256");
         assert!(SshVerifier::new(key, sig).is_err());
     }
 
     #[test]
     fn wrong_namespace() {
-        let (key, _) = fixture!("ed25519");
-        let sig = include_bytes!("../../tests/ssh/ed25519-git-namespace.sig");
+        let (key, sig) = fixture("ed25519-git-namespace");
         assert!(SshVerifier::new(key, sig).is_err());
     }
 
     #[test]
     fn mismatched_key_type() {
-        let (key, sig) = fixture!("ed25519");
+        let (key, sig) = fixture("ed25519");
         let key = key.replacen("ssh-ed25519", "ssh-rsa", 1);
         assert!(SshVerifier::new(&key, sig).is_err());
     }
 
     #[test]
     fn malformed() {
-        let (key, _) = fixture!("ed25519");
+        let (key, sig) = fixture("ed25519");
         assert!(SshVerifier::new(key, b"").is_err());
         assert!(
             SshVerifier::new(
@@ -342,22 +379,21 @@ mod tests {
             )
             .is_err()
         );
-        assert!(SshVerifier::new("ssh-ed25519 !!!", fixture!("ed25519").1).is_err());
+        assert!(SshVerifier::new("ssh-ed25519 !!!", sig).is_err());
     }
 
     /// OpenSSH ignores the reserved field of the signature, and so does
-    /// binstall: `ed25519-reserved.sig` is `ed25519.sig` with it set to `x`.
+    /// binstall: `ed25519-reserved.sig` has it set to `x`.
     #[test]
     fn reserved_is_ignored() {
-        let (key, _) = fixture!("ed25519");
-        let sig = include_bytes!("../../tests/ssh/ed25519-reserved.sig");
+        let (key, sig) = fixture("ed25519-reserved");
         assert!(verify(key, sig, MESSAGE).unwrap());
     }
 
     /// Any line wrapping is read, as OpenSSH does.
     #[test]
     fn rewrapped() {
-        let (key, sig) = fixture!("ed25519");
+        let (key, sig) = fixture("ed25519");
         let sig = std::str::from_utf8(sig).unwrap();
         let body: String = sig.lines().filter(|l| !l.starts_with("-----")).collect();
         for width in [64, 76] {
@@ -379,37 +415,28 @@ mod tests {
     /// Security keys are refused before the package is downloaded.
     #[test]
     fn security_key() {
-        let (key, sig) = fixture!("sk-ed25519");
+        let (key, sig) = fixture("sk-ed25519");
         assert!(SshSig::from_pem(sig).is_ok());
         assert!(SshVerifier::new(key, sig).is_err());
     }
 
     #[test]
     fn weak_keys() {
-        let weak = |pubkey| weak_key(PublicKey::from_openssh(pubkey).unwrap().key_data());
-        let key = |name: &str| {
-            match name {
-                "ed25519" => include_str!("../../tests/ssh/ed25519.pub"),
-                "ecdsa256" => include_str!("../../tests/ssh/ecdsa256.pub"),
-                "ecdsa384" => include_str!("../../tests/ssh/ecdsa384.pub"),
-                "ecdsa521" => include_str!("../../tests/ssh/ecdsa521.pub"),
-                "rsa" => include_str!("../../tests/ssh/rsa.pub"),
-                "rsa-short" => include_str!("../../tests/ssh/rsa-short.pub"),
-                _ => unreachable!(),
-            }
-            .trim()
+        let weak = |name| {
+            let key = PublicKey::from_openssh(fixture(name).0.trim()).unwrap();
+            weak_key(key.key_data())
         };
-        assert_eq!(weak(key("ed25519")).as_deref(), Some("an Ed25519"));
-        assert_eq!(weak(key("ecdsa256")).as_deref(), Some("a P-256"));
-        assert_eq!(weak(key("rsa-short")).as_deref(), Some("a 2048-bit RSA"));
+        assert_eq!(weak("ed25519").as_deref(), Some("an Ed25519"));
+        assert_eq!(weak("ecdsa256").as_deref(), Some("a P-256"));
+        assert_eq!(weak("rsa-short").as_deref(), Some("a 2048-bit RSA"));
         for name in ["ecdsa384", "ecdsa521", "rsa"] {
-            assert_eq!(weak(key(name)), None, "{name}");
+            assert_eq!(weak(name), None, "{name}");
         }
     }
 
     #[test]
     fn rsa_key_size() {
-        let (key, sig) = fixture!("rsa1024");
+        let (key, sig) = fixture("rsa1024");
         assert!(SshVerifier::new(key, sig).is_err());
     }
 }
