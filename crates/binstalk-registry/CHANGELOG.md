@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.14.0...binstalk-registry-v0.15.0) - 2026-12-12
+
+### Added
+
+- Cap how much a download may write to disk, against decompression bombs ([#2801](https://github.com/cargo-bins/cargo-binstall/pull/2801))
+- `--mirror FROM=TO` to send requests for a url prefix to a mirror ([#2894](https://github.com/cargo-bins/cargo-binstall/pull/2894))
+
+### Fixed
+
+- keep mirror credentials out of errors ([#2906](https://github.com/cargo-bins/cargo-binstall/pull/2906))
+
+### Other
+
+- expect `<redacted>` in GitUrl Display since simple-git 0.3.2 ([#2933](https://github.com/cargo-bins/cargo-binstall/pull/2933))
+- build the registry token header once, not per request ([#2904](https://github.com/cargo-bins/cargo-binstall/pull/2904))
+
 ## [0.14.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.13.0...binstalk-registry-v0.14.0) - 2026-11-28
 
 ### Added
