@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.100](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.99...detect-targets-v0.1.100) - 2026-12-12
+
+### Added
+
+- Cap how much a download may write to disk, against decompression bombs ([#2801](https://github.com/cargo-bins/cargo-binstall/pull/2801))
+
+### Other
+
+- *(deps)* bump the deps group with 3 updates ([#2925](https://github.com/cargo-bins/cargo-binstall/pull/2925))
+
 ## [0.1.99](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.98...detect-targets-v0.1.99) - 2026-11-28
 
 ### Added
