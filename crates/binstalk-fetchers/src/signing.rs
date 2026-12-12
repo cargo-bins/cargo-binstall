@@ -32,6 +32,9 @@ pub enum SignatureVerifier {
     Sigstore(Box<SigstoreVerifier>),
     #[cfg(feature = "ssh-signing")]
     Ssh(Box<SshVerifier>),
+    /// Both must verify, e.g. a signature and the GitHub attestations of the
+    /// package.
+    And(Box<[Self; 2]>),
 }
 
 impl SignatureVerifier {
@@ -82,6 +85,11 @@ impl SignatureVerifier {
             .map(Self::Sigstore)
     }
 
+    /// A verifier that requires both `self` and `other` to verify.
+    pub fn and(self, other: Self) -> Self {
+        Self::And(Box::new([self, other]))
+    }
+
     /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
     /// the package at `url`.
     pub fn has_github_attestations(url: &url::Url) -> bool {
@@ -98,6 +106,10 @@ impl SignatureVerifier {
             Self::Sigstore(v) => Ok(v.data_verifier()),
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(v) => Ok(v.data_verifier()),
+            Self::And(v) => Ok(Box::new(AndDataVerifier(
+                v[0].data_verifier()?,
+                v[1].data_verifier()?,
+            ))),
         }
     }
 
@@ -111,19 +123,23 @@ impl SignatureVerifier {
             Self::GithubAttestations(_) => None,
             #[cfg(feature = "sigstore-signing")]
             Self::Sigstore(v) => Some(v.info()),
+            Self::And(v) => join(v.iter().filter_map(Self::info).collect()),
         }
     }
 
     /// Finish verifying the data once its data verifier has validated it,
     /// returning what to report about the signature.
-    #[cfg_attr(
-        not(feature = "github-attestations"),
-        expect(unused_variables, reason = "only attestations are looked up")
-    )]
     pub async fn verify(&self, gh_api_client: &GhApiClient) -> Result<Option<String>, FetchError> {
         match self {
             #[cfg(feature = "github-attestations")]
             Self::GithubAttestations(v) => v.verify(gh_api_client).await.map(Some),
+            Self::And(v) => {
+                let mut infos = Vec::new();
+                for verifier in v.iter() {
+                    infos.extend(Box::pin(verifier.verify(gh_api_client)).await?);
+                }
+                Ok(join(infos))
+            }
             verifier => Ok(verifier.info()),
         }
     }
@@ -141,6 +157,7 @@ impl SignatureVerifier {
             Self::GithubAttestations(_) => None,
             #[cfg(feature = "sigstore-signing")]
             Self::Sigstore(_) => None,
+            Self::And(v) => v.iter().find_map(Self::weak_key),
         }
     }
 
@@ -157,7 +174,27 @@ impl SignatureVerifier {
             Self::Sigstore(_) => None,
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(_) => None,
+            Self::And(v) => v.iter().find_map(Self::trusted_comment),
         }
+    }
+}
+
+/// What to report about several verifiers, if anything.
+fn join(infos: Vec<String>) -> Option<String> {
+    (!infos.is_empty()).then(|| infos.join(", "))
+}
+
+/// Feeds the data to both data verifiers, which must both validate it.
+struct AndDataVerifier<'a>(Box<dyn DataVerifier + 'a>, Box<dyn DataVerifier + 'a>);
+
+impl DataVerifier for AndDataVerifier<'_> {
+    fn update(&mut self, data: &Bytes) {
+        self.0.update(data);
+        self.1.update(data);
+    }
+
+    fn validate(&mut self) -> bool {
+        self.0.validate() && self.1.validate()
     }
 }
 
@@ -211,6 +248,29 @@ impl DataVerifier for MinisignDataVerifier<'_> {
             false
         } else {
             true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Valid(bool);
+
+    impl DataVerifier for Valid {
+        fn update(&mut self, _: &Bytes) {}
+        fn validate(&mut self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn and_needs_both() {
+        for (a, b) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut verifier = AndDataVerifier(Box::new(Valid(a)), Box::new(Valid(b)));
+            verifier.update(&Bytes::new());
+            assert_eq!(verifier.validate(), a && b);
         }
     }
 }

@@ -594,6 +594,25 @@ async fn download_signature<'a>(
     Ok(signature)
 }
 
+/// The verifier of the GitHub attestations a signing section requires.
+fn github_attestations(resolved: &Resolved) -> Result<SignatureVerifier, FetchError> {
+    if !cfg!(feature = "github-attestations") {
+        error!("Built without the `github-attestations` feature");
+        return Err(FetchError::UnsupportedSigningAlgorithm(
+            SigningAlgorithm::GithubAttestations,
+        ));
+    }
+    SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private).ok_or_else(
+        || {
+            error!(
+                url=%resolved.url,
+                "Only GitHub release assets can have GitHub attestations"
+            );
+            FetchError::MissingSignature
+        },
+    )
+}
+
 /// The package [`GhCrateMeta`] found.
 struct GhCrateMetaFound {
     fetcher: Arc<GhCrateMeta>,
@@ -631,10 +650,26 @@ impl GhCrateMetaFound {
             url: resolved.url.clone(),
             pkg_fmt: resolved.pkg_fmt,
             signing,
+            github_attestations: self.requires_github_attestations(),
         })
     }
 
+    /// Whether the signing section also requires GitHub attestations, on top
+    /// of its own signature.
+    fn requires_github_attestations(&self) -> bool {
+        let signing = self.fetcher.target_data.meta.signing.as_ref();
+        self.fetcher.signature_policy != SignaturePolicy::Ignore
+            && signing.is_some_and(|config| {
+                config.github_attestations
+                    && config.algorithm != SigningAlgorithm::GithubAttestations
+            })
+    }
+
     async fn download_and_extract(&mut self, dst: &Path) -> Result<ExtractedFiles, FetchError> {
+        let attestations = self
+            .requires_github_attestations()
+            .then(|| github_attestations(&self.resolved))
+            .transpose()?;
         let Self { fetcher, resolved } = self;
         trace!(?resolved, "preparing to fetch");
 
@@ -663,21 +698,8 @@ impl GhCrateMetaFound {
                 );
                 SignatureVerifier::Noop
             }
-            #[cfg(not(feature = "github-attestations"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                error!("Built without the `github-attestations` feature");
-                return Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm));
-            }
-            #[cfg(feature = "github-attestations")]
-            (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private)
-                    .ok_or_else(|| {
-                        error!(
-                            url=%resolved.url,
-                            "Only GitHub release assets can have GitHub attestations"
-                        );
-                        FetchError::MissingSignature
-                    })?
+                github_attestations(resolved)?
             }
             #[cfg(not(feature = "sigstore-signing"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
@@ -707,6 +729,10 @@ impl GhCrateMetaFound {
                 .await?;
                 SignatureVerifier::new(config, &signature)?
             }
+        };
+        let verifier = match attestations {
+            Some(attestations) => verifier.and(attestations),
+            None => verifier,
         };
 
         debug!(
@@ -1353,6 +1379,7 @@ mod test {
                     file: Some(file.to_owned()),
                     identity: None,
                     issuer: None,
+                    github_attestations: false,
                 }),
                 ..Default::default()
             };
@@ -1383,6 +1410,7 @@ mod test {
                 file: None,
                 identity: Some(identity.to_owned()),
                 issuer: Some("https://token.actions.githubusercontent.com".to_owned()),
+                github_attestations: false,
             }),
             ..Default::default()
         };
@@ -1407,7 +1435,7 @@ mod test {
 
     /// Two crates sharing a package share its extraction only if their
     /// rendered Sigstore identity is the same, as that is what the bundle is
-    /// checked against.
+    /// checked against, and if both or neither require GitHub attestations.
     #[test]
     fn sigstore_package_id_uses_the_rendered_identity() {
         use std::sync::Arc;
@@ -1419,7 +1447,7 @@ mod test {
 
         let client = super::probe::test::client();
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
-        let package_id = |name: &str, issuer: &str| {
+        let package_id = |name: &str, issuer: &str, github_attestations: bool| {
             let signing = PkgSigning {
                 algorithm: SigningAlgorithm::Sigstore,
                 pubkey: "".into(),
@@ -1429,6 +1457,7 @@ mod test {
                         .into(),
                 ),
                 issuer: Some(issuer.into()),
+                github_attestations,
             };
             let fetcher = Arc::new(GhCrateMeta {
                 client: client.clone(),
@@ -1467,14 +1496,15 @@ mod test {
         };
 
         let issuer = "https://token.actions.githubusercontent.com";
-        let a = package_id("a", issuer);
+        let a = package_id("a", issuer, false);
         assert_eq!(
             a.signing.as_ref().unwrap().1.as_ref(),
             format!("https://github.com/o/r/.github/workflows/a.yml@refs/tags/v1.0.0\n{issuer}")
         );
-        assert_eq!(a, package_id("a", issuer));
-        assert_ne!(a, package_id("b", issuer));
-        assert_ne!(a, package_id("a", "https://accounts.google.com"));
+        assert_eq!(a, package_id("a", issuer, false));
+        assert_ne!(a, package_id("b", issuer, false));
+        assert_ne!(a, package_id("a", "https://accounts.google.com", false));
+        assert_ne!(a, package_id("a", issuer, true));
     }
 
     /// A crate whose packages are named after its binary, not after it, is

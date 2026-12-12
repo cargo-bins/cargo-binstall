@@ -197,8 +197,22 @@ Without `--only-signed`, attestations are not looked up for such crates, to save
 Attestations are found by the package's digest, so they are looked up after the package is downloaded and extracted.
 A crate whose releases have no attestations is therefore downloaded before `--only-signed` rejects it and Binstall moves on to the next source.
 
+A crate signed with another algorithm can require its GitHub attestations too, with `github-attestations = true`:
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "RWT..."
+github-attestations = true
+```
+
+Binstall then accepts the package only if both its signature and one of its attestations verify, so a forged package needs both the signing key and control of the repository's releases or GitHub Actions.
+It does not help if the crate's metadata on crates.io is compromised, since that holds both the key and the setting.
+With `algorithm = "github-attestations"`, the setting changes nothing.
+Binstall older than 1.30 ignores `github-attestations` and checks only the signature.
+
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
-A build without it treats `algorithm = "github-attestations"` as an unsupported algorithm.
+A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm.
 
 ## Just-in-time signing
 

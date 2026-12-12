@@ -27,6 +27,10 @@ if grep -F "Verified signature" "$log"; then
     exit 1
 fi
 
+# A minisign signature can require GitHub attestations too: both are checked.
+install "$1" manifests/github-attestations-minisign-Cargo.toml
+grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F ", GitHub"
+
 # v1.15.0 predates attestations.
 mkdir "$root/v1.15.0"
 sed 's/^version = "1.28.0"$/version = "1.15.0"/' manifests/github-attestations-Cargo.toml \
@@ -38,6 +42,21 @@ set -e
 
 if [ "$exit_code" != 94 ]; then
     echo "Expected installing v1.15.0 to fail with exit code 94, got $exit_code"
+    exit 1
+fi
+grep -F "cargo-bins/cargo-binstall has no GitHub attestation for this package" "$log"
+
+# Its minisign signature verifies, but the attestation it requires is missing.
+sed -e 's/^version = "1.28.0"$/version = "1.15.0"/' \
+    -e 's|^pubkey = .*|pubkey = "RWTssFCuH4e6JA9JWlr8RprdVaBamPruG8AIQElsYvnwLW0ZRPmxY1OI"|' \
+    manifests/github-attestations-minisign-Cargo.toml >"$root/v1.15.0/Cargo.toml"
+set +e
+install "$1" "$root/v1.15.0/Cargo.toml"
+exit_code="$?"
+set -e
+
+if [ "$exit_code" != 94 ]; then
+    echo "Expected installing v1.15.0 with minisign and attestations to fail with exit code 94, got $exit_code"
     exit 1
 fi
 grep -F "cargo-bins/cargo-binstall has no GitHub attestation for this package" "$log"

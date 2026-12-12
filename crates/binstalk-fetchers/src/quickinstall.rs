@@ -120,6 +120,7 @@ impl QuickInstall {
                             file: None,
                             identity: None,
                             issuer: None,
+                            github_attestations: false,
                         };
                         let verifier = SignatureVerifier::new(&config, &signature)?;
                         self.check_signed_file_name(&verifier)?;
