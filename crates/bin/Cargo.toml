@@ -77,6 +77,7 @@ default = [
     "git",
     "github-attestations",
     "sigstore-signing",
+    "ssh-signing",
 ]
 
 git = ["binstalk/git"]
@@ -88,6 +89,9 @@ github-attestations = ["binstalk/github-attestations"]
 
 # Verify Sigstore bundles of keyless signatures (`algorithm = "sigstore"`).
 sigstore-signing = ["binstalk/sigstore-signing"]
+
+# Verify SSH signatures (sshsig) of packages (`algorithm = "ssh"`).
+ssh-signing = ["binstalk/ssh-signing"]
 
 mimalloc = ["dep:mimalloc"]
 

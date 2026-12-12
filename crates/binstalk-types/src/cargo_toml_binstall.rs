@@ -341,6 +341,10 @@ pub enum SigningAlgorithm {
     /// provenance
     Sigstore,
 
+    /// SSH signatures made by `ssh-keygen -Y sign -n file`
+    /// ([sshsig](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig))
+    Ssh,
+
     /// An algorithm added in a newer Binstall: its signatures are not
     /// verified, and a package that must be signed is refused.
     #[serde(other)]
