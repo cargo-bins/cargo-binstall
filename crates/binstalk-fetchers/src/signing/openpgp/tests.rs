@@ -46,7 +46,7 @@ fn generate(
         .key_type(key_type)
         .created_at(created())
         .can_certify(true)
-        .can_sign(subkey.is_none())
+        .can_sign(true)
         .primary_user_id(format!("binstall-test-{name} <{name}@example.com>"));
     if let Some(key_type) = subkey {
         params.subkey(
@@ -275,8 +275,7 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         (&f.ed448.key, f.ed448.sig.clone()),
         (&f.ed448_v6.key, f.ed448_v6.sig.clone()),
         (&f.subkey.key, f.subkey.sig.clone()),
-        // 2048 bits is the least accepted for RSA, as the primary key that
-        // signs here. Key flags aren't checked.
+        // Signed by the RSA-2048 primary key: the smallest accepted RSA size.
         (&f.subkey.key, f.subkey.sign_with(|_| {})),
         (&f.v6.key, f.v6.sig.clone()),
         // Two signatures in one file: either key verifies it.
