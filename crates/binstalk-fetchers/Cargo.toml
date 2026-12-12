@@ -21,12 +21,15 @@ binstalk-git-repo-api = { version = "0.6.0", path = "../binstalk-git-repo-api" }
 binstalk-types = { version = "0.12.0", path = "../binstalk-types" }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
+digest = { version = "0.10.7", optional = true }
 either = "1.11.0"
 itertools = "0.15.0"
 leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
 minisign-verify = "0.3.2"
+pgp = { version = "0.21.1", optional = true, default-features = false }
+rsa = { version = "0.9.10", optional = true, default-features = false }
 serde_json = { version = "1.0.149", optional = true }
 # Only verifies against the trusted roots embedded in sigstore-trust-root:
 # its `tuf` feature would fetch them with its own HTTP client.
@@ -56,16 +59,21 @@ binstalk-bins = { version = "0.9.0", path = "../binstalk-bins" }
 binstalk-downloader = { version = "0.15.0", path = "../binstalk-downloader", features = [
     "__test-server",
 ] }
+# The rand version rPGP takes, to make test keys.
+rand = "0.8.5"
 ssh-encoding = { version = "0.2.0", features = ["alloc"] }
 tempfile = "3.5.0"
 
 [features]
-default = ["github-attestations", "sigstore-signing", "ssh-signing"]
+default = ["github-attestations", "openpgp-signing", "sigstore-signing", "ssh-signing"]
 
 quickinstall = []
 
 # Verify GitHub artifact attestations of GitHub release assets.
 github-attestations = ["dep:aws-lc-rs", "dep:serde_json", "dep:sigstore-verify"]
+
+# Verify OpenPGP (GnuPG) signatures of packages.
+openpgp-signing = ["dep:pgp", "dep:digest", "dep:rsa"]
 
 # Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
 sigstore-signing = ["dep:aws-lc-rs", "dep:serde_json", "dep:sigstore-verify"]
