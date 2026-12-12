@@ -301,10 +301,16 @@ fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
         .map_err(|err| err.to_string())
 }
 
+/// Hashes the package once per signature that one of the keys could have
+/// made. Unlike a minisign or SSH signature, an OpenPGP one names its own
+/// hash algorithm, and a v6 one hashes a random salt before the data, so a
+/// signature file with several signatures needs several hashers. After the
+/// data, each hasher also takes the signature's own fields (see
+/// [`finish_hash`]), and only then is the signature checked against the key.
 struct OpenPgpDataVerifier<'a> {
     verifier: &'a OpenPgpVerifier,
-    /// One per signature, empty once validated. The hashers aren't `Sync`,
-    /// hence the uncontended mutexes.
+    /// One per signature, taken by `validate`. `DataVerifier` must be `Sync`
+    /// and the hashers aren't, hence the mutexes, which are never contended.
     hashers: Vec<Mutex<Hasher>>,
 }
 
