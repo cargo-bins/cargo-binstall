@@ -357,6 +357,7 @@ dependencies = [
  "miette",
  "minisign-verify",
  "signature",
+ "ssh-encoding",
  "ssh-key",
  "strum",
  "tempfile",

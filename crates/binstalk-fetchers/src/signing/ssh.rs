@@ -214,9 +214,15 @@ mod tests {
         sync::LazyLock,
     };
 
+    use ssh_encoding::{Decode, Encode};
+    use ssh_key::{
+        Algorithm, LineEnding,
+        public::{Ed25519PublicKey, SkEd25519},
+    };
+
     use super::*;
 
-    const MESSAGE: &[u8] = include_bytes!("../../tests/ssh/message");
+    const MESSAGE: &[u8] = b"binstall sshsig test message\n";
 
     /// Runs the `ssh-keygen` on `PATH` with `stdin`, and returns its output.
     fn ssh_keygen(args: &[&str], stdin: &[u8]) -> String {
@@ -232,9 +238,8 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// Public keys and signatures of [`MESSAGE`], by name. Most are made once
-    /// by `ssh-keygen -Y sign`, as a package author would. The others can't be
-    /// made with `ssh-keygen`, and are crafted by `tests/ssh/generate.py`.
+    /// Public keys and signatures of [`MESSAGE`] made by `ssh-keygen -Y sign`,
+    /// as a package author would, by name. Made once for all tests.
     static FIXTURES: LazyLock<HashMap<&str, (String, String)>> = LazyLock::new(|| {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| {
@@ -281,18 +286,6 @@ mod tests {
             ),
         ];
         fixtures.extend(extra);
-
-        macro_rules! crafted {
-            ($($name:literal),*) => {
-                $(fixtures.insert($name, (
-                    include_str!(concat!("../../tests/ssh/", $name, ".pub")).to_owned(),
-                    include_str!(concat!("../../tests/ssh/", $name, ".sig")).to_owned(),
-                ));)*
-            };
-        }
-        // An RSA signature one byte shorter than the modulus, left-padded;
-        // a signature with its reserved field set; a security key signature.
-        crafted!("rsa-short", "ed25519-reserved", "sk-ed25519");
         fixtures
     });
 
@@ -318,7 +311,6 @@ mod tests {
         "ecdsa521",
         "rsa",
         "rsa-sha256",
-        "rsa-short",
     ];
 
     #[test]
@@ -382,12 +374,64 @@ mod tests {
         assert!(SshVerifier::new("ssh-ed25519 !!!", sig).is_err());
     }
 
-    /// OpenSSH ignores the reserved field of the signature, and so does
-    /// binstall: `ed25519-reserved.sig` has it set to `x`.
+    /// OpenSSH ignores the reserved field of the signature, as it isn't
+    /// signed, and so does binstall.
     #[test]
     fn reserved_is_ignored() {
-        let (key, sig) = fixture("ed25519-reserved");
-        assert!(verify(key, sig, MESSAGE).unwrap());
+        let (key, sig) = fixture("ed25519");
+        let mut blob = Vec::new();
+        SshSig::from_pem(sig).unwrap().encode(&mut blob).unwrap();
+        // Skip the magic, the version, the public key and the namespace.
+        let mut pos = 6 + 4;
+        for _ in 0..2 {
+            pos += 4 + u32::from_be_bytes(blob[pos..pos + 4].try_into().unwrap()) as usize;
+        }
+        assert_eq!(blob[pos..pos + 4], [0; 4], "reserved is not empty");
+        blob.splice(pos..pos + 4, *b"\0\0\0\x01x");
+        let sig = SshSig::decode(&mut blob.as_slice()).unwrap();
+        assert_eq!(sig.reserved(), b"x");
+        let sig = sig.to_pem(LineEnding::LF).unwrap();
+        assert!(verify(key, sig.as_bytes(), MESSAGE).unwrap());
+    }
+
+    /// Some agents strip the leading zero of an RSA signature. `ssh-keygen`
+    /// always pads it to the modulus size, but OpenSSH left-pads it and
+    /// accepts it, and so does binstall.
+    #[test]
+    fn short_rsa_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("key")
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        ssh_keygen(
+            &["-q", "-N", "", "-t", "rsa", "-b", "2048", "-f", &path],
+            b"",
+        );
+        let key = std::fs::read_to_string(format!("{path}.pub")).unwrap();
+        // About 1 in 256 signatures starts with a zero byte.
+        let (message, sig) = (0..)
+            .find_map(|i| {
+                let message = format!("{i}").into_bytes();
+                let sig = ssh_keygen(&["-Y", "sign", "-n", "file", "-f", &path], &message);
+                let sig = SshSig::from_pem(sig).unwrap();
+                (sig.signature_bytes()[0] == 0).then_some((message, sig))
+            })
+            .unwrap();
+        let short = Signature::new(sig.algorithm(), &sig.signature_bytes()[1..]).unwrap();
+        let short = SshSig::new(
+            sig.public_key().clone(),
+            sig.namespace(),
+            sig.hash_alg(),
+            short,
+        )
+        .unwrap()
+        .to_pem(LineEnding::LF)
+        .unwrap();
+        assert!(verify(&key, short.as_bytes(), &message).unwrap());
+        assert!(!verify(&key, short.as_bytes(), MESSAGE).unwrap());
     }
 
     /// Any line wrapping is read, as OpenSSH does.
@@ -415,9 +459,15 @@ mod tests {
     /// Security keys are refused before the package is downloaded.
     #[test]
     fn security_key() {
-        let (key, sig) = fixture("sk-ed25519");
-        assert!(SshSig::from_pem(sig).is_ok());
-        assert!(SshVerifier::new(key, sig).is_err());
+        // Refused before verification, so needs no real key or signature.
+        let key = KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey([1; 32]), "ssh:"));
+        let sig = Signature::new(Algorithm::SkEd25519, [1; 64 + 5]).unwrap();
+        let sig = SshSig::new(key.clone(), NAMESPACE, HashAlg::Sha512, sig)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap();
+        let key = PublicKey::new(key, "").to_openssh().unwrap();
+        assert!(SshVerifier::new(&key, sig.as_bytes()).is_err());
     }
 
     #[test]
@@ -428,7 +478,7 @@ mod tests {
         };
         assert_eq!(weak("ed25519").as_deref(), Some("an Ed25519"));
         assert_eq!(weak("ecdsa256").as_deref(), Some("a P-256"));
-        assert_eq!(weak("rsa-short").as_deref(), Some("a 2048-bit RSA"));
+        assert_eq!(weak("rsa1024").as_deref(), Some("a 1024-bit RSA"));
         for name in ["ecdsa384", "ecdsa521", "rsa"] {
             assert_eq!(weak(name), None, "{name}");
         }
