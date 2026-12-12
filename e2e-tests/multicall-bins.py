@@ -53,7 +53,9 @@ with HttpsServer(serve_dir) as server:
         for path in [multi, ls, cat]:
             with open(path, "rb") as f:
                 assert f.read() == data, f"{path} {args}"
+        # A symlink, or else a hard link, on Windows too.
+        assert os.path.samefile(ls, multi), f"ls is not multi {args}"
+        assert not os.path.samefile(cat, multi), f"cat is multi {args}"
         if os.name != "nt":
             assert stat.S_ISREG(os.lstat(multi).st_mode), args
             assert os.readlink(ls) == "multi", f"ls is not a symlink to multi {args}"
-            assert os.stat(cat).st_ino != os.stat(multi).st_ino, f"cat is multi {args}"

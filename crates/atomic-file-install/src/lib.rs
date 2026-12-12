@@ -160,35 +160,77 @@ pub fn atomic_install_keep_src(src: &Path, dst: &Path) -> io::Result<()> {
 /// Create a symlink at `link` to `dest`, this fails if the `link`
 /// already exists.
 ///
-/// If no symlink can be made, `link` is a hard link to `dest`, or a copy.
-///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_symlink_file_noclobber(dest: &Path, link: &Path) -> io::Result<()> {
-    match symlink_file_inner(dest, link) {
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
-        // Symlinks on Windows are disabled in some editions, so creating one
-        // is unreliable, and some file systems have none.
-        Err(err) => {
-            debug!("Creating symlink failed: {err}, fallback to hard link or copy");
-            atomic_install_noclobber_keep_src(&symlink_target(dest, link), link)
-        }
-    }
-}
-
-/// Where a symlink at `link` to `dest` leads, as `dest` may be relative to
-/// the dir `link` is in.
-fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
-    link.parent().unwrap_or(Path::new("")).join(dest)
+    // Symlinks on Windows are disabled in some editions, so creating one is
+    // unreliable. Fallback to copy if it fails.
+    #[cfg(windows)]
+    let fallback: Option<Fallback> = Some(atomic_install_noclobber);
+    #[cfg(not(windows))]
+    let fallback: Option<Fallback> = None;
+    symlink_file_noclobber_or(dest, link, fallback)
 }
 
 /// Atomically create a symlink at `link` to `dest`, this atomically replace
 /// `link` if it already exists.
 ///
-/// If no symlink can be made, `link` is a hard link to `dest`, or a copy.
-///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
+    // Symlinks on Windows are disabled in some editions, so creating one is
+    // unreliable. Fallback to copy if it fails.
+    //
+    // Do not use `atomic_install`, which would move `dest` to `link`.
+    #[cfg(windows)]
+    let fallback: Option<Fallback> =
+        Some(|dest, link| persist(copy_to_tempfile(dest, link)?.into_temp_path(), link));
+    #[cfg(not(windows))]
+    let fallback: Option<Fallback> = None;
+    symlink_file_or(dest, link, fallback)
+}
+
+/// Like [`atomic_symlink_file_noclobber`], but if no symlink can be made, on
+/// any platform, `link` is a hard link to what `dest` leads to, or a copy.
+///
+/// This is a blocking function, must be called in `block_in_place` mode.
+pub fn atomic_symlink_or_hard_link_file_noclobber(dest: &Path, link: &Path) -> io::Result<()> {
+    symlink_file_noclobber_or(
+        dest,
+        link,
+        Some(|dest, link| atomic_install_noclobber_keep_src(&symlink_target(dest, link), link)),
+    )
+}
+
+/// Like [`atomic_symlink_file`], but if no symlink can be made, on any
+/// platform, `link` is a hard link to what `dest` leads to, or a copy.
+///
+/// This is a blocking function, must be called in `block_in_place` mode.
+pub fn atomic_symlink_or_hard_link_file(dest: &Path, link: &Path) -> io::Result<()> {
+    symlink_file_or(
+        dest,
+        link,
+        Some(|dest, link| atomic_install_keep_src(&symlink_target(dest, link), link)),
+    )
+}
+
+/// Makes `link` some other way when no symlink to `dest` can be made.
+type Fallback = fn(&Path, &Path) -> io::Result<()>;
+
+fn symlink_file_noclobber_or(
+    dest: &Path,
+    link: &Path,
+    fallback: Option<Fallback>,
+) -> io::Result<()> {
+    match (symlink_file_inner(dest, link), fallback) {
+        (Ok(()), _) => Ok(()),
+        (Err(err), Some(fallback)) if err.kind() != io::ErrorKind::AlreadyExists => {
+            debug!("Creating symlink failed: {err}, fallback");
+            fallback(dest, link)
+        }
+        (Err(err), _) => Err(err),
+    }
+}
+
+fn symlink_file_or(dest: &Path, link: &Path, fallback: Option<Fallback>) -> io::Result<()> {
     let parent = parent(link)?;
 
     debug!("Creating tempPath at '{}'", parent.display());
@@ -203,17 +245,20 @@ pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
         dest.display()
     );
 
-    match symlink_file_inner(dest, &temp_path) {
-        Ok(_) => persist(temp_path, link),
-        // Symlinks on Windows are disabled in some editions, so creating one
-        // is unreliable, and some file systems have none.
-        //
-        // Do not use `atomic_install`, which would move `dest` to `link`.
-        Err(err) => {
-            debug!("Creating symlink failed: {err}, fallback to hard link or copy");
-            atomic_install_keep_src(&symlink_target(dest, link), link)
+    match (symlink_file_inner(dest, &temp_path), fallback) {
+        (Ok(()), _) => persist(temp_path, link),
+        (Err(err), Some(fallback)) => {
+            debug!("Creating symlink failed: {err}, fallback");
+            fallback(dest, link)
         }
+        (Err(err), None) => Err(err),
     }
+}
+
+/// Where a symlink at `link` to `dest` leads, as `dest` may be relative to
+/// the dir `link` is in.
+fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
+    link.parent().unwrap_or(Path::new("")).join(dest)
 }
 
 fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {

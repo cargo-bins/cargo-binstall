@@ -8,7 +8,8 @@ use std::{
 
 use atomic_file_install::{
     atomic_install_keep_src, atomic_install_noclobber_keep_src, atomic_symlink_file,
-    atomic_symlink_file_noclobber,
+    atomic_symlink_file_noclobber, atomic_symlink_or_hard_link_file,
+    atomic_symlink_or_hard_link_file_noclobber,
 };
 use binstalk_types::cargo_toml_binstall::{PkgFmt, PkgMeta};
 use compact_str::{CompactString, format_compact};
@@ -19,7 +20,7 @@ use normalize_path::NormalizePath;
 use thiserror::Error as ThisError;
 use tracing::debug;
 
-type SymlinkFp = fn(&Path, &Path) -> io::Result<()>;
+type LinkFp = fn(&Path, &Path) -> io::Result<()>;
 
 #[derive(Debug, ThisError, Diagnostic)]
 pub enum Error {
@@ -415,14 +416,19 @@ impl BinFile {
     /// it if the binary is one in the package ([`BinFile::symlink_in_package`]),
     /// or else as a hard link, each falling back to the next, then a copy.
     pub fn install_bin_like(&self, installed: &BinFile) -> Result<(), Error> {
-        self.install_bin_like_with(installed, atomic_symlink_file, atomic_install_keep_src, "")
+        self.install_bin_like_with(
+            installed,
+            atomic_symlink_or_hard_link_file,
+            atomic_install_keep_src,
+            "",
+        )
     }
 
     /// Like [`BinFile::install_bin_like`], failing if `dest` exists.
     pub fn install_bin_like_noclobber(&self, installed: &BinFile) -> Result<(), Error> {
         self.install_bin_like_with(
             installed,
-            atomic_symlink_file_noclobber,
+            atomic_symlink_or_hard_link_file_noclobber,
             atomic_install_noclobber_keep_src,
             " only if dst not exists",
         )
@@ -431,8 +437,8 @@ impl BinFile {
     fn install_bin_like_with(
         &self,
         installed: &BinFile,
-        symlink: SymlinkFp,
-        hard_link: SymlinkFp,
+        symlink: LinkFp,
+        hard_link: LinkFp,
         extra_msg: &str,
     ) -> Result<(), Error> {
         if self.symlink_in_package {
@@ -466,7 +472,7 @@ impl BinFile {
         self.install_link_with(atomic_symlink_file_noclobber, " only if dst not exists")
     }
 
-    fn install_link_with(&self, symlink: SymlinkFp, extra_msg: &str) -> Result<(), Error> {
+    fn install_link_with(&self, symlink: LinkFp, extra_msg: &str) -> Result<(), Error> {
         let dest = self.link_dest();
 
         for link in self.link.iter().chain(&self.aliases) {
