@@ -1,7 +1,6 @@
 # Signature support
 
-Binstall supports verifying signatures of downloaded files.
-At the moment, only one algorithm is supported, but this is expected to improve as time goes.
+Binstall supports verifying signatures of downloaded files, made with [minisign](#minisign) or [SSH keys](#ssh).
 
 This feature requires adding to the Cargo.toml metadata: no autodiscovery here!
 
@@ -116,6 +115,29 @@ An exact-target override, or an earlier matching `cfg` override, that has its ow
 
 Binstall's own releases are signed this way, with two just-in-time keys.
 
+### SSH
+
+`algorithm` must be `"ssh"`.
+
+The `pubkey` is the public key line of a `.pub` file (an `authorized_keys` line without options), for example `"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... comment"`.
+`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa` (2048 to 4096 bits) keys are supported.
+Ed25519, P-256 and RSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384 or P-521 key.
+(Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
+Security keys (`sk-*`) and SSH certificates are not.
+
+Sign each package with the `file` namespace:
+
+```console
+ssh-keygen -Y sign -f signing.key -n file package-name.tar.zst
+```
+
+This writes `package-name.tar.zst.sig`, the default signature file name.
+Binstall rejects signatures made for any other namespace, so that a signature made for something else, like a git commit, can't pass as a package signature.
+At install time, it prints the SHA256 fingerprint of the key, the same as `ssh-keygen -l` prints.
+
+SSH verification is part of the `ssh-signing` cargo feature of cargo-binstall, which is on by default.
+A build without it treats `algorithm = "ssh"` as an unsupported algorithm.
+
 ## Just-in-time signing
 
 To reduce the risk of a key being stolen, this scheme supports just-in-time or "keyless" signing.
@@ -135,7 +157,7 @@ The solution here is either:
 - Omit the `[...signing]` section in the source, and write the entire section on publish instead of just filling in the `pubkey`; signatures won't be checked for `--git` installs. Binstall uses this approach.
 - Instruct your users to use `--skip-signatures` if they want to install with `--git`.
 
-## Why not X? (Sigstore, GPG, signify, with SSH keys, ...)
+## Why not X? (Sigstore, GPG, signify, ...)
 
 We're open to pull requests adding algorithms!
 We're especially interested in Sigstore for a better implementation of "just-in-time" signing (which it calls "keyless").

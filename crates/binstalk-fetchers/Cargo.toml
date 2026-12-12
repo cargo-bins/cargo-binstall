@@ -23,6 +23,15 @@ leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
 minisign-verify = "0.3.2"
+signature = { version = "2.2.0", optional = true, default-features = false }
+ssh-key = { version = "0.6.7", optional = true, default-features = false, features = [
+    "std",
+    "ed25519",
+    "p256",
+    "p384",
+    "p521",
+    "rsa",
+] }
 strum = "0.28.0"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
@@ -37,9 +46,16 @@ binstalk-bins = { version = "0.9.0", path = "../binstalk-bins" }
 binstalk-downloader = { version = "0.15.0", path = "../binstalk-downloader", features = [
     "__test-server",
 ] }
+ssh-encoding = { version = "0.2.0", features = ["alloc"] }
+tempfile = "3.5.0"
 
 [features]
+default = ["ssh-signing"]
+
 quickinstall = []
+
+# Verify SSH signatures (sshsig) of packages.
+ssh-signing = ["dep:signature", "dep:ssh-key"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

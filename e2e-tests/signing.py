@@ -21,12 +21,21 @@ with open(os.path.join(serve_dir, "tampered.tar"), "wb") as f:
     f.write(package + b"tampered")
 shutil.copy("signing/signing-test.tar.sig", os.path.join(serve_dir, "tampered.tar.sig"))
 shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "unsigned.tar"))
+# The same package signed with `ssh-keygen -Y sign -n file` by the key in
+# signing/ssh.pub.
+shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "ssh.tar"))
+shutil.copy("signing/signing-test.tar.sshsig", os.path.join(serve_dir, "ssh.tar.sig"))
+with open(os.path.join(serve_dir, "ssh-tampered.tar"), "wb") as f:
+    f.write(package + b"tampered")
+shutil.copy("signing/signing-test.tar.sshsig", os.path.join(serve_dir, "ssh-tampered.tar.sig"))
 
 with HttpsServer(serve_dir) as server:
 
+    manifest = "manifests/signing-Cargo.toml"
+
     def install(name, *args, **kwargs):
         return binstall(
-            "--force", "--manifest-path", "manifests/signing-Cargo.toml", "--no-confirm",
+            "--force", "--manifest-path", manifest, "--no-confirm",
             "--strategies", "crate-meta-data",
             "--pkg-url", f"{server.url}/{name}", *args, "signing-test", **kwargs,
         )
@@ -37,7 +46,9 @@ with HttpsServer(serve_dir) as server:
         assert result.returncode == 94, f"Expected exit code 94, got {result.returncode}"
         assert reason in result.stdout, f"Expected {reason!r} in the output"
 
-    install("signing-test.tar")
+    result = install("signing-test.tar", capture=True)
+    # Minisign keys get no weak key warning.
+    assert "is signed with" not in result.stdout
     install("signing-test.tar", "--only-signed")
     install("signing-test.tar", "--skip-signatures")
 
@@ -51,6 +62,15 @@ with HttpsServer(serve_dir) as server:
     expect_failure(not_found, "unsigned.tar")
     expect_failure(not_found, "unsigned.tar", "--only-signed")
     install("unsigned.tar", "--skip-signatures")
+
+    manifest = "manifests/signing-ssh-Cargo.toml"
+    result = install("ssh.tar", capture=True)
+    assert "Verified signature for package 'signing-test': ssh-ed25519 key SHA256:" in result.stdout
+    assert "Package 'signing-test' is signed with an Ed25519 key;" in result.stdout
+    install("ssh.tar", "--only-signed")
+    expect_failure("SSH signature does not match the package", "ssh-tampered.tar")
+    # A minisign signature is not an SSH signature.
+    expect_failure("Signature file is not a valid SSH signature", "signing-test.tar")
 
 # A manifest with an Ed25519 key for old versions and, behind
 # cfg(binstall_version_at_least), an SLH-DSA key whose signature is in
