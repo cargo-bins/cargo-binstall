@@ -210,7 +210,7 @@ mod tests {
     use super::*;
 
     /// Fixtures made with OpenSSH's `ssh-keygen -Y sign -n file`, see
-    /// `tests/ssh/generate.sh`.
+    /// `tests/ssh/generate.py`.
     const MESSAGE: &[u8] = include_bytes!("../../tests/ssh/message");
 
     fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
@@ -250,6 +250,49 @@ mod tests {
     fn valid_signatures() {
         for (key, sig) in FIXTURES {
             assert!(verify(key, sig, MESSAGE).unwrap(), "{key}");
+        }
+    }
+
+    /// Keys and signatures made now by the `ssh-keygen` on `PATH`, as a
+    /// package author would.
+    #[test]
+    fn ssh_keygen() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let message = dir.path().join("message");
+        std::fs::write(&message, MESSAGE).unwrap();
+        for (name, args) in [
+            ("ed25519", &["-t", "ed25519"][..]),
+            ("ecdsa256", &["-t", "ecdsa", "-b", "256"]),
+            ("ecdsa384", &["-t", "ecdsa", "-b", "384"]),
+            ("ecdsa521", &["-t", "ecdsa", "-b", "521"]),
+            ("rsa", &["-t", "rsa", "-b", "3072"]),
+        ] {
+            let key = dir.path().join(name);
+            let run = |command: &mut Command| {
+                let status = command.stdin(Stdio::null()).status().unwrap();
+                assert!(status.success(), "{name}: {command:?} failed");
+            };
+            run(Command::new("ssh-keygen")
+                .args(["-q", "-N", ""])
+                .args(args)
+                .arg("-f")
+                .arg(&key));
+            run(Command::new("ssh-keygen")
+                .args(["-q", "-Y", "sign", "-n", "file", "-f"])
+                .arg(&key)
+                .arg(&message));
+
+            let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+            // Taken out, or the next key's `ssh-keygen` would ask to overwrite it.
+            let sig_path = message.with_extension("sig");
+            let sig = std::fs::read(&sig_path).unwrap();
+            std::fs::remove_file(sig_path).unwrap();
+            assert!(verify(&pubkey, &sig, MESSAGE).unwrap(), "{name}");
+            let mut tampered = MESSAGE.to_vec();
+            tampered.push(b'!');
+            assert!(!verify(&pubkey, &sig, &tampered).unwrap(), "{name}");
         }
     }
 

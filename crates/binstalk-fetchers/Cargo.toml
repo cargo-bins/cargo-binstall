@@ -47,6 +47,7 @@ binstalk-bins = { version = "0.9.0", path = "../binstalk-bins" }
 binstalk-downloader = { version = "0.15.0", path = "../binstalk-downloader", features = [
     "__test-server",
 ] }
+tempfile = "3.5.0"
 
 [features]
 default = ["ssh-signing"]
