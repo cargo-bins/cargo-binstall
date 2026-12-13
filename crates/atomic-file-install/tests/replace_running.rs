@@ -115,7 +115,8 @@ fn installing_over_running_exes() {
     // A symlink, or a hard link or copy without the privilege for one.
     atomic_symlink_file(&bin, &alias).unwrap();
     assert_eq!(fs::read(&alias).unwrap(), b"1");
-    // Not marked temporary, as a failed `TempPath::persist` does.
+    // Not marked temporary, as a failed `TempPath::persist` does, which only
+    // a real symlink alias goes through (CI runs with the privilege).
     for path in [&bin, &alias] {
         let attributes = fs::symlink_metadata(path).unwrap().file_attributes();
         assert_eq!(
@@ -155,6 +156,7 @@ fn installing_over_running_exes() {
     // Both places to move it aside to still run, so it can't be replaced.
     let running_bin2 = run(&bin);
     let err = atomic_install(&write("x"), &bin).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy, "{err}");
     assert!(err.to_string().contains(".bin.exe.old"), "{err}");
     assert_eq!(
         fs::read(&bin).unwrap(),
@@ -162,6 +164,7 @@ fn installing_over_running_exes() {
     );
     assert!(pkg.join("x").exists());
     assert_eq!(names(&dir), [".bin.exe.old", "alias.exe", "bin.exe"]);
+    assert_eq!(names(&temp), [".alias.exe.old", ".bin.exe.old"]);
 
     // Once they stop, it is moved over the old one in the temp dir.
     drop((running, running_bin));

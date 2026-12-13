@@ -133,6 +133,11 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
         let err = Some(err);
 
         if let Some(err) = err {
+            #[cfg(windows)]
+            if err.kind() == io::ErrorKind::ExecutableFileBusy {
+                // A copy would be moved in the same way, and fail the same.
+                return Err(err);
+            }
             // src and dst is not on the same filesystem/mountpoint, or the
             // replace failed. Fallback to a copy in the parent dir of dst,
             // which `persist` moves over a running dst the same way.
@@ -312,7 +317,7 @@ mod win {
                 .is_ok()
         }) else {
             return Err(io::Error::new(
-                err.kind(),
+                io::ErrorKind::ExecutableFileBusy,
                 format!(
                     "'{}' may be running, and can't be moved aside to '{}' or '{}', which may still run too: {err}",
                     dst.display(),
