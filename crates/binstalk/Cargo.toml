@@ -57,7 +57,7 @@ default = [
 ]
 
 # Verify GitHub artifact attestations of GitHub release assets.
-github-attestations = ["binstalk-fetchers/github-attestations"]
+github-attestations = ["binstalk-fetchers/github-attestations", "sigstore-signing"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
 openpgp-signing = ["binstalk-fetchers/openpgp-signing"]

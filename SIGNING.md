@@ -145,8 +145,8 @@ gpg --detach-sign package-name.tar.zst
 This writes the binary `package-name.tar.zst.sig`, the default signature file name; armored signatures (`--armor`, usually named `.asc`, see `file` above) work too.
 A signature from any key or subkey in `pubkey` is accepted, and when the signature file holds several signatures (in one armored block, not several `.asc` files concatenated), one valid signature among the first 16 is enough.
 
-Supported are v4 and v6 (RFC 9580) keys using RSA (2048 to 8192 bits), DSA (2048 bits or more), ECDSA over NIST P-256/384/521 or secp256k1, Ed25519 or Ed448, and signatures over SHA-256 or stronger.
-Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384, P-521 or Ed448 key.
+Supported are v4 and v6 (RFC 9580) keys using RSA (2048 to 8192 bits), DSA (2048 bits or more), ECDSA over NIST P-256/384/521 or secp256k1, Ed25519 or Ed448, v6 keys using the post-quantum (RFC 9980) ML-DSA-65+Ed25519, ML-DSA-87+Ed448 or SLH-DSA-SHAKE-128s/128f/256s, and signatures over SHA-256 or stronger.
+Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384, P-521, Ed448 or post-quantum key.
 (Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical subpackets other than the creation time, expiry and issuer (such as `--sig-notation '!...'` or `--sig-policy-url '!...'`), are not supported.
 `pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
@@ -164,10 +164,13 @@ A build without it treats `algorithm = "openpgp"` as an unsupported algorithm.
 `algorithm` must be `"ssh"`.
 
 The `pubkey` is the public key line of a `.pub` file (an `authorized_keys` line without options), for example `"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... comment"`.
-`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa` (2048 to 4096 bits) keys are supported.
-Ed25519, P-256 and RSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384 or P-521 key.
+`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa` (2048 to 8192 bits) keys are supported, and so are post-quantum hybrid `ssh-mldsa44-ed25519` keys.
+Ed25519, P-256 and RSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384, P-521 or post-quantum key.
 (Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Security keys (`sk-*`) and SSH certificates are not.
+
+OpenSSH 10.6 and newer make `ssh-mldsa44-ed25519` keys with `ssh-keygen -t mldsa44-ed25519`; the experimental ones of OpenSSH 10.4 and 10.5 don't work, so regenerate them.
+These keys are big: the `pubkey` line is about 1.9 KB, and each signature about 5.4 KB.
 
 Sign each package with the `file` namespace:
 
@@ -209,8 +212,9 @@ issuer = "https://token.actions.githubusercontent.com"
 Both must match exactly: for a CI workflow, the identity usually ends with the git ref the workflow ran on, hence the template.
 Some common issuers are `https://token.actions.githubusercontent.com` (GitHub Actions), `https://gitlab.com` (GitLab CI), `https://accounts.google.com` and `https://github.com/login/oauth` (people signing with their account).
 
-Bundles are verified against the Sigstore public-good and GitHub trusted roots built into Binstall; no other request is made.
-These roots go stale: Sigstore adds transparency log shards and GitHub rotates its certificate authority about every six months, so a bundle made with a newer shard or authority fails to verify until Binstall is updated.
+Bundles are verified against the trusted root of the Sigstore public-good instance or of GitHub's, which Binstall keeps up to date with [TUF](https://theupdateframework.io/), as `cosign` and `gh attestation verify` do.
+The root is cached in `~/.cache/cargo-binstall/sigstore-tuf` (or `$XDG_CACHE_HOME/cargo-binstall/sigstore-tuf`; `~/Library/Caches/cargo-binstall/sigstore-tuf` on macOS, `%LOCALAPPDATA%\cargo-binstall\cache\sigstore-tuf` on Windows), and is updated from `tuf-repo-cdn.sigstore.dev` or `tuf-repo.github.com` only once its metadata expires, about once a week: five requests per root the first time, usually two or three after that.
+Unlike those tools, if updating fails or takes over 10 seconds (on every run, until the update succeeds), Binstall warns and uses the root built into it, which goes stale: Sigstore adds transparency log shards and GitHub rotates its certificate authority about every six months, so a bundle made with a newer shard or authority fails to verify until Binstall is updated.
 
 Sigstore verification is part of the `sigstore-signing` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "sigstore"` as an unsupported algorithm.
@@ -230,8 +234,7 @@ After downloading a package, Binstall looks up the [attestations](https://docs.g
 - the release attestation GitHub makes for every asset of an [immutable release](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases), for this repository and release tag, or
 - [SLSA provenance](https://slsa.dev/provenance/v1) signed by a GitHub Actions workflow of this repository, for example with [`actions/attest`](https://github.com/actions/attest) (`actions/attest-build-provenance`). Other attestations, such as SBOMs, are not accepted, as `gh attestation verify` does by default.
 
-Bundles are verified against the Sigstore public-good and GitHub trusted roots built into Binstall; no other request is made.
-They go stale, see [Sigstore](#sigstore).
+Bundles are verified against the GitHub or Sigstore public-good trusted root, kept up to date as for [Sigstore](#sigstore).
 For private repositories, a GitHub token is needed, as for downloading the package itself.
 
 Crates without a `[...signing]` section can be verified this way too: with `--only-signed`, Binstall checks the GitHub attestations of packages downloaded from GitHub releases instead of refusing them.
@@ -262,7 +265,7 @@ It only catches a package swapped for another one whose attestations don't match
 A package from another release that also has provenance from the repository's workflows still passes, as it would with `true`.
 Use `true` to require them.
 It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 5 s, the attestations are skipped.
-Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
+Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
 A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.
 
 ## Just-in-time signing

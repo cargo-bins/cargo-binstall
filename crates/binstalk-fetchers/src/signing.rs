@@ -1,4 +1,4 @@
-use binstalk_downloader::download::DataVerifier;
+use binstalk_downloader::{download::DataVerifier, remote};
 use binstalk_git_repo_api::gh_api_client::GhApiClient;
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
@@ -11,7 +11,7 @@ use crate::FetchError;
 mod github_attestations;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore;
-#[cfg(any(feature = "github-attestations", feature = "sigstore-signing"))]
+#[cfg(feature = "sigstore-signing")]
 mod sigstore_common;
 
 #[cfg(feature = "github-attestations")]
@@ -101,10 +101,16 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the Sigstore `bundle` of a package, made by `identity`
-    /// as issued by `issuer`.
+    /// as issued by `issuer`, fetching its trusted root through `client`.
     #[cfg(feature = "sigstore-signing")]
-    pub fn sigstore(bundle: &[u8], identity: String, issuer: String) -> Result<Self, FetchError> {
-        SigstoreVerifier::new(bundle, identity, issuer)
+    pub async fn sigstore(
+        bundle: &[u8],
+        identity: String,
+        issuer: String,
+        client: &remote::Client,
+    ) -> Result<Self, FetchError> {
+        SigstoreVerifier::new(bundle, identity, issuer, client)
+            .await
             .map(Box::new)
             .map(Self::Sigstore)
     }
@@ -159,14 +165,18 @@ impl SignatureVerifier {
 
     /// Finish verifying the data once its data verifier has validated it,
     /// returning what to report about the signature.
-    pub async fn verify(&self, gh_api_client: &GhApiClient) -> Result<Option<String>, FetchError> {
+    pub async fn verify(
+        &self,
+        gh_api_client: &GhApiClient,
+        client: &remote::Client,
+    ) -> Result<Option<String>, FetchError> {
         match self {
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.verify(gh_api_client).await,
+            Self::GithubAttestations(v) => v.verify(gh_api_client, client).await,
             Self::And(v) => {
                 let mut infos = Vec::new();
                 for verifier in v.iter() {
-                    infos.extend(Box::pin(verifier.verify(gh_api_client)).await?);
+                    infos.extend(Box::pin(verifier.verify(gh_api_client, client)).await?);
                 }
                 Ok(join(infos))
             }
