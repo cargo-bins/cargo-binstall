@@ -126,7 +126,7 @@ impl EntryName {
     /// which needs nothing done.
     pub fn new(path: &Path) -> Option<Self> {
         let name = Self::normalize(path);
-        if name.is_none() && path.try_normalize().is_none_or(|p| p != Path::new(".")) {
+        if name.is_none() && !is_root(path) {
             warn!(
                 "Skip archive entry {} that is too long, absolute or points outside, report to packager please",
                 path.display()
@@ -179,6 +179,12 @@ impl EntryName {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+}
+
+/// Whether `path` is the extraction root, such as `.` or tar's `./`.
+pub(super) fn is_root(path: &Path) -> bool {
+    path.try_normalize()
+        .is_some_and(|path| path == Path::new("."))
 }
 
 impl AsRef<Path> for EntryName {
@@ -316,10 +322,9 @@ pub(super) mod mem {
 
 #[cfg(test)]
 mod tests {
-    use binstalk_types::TempDir;
+    use binstalk_types::{LinkKind, PackageFiles, TempDir};
 
     use super::*;
-    use binstalk_types::{LinkKind, PackageFiles};
 
     use crate::download::UnpackLimit;
 

@@ -7,10 +7,9 @@ use std::{
 };
 
 use binstalk_types::{LinkKind, PackageFile, PackageFiles};
-use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 
-use super::EntryName;
+use super::{EntryName, extract_fs::is_root};
 
 /// Symlinks followed in one lookup at most, as Linux does.
 const MAX_SYMLINKS: usize = 40;
@@ -66,10 +65,9 @@ impl ExtractedFiles {
         let path = name.as_path();
         let target_len = match &entry {
             ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
-            ExtractedFilesEntry::File(file) | ExtractedFilesEntry::HardLink(file) => {
-                file.path().as_os_str().len() as u64
-            }
-            ExtractedFilesEntry::Dir => 0,
+            ExtractedFilesEntry::File(file) => file.path().as_os_str().len() as u64,
+            // It shares its file with another entry.
+            ExtractedFilesEntry::HardLink(_) | ExtractedFilesEntry::Dir => 0,
         };
 
         // What is already there has its dirs added already.
@@ -109,10 +107,12 @@ impl ExtractedFiles {
         Ok(added)
     }
 
-    /// Where `path` leads, following symlinks in the dirs it is in, and
-    /// `path` itself too if `follow`, and what is there, or `None` if nothing
-    /// is, it leads outside of the root, goes through something other than a
-    /// dir, or there are too many symlinks.
+    /// Where `path` leads, following symlinks in the dirs it is in, and what
+    /// is there, or `None` if nothing is, it leads outside of the root, goes
+    /// through something other than a dir, or there are too many symlinks.
+    ///
+    /// A symlink at `path` itself is followed if `follow`, as `stat(2)` does,
+    /// or else returned, as `lstat(2)` does.
     ///
     /// `..` is resolved by name, before any symlink is followed.
     fn get_entry(&self, path: &Path, follow: bool) -> Option<(PathBuf, &ExtractedFilesEntry)> {
@@ -193,7 +193,10 @@ impl PackageFiles for ExtractedFiles {
             ExtractedFilesEntry::Dir => return None,
             ExtractedFilesEntry::File(file) => (file, None),
             ExtractedFilesEntry::HardLink(file) => (file, Some(LinkKind::HardLink)),
-            ExtractedFilesEntry::Symlink(_) => (self.stored_file(path)?, Some(LinkKind::Symlink)),
+            // Its target is from the root already.
+            ExtractedFilesEntry::Symlink(target) => {
+                (self.stored_file(target)?, Some(LinkKind::Symlink))
+            }
         };
         Some(PackageFile {
             source: source.clone(),
@@ -217,11 +220,9 @@ fn conflict(path: &Path, what: &str) -> io::Error {
 /// `path` normalized, empty for the root, or `None` if it is empty or not
 /// inside the root.
 fn normalize(path: &Path) -> Option<PathBuf> {
-    match EntryName::normalize(path) {
-        Some(name) => Some(name.as_path().into()),
-        None => (!path.as_os_str().is_empty() && path.try_normalize()? == Path::new("."))
-            .then(PathBuf::new),
-    }
+    EntryName::normalize(path)
+        .map(|name| name.as_path().into())
+        .or_else(|| (!path.as_os_str().is_empty() && is_root(path)).then(PathBuf::new))
 }
 
 #[cfg(test)]
@@ -263,11 +264,14 @@ mod tests {
         files.add(&EntryName::new(Path::new(path)).unwrap(), entry)
     }
 
-    fn stored_file(files: &ExtractedFiles, path: &str) -> Option<String> {
+    fn read(file: &NamedTempFile) -> String {
         let mut n = String::new();
-        let mut file = files.stored_file(Path::new(path))?.reopen().unwrap();
-        file.read_to_string(&mut n).unwrap();
-        Some(n)
+        file.reopen().unwrap().read_to_string(&mut n).unwrap();
+        n
+    }
+
+    fn stored_file(files: &ExtractedFiles, path: &str) -> Option<String> {
+        files.stored_file(Path::new(path)).map(|file| read(file))
     }
 
     #[test]
@@ -292,13 +296,7 @@ mod tests {
     /// them.
     fn package_file(files: &ExtractedFiles, path: &str) -> Option<(Option<LinkKind>, String)> {
         let file = files.package_file(Path::new(path))?;
-        let mut n = String::new();
-        file.source
-            .reopen()
-            .unwrap()
-            .read_to_string(&mut n)
-            .unwrap();
-        Some((file.link_kind, n))
+        Some((file.link_kind, read(&file.source)))
     }
 
     #[test]
