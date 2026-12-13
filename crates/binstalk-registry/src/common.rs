@@ -124,11 +124,12 @@ impl MatchedCrate {
             client,
             name: name.into(),
             crate_url: crate_url(&matched_version)?,
+            // Only needed for revocations, so a bad entry doesn't stop the
+            // install.
             newest_url: matched_version
                 .newest
                 .as_deref()
-                .map(&crate_url)
-                .transpose()?,
+                .and_then(|newest| crate_url(newest).ok()),
             matched_version,
             auth: auth.cloned(),
         })

@@ -110,10 +110,22 @@ impl OpenPgpVerifier {
         let signatures: Vec<_> = signatures
             .into_iter()
             .filter(|signature| match check_signature(signature, now) {
-                Ok(()) => certs
-                    .iter()
-                    .flat_map(|cert| signing_keys(cert, made(signature)))
-                    .any(|k| may_be_made_by(signature, k)),
+                Ok(()) => {
+                    let by = |at| {
+                        certs
+                            .iter()
+                            .flat_map(|cert| signing_keys(cert, at))
+                            .any(|k| may_be_made_by(signature, k))
+                    };
+                    let usable = by(made(signature));
+                    // Only a superseded or retired key would have made it.
+                    if !usable && by(Timestamp::default()) {
+                        rejected.push(
+                            "a signature was made after its key was superseded or retired".into(),
+                        );
+                    }
+                    usable
+                }
                 Err(reason) => {
                     rejected.push(reason);
                     false
