@@ -471,10 +471,11 @@ impl OpenPgpDataVerifier<'_> {
                     )
                 }),
             };
-            match expired {
-                Some(expired) => rejected.push(expired),
-                None => return Ok(verified(cert, key)),
+            if let Some(expired) = expired {
+                rejected.push(expired);
+                continue;
             }
+            return Ok(verified(cert, key));
         }
 
         Err(if rejected.is_empty() {

@@ -113,8 +113,22 @@ impl SshVerifier {
         }
     }
 
+    /// What is weak about the key, if anything, and what to use instead.
+    pub fn weak_key(&self) -> Option<String> {
+        weak_key(self.key.key_data())
+            .map(|weak| format!("{weak} key; a P-384, P-521 or post-quantum key is recommended"))
+    }
+
+    pub fn info(&self) -> String {
+        format!(
+            "{} key {}",
+            self.key.algorithm(),
+            self.key.fingerprint(HashAlg::Sha256)
+        )
+    }
+
     /// Verify the signature over the message whose hash is `message_hash`.
-    fn verify(&self, message_hash: &[u8]) -> Result<Verified, FetchError> {
+    fn verify(&self, message_hash: &[u8]) -> Result<(), FetchError> {
         // What sshsig signs: the magic, then namespace, reserved (signed
         // empty whatever the signature holds, as OpenSSH does), hash
         // algorithm and message hash as SSH strings.
@@ -136,17 +150,7 @@ impl SshVerifier {
                 FetchError::invalid_signature(format_args!(
                     "SSH signature does not match the package: {err}"
                 ))
-            })?;
-        Ok(Verified {
-            info: format!(
-                "{} key {}",
-                self.key.algorithm(),
-                self.key.fingerprint(HashAlg::Sha256)
-            ),
-            weak_key: weak_key(self.key.key_data()).map(|weak| {
-                format!("{weak} key; a P-384, P-521 or post-quantum key is recommended")
-            }),
-        })
+            })
     }
 }
 
@@ -206,7 +210,12 @@ impl DataVerifier for SshDataVerifier<'_> {
 
 impl SshDataVerifier<'_> {
     pub fn finish(self) -> Result<Verified, FetchError> {
-        self.verifier.verify(&self.hasher.finalize())
+        let verifier = self.verifier;
+        verifier.verify(&self.hasher.finalize())?;
+        Ok(Verified {
+            info: verifier.info(),
+            weak_key: verifier.weak_key(),
+        })
     }
 }
 
@@ -300,24 +309,14 @@ mod tests {
         (key, sig.as_bytes())
     }
 
-    /// `Err` if the signature can't be used at all, `Ok(Err)` if it doesn't
-    /// match `message`.
-    fn verified(
-        key: &str,
-        signature: &[u8],
-        message: &[u8],
-    ) -> Result<Result<Verified, FetchError>, FetchError> {
+    fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
         let verifier = SshVerifier::new(key, signature)?;
         let mut data_verifier = verifier.data_verifier();
         // Feed in two chunks to exercise the streaming path.
         let (a, b) = message.split_at(message.len() / 2);
         data_verifier.update(&Bytes::copy_from_slice(a));
         data_verifier.update(&Bytes::copy_from_slice(b));
-        Ok(data_verifier.finish())
-    }
-
-    fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
-        verified(key, signature, message).map(|res| res.is_ok())
+        Ok(data_verifier.finish().is_ok())
     }
 
     const VALID: &[&str] = &[
@@ -350,7 +349,7 @@ mod tests {
     #[test]
     fn info() {
         let (key, sig) = fixture("ed25519");
-        let info = verified(key, sig, MESSAGE).unwrap().unwrap().info;
+        let info = SshVerifier::new(key, sig).unwrap().info();
         let fingerprint = ssh_keygen(&["-l", "-f", "-"], key.as_bytes());
         let fingerprint = fingerprint.split_whitespace().nth(1).unwrap();
         assert_eq!(info, format!("ssh-ed25519 key {fingerprint}"));

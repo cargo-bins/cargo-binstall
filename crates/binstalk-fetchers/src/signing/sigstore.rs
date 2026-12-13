@@ -82,16 +82,19 @@ impl SigstoreVerifier {
         }
     }
 
-    fn verify(&self, digest: &Sha256Hash) -> Result<Verified, FetchError> {
+    pub fn info(&self) -> String {
+        format!("Sigstore signature by {} ({})", self.identity, self.issuer)
+    }
+
+    fn verify(&self, digest: &Sha256Hash) -> Result<(), FetchError> {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
-        verify_bundle(&self.bundle, digest, policy, self.root).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Sigstore bundle does not verify: {err}"))
-        })?;
-        Ok(Verified {
-            info: format!("Sigstore signature by {} ({})", self.identity, self.issuer),
-            // Keyless: the signer picks no key to warn about.
-            weak_key: None,
-        })
+        verify_bundle(&self.bundle, digest, policy, self.root)
+            .map(|_| ())
+            .map_err(|err| {
+                FetchError::invalid_signature(format_args!(
+                    "Sigstore bundle does not verify: {err}"
+                ))
+            })
     }
 }
 
@@ -108,7 +111,12 @@ impl DataVerifier for SigstoreDataVerifier<'_> {
 
 impl SigstoreDataVerifier<'_> {
     pub fn finish(self) -> Result<Verified, FetchError> {
-        self.verifier.verify(&sha256(self.context))
+        self.verifier.verify(&sha256(self.context))?;
+        Ok(Verified {
+            info: self.verifier.info(),
+            // Keyless: the signer picks no key to warn about.
+            weak_key: None,
+        })
     }
 }
 
