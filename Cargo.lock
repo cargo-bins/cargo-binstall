@@ -471,7 +471,6 @@ dependencies = [
  "minisign-verify",
  "pgp",
  "rand 0.8.8",
- "rsa 0.9.10",
  "serde_json",
  "signature 3.0.0",
  "sigstore-tuf",
