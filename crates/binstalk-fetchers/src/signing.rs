@@ -32,6 +32,10 @@ use ssh::{SshDataVerifier, SshVerifier};
 mod openpgp;
 #[cfg(feature = "openpgp-signing")]
 use openpgp::{OpenPgpDataVerifier, OpenPgpVerifier};
+#[cfg(any(feature = "sigstore-signing", feature = "ssh-signing"))]
+mod hashing;
+#[cfg(any(feature = "ssh-signing", feature = "openpgp-signing"))]
+mod weak_key;
 
 pub enum SignatureVerifier {
     Noop,

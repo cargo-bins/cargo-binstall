@@ -541,16 +541,15 @@ fn weak_keys() {
         let certs = parse_certs(key).unwrap();
         signing_keys(&certs[0]).map(weak_key).collect::<Vec<_>>()
     };
-    let some = |s: &str| Some(s.to_owned());
-    assert_eq!(weak(&f.ed25519.key), [some("an Ed25519")]);
-    assert_eq!(weak(&f.v6.key), [some("an Ed25519")]);
-    assert_eq!(weak(&f.nistp256.key), [some("a P-256")]);
-    assert_eq!(weak(&f.secp256k1.key), [some("a secp256k1")]);
-    assert_eq!(weak(&f.rsa1024.key), [some("a 1024-bit RSA")]);
-    assert_eq!(weak(&f.dsa1024.key), [some("a 1024-bit DSA")]);
+    assert_eq!(weak(&f.ed25519.key), [Some(WeakKey::Ed25519)]);
+    assert_eq!(weak(&f.v6.key), [Some(WeakKey::Ed25519)]);
+    assert_eq!(weak(&f.nistp256.key), [Some(WeakKey::P256)]);
+    assert_eq!(weak(&f.secp256k1.key), [Some(WeakKey::Secp256k1)]);
+    assert_eq!(weak(&f.rsa1024.key), [Some(WeakKey::Rsa(1024))]);
+    assert_eq!(weak(&f.dsa1024.key), [Some(WeakKey::Dsa(1024))]);
     assert_eq!(
         weak(&f.subkey.key),
-        [some("a 2048-bit RSA"), some("an Ed25519")]
+        [Some(WeakKey::Rsa(2048)), Some(WeakKey::Ed25519)]
     );
     assert_eq!(weak(&f.rsa3072.key), [None]);
     assert_eq!(weak(&f.nistp384.key), [None]);
