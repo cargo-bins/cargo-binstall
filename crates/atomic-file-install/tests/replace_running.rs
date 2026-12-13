@@ -94,6 +94,12 @@ fn installing_over_running_exes() {
     let (pkg, dir) = (tmp.path().join("pkg"), tmp.path().join("bin"));
     fs::create_dir(&pkg).unwrap();
     fs::create_dir(&dir).unwrap();
+    // The temp dir that running exes are moved aside to, which is missing
+    // at first, as one on another volume can't be moved to.
+    let temp = tmp.path().join("temp");
+    // SAFETY: the only other test, `sleep`, only runs in the copies.
+    unsafe { env::set_var("TMP", &temp) };
+    assert_eq!(env::temp_dir(), temp);
     let (bin, alias) = (dir.join("bin.exe"), dir.join("alias.exe"));
     let write = |name: &str| {
         let path = pkg.join(name);
@@ -111,14 +117,16 @@ fn installing_over_running_exes() {
     // A symlink, or a hard link or copy without the privilege for one.
     atomic_symlink_file(&bin, &alias).unwrap();
     assert_eq!(fs::read(&alias).unwrap(), b"1");
-    // Still running, so they couldn't be removed.
+    // Still running, so they couldn't be removed, and in the same dir, as
+    // the temp dir is missing.
     assert_eq!(
         names(&dir),
         [".alias.exe.old", ".bin.exe.old", "alias.exe", "bin.exe"]
     );
 
-    // Replaced while running again, which removes what was moved aside
-    // before, now that it has stopped.
+    // Replaced while running again, which moves them to the temp dir now,
+    // and removes what was moved aside before, now that it has stopped.
+    fs::create_dir(&temp).unwrap();
     drop(running);
     let running = [run(&bin), run(&alias)];
     atomic_hard_link_file(&write("2"), &bin).unwrap();
@@ -126,10 +134,8 @@ fn installing_over_running_exes() {
     // As an alias is without the privilege for symlinks.
     atomic_hard_link_file(&bin, &alias).unwrap();
     assert_eq!(fs::read(&alias).unwrap(), b"2");
-    assert_eq!(
-        names(&dir),
-        [".alias.exe.old", ".bin.exe.old", "alias.exe", "bin.exe"]
-    );
+    assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
+    assert_eq!(names(&temp), [".alias.exe.old", ".bin.exe.old"]);
 
     drop(running);
     atomic_install(&write("3"), &bin).unwrap();
@@ -137,4 +143,5 @@ fn installing_over_running_exes() {
     atomic_symlink_file(&bin, &alias).unwrap();
     assert_eq!(fs::read(&alias).unwrap(), b"3");
     assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
+    assert_eq!(names(&temp), Vec::<String>::new());
 }

@@ -101,9 +101,10 @@ pub fn atomic_hard_link_file_noclobber(src: &Path, dst: &Path) -> io::Result<()>
 /// Atomically install a file, this atomically replace `dst` if it exists.
 ///
 /// On Windows, a running `dst` can't be replaced atomically: it is moved
-/// aside to `.{name}.{random}.old` in its dir first, so `dst` is missing for
-/// a moment, and the old file is left there while it runs, to be removed by
-/// the next install that replaces it.
+/// aside to `.{name}.{random}.old` first, so `dst` is missing for a moment.
+/// That is in the temp dir, or in the dir of `dst` if the temp dir is on
+/// another volume. The old file is left there while it runs, to be removed
+/// by the next install that replaces it, or by Windows' temp file cleanup.
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
@@ -258,7 +259,7 @@ fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 mod win {
-    use std::{ffi::OsString, fs, io, os::windows::fs::FileTypeExt, path::Path};
+    use std::{env, ffi::OsString, fs, io, os::windows::fs::FileTypeExt, path::Path};
 
     use tracing::{debug, warn};
 
@@ -269,9 +270,12 @@ mod win {
     ///
     /// A running `dst` can't be deleted or overwritten, which is
     /// `PermissionDenied`, but can be renamed. So `dst` is moved aside first,
-    /// to a name in the same dir that doesn't run from `PATH`, and removed
-    /// once `src` is in its place, or by [`remove_moved_aside`] the next time
-    /// a file replaces `dst`, if it is still running.
+    /// and removed once `src` is in its place, or by [`remove_moved_aside`]
+    /// the next time a file replaces `dst`, if it is still running.
+    ///
+    /// As self-replace does, it is moved to the temp dir, which Windows'
+    /// temp file cleanup empties too, or else, on another volume, to a name
+    /// in the same dir that doesn't run from `PATH`.
     ///
     /// `ReplaceFileW` does the same, but leaves `dst` behind as
     /// `{name}~RF{random}.TMP`, which nothing removes.
@@ -287,15 +291,23 @@ mod win {
         }
         debug!("'{}' may be running, so it is moved aside", dst.display());
 
+        let prefix = moved_aside_prefix(dst)?;
+        let mut builder = tempfile::Builder::new();
         // Kept when dropped: it is the old `dst` until `src` is in its place.
-        let aside = tempfile::Builder::new()
-            .prefix(&moved_aside_prefix(dst)?)
+        builder
+            .prefix(&prefix)
             .rand_bytes(RANDOM_LEN)
             .suffix(MOVED_ASIDE_SUFFIX)
-            .disable_cleanup(true)
-            .make_in(parent(dst)?, |aside| fs::rename(dst, aside))?
-            .path()
-            .to_owned();
+            .disable_cleanup(true);
+        let move_aside = |aside: &Path| fs::rename(dst, aside);
+        let aside = match builder.make_in(env::temp_dir(), move_aside) {
+            Ok(aside) => aside,
+            Err(err) => {
+                debug!("Moving aside to the temp dir failed: {err}, so to the dir of dst");
+                builder.make_in(parent(dst)?, move_aside)?
+            }
+        };
+        let aside = aside.path().to_owned();
         debug!("Moved '{}' aside to '{}'", dst.display(), aside.display());
 
         if let Err(err) = fs::rename(src, dst) {
@@ -339,15 +351,13 @@ mod win {
     }
 
     /// Remove what `dst` was moved aside to by [`rename_replacing`] before,
-    /// unless it is still running.
+    /// in the temp dir or the dir of `dst`, unless it is still running.
     pub(super) fn remove_moved_aside(dst: &Path) {
         let (Ok(dir), Ok(prefix)) = (parent(dst), moved_aside_prefix(dst)) else {
             return;
         };
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
+        let dirs = [env::temp_dir().as_path(), dir].map(fs::read_dir);
+        for entry in dirs.into_iter().flatten().flatten().flatten() {
             let name = entry.file_name();
             let is_moved_aside = name
                 .as_encoded_bytes()
