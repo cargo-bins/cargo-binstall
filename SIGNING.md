@@ -150,8 +150,9 @@ Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall
 (Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical subpackets other than the creation time, expiry and issuer (such as `--sig-notation '!...'` or `--sig-policy-url '!...'`), are not supported.
 `pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
-The keys are trusted as written in the Cargo.toml: Binstall doesn't check their self-signatures or expiry, but skips a key or subkey that carries a revocation signature, so export the key again after revoking it.
-An expired signature is rejected.
+Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binstall doesn't check their self-signatures, or whether they have expired.
+It does skip a key or subkey that carries a revocation signature, so after revoking one, export the key again and publish the new `pubkey`.
+Signatures that have expired (`gpg --default-sig-expire`) are rejected.
 
 OpenPGP verification is part of the `openpgp-signing` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "openpgp"` as an unsupported algorithm.
