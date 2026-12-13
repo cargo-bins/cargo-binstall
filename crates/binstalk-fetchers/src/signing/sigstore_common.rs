@@ -3,7 +3,14 @@
 //!
 //! [Sigstore]: https://www.sigstore.dev/
 
-use std::{error::Error, iter::successors, path::PathBuf, time::Duration};
+use std::{
+    env,
+    error::Error,
+    fs, io,
+    iter::successors,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use aws_lc_rs::digest;
 use binstalk_downloader::remote;
@@ -47,10 +54,12 @@ pub(super) async fn trusted_root(
 /// directory of Binstall:
 ///
 /// 1. from the cache, if its metadata hasn't expired, without any request;
-/// 2. else updated from the instance's TUF repository, through `client`;
-/// 3. else the one embedded in Binstall, which goes stale.
+/// 2. else from the cache of cosign or `gh attestation`, if theirs hasn't
+///    expired, also without any request, then kept in Binstall's cache;
+/// 3. else updated from the instance's TUF repository, through `client`;
+/// 4. else the one embedded in Binstall, which goes stale.
 ///
-/// The cache is verified against the TUF root embedded in Binstall each
+/// Every cache is verified against the TUF root embedded in Binstall each
 /// time, so whoever can write it can't make Binstall trust anything else.
 ///
 /// [TUF]: https://theupdateframework.io/
@@ -67,6 +76,11 @@ async fn load(
                     "No up-to-date cached {instance:?} trusted root: {}",
                     error_chain(&err)
                 ),
+            }
+            for cache in sigstore_go_caches(instance) {
+                if let Some(root) = import(&tuf, &cache, &dir).await {
+                    return Ok(root);
+                }
             }
             tuf.with_cache_dir(dir)
         }
@@ -99,6 +113,130 @@ fn cache_dir(instance: SigstoreInstance) -> Option<PathBuf> {
         .inspect_err(|err| debug!("Cannot create {}: {err}", dir.display()))
         .ok()?;
     Some(dir)
+}
+
+/// The metadata files of a TUF cache, besides its roots: sigstore-go, which
+/// cosign and `gh` use, names them as sigstore-tuf does.
+const METADATA: [&str; 4] = [
+    "timestamp.json",
+    "snapshot.json",
+    "targets.json",
+    "targets/trusted_root.json",
+];
+
+/// The TUF caches of the instance that cosign and `gh attestation` keep,
+/// with sigstore-go: cosign only uses the public-good instance.
+fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
+    let mirror = match instance {
+        SigstoreInstance::GitHub => "tuf-repo.github.com",
+        SigstoreInstance::PublicGood => "tuf-repo-cdn.sigstore.dev",
+        _ => return Vec::new(),
+    };
+    let var = |name| env::var_os(name).filter(|value| !value.is_empty());
+    let home = env::home_dir();
+    // go-gh's `config.CacheDir()`.
+    let gh = var("XDG_CACHE_HOME")
+        .map(|dir| PathBuf::from(dir).join("gh"))
+        .or_else(|| {
+            var("LOCALAPPDATA")
+                .filter(|_| cfg!(windows))
+                .map(|dir| PathBuf::from(dir).join("GitHub CLI"))
+        })
+        .or_else(|| Some(home.as_ref()?.join(".cache").join("gh")))
+        .map(|dir| dir.join(".sigstore").join("root"));
+    let cosign = matches!(instance, SigstoreInstance::PublicGood)
+        .then(|| {
+            var("TUF_ROOT")
+                .map(PathBuf::from)
+                .or_else(|| Some(home?.join(".sigstore").join("root")))
+        })
+        .flatten();
+
+    [gh, cosign]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(mirror))
+        .filter(|dir| dir.join(METADATA[0]).is_file())
+        .collect()
+}
+
+/// The trusted root in `from`, a sigstore-go TUF cache, if it verifies and
+/// hasn't expired, after which it's also kept in `to`, Binstall's cache.
+///
+/// It's verified in a copy, as verifying writes to the cache: theirs stays
+/// as it is. The copy starts with Binstall's roots, plus theirs, which
+/// verifies only if it's signed by the newest of those (sigstore-go keeps no
+/// older roots).
+async fn import(tuf: &TufConfig, from: &Path, to: &Path) -> Option<TrustedRoot> {
+    let copy = async || -> io::Result<_> {
+        let tmp = tempfile::Builder::new()
+            .prefix(".import")
+            .tempdir_in(to.parent().unwrap_or(to))?;
+        copy_files(to, tmp.path(), roots(to)?)?;
+        if let Some(name) = root_name(&from.join("root.json")) {
+            fs::create_dir_all(tmp.path().join("root_history"))?;
+            fs::copy(from.join("root.json"), tmp.path().join(name))?;
+        }
+        copy_files(from, tmp.path(), METADATA.map(Into::into))?;
+        Ok(tmp)
+    };
+    let tmp = copy()
+        .await
+        .inspect_err(|err| debug!("Cannot copy the TUF cache in {}: {err}", from.display()))
+        .ok()?;
+    let root = TrustedRoot::from_tuf(tuf.clone().with_cache_dir(tmp.path().into()).offline())
+        .await
+        .inspect_err(|err| {
+            debug!(
+                "No up-to-date trusted root in the TUF cache in {}: {}",
+                from.display(),
+                error_chain(err)
+            )
+        })
+        .ok()?;
+    debug!("Using the trusted root in the TUF cache in {}", from.display());
+
+    let mut names = roots(tmp.path()).unwrap_or_default();
+    names.push("root.json".into());
+    names.extend(METADATA.map(Into::into));
+    if let Err(err) = copy_files(tmp.path(), to, names) {
+        debug!("Cannot keep the trusted root in {}: {err}", to.display());
+    }
+    Some(root)
+}
+
+/// The versioned roots in the TUF cache `dir`.
+fn roots(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match fs::read_dir(dir.join("root_history")) {
+        Ok(entries) => entries
+            .map(|entry| Ok(Path::new("root_history").join(entry?.file_name())))
+            .collect(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Where sigstore-tuf keeps the TUF root `path` among its versioned roots.
+fn root_name(path: &Path) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let version = root["signed"]["version"].as_u64()?;
+    Some(format!("root_history/{version}.root.json"))
+}
+
+/// Copies the files `names` from `from` to `to`.
+fn copy_files(
+    from: &Path,
+    to: &Path,
+    names: impl IntoIterator<Item = PathBuf>,
+) -> io::Result<()> {
+    for name in names {
+        let dst = to.join(&name);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(from.join(&name), dst)?;
+    }
+    Ok(())
 }
 
 /// `err` and its sources, which have the URL and status of a failed request.
@@ -149,4 +287,57 @@ pub(super) fn sha256(context: digest::Context) -> Sha256Hash {
             .try_into()
             .expect("SHA-256 digests are 32 bytes"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root.json");
+        fs::write(&path, r#"{"signed": {"version": 16}}"#).unwrap();
+        assert_eq!(root_name(&path).unwrap(), "root_history/16.root.json");
+        fs::write(&path, "{}").unwrap();
+        assert_eq!(root_name(&path), None);
+    }
+
+    /// A cache that doesn't verify is neither used nor kept, and the cache of
+    /// the other tool is left as it is.
+    #[tokio::test]
+    async fn unverified_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let from = home.path().join("theirs");
+        let to = home.path().join("cache").join("public-good");
+        fs::create_dir_all(from.join("targets")).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(from.join("root.json"), r#"{"signed": {"version": 17}}"#).unwrap();
+        for name in METADATA {
+            fs::write(from.join(name), r#"{"signed": {}, "signatures": []}"#).unwrap();
+        }
+        let before = files(&from);
+
+        let tuf = TufConfig::for_instance(SigstoreInstance::PublicGood);
+        assert!(import(&tuf, &from, &to).await.is_none());
+        assert_eq!(files(&from), before);
+        assert!(files(&to).is_empty());
+        // No copy left behind.
+        assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// The files under `dir`, with their content.
+    fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(self::files(&path));
+            } else {
+                files.push((path.clone(), fs::read(&path).unwrap()));
+            }
+        }
+        files.sort();
+        files
+    }
 }

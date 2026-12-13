@@ -49,6 +49,8 @@ ssh-key = { version = "0.7.0", optional = true, default-features = false, featur
     "mldsa44-ed25519",
 ] }
 strum = "0.28.0"
+# Sigstore TUF caches of other tools are verified in a temporary copy.
+tempfile = { version = "3.5.0", optional = true }
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
     "rt",
@@ -84,6 +86,7 @@ sigstore-signing = [
     "dep:directories",
     "dep:serde_json",
     "dep:sigstore-verify",
+    "dep:tempfile",
 ]
 
 # Verify SSH signatures (sshsig) of packages.
