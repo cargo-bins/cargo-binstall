@@ -6,7 +6,8 @@
 use std::{
     env,
     error::Error,
-    fs, io,
+    fs,
+    io::Read,
     iter::successors,
     path::{Path, PathBuf},
     time::Duration,
@@ -15,9 +16,10 @@ use std::{
 use aws_lc_rs::digest;
 use binstalk_downloader::remote;
 use directories::ProjectDirs;
+use sigstore_tuf::{FileStore, Repository, Updater, transport::FetchFuture};
 use sigstore_verify::{
     VerificationPolicy, VerificationResult,
-    trust_root::{SigstoreInstance, TrustedRoot, TufConfig},
+    trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET, TrustedRoot, TufConfig},
     types::{Bundle, Sha256Hash},
 };
 use tokio::{sync::OnceCell, time::timeout};
@@ -78,7 +80,7 @@ async fn load(
                 ),
             }
             for cache in sigstore_go_caches(instance) {
-                if let Some(root) = import(&tuf, &cache, &dir).await {
+                if let Some(root) = import(instance, &cache, &dir).await {
                     return Ok(root);
                 }
             }
@@ -115,15 +117,6 @@ fn cache_dir(instance: SigstoreInstance) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// The metadata files of a TUF cache, besides its roots: sigstore-go, which
-/// cosign and `gh` use, names them as sigstore-tuf does.
-const METADATA: [&str; 4] = [
-    "timestamp.json",
-    "snapshot.json",
-    "targets.json",
-    "targets/trusted_root.json",
-];
-
 /// The TUF caches of the instance that cosign and `gh attestation` keep,
 /// with sigstore-go: cosign only uses the public-good instance.
 fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
@@ -156,87 +149,97 @@ fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .map(|dir| dir.join(mirror))
-        .filter(|dir| dir.join(METADATA[0]).is_file())
+        .filter(|dir| dir.join("timestamp.json").is_file())
         .collect()
 }
 
-/// The trusted root in `from`, a sigstore-go TUF cache, if it verifies and
-/// hasn't expired, after which it's also kept in `to`, Binstall's cache.
+/// The trusted root in `from`, a sigstore-go TUF cache, if it's up to date.
 ///
-/// It's verified in a copy, as verifying writes to the cache: theirs stays
-/// as it is. The copy starts with Binstall's roots, plus theirs, which
-/// verifies only if it's signed by the newest of those (sigstore-go keeps no
-/// older roots).
-async fn import(tuf: &TufConfig, from: &Path, to: &Path) -> Option<TrustedRoot> {
-    let copy = async || -> io::Result<_> {
-        let tmp = tempfile::Builder::new()
-            .prefix(".import")
-            .tempdir_in(to.parent().unwrap_or(to))?;
-        copy_files(to, tmp.path(), roots(to)?)?;
-        if let Some(name) = root_name(&from.join("root.json")) {
-            fs::create_dir_all(tmp.path().join("root_history"))?;
-            fs::copy(from.join("root.json"), tmp.path().join(name))?;
-        }
-        copy_files(from, tmp.path(), METADATA.map(Into::into))?;
-        Ok(tmp)
+/// `from` is read as the TUF repository it was updated from, with `to`,
+/// Binstall's cache, as the store: it's verified, and only then kept, as
+/// an update from the network would be, and can't roll `to` back.
+async fn import(instance: SigstoreInstance, from: &Path, to: &Path) -> Option<TrustedRoot> {
+    let now = jiff::Timestamp::now();
+    let update = async {
+        let mut updater = Updater::new(SigstoreGoCache(from.into()), instance.tuf_root())?
+            .with_store(FileStore::new(to));
+        updater.refresh(now).await?;
+        updater.get_target(TRUSTED_ROOT_TARGET, now).await
     };
-    let tmp = copy()
-        .await
-        .inspect_err(|err| debug!("Cannot copy the TUF cache in {}: {err}", from.display()))
-        .ok()?;
-    let root = TrustedRoot::from_tuf(tuf.clone().with_cache_dir(tmp.path().into()).offline())
-        .await
-        .inspect_err(|err| {
-            debug!(
-                "No up-to-date trusted root in the TUF cache in {}: {}",
-                from.display(),
-                error_chain(err)
-            )
-        })
-        .ok()?;
-    debug!("Using the trusted root in the TUF cache in {}", from.display());
-
-    let mut names = roots(tmp.path()).unwrap_or_default();
-    names.push("root.json".into());
-    names.extend(METADATA.map(Into::into));
-    if let Err(err) = copy_files(tmp.path(), to, names) {
-        debug!("Cannot keep the trusted root in {}: {err}", to.display());
-    }
-    Some(root)
+    let root = match update.await {
+        Ok(json) => String::from_utf8(json)
+            .map_err(|err| err.to_string())
+            .and_then(|json| TrustedRoot::from_json(&json).map_err(|err| error_chain(&err))),
+        Err(err) => Err(error_chain(&err)),
+    };
+    root.inspect(|_| {
+        debug!(
+            "Using the trusted root in the TUF cache in {}",
+            from.display()
+        )
+    })
+    .inspect_err(|err| {
+        debug!(
+            "No up-to-date trusted root in the TUF cache in {}: {err}",
+            from.display()
+        )
+    })
+    .ok()
 }
 
-/// The versioned roots in the TUF cache `dir`.
-fn roots(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    match fs::read_dir(dir.join("root_history")) {
-        Ok(entries) => entries
-            .map(|entry| Ok(Path::new("root_history").join(entry?.file_name())))
-            .collect(),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(err),
-    }
-}
+/// A TUF cache of sigstore-go, read as the TUF repository it was updated
+/// from. It keeps only the newest version of each file, without the
+/// version or hash prefixes of consistent snapshots.
+struct SigstoreGoCache(PathBuf);
 
-/// Where sigstore-tuf keeps the TUF root `path` among its versioned roots.
-fn root_name(path: &Path) -> Option<String> {
-    let root: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    let version = root["signed"]["version"].as_u64()?;
-    Some(format!("root_history/{version}.root.json"))
-}
-
-/// Copies the files `names` from `from` to `to`.
-fn copy_files(
-    from: &Path,
-    to: &Path,
-    names: impl IntoIterator<Item = PathBuf>,
-) -> io::Result<()> {
-    for name in names {
-        let dst = to.join(&name);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+impl SigstoreGoCache {
+    /// The file `name`, if it's a regular file of at most `max_length`
+    /// bytes: checked before opening it, which blocks on a FIFO.
+    fn read(&self, name: &str, max_length: u64) -> Option<Vec<u8>> {
+        if name.contains(['/', '\\']) || name.starts_with('.') {
+            return None;
         }
-        fs::copy(from.join(&name), dst)?;
+        let path = self.0.join(name);
+        if !fs::metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&path)
+            .ok()?
+            .take(max_length + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= max_length).then_some(bytes)
     }
-    Ok(())
+}
+
+impl Repository for SigstoreGoCache {
+    fn fetch_metadata<'a>(&'a self, name: &'a str, max_length: u64) -> FetchFuture<'a> {
+        let bytes = match name.split_once('.') {
+            // Only the newest root is kept.
+            Some((version, "root.json")) => self
+                .read("root.json", max_length)
+                .filter(|root| root_version(root).is_some_and(|v| v.to_string() == version)),
+            Some((version, role)) if version.parse::<u64>().is_ok() => self.read(role, max_length),
+            _ => self.read(name, max_length),
+        };
+        Box::pin(async move { Ok(bytes) })
+    }
+
+    fn fetch_target<'a>(&'a self, path: &'a str, max_length: u64) -> FetchFuture<'a> {
+        // `{hash}.{name}` with consistent snapshots, kept as `targets/{name}`.
+        let name = path
+            .split_once('.')
+            .filter(|(hash, _)| hash.len() >= 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map_or(path, |(_, name)| name);
+        let bytes = SigstoreGoCache(self.0.join("targets")).read(name, max_length);
+        Box::pin(async move { Ok(bytes) })
+    }
+}
+
+/// The version of the TUF root `root`.
+fn root_version(root: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(root).ok()?["signed"]["version"].as_u64()
 }
 
 /// `err` and its sources, which have the URL and status of a failed request.
@@ -293,37 +296,91 @@ pub(super) fn sha256(context: digest::Context) -> Sha256Hash {
 mod tests {
     use super::*;
 
-    #[test]
-    fn root_names() {
+    fn cache(files: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("root.json");
-        fs::write(&path, r#"{"signed": {"version": 16}}"#).unwrap();
-        assert_eq!(root_name(&path).unwrap(), "root_history/16.root.json");
-        fs::write(&path, "{}").unwrap();
-        assert_eq!(root_name(&path), None);
+        for (name, content) in files {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        dir
     }
 
-    /// A cache that doesn't verify is neither used nor kept, and the cache of
-    /// the other tool is left as it is.
+    async fn fetch(cache: &SigstoreGoCache, name: &str) -> Option<Vec<u8>> {
+        cache.fetch_metadata(name, 1024).await.unwrap()
+    }
+
+    /// sigstore-tuf asks for the names in a TUF repository, which a
+    /// sigstore-go cache keeps without their prefixes.
+    #[tokio::test]
+    async fn sigstore_go_names() {
+        let root = br#"{"signed": {"version": 17}}"#;
+        let dir = cache(&[
+            ("root.json", root),
+            ("timestamp.json", b"t"),
+            ("snapshot.json", b"s"),
+            ("targets/trusted_root.json", b"r"),
+        ]);
+        let cache = SigstoreGoCache(dir.path().into());
+
+        assert_eq!(fetch(&cache, "17.root.json").await.unwrap(), root);
+        assert_eq!(fetch(&cache, "16.root.json").await, None);
+        assert_eq!(fetch(&cache, "18.root.json").await, None);
+        assert_eq!(fetch(&cache, "timestamp.json").await.unwrap(), b"t");
+        assert_eq!(fetch(&cache, "860.snapshot.json").await.unwrap(), b"s");
+        assert_eq!(fetch(&cache, "../timestamp.json").await, None);
+        let hash = "a".repeat(64);
+        for path in [
+            format!("{hash}.trusted_root.json"),
+            "trusted_root.json".into(),
+        ] {
+            let target = cache.fetch_target(&path, 1024).await.unwrap();
+            assert_eq!(target.unwrap(), b"r");
+        }
+        // Too long.
+        assert_eq!(
+            cache.fetch_metadata("timestamp.json", 0).await.unwrap(),
+            None
+        );
+    }
+
+    /// Only regular files are read: opening a FIFO would block.
+    #[cfg(unix)]
+    #[test]
+    fn not_a_file() {
+        let dir = cache(&[]);
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("snapshot.json"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::create_dir(dir.path().join("targets.json")).unwrap();
+        let cache = SigstoreGoCache(dir.path().into());
+        assert_eq!(cache.read("snapshot.json", 1024), None);
+        assert_eq!(cache.read("targets.json", 1024), None);
+    }
+
+    /// A cache that doesn't verify is not used, nothing of it is kept, and
+    /// the cache of the other tool is left as it is.
     #[tokio::test]
     async fn unverified_cache() {
-        let home = tempfile::tempdir().unwrap();
-        let from = home.path().join("theirs");
-        let to = home.path().join("cache").join("public-good");
-        fs::create_dir_all(from.join("targets")).unwrap();
-        fs::create_dir_all(&to).unwrap();
-        fs::write(from.join("root.json"), r#"{"signed": {"version": 17}}"#).unwrap();
-        for name in METADATA {
-            fs::write(from.join(name), r#"{"signed": {}, "signatures": []}"#).unwrap();
-        }
-        let before = files(&from);
+        let unsigned = br#"{"signed": {}, "signatures": []}"#;
+        let from = cache(&[
+            ("root.json", br#"{"signed": {"version": 17}}"#),
+            ("timestamp.json", unsigned),
+            ("snapshot.json", unsigned),
+            ("targets.json", unsigned),
+            ("targets/trusted_root.json", b"{}"),
+        ]);
+        let to = tempfile::tempdir().unwrap();
+        let before = files(from.path());
 
-        let tuf = TufConfig::for_instance(SigstoreInstance::PublicGood);
-        assert!(import(&tuf, &from, &to).await.is_none());
-        assert_eq!(files(&from), before);
-        assert!(files(&to).is_empty());
-        // No copy left behind.
-        assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 1);
+        let instance = SigstoreInstance::PublicGood;
+        assert!(import(instance, from.path(), to.path()).await.is_none());
+        assert_eq!(files(from.path()), before);
+        for name in ["timestamp.json", "snapshot.json", "targets.json", "targets"] {
+            assert!(!to.path().join(name).exists());
+        }
     }
 
     /// The files under `dir`, with their content.
