@@ -22,7 +22,7 @@ use sigstore_verify::{
     trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET, TrustedRoot, TufConfig},
     types::{Bundle, Sha256Hash},
 };
-use tokio::{sync::OnceCell, time::timeout};
+use tokio::{sync::OnceCell, task::spawn_blocking, time::timeout};
 use tracing::{debug, warn};
 
 /// The only in-toto predicate accepted, as `gh attestation verify` does by
@@ -80,8 +80,18 @@ async fn load(
                 ),
             }
             for cache in sigstore_go_caches(instance) {
-                if let Some(root) = import(instance, &cache, &dir).await {
-                    return Ok(root);
+                match import(instance, &cache, &dir).await {
+                    Ok(root) => {
+                        debug!(
+                            "Using the trusted root in the TUF cache in {}",
+                            cache.display()
+                        );
+                        return Ok(root);
+                    }
+                    Err(err) => debug!(
+                        "No up-to-date trusted root in the TUF cache in {}: {err}",
+                        cache.display()
+                    ),
                 }
             }
             tuf.with_cache_dir(dir)
@@ -158,33 +168,21 @@ fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
 /// `from` is read as the TUF repository it was updated from, with `to`,
 /// Binstall's cache, as the store: it's verified, and only then kept, as
 /// an update from the network would be, and can't roll `to` back.
-async fn import(instance: SigstoreInstance, from: &Path, to: &Path) -> Option<TrustedRoot> {
+async fn import(instance: SigstoreInstance, from: &Path, to: &Path) -> Result<TrustedRoot, String> {
     let now = jiff::Timestamp::now();
-    let update = async {
-        let mut updater = Updater::new(SigstoreGoCache(from.into()), instance.tuf_root())?
-            .with_store(FileStore::new(to));
-        updater.refresh(now).await?;
-        updater.get_target(TRUSTED_ROOT_TARGET, now).await
-    };
-    let root = match update.await {
-        Ok(json) => String::from_utf8(json)
-            .map_err(|err| err.to_string())
-            .and_then(|json| TrustedRoot::from_json(&json).map_err(|err| error_chain(&err))),
-        Err(err) => Err(error_chain(&err)),
-    };
-    root.inspect(|_| {
-        debug!(
-            "Using the trusted root in the TUF cache in {}",
-            from.display()
-        )
-    })
-    .inspect_err(|err| {
-        debug!(
-            "No up-to-date trusted root in the TUF cache in {}: {err}",
-            from.display()
-        )
-    })
-    .ok()
+    let mut updater = Updater::new(SigstoreGoCache(from.into()), instance.tuf_root())
+        .map_err(|err| error_chain(&err))?
+        .with_store(FileStore::new(to));
+    updater
+        .refresh(now)
+        .await
+        .map_err(|err| error_chain(&err))?;
+    let json = updater
+        .get_target(TRUSTED_ROOT_TARGET, now)
+        .await
+        .map_err(|err| error_chain(&err))?;
+    let json = String::from_utf8(json).map_err(|err| err.to_string())?;
+    TrustedRoot::from_json(&json).map_err(|err| error_chain(&err))
 }
 
 /// A TUF cache of sigstore-go, read as the TUF repository it was updated
@@ -195,37 +193,52 @@ async fn import(instance: SigstoreInstance, from: &Path, to: &Path) -> Option<Tr
 /// escapes them: only `trusted_root.json` is needed here.
 struct SigstoreGoCache(PathBuf);
 
-/// The file `name` in `dir`, if it's a regular file of at most `max_length`
-/// bytes: checked before opening it, which blocks on a FIFO.
-fn read(dir: &Path, name: &str, max_length: u64) -> Option<Vec<u8>> {
-    if name.contains(['/', '\\']) || name.starts_with('.') {
-        return None;
-    }
-    let path = dir.join(name);
-    if !fs::metadata(&path).ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(&path)
-        .ok()?
-        .take(max_length + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= max_length).then_some(bytes)
+/// The file `name` in `dir`, unless `name` would leave `dir`.
+fn path(dir: &Path, name: &str) -> Option<PathBuf> {
+    (!name.contains(['/', '\\']) && !name.starts_with('.')).then(|| dir.join(name))
+}
+
+/// The file at `path`, if it's a regular file of at most `max_length` bytes
+/// and, with `root_version`, a TUF root of that version. It's read on the
+/// blocking thread pool, after checking that it's a regular file: opening a
+/// FIFO would block.
+async fn read(
+    path: Option<PathBuf>,
+    max_length: u64,
+    root_version: Option<u64>,
+) -> sigstore_tuf::Result<Option<Vec<u8>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let read = move || {
+        if !fs::metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&path)
+            .ok()?
+            .take(max_length + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= max_length
+            && root_version.is_none_or(|v| self::root_version(&bytes) == Some(v)))
+        .then_some(bytes)
+    };
+    Ok(spawn_blocking(read).await.ok().flatten())
 }
 
 impl Repository for SigstoreGoCache {
     fn fetch_metadata<'a>(&'a self, name: &'a str, max_length: u64) -> FetchFuture<'a> {
-        let bytes = match name.split_once('.') {
+        let (name, root_version) = match name.split_once('.') {
             // Only the newest root is kept.
-            Some((version, "root.json")) => read(&self.0, "root.json", max_length)
-                .filter(|root| root_version(root).is_some_and(|v| v.to_string() == version)),
-            Some((version, role)) if version.parse::<u64>().is_ok() => {
-                read(&self.0, role, max_length)
-            }
-            _ => read(&self.0, name, max_length),
+            Some((version, "root.json")) => match version.parse() {
+                Ok(version) => ("root.json", Some(version)),
+                Err(_) => return Box::pin(read(None, max_length, None)),
+            },
+            Some((version, role)) if version.parse::<u64>().is_ok() => (role, None),
+            _ => (name, None),
         };
-        Box::pin(async move { Ok(bytes) })
+        Box::pin(read(path(&self.0, name), max_length, root_version))
     }
 
     fn fetch_target<'a>(&'a self, path: &'a str, max_length: u64) -> FetchFuture<'a> {
@@ -234,8 +247,11 @@ impl Repository for SigstoreGoCache {
             .split_once('.')
             .filter(|(hash, _)| hash.len() >= 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .map_or(path, |(_, name)| name);
-        let bytes = read(&self.0.join("targets"), name, max_length);
-        Box::pin(async move { Ok(bytes) })
+        Box::pin(read(
+            self::path(&self.0.join("targets"), name),
+            max_length,
+            None,
+        ))
     }
 }
 
@@ -348,8 +364,8 @@ mod tests {
 
     /// Only regular files are read: opening a FIFO would block.
     #[cfg(unix)]
-    #[test]
-    fn not_a_file() {
+    #[tokio::test]
+    async fn not_a_file() {
         let dir = cache(&[]);
         let status = std::process::Command::new("mkfifo")
             .arg(dir.path().join("snapshot.json"))
@@ -357,8 +373,10 @@ mod tests {
             .unwrap();
         assert!(status.success());
         fs::create_dir(dir.path().join("targets.json")).unwrap();
-        assert_eq!(read(dir.path(), "snapshot.json", 1024), None);
-        assert_eq!(read(dir.path(), "targets.json", 1024), None);
+        for name in ["snapshot.json", "targets.json"] {
+            let path = path(dir.path(), name);
+            assert_eq!(read(path, 1024, None).await.unwrap(), None);
+        }
     }
 
     /// A cache that doesn't verify is not used, nothing of it is kept, and
@@ -377,7 +395,7 @@ mod tests {
         let before = files(from.path());
 
         let instance = SigstoreInstance::PublicGood;
-        assert!(import(instance, from.path(), to.path()).await.is_none());
+        assert!(import(instance, from.path(), to.path()).await.is_err());
         assert_eq!(files(from.path()), before);
         for name in ["timestamp.json", "snapshot.json", "targets.json", "targets"] {
             assert!(!to.path().join(name).exists());
