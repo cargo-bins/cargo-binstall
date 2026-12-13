@@ -701,7 +701,8 @@ impl GhCrateMetaFound {
                     leon_macros::template!("{ url }.sigstore.json"),
                 )
                 .await?;
-                SignatureVerifier::sigstore(&bundle, identity, issuer.to_owned())?
+                SignatureVerifier::sigstore(&bundle, identity, issuer.to_owned(), &fetcher.client)
+                    .await?
             }
             (_, Some(config)) => {
                 let signature = download_signature(

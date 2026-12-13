@@ -287,6 +287,8 @@ mirror may not serve it, so more possible package names may be tried. Any other
 host works the same way, e.g.
 `https://raw.githubusercontent.com/` for QuickInstall, and crates.io itself can
 be replaced with `--registry`.
+The [Sigstore trusted roots](./SIGNING.md#sigstore) are not updated through a
+mirror: without their hosts, the roots built into binstall are used.
 
 ### What if a server stops answering?
 

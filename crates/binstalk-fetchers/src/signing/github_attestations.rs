@@ -8,9 +8,7 @@
 //! - provenance made by a GitHub Actions workflow of the repository, e.g.
 //!   with [`actions/attest`].
 //!
-//! Bundles are verified against the trusted roots embedded in
-//! `sigstore-trust-root`, so no request is made besides the one to list the
-//! attestations.
+//! Bundles are verified against the trusted roots of [`trusted_root`].
 //!
 //! [GitHub artifact attestations]: https://docs.github.com/en/actions/concepts/security/artifact-attestations
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
@@ -23,7 +21,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
-    trust_root::SigstoreInstance,
+    trust_root::{SigstoreInstance, TrustedRoot},
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
 use tokio::time::sleep;
@@ -31,7 +29,7 @@ use tracing::{debug, error};
 
 use super::{
     Verified,
-    sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle},
+    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
 use crate::{FetchError, gh_api_rate_limit_wait};
 
@@ -69,6 +67,7 @@ impl GithubAttestationsVerifier {
     /// attested it.
     async fn verify(&self, digest: &Sha256Hash) -> Result<String, FetchError> {
         let gh_api_client = &self.gh_api_client;
+        let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
         let bundles: Vec<Value> = loop {
@@ -103,7 +102,13 @@ impl GithubAttestationsVerifier {
         // attestations of the package, an SBOM say, next to its provenance.
         let mut reasons = Vec::new();
         for bundle in bundles {
-            match self.attested_by(bundle, digest) {
+            let attested_by = async {
+                let bundle: Bundle = serde_json::from_value(bundle)
+                    .map_err(|err| format!("malformed bundle: {err}"))?;
+                let root = trusted_root(&bundle, client).await?;
+                self.attested_by(&bundle, digest, root)
+            };
+            match attested_by.await {
                 Ok(attested_by) => return Ok(attested_by),
                 Err(reason) => {
                     debug!("Rejected a GitHub attestation of the package: {reason}");
@@ -121,13 +126,17 @@ impl GithubAttestationsVerifier {
         )))
     }
 
-    /// Verify `bundle` and check that it was made for this release.
-    fn attested_by(&self, bundle: Value, digest: &Sha256Hash) -> Result<String, String> {
-        let bundle: Bundle =
-            serde_json::from_value(bundle).map_err(|err| format!("malformed bundle: {err}"))?;
+    /// Verify `bundle` against `root` and check that it was made for this
+    /// release.
+    fn attested_by(
+        &self,
+        bundle: &Bundle,
+        digest: &Sha256Hash,
+        root: &TrustedRoot,
+    ) -> Result<String, String> {
         // Who signed it is checked by `attester`.
         let (instance, result) =
-            verify_bundle(&bundle, digest, VerificationPolicy::any_identity())?;
+            verify_bundle(bundle, digest, VerificationPolicy::any_identity(), root)?;
         // Both kinds are in-toto statements, which sigstore-verify checked
         // name the digest.
         let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
@@ -236,7 +245,7 @@ mod tests {
     use binstalk_downloader::remote::Client;
     use binstalk_git_repo_api::gh_api_client::GhRepo;
 
-    use super::*;
+    use super::{super::sigstore_common::instance, *};
 
     /// `GET /repos/cargo-bins/cargo-binstall/attestations/sha256:<digest>`
     /// of `cargo-binstall-x86_64-unknown-linux-musl.tgz` of v1.28.0: its
@@ -283,13 +292,19 @@ mod tests {
         Sha256Hash::from_hex(DIGEST).unwrap()
     }
 
+    /// [`GithubAttestationsVerifier::attested_by`], with the trusted root
+    /// embedded in Binstall.
+    fn attested_by(verifier: GithubAttestationsVerifier, bundle: Value) -> Result<String, String> {
+        let bundle: Bundle = serde_json::from_value(bundle).unwrap();
+        let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
+        verifier.attested_by(&bundle, &digest(), &root)
+    }
+
     #[test]
     fn release_attestation() {
         let [release, _] = bundles().try_into().unwrap();
         assert_eq!(
-            verifier("cargo-bins", "Cargo-Binstall", "v1.28.0")
-                .attested_by(release, &digest())
-                .unwrap(),
+            attested_by(verifier("cargo-bins", "Cargo-Binstall", "v1.28.0"), release).unwrap(),
             "GitHub release attestation of cargo-bins/Cargo-Binstall@v1.28.0"
         );
     }
@@ -298,9 +313,11 @@ mod tests {
     fn provenance() {
         let [_, provenance] = bundles().try_into().unwrap();
         assert_eq!(
-            verifier("cargo-bins", "cargo-binstall", "v1.28.0")
-                .attested_by(provenance, &digest())
-                .unwrap(),
+            attested_by(
+                verifier("cargo-bins", "cargo-binstall", "v1.28.0"),
+                provenance
+            )
+            .unwrap(),
             "GitHub attestation by https://github.com/cargo-bins/cargo-binstall/.github/workflows/release-cli.yml@refs/heads/main"
         );
     }
@@ -308,18 +325,18 @@ mod tests {
     #[test]
     fn other_repo() {
         for bundle in bundles() {
-            verifier("cargo-bins", "cargo-quickinstall", "v1.28.0")
-                .attested_by(bundle, &digest())
-                .unwrap_err();
+            attested_by(
+                verifier("cargo-bins", "cargo-quickinstall", "v1.28.0"),
+                bundle,
+            )
+            .unwrap_err();
         }
     }
 
     #[test]
     fn other_tag() {
         let [release, _] = bundles().try_into().unwrap();
-        verifier("cargo-bins", "cargo-binstall", "v1.27.0")
-            .attested_by(release, &digest())
-            .unwrap_err();
+        attested_by(verifier("cargo-bins", "cargo-binstall", "v1.27.0"), release).unwrap_err();
     }
 
     /// Only SLSA provenance is accepted from a workflow of the repository.
@@ -358,8 +375,7 @@ mod tests {
         );
         release["verificationMaterial"]["tlogEntries"] = tlog;
         for (bundle, instance) in [(release, "PublicGood"), (provenance, "GitHub")] {
-            let err = verifier("cargo-bins", "cargo-binstall", "v1.28.0")
-                .attested_by(bundle, &digest())
+            let err = attested_by(verifier("cargo-bins", "cargo-binstall", "v1.28.0"), bundle)
                 .unwrap_err();
             assert!(err.starts_with(&format!("{instance} instance: ")), "{err}");
         }
@@ -369,8 +385,10 @@ mod tests {
     fn other_digest() {
         let digest = Sha256Hash::new([0; 32]);
         for bundle in bundles() {
+            let bundle: Bundle = serde_json::from_value(bundle).unwrap();
+            let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
             verifier("cargo-bins", "cargo-binstall", "v1.28.0")
-                .attested_by(bundle, &digest)
+                .attested_by(&bundle, &digest, &root)
                 .unwrap_err();
         }
     }

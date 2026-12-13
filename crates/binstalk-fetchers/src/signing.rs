@@ -13,7 +13,7 @@ use crate::FetchError;
 mod github_attestations;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore;
-#[cfg(any(feature = "github-attestations", feature = "sigstore-signing"))]
+#[cfg(feature = "sigstore-signing")]
 mod sigstore_common;
 
 #[cfg(feature = "github-attestations")]
@@ -102,10 +102,16 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the Sigstore `bundle` of a package, made by `identity`
-    /// as issued by `issuer`.
+    /// as issued by `issuer`, fetching its trusted root through `client`.
     #[cfg(feature = "sigstore-signing")]
-    pub fn sigstore(bundle: &[u8], identity: String, issuer: String) -> Result<Self, FetchError> {
-        SigstoreVerifier::new(bundle, identity, issuer)
+    pub async fn sigstore(
+        bundle: &[u8],
+        identity: String,
+        issuer: String,
+        client: &binstalk_downloader::remote::Client,
+    ) -> Result<Self, FetchError> {
+        SigstoreVerifier::new(bundle, identity, issuer, client)
+            .await
             .map(Box::new)
             .map(Self::Sigstore)
     }

@@ -22,6 +22,7 @@ binstalk-types = { version = "0.13.0", path = "../binstalk-types" }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
 digest = { version = "0.10.7", optional = true }
+directories = { version = "6.0.0", optional = true }
 either = "1.11.0"
 httpdate = { version = "1.0.2", optional = true }
 itertools = "0.15.0"
@@ -29,22 +30,24 @@ leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
 minisign-verify = "0.3.2"
-pgp = { version = "0.21.1", optional = true, default-features = false }
+pgp = { version = "0.21.1", optional = true, default-features = false, features = ["pqc"] }
 rsa = { version = "0.9.10", optional = true, default-features = false }
 serde_json = { version = "1.0.149", optional = true }
-# Only verifies against the trusted roots embedded in sigstore-trust-root:
-# its `tuf` feature would fetch them with its own HTTP client.
+# Its `tuf` feature updates the trusted roots, through binstall's own
+# reqwest client.
 sigstore-verify = { version = "0.18.0", default-features = false, features = [
     "aws-lc-rs",
+    "tuf",
 ], optional = true }
-signature = { version = "2.2.0", optional = true, default-features = false }
-ssh-key = { version = "0.6.7", optional = true, default-features = false, features = [
+signature = { version = "3.0.0", optional = true, default-features = false }
+ssh-key = { version = "0.7.0", optional = true, default-features = false, features = [
     "std",
     "ed25519",
     "p256",
     "p384",
     "p521",
     "rsa",
+    "mldsa44-ed25519",
 ] }
 strum = "0.28.0"
 thiserror = "2.0.11"
@@ -62,7 +65,6 @@ binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", fea
 ] }
 # The rand version rPGP takes, to make test keys.
 rand = "0.8.5"
-ssh-encoding = { version = "0.2.0", features = ["alloc"] }
 tempfile = "3.5.0"
 
 [features]
@@ -70,14 +72,20 @@ default = ["github-attestations", "openpgp-signing", "sigstore-signing", "ssh-si
 
 quickinstall = []
 
-# Verify GitHub artifact attestations of GitHub release assets.
-github-attestations = ["dep:aws-lc-rs", "dep:serde_json", "dep:sigstore-verify"]
+# Verify GitHub artifact attestations of GitHub release assets. They are
+# Sigstore bundles, so this verifies Sigstore signatures too.
+github-attestations = ["sigstore-signing"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
 openpgp-signing = ["dep:pgp", "dep:digest", "dep:httpdate", "dep:rsa"]
 
 # Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
-sigstore-signing = ["dep:aws-lc-rs", "dep:serde_json", "dep:sigstore-verify"]
+sigstore-signing = [
+    "dep:aws-lc-rs",
+    "dep:directories",
+    "dep:serde_json",
+    "dep:sigstore-verify",
+]
 
 # Verify SSH signatures (sshsig) of packages.
 ssh-signing = ["dep:signature", "dep:ssh-key"]

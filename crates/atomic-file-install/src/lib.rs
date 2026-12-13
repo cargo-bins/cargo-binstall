@@ -1,6 +1,7 @@
 //! Atomically install a regular file or a symlink to destination,
 //! can be either noclobber (fail if destination already exists) or
-//! replacing it atomically if it exists.
+//! replacing it atomically if it exists, except for a running destination
+//! on Windows, as [`atomic_install`] says.
 
 use std::{fs, io, path::Path};
 
@@ -107,6 +108,14 @@ pub fn atomic_hard_link_file_noclobber(src: &Path, dst: &Path) -> io::Result<()>
 
 /// Atomically install a file, this atomically replace `dst` if it exists.
 ///
+/// On Windows, a running `dst` can't be replaced atomically: it is moved
+/// aside to `.{name}.old` first, so `dst` is missing for a moment.
+/// That is in the temp dir, or in the dir of `dst` if it can't be moved
+/// there, such as to another volume, or if the one there still runs. The
+/// old file is left there while it runs, to be removed by the next install
+/// that replaces a file of the same name, and maybe by Windows' temp file
+/// cleanup. If the old files in both places still run too, this fails.
+///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
     debug!(
@@ -116,28 +125,31 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
     );
 
     if let Err(err) = fs::rename(src, dst) {
-        warn!("Attempting at atomic rename failed: {err}, fallback to other methods.");
+        debug!("Attempting at atomic rename failed: {err}");
 
         #[cfg(windows)]
-        {
-            match win::replace_file(src, dst) {
-                Ok(()) => {
-                    debug!("ReplaceFileW succeeded.");
-                    return Ok(());
-                }
-                Err(err) => {
-                    warn!("ReplaceFileW failed: {err}, fallback to using tempfile plus rename")
-                }
+        let err = win::rename_replacing(src, dst, err).err();
+        #[cfg(not(windows))]
+        let err = Some(err);
+
+        if let Some(err) = err {
+            #[cfg(windows)]
+            if err.kind() == io::ErrorKind::ExecutableFileBusy {
+                // A copy would be moved in the same way, and fail the same.
+                return Err(err);
             }
+            // src and dst is not on the same filesystem/mountpoint, or the
+            // replace failed. Fallback to a copy in the parent dir of dst,
+            // which `persist` moves over a running dst the same way.
+            warn!("Atomic rename failed: {err}, fallback to using tempfile plus rename");
+            persist(copy_to_tempfile(src, dst)?, dst)?;
         }
-
-        // src and dst is not on the same filesystem/mountpoint.
-        // Fallback to a copy in the parent dir of dst.
-
-        persist(copy_to_tempfile(src, dst)?, dst)?;
     } else {
         debug!("Attempting at atomically succeeded.");
     }
+
+    #[cfg(windows)]
+    win::remove_moved_aside(dst);
 
     Ok(())
 }
@@ -146,7 +158,8 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
 /// link to it, made next to `dst` and then moved there, or a reflink or copy
 /// if hard links aren't supported there, such as across file systems.
 ///
-/// A symlink as `src` is followed, so `dst` is the file it leads to.
+/// A symlink as `src` is followed, so `dst` is the file it leads to. A
+/// running `dst` is replaced as with [`atomic_install`].
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
@@ -194,7 +207,8 @@ pub fn atomic_symlink_file_noclobber(dest: &Path, link: &Path) -> io::Result<()>
 ///
 /// If no symlink can be made, such as on Windows editions where they are
 /// disabled, `link` is a hard link to what `dest` leads to, or else a copy
-/// of it, as with [`atomic_hard_link_file`].
+/// of it, as with [`atomic_hard_link_file`]. A running `link` is replaced
+/// as with [`atomic_install`].
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
@@ -210,7 +224,12 @@ pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
     });
 
     match symlink {
-        Ok(temp_path) => persist(temp_path, link),
+        Ok(temp_path) => {
+            persist(temp_path, link)?;
+            #[cfg(windows)]
+            win::remove_moved_aside(link);
+            Ok(())
+        }
         Err(err) => {
             debug!("Creating symlink failed: {err}, fallback to hard link or copy");
             // `atomic_hard_link_file` keeps `dest`, which `atomic_install`
@@ -226,61 +245,135 @@ fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
     link.parent().unwrap_or(Path::new("")).join(dest)
 }
 
-fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
+fn persist(mut temp_path: TempPath, to: &Path) -> io::Result<()> {
     debug!("Persisting '{}' to '{}'", temp_path.display(), to.display());
-    match temp_path.persist(to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(tempfile::PathPersistError {
-            error,
-            path: temp_path,
-        }) => {
-            warn!(
-                "Failed to persist symlink '{}' to '{}': {error}, fallback to ReplaceFileW",
-                temp_path.display(),
-                to.display(),
-            );
-            win::replace_file(&temp_path, to)
-        }
-        #[cfg(not(windows))]
-        Err(err) => Err(err.into()),
+    // Not `TempPath::persist`, which marks the file temporary again on
+    // Windows if it fails, and `rename_replacing` would then move it in so.
+    let res = fs::rename(&temp_path, to);
+    #[cfg(windows)]
+    let res = res.or_else(|err| {
+        debug!("Persisting failed: {err}");
+        win::rename_replacing(&temp_path, to, err)
+    });
+    if let Err(err) = res {
+        warn!(
+            "Failed to persist '{}' to '{}': {err}",
+            temp_path.display(),
+            to.display(),
+        );
+        // `temp_path` is removed when dropped.
+        return Err(err);
     }
+    // It is `to` now.
+    temp_path.disable_cleanup(true);
+    Ok(())
 }
 
 #[cfg(windows)]
 mod win {
-    use std::{io, os::windows::ffi::OsStrExt, path::Path, ptr};
+    use std::{
+        env,
+        ffi::OsString,
+        fs, io,
+        os::windows::fs::FileTypeExt,
+        path::{Path, PathBuf},
+    };
 
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    use tracing::{debug, error};
 
-    pub(super) fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-        let mut src: Vec<_> = src.as_os_str().encode_wide().collect();
-        let mut dst: Vec<_> = dst.as_os_str().encode_wide().collect();
+    use super::parent;
 
-        // Ensure it is terminated with 0
-        src.push(0);
-        dst.push(0);
+    /// Replace `dst` with `src` after `fs::rename(src, dst)` failed with
+    /// `err`.
+    ///
+    /// A running `dst` can't be deleted or overwritten, which is
+    /// `PermissionDenied`, but can be renamed. So `dst` is moved aside first,
+    /// to [`moved_aside`], for the caller to remove with
+    /// [`remove_moved_aside`] once `src` is in its place, or the next time a
+    /// file replaces `dst`, if it is still running.
+    ///
+    /// `ReplaceFileW` does the same, but leaves `dst` behind as
+    /// `{name}~RF{random}.TMP`, which nothing removes.
+    ///
+    /// `err` is returned for any other error, and for a dir `dst`, or a
+    /// symlink or junction to one, which can't be removed as a file. If moving
+    /// `src` in fails, `dst` is moved back.
+    pub(super) fn rename_replacing(src: &Path, dst: &Path, err: io::Error) -> io::Result<()> {
+        if err.kind() != io::ErrorKind::PermissionDenied
+            || fs::symlink_metadata(dst)
+                .is_ok_and(|metadata| metadata.is_dir() || metadata.file_type().is_symlink_dir())
+        {
+            return Err(err);
+        }
+        debug!("'{}' may be running, so it is moved aside", dst.display());
 
-        // SAFETY: We use it according its doc
-        // https://learn.microsoft.com/en-nz/windows/win32/api/winbase/nf-winbase-replacefilew
-        //
-        // NOTE that this function is available since windows XP, so we don't need to
-        // lazily load this function.
-        let ret = unsafe {
-            ReplaceFileW(
-                dst.as_ptr(), // lpreplacedfilename
-                src.as_ptr(), // lpreplacementfilename
-                ptr::null(),  // lpbackupfilename, null for no backup file
-                0,            // dwreplaceflags
-                ptr::null(),  // lpexclude, unused
-                ptr::null(),  // lpreserved, unused
-            )
+        // A rename doesn't move a file to another volume, so a temp dir on
+        // another volume than `dst` fails, as does one whose old file is
+        // still running, and the dir of `dst` is tried next.
+        let [temp, beside] = moved_aside(dst)?;
+        let Some(aside) = [&temp, &beside].into_iter().find(|aside| {
+            fs::rename(dst, aside)
+                .inspect_err(|err| debug!("Moving aside to '{}' failed: {err}", aside.display()))
+                .is_ok()
+        }) else {
+            return Err(io::Error::new(
+                io::ErrorKind::ExecutableFileBusy,
+                format!(
+                    "'{}' may be running, and can't be moved aside to '{}' or '{}', which may still run too: {err}",
+                    dst.display(),
+                    temp.display(),
+                    beside.display()
+                ),
+            ));
         };
+        debug!("Moved '{}' aside to '{}'", dst.display(), aside.display());
 
-        if ret == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        fs::rename(src, dst).inspect_err(|_| {
+            // So that `dst` is not left missing.
+            if let Err(err) = fs::rename(aside, dst) {
+                error!(
+                    "'{}' is missing: failed to move it back from '{}': {err}",
+                    dst.display(),
+                    aside.display()
+                );
+            }
+        })
+    }
+
+    /// Where `dst` is moved aside to, in this order: `.{name}.old` in the
+    /// temp dir, as self-replace does, which Windows' temp file cleanup may
+    /// empty too, and in the dir of `dst`, where it doesn't run from `PATH`.
+    ///
+    /// The names are fixed, so that the next install finds them without
+    /// listing the dirs. One is moved over, unless it is still running.
+    fn moved_aside(dst: &Path) -> io::Result<[PathBuf; 2]> {
+        let name = dst.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{}` does not have a file name", dst.display()),
+            )
+        })?;
+        let mut aside = OsString::from(".");
+        aside.push(name);
+        aside.push(".old");
+        Ok([env::temp_dir().join(&aside), parent(dst)?.join(aside)])
+    }
+
+    /// Remove what `dst` was moved aside to by [`rename_replacing`] before,
+    /// unless it is still running.
+    pub(super) fn remove_moved_aside(dst: &Path) {
+        for aside in moved_aside(dst).into_iter().flatten() {
+            match fs::remove_file(&aside) {
+                Ok(()) => debug!(
+                    "Removed '{}', which was moved aside before",
+                    aside.display()
+                ),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => debug!(
+                    "Failed to remove '{}', which may still run: {err}",
+                    aside.display()
+                ),
+            }
         }
     }
 }

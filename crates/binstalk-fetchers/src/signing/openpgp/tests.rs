@@ -455,6 +455,28 @@ fn valid_signatures() {
     }
 }
 
+/// RFC 9980 post-quantum v6 keys. SLH-DSA-SHAKE-128f and 256s go through
+/// the same code, and are slower to make.
+#[test]
+fn post_quantum() {
+    let mut tampered = MESSAGE.to_vec();
+    tampered.push(b'!');
+    for (name, key_type) in [
+        ("mldsa65-ed25519", KeyType::MlDsa65Ed25519),
+        ("mldsa87-ed448", KeyType::MlDsa87Ed448),
+        ("slhdsa-shake128s", KeyType::SlhDsaShake128s),
+    ] {
+        let Fixture { key, sig, .. } = Fixture::new(generate(name, KeyVersion::V6, key_type, None));
+        assert!(verify(&key, &sig, MESSAGE).unwrap(), "{name}");
+        assert!(!verify(&key, &sig, &tampered).unwrap(), "{name}");
+        let certs = parse_certs(&key).unwrap();
+        assert!(
+            signing_keys(&certs[0]).all(|k| weak_key(k).is_none()),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn tampered_message() {
     let mut message = MESSAGE.to_vec();
@@ -525,7 +547,9 @@ fn weak_key_warning() {
         verified_message(&f.subkey.key, &f.subkey.sig)
             .weak_key
             .unwrap(),
-        format!("an Ed25519 key {subkey:X}; a P-384, P-521 or Ed448 key is recommended")
+        format!(
+            "an Ed25519 key {subkey:X}; a P-384, P-521, Ed448 or post-quantum key is recommended"
+        )
     );
 
     assert_eq!(

@@ -126,7 +126,7 @@ fn verified(cert: &SignedPublicKey, key: &dyn Key) -> Verified {
     };
     let weak_key = weak_key(key).map(|weak| {
         format!(
-            "{weak} key {:X}; a P-384, P-521 or Ed448 key is recommended",
+            "{weak} key {:X}; a P-384, P-521, Ed448 or post-quantum key is recommended",
             key.fingerprint()
         )
     });
