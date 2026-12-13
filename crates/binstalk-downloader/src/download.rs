@@ -480,6 +480,7 @@ mod test {
             [],
         )
         .unwrap();
+        let dir = tempfile::tempdir().unwrap();
         for (header, expected) in [
             (
                 "Last-Modified: Sat, 21 Nov 2026 15:42:00 GMT\r\n",
@@ -501,7 +502,7 @@ mod test {
                     download
                         .and_extract(
                             PkgFmt::Bin,
-                            ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                            ExtractDir::new(dir.path(), UnpackLimit::DEFAULT),
                         )
                         .await
                         .unwrap();
