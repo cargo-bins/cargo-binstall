@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use semver::{Comparator, Op, Version};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{self, Unexpected, Visitor},
+    de::{self, Visitor},
 };
 use strum_macros::{EnumCount, VariantArray};
 
@@ -342,6 +342,10 @@ pub enum GithubAttestations {
     No,
     IfPresent,
     Required,
+    /// Any other string: a value from a newer Binstall, or a typo. Parsed so
+    /// that a newer value in a `cfg(binstall_version_at_least)` override
+    /// doesn't fail the whole manifest.
+    Unknown,
 }
 
 impl GithubAttestations {
@@ -356,6 +360,7 @@ impl Serialize for GithubAttestations {
             Self::No => serializer.serialize_bool(false),
             Self::IfPresent => serializer.serialize_str("if-present"),
             Self::Required => serializer.serialize_bool(true),
+            Self::Unknown => serializer.serialize_str("unknown"),
         }
     }
 }
@@ -380,10 +385,10 @@ impl<'de> Deserialize<'de> for GithubAttestations {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                match v {
-                    "if-present" => Ok(GithubAttestations::IfPresent),
-                    _ => Err(E::invalid_value(Unexpected::Str(v), &self)),
-                }
+                Ok(match v {
+                    "if-present" => GithubAttestations::IfPresent,
+                    _ => GithubAttestations::Unknown,
+                })
             }
         }
 
@@ -464,9 +469,13 @@ mod tests {
             assert_eq!(parsed, expected);
             assert_eq!(serde_json::to_value(parsed).unwrap(), value);
         }
+        assert_eq!(
+            signing(json!({ "github-attestations": "yes" })).github_attestations,
+            GithubAttestations::Unknown
+        );
         let err = serde_json::from_value::<PkgSigning>(json!({
             "algorithm": "minisign",
-            "github-attestations": "yes",
+            "github-attestations": 1,
         }))
         .unwrap_err();
         assert!(err.to_string().contains(r#"true, false or "if-present""#));

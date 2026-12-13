@@ -194,6 +194,14 @@ impl super::Fetcher for GhCrateMeta {
         {
             return Err(FetchError::UnknownSigningAlgorithm);
         }
+        if self.signature_policy != SignaturePolicy::Ignore
+            && meta
+                .signing
+                .as_ref()
+                .is_some_and(|signing| signing.github_attestations == GithubAttestations::Unknown)
+        {
+            return Err(FetchError::UnknownGithubAttestations);
+        }
         let pkg_url = meta.pkg_url.as_deref().map(Template::parse).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
@@ -680,12 +688,20 @@ impl GhCrateMetaFound {
                 if verifier.is_none() {
                     debug!(
                         url=%self.resolved.url,
-                        "Not checking GitHub attestations: not a GitHub release asset, or built without the `github-attestations` feature"
+                        "Not checking GitHub attestations: {}",
+                        if cfg!(feature = "github-attestations") {
+                            "not a GitHub release asset"
+                        } else {
+                            "built without the `github-attestations` feature"
+                        }
                     );
                 }
                 verifier
             }
-            GithubAttestations::Required => Some(github_attestations(&self.resolved)?),
+            // `find` refuses `Unknown`.
+            GithubAttestations::Required | GithubAttestations::Unknown => {
+                Some(github_attestations(&self.resolved)?)
+            }
         };
         let Self { fetcher, resolved } = self;
         trace!(?resolved, "preparing to fetch");

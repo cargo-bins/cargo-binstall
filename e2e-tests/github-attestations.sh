@@ -78,3 +78,18 @@ if grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F 
     echo "v1.15.0 has no GitHub attestation to verify"
     exit 1
 fi
+
+# A misspelled value refuses the package instead of being ignored.
+sed -i.bak 's/^github-attestations = "if-present"$/github-attestations = "requried"/' \
+    "$root/v1.15.0/Cargo.toml"
+grep -Fx 'github-attestations = "requried"' "$root/v1.15.0/Cargo.toml"
+set +e
+install "$1" "$root/v1.15.0/Cargo.toml"
+exit_code="$?"
+set -e
+
+if [ "$exit_code" = 0 ]; then
+    echo "Expected a misspelled github-attestations to fail"
+    exit 1
+fi
+grep -F "setting is misspelled or from a newer Binstall" "$log"
