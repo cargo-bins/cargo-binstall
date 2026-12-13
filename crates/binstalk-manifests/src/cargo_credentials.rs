@@ -29,7 +29,7 @@ impl Credentials {
         let mut reader = reader;
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents)?;
-        let credentials: Credentials = toml_edit::de::from_slice(&contents)?;
+        let credentials: Credentials = toml::from_slice(&contents)?;
         Ok(credentials)
     }
 
@@ -80,18 +80,12 @@ pub enum CredentialsLoadError {
     Io(#[from] io::Error),
 
     #[error("Failed to deserialize toml: {0}")]
-    TomlParse(Box<toml_edit::de::Error>),
+    TomlParse(Box<toml::de::Error>),
 }
 
-impl From<toml_edit::de::Error> for CredentialsLoadError {
-    fn from(e: toml_edit::de::Error) -> Self {
+impl From<toml::de::Error> for CredentialsLoadError {
+    fn from(e: toml::de::Error) -> Self {
         CredentialsLoadError::TomlParse(Box::new(e))
-    }
-}
-
-impl From<toml_edit::TomlError> for CredentialsLoadError {
-    fn from(e: toml_edit::TomlError) -> Self {
-        CredentialsLoadError::TomlParse(Box::new(e.into()))
     }
 }
 

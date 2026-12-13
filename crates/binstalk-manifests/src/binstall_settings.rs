@@ -190,7 +190,7 @@ pub enum SettingsError {
     },
 
     #[error("failed to write settings: {0}")]
-    Serialize(#[from] toml_edit::ser::Error),
+    Serialize(#[from] toml::ser::Error),
 }
 
 impl SettingsError {
@@ -268,9 +268,9 @@ where
     }
 
     fn write(&self, file: &mut File, path: &Path) -> Result<(), SettingsError> {
-        // It may hold a mirror's credentials. Best effort: toml_edit's own
+        // It may hold a mirror's credentials. Best effort: toml's own
         // copies while serializing aren't zeroed.
-        let settings = Zeroizing::new(toml_edit::ser::to_string_pretty(self)?);
+        let settings = Zeroizing::new(toml::to_string_pretty(self)?);
         file.write_all(settings.as_bytes())
             .and_then(|()| file.set_len(settings.len().try_into().unwrap()))
             .map_err(SettingsError::io(path))
@@ -279,7 +279,7 @@ where
     fn read_from_file(file: &mut File, path: &Path) -> Result<Self, SettingsError> {
         // It may hold a mirror's credentials, so it's zeroed. Sized for the
         // file so that it doesn't grow, which would leave copies behind. Best
-        // effort: toml_edit's parsed values, and the whole file in its errors,
+        // effort: toml's parsed values, and the whole file in its errors,
         // aren't zeroed.
         let len = file.metadata().map_err(SettingsError::io(path))?.len();
         let mut settings =
@@ -287,7 +287,7 @@ where
         file.read_to_string(&mut settings)
             .map_err(SettingsError::io(path))?;
 
-        toml_edit::de::from_str(&settings).map_err(|err| SettingsError::Invalid {
+        toml::from_str(&settings).map_err(|err| SettingsError::Invalid {
             path: path.into(),
             line: err
                 .span()
@@ -307,22 +307,18 @@ mod test {
 [mirrors]
 "https://github.com/" = "https://user:p%40ss@artifactory.example.com/github/"
 "#;
-        let settings: Settings = toml_edit::de::from_str(toml).unwrap();
+        let settings: Settings = toml::from_str(toml).unwrap();
         assert_eq!(settings.mirrors.len(), 1);
         // Logged without the password.
         assert!(!format!("{settings:?}").contains("p%40ss"));
         // `Settings::save` writes it back as it was.
-        assert!(toml_edit::ser::to_string(&settings).unwrap().contains(
+        assert!(toml::to_string(&settings).unwrap().contains(
             r#""https://github.com/" = "https://user:p%40ss@artifactory.example.com/github/""#
         ));
 
         // Not written when there are none.
-        let settings: Settings = toml_edit::de::from_str("").unwrap();
-        assert!(
-            !toml_edit::ser::to_string(&settings)
-                .unwrap()
-                .contains("mirrors")
-        );
+        let settings: Settings = toml::from_str("").unwrap();
+        assert!(!toml::to_string(&settings).unwrap().contains("mirrors"));
     }
 
     #[test]

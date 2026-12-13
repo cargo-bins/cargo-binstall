@@ -57,7 +57,7 @@ impl<'v1> CratesToml<'v1> {
             if vec.is_empty() {
                 Ok(CratesToml::default())
             } else {
-                toml_edit::de::from_slice(&vec).map_err(CratesTomlParseError::from)
+                toml::from_slice(&vec).map_err(CratesTomlParseError::from)
             }
         }
 
@@ -92,7 +92,7 @@ impl<'v1> CratesToml<'v1> {
             this: &CratesToml<'_>,
             writer: &mut dyn io::Write,
         ) -> Result<(), CratesTomlParseError> {
-            let data = toml_edit::ser::to_string_pretty(&this)?;
+            let data = toml::to_string_pretty(&this)?;
             writer.write_all(data.as_bytes())?;
             Ok(())
         }
@@ -216,10 +216,10 @@ pub enum CratesTomlParseError {
     Io(#[from] io::Error),
 
     #[error("Failed to deserialize toml: {0}")]
-    TomlParse(Box<toml_edit::de::Error>),
+    TomlParse(Box<toml::de::Error>),
 
     #[error("Failed to serialie toml: {0}")]
-    TomlWrite(Box<toml_edit::ser::Error>),
+    TomlWrite(Box<toml::ser::Error>),
 
     #[error(transparent)]
     CvsParse(Box<CvsParseError>),
@@ -231,14 +231,14 @@ impl From<CvsParseError> for CratesTomlParseError {
     }
 }
 
-impl From<toml_edit::ser::Error> for CratesTomlParseError {
-    fn from(e: toml_edit::ser::Error) -> Self {
+impl From<toml::ser::Error> for CratesTomlParseError {
+    fn from(e: toml::ser::Error) -> Self {
         CratesTomlParseError::TomlWrite(Box::new(e))
     }
 }
 
-impl From<toml_edit::de::Error> for CratesTomlParseError {
-    fn from(e: toml_edit::de::Error) -> Self {
+impl From<toml::de::Error> for CratesTomlParseError {
+    fn from(e: toml::de::Error) -> Self {
         CratesTomlParseError::TomlParse(Box::new(e))
     }
 }

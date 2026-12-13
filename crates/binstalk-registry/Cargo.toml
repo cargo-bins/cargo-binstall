@@ -43,7 +43,7 @@ url = "2.5.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-toml_edit = { version = "0.25.1", features = ["serde"] }
+toml = { version = "1.0.0", default-features = false, features = ["std", "serde", "parse", "display"] }
 binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", default-features = false, features = [
     "rustls",
 ] }
