@@ -154,7 +154,7 @@ Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binsta
 To stop trusting a key or subkey, remove it from `pubkey`.
 Revoking it in GnuPG only changes your keyring, but a fresh `gpg --armor --export` carries the revocation, and Binstall skips revoked keys and subkeys, so pasting that in works too.
 When installing an older version of a crate signed with OpenPGP, Binstall also downloads the newest version's `.crate` (whatever `min-publish-age` says, since revocations only reduce trust), and applies the revocations in its `pubkey` that the revoked key made to the older version's keys. So publishing a new version with the revoked key exported again also stops older versions from trusting it.
-A key revoked as compromised, or without a reason, is no longer trusted at all, but one revoked as superseded or retired (`gpg --gen-revoke`'s "Key has been superseded" or "Key is no longer used") is still trusted for signatures made before the revocation, so older versions keep installing after a key rotation.
+A key revoked as compromised, or without a reason, is no longer trusted at all, but one revoked as superseded or retired (`gpg --gen-revoke`'s "Key is superseded" or "Key is no longer used") is still trusted for signatures made before the revocation, so older versions keep installing after a key rotation.
 Only versions that aren't yanked count as the newest, so yanking it also drops its revocations.
 Nothing else is taken from it, so removing a key there doesn't affect older versions.
 Signatures that have expired (`gpg --default-sig-expire`) are rejected.

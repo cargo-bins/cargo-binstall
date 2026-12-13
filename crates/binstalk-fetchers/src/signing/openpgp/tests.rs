@@ -639,9 +639,10 @@ fn gnupg() {
     check(uid);
 }
 
-/// Scratch tests for the re-review (not committed).
+/// Subkey revocations made by another key, several revocations of one key,
+/// and the subkeys of a superseded primary key.
 #[test]
-fn review2_scratch() {
+fn revocation_combinations() {
     let f = &*FIXTURES;
     let verifier = |pubkey: &str, sig: &[u8], other: &[&str]| {
         let revocations = OpenPgpRevocations::new("foo v2.0.0".into(), other.iter().copied());
@@ -675,7 +676,7 @@ fn review2_scratch() {
             .unwrap()
     };
 
-    // (a) A subkey revocation not made by the primary key is ignored.
+    // A subkey revocation not made by the primary key is ignored.
     {
         let secret = &f.revoked_subkey.secret;
         let other = &f.ed25519.secret.primary_key;
@@ -687,13 +688,14 @@ fn review2_scratch() {
             .unwrap();
         subkey.signatures.push(forged);
         let unrevoked = armored(&secret.to_public_key());
-        assert!(
-            accepted(&unrevoked, &f.revoked_subkey.sig, &[&armored(&cert)]),
-            "a"
-        );
+        assert!(accepted(
+            &unrevoked,
+            &f.revoked_subkey.sig,
+            &[&armored(&cert)]
+        ),);
     }
 
-    // (b) Superseded, then compromised: the hard one wins.
+    // Superseded, then compromised: the hard one wins.
     {
         let secret = &f.revoked.secret;
         let mut cert = secret.to_public_key();
@@ -706,11 +708,11 @@ fn review2_scratch() {
         let both = armored(&cert);
         let unrevoked = armored(&secret.to_public_key());
         let sig = f.revoked.sign_with(at(0));
-        assert!(verifier(&both, &sig, &[]).is_err(), "b own");
-        assert!(verifier(&unrevoked, &sig, &[&both]).is_err(), "b newest");
+        assert!(verifier(&both, &sig, &[]).is_err());
+        assert!(verifier(&unrevoked, &sig, &[&both]).is_err());
     }
 
-    // (c) Primary key superseded: its subkeys' later signatures are refused.
+    // Primary key superseded: its subkeys' later signatures are refused.
     {
         let secret = &f.revoked_subkey.secret;
         let mut cert = secret.to_public_key();
@@ -718,13 +720,7 @@ fn review2_scratch() {
         cert.details.revocation_signatures.push(s);
         let pubkey = armored(&cert);
         let sub = &secret.secret_subkeys[0].key;
-        assert!(
-            accepted(&pubkey, &sign_with(sub, MESSAGE, at(0)), &[]),
-            "c before"
-        );
-        assert!(
-            verifier(&pubkey, &sign_with(sub, MESSAGE, at(60)), &[]).is_err(),
-            "c after"
-        );
+        assert!(accepted(&pubkey, &sign_with(sub, MESSAGE, at(0)), &[]),);
+        assert!(verifier(&pubkey, &sign_with(sub, MESSAGE, at(60)), &[]).is_err(),);
     }
 }
