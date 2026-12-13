@@ -2,12 +2,14 @@
 //! with [rPGP](https://github.com/rpgp/rpgp).
 //!
 //! The public keys come from the crate's own `Cargo.toml`, so every key and
-//! subkey in it is trusted as is, unless it carries a revocation signature:
-//! binding signatures are not checked. A key must not have expired when the
-//! signature was made, nor when the package was uploaded; a signature must
-//! not have expired when the package was uploaded, or now if its server
-//! doesn't say when that was. Only binary-document signatures over SHA-256 or
-//! stronger are accepted.
+//! subkey in it is trusted as is, unless it is revoked, there or, with
+//! `--check-openpgp-revocations`, where its owner publishes it: binding
+//! signatures are not checked. A key revoked as superseded or retired is only
+//! untrusted for signatures made after that. A key must not have expired
+//! when the signature was made, nor when the package was uploaded; a
+//! signature must not have expired when the package was uploaded, or now if
+//! its server doesn't say when that was. Only binary-document signatures over
+//! SHA-256 or stronger are accepted.
 //!
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
 
@@ -17,13 +19,16 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use binstalk_downloader::download::DataVerifier;
+use binstalk_downloader::{download::DataVerifier, remote::Client};
 use bytes::Bytes;
 use httpdate::HttpDate;
 use itertools::Itertools;
 use pgp::{
-    composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
-    packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
+    composed::{Deserializable, DetachedSignature, SignedPublicKey},
+    packet::{
+        RevocationCode, Signature, SignatureType, SignatureVersion, SignatureVersionSpecific,
+        SubpacketType,
+    },
     types::{EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, Timestamp, VerifyingKey},
 };
 use rsa::traits::PublicKeyParts;
@@ -38,7 +43,8 @@ type Hasher = Box<dyn digest::DynDigest + Send>;
 const MAX_SIGNATURES: usize = 16;
 
 pub struct OpenPgpVerifier {
-    /// The certificates in the package's `pubkey` that aren't revoked.
+    /// The certificates in the package's `pubkey` that aren't revoked for
+    /// every signature.
     certs: Vec<SignedPublicKey>,
     signatures: Vec<Signature>,
     /// When the crate version was published, see [`Self::set_pubtime`].
@@ -56,17 +62,65 @@ struct Verified {
 
 impl OpenPgpVerifier {
     pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
+        Self::with_revocations(pubkey, signature, &[])
+    }
+
+    /// [`Self::new`], with the revocations of the keys that could have made
+    /// `signature` where their owners publish them, see [`published`].
+    pub async fn with_published_revocations(
+        client: &Client,
+        pubkey: &str,
+        signature: &[u8],
+    ) -> Result<Self, FetchError> {
+        Self::with_lookup(pubkey, signature, async |signers| {
+            published::published_keys(client, signers).await
+        })
+        .await
+    }
+
+    /// [`Self::with_revocations`], with the keys `lookup` finds for the
+    /// certificates that could have made `signature`.
+    async fn with_lookup(
+        pubkey: &str,
+        signature: &[u8],
+        lookup: impl AsyncFnOnce(&[&SignedPublicKey]) -> Vec<SignedPublicKey>,
+    ) -> Result<Self, FetchError> {
+        let signers = signers(pubkey, signature);
+        let signers: Vec<_> = signers.iter().collect();
+        let published_keys = lookup(&signers).await;
+        Self::with_revocations(pubkey, signature, &published_keys)
+    }
+
+    /// The revocations in `published_keys`, the keys as their owners publish
+    /// them, apply to the keys in `pubkey` too, if made by them.
+    fn with_revocations(
+        pubkey: &str,
+        signature: &[u8],
+        published_keys: &[SignedPublicKey],
+    ) -> Result<Self, FetchError> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
         let mut certs = parse_certs(pubkey).map_err(|err| {
             error!("Package public key is invalid: {err}");
             FetchError::InvalidSignature
         })?;
         // `pubkey` is trusted, so a revocation in it is enough. Revoked
-        // subkeys are skipped by `signing_keys`.
+        // subkeys, and keys revoked as superseded or retired, are skipped by
+        // `signing_keys`.
         certs.retain(|cert| {
-            let revoked = !cert.details.revocation_signatures.is_empty();
+            let revoked = is_revoked(cert);
             if revoked {
                 warn!("Package public key {:X} is revoked", cert.fingerprint());
+            }
+            !revoked
+        });
+        add_revocations(&mut certs, published_keys);
+        certs.retain(|cert| {
+            let revoked = is_revoked(cert);
+            if revoked {
+                warn!(
+                    "Package public key {:X} is revoked where its owner publishes it",
+                    cert.fingerprint()
+                );
             }
             !revoked
         });
@@ -87,10 +141,22 @@ impl OpenPgpVerifier {
         let signatures: Vec<_> = signatures
             .into_iter()
             .filter(|signature| match check_signature(signature) {
-                Ok(()) => certs
-                    .iter()
-                    .flat_map(signing_keys)
-                    .any(|k| may_be_made_by(signature, k)),
+                Ok(()) => {
+                    let by = |at| {
+                        certs
+                            .iter()
+                            .flat_map(|cert| signing_keys(cert, at))
+                            .any(|k| may_be_made_by(signature, k))
+                    };
+                    let usable = by(made(signature));
+                    // Only a superseded or retired key would have made it.
+                    if !usable && by(Timestamp::default()) {
+                        rejected.push(
+                            "a signature was made after its key was superseded or retired".into(),
+                        );
+                    }
+                    usable
+                }
                 Err(reason) => {
                     rejected.push(reason);
                     false
@@ -299,17 +365,78 @@ fn signing_key_expired(cert: &SignedPublicKey, key: &dyn Key, at: SystemTime) ->
         })
 }
 
-/// The primary key and the subkeys that aren't revoked.
-fn signing_keys(cert: &SignedPublicKey) -> impl Iterator<Item = &dyn Key> {
-    let subkeys = cert.public_subkeys.iter().filter(|k| !is_revoked(k));
-    std::iter::once(cert as &dyn Key).chain(subkeys.map(|k| k as &dyn Key))
+/// Copy the revocations of the keys and subkeys in `other`, the keys as their
+/// owners publish them, onto the same keys and subkeys in `certs`, if they
+/// are made by the key in `certs`. Nothing else is taken from `other`.
+fn add_revocations(certs: &mut [SignedPublicKey], other: &[SignedPublicKey]) {
+    for cert in certs {
+        let fingerprint = cert.fingerprint();
+        let same = other.iter().filter(|o| o.fingerprint() == fingerprint);
+        let revocations: Vec<_> = same
+            .flat_map(|o| &o.details.revocation_signatures)
+            .filter(|s| s.verify_key(&cert.primary_key).is_ok())
+            .cloned()
+            .collect();
+        cert.details.revocation_signatures.extend(revocations);
+
+        for subkey in &mut cert.public_subkeys {
+            let fingerprint = subkey.key.fingerprint();
+            let revocations = other
+                .iter()
+                .flat_map(|o| &o.public_subkeys)
+                .filter(|o| o.key.fingerprint() == fingerprint)
+                .flat_map(|o| &o.signatures)
+                .filter(|s| {
+                    s.typ() == Some(SignatureType::SubkeyRevocation)
+                        && s.verify_subkey_binding(&cert.primary_key, &subkey.key)
+                            .is_ok()
+                });
+            subkey.signatures.extend(revocations.cloned());
+        }
+    }
 }
 
-fn is_revoked(subkey: &SignedPublicSubKey) -> bool {
-    subkey
-        .signatures
-        .iter()
-        .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
+/// Since when signatures by a key aren't trusted, as its revocations say, if
+/// they don't. A key revoked as superseded or retired made the signatures
+/// before that (RFC 9580 section 5.2.3.31), but one revoked otherwise, or
+/// without a reason, may have been compromised: then it is the epoch.
+fn revoked_since<'a>(revocations: impl IntoIterator<Item = &'a Signature>) -> Option<Timestamp> {
+    revocations
+        .into_iter()
+        .map(|revocation| match revocation.revocation_reason_code() {
+            Some(RevocationCode::KeySuperseded | RevocationCode::KeyRetired) => {
+                revocation.created().unwrap_or_default()
+            }
+            _ => Timestamp::default(),
+        })
+        .min()
+}
+
+/// When `signature` was made. `check_signature` made sure it says.
+fn made(signature: &Signature) -> Timestamp {
+    signature.created().unwrap_or_default()
+}
+
+/// Whether `cert` is revoked for every signature, not just for those made
+/// after it was superseded or retired.
+fn is_revoked(cert: &SignedPublicKey) -> bool {
+    revoked_since(&cert.details.revocation_signatures) == Some(Timestamp::default())
+}
+
+/// The primary key and the subkeys that weren't revoked at `made`, when a
+/// signature was made.
+fn signing_keys(cert: &SignedPublicKey, made: Timestamp) -> impl Iterator<Item = &dyn Key> {
+    let trusted = move |revoked_since: Option<Timestamp>| revoked_since.is_none_or(|t| made < t);
+    let primary = trusted(revoked_since(&cert.details.revocation_signatures));
+    let subkeys = cert.public_subkeys.iter().filter(move |subkey| {
+        let revocations = subkey
+            .signatures
+            .iter()
+            .filter(|s| s.typ() == Some(SignatureType::SubkeyRevocation));
+        primary && trusted(revoked_since(revocations))
+    });
+    let primary = primary.then_some(cert as &dyn Key);
+    primary.into_iter().chain(subkeys.map(|k| k as &dyn Key))
 }
 
 trait Key: KeyDetails + VerifyingKey {}
@@ -452,7 +579,7 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
                 continue;
             };
             let signed_by = certs.iter().enumerate().find_map(|(i, cert)| {
-                signing_keys(cert)
+                signing_keys(cert, made(signature))
                     .find(|k| {
                         may_be_made_by(signature, *k)
                             && k.verify(config.hash_alg, &hash, bytes).is_ok()
@@ -516,6 +643,24 @@ fn finish_hash(signature: &Signature, mut hasher: Hasher) -> Option<Box<[u8]>> {
     hash.starts_with(&signature.signed_hash_value()?)
         .then_some(hash)
 }
+
+/// The certificates in `pubkey` whose keys could have made one of the
+/// signatures in `signature`, none if either is invalid.
+fn signers(pubkey: &str, signature: &[u8]) -> Vec<SignedPublicKey> {
+    let (Ok(certs), Ok(signatures)) = (parse_certs(pubkey), parse_signatures(signature)) else {
+        return Vec::new();
+    };
+    certs
+        .into_iter()
+        .filter(|cert| {
+            signatures.iter().any(|signature| {
+                signing_keys(cert, made(signature)).any(|key| may_be_made_by(signature, key))
+            })
+        })
+        .collect()
+}
+
+mod published;
 
 #[cfg(test)]
 mod tests;

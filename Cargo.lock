@@ -462,6 +462,7 @@ dependencies = [
  "digest 0.10.7",
  "directories",
  "either",
+ "futures-util",
  "httpdate",
  "itertools",
  "jiff",

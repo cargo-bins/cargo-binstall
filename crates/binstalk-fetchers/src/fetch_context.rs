@@ -57,6 +57,8 @@ pub struct FetchContext {
     pub(crate) keep_extracted: bool,
     /// The install's temp dir, which packages are extracted in.
     pub(crate) temp_dir: Option<WeakTempDir>,
+    /// See [`FetchContext::check_published_revocations`].
+    pub(crate) check_published_revocations: bool,
 }
 
 impl fmt::Debug for FetchContext {
@@ -69,6 +71,14 @@ impl FetchContext {
     /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub fn keep_extracted(mut self, keep: bool) -> Self {
         self.keep_extracted = keep;
+        self
+    }
+
+    /// Also look up the OpenPGP keys packages are signed with where their
+    /// owners publish them (their email domains' Web Key Directory and
+    /// keys.openpgp.org), and apply the revocations found there.
+    pub fn check_published_revocations(mut self, check: bool) -> Self {
+        self.check_published_revocations = check;
         self
     }
 

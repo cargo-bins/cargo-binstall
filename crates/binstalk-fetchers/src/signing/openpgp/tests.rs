@@ -155,9 +155,9 @@ const DAY: Duration = Duration::from_hours(24);
 
 /// A key, its certificate and a signature of [`MESSAGE`] by its signing
 /// subkey if it has one, else by its primary key.
-struct Fixture {
+pub(super) struct Fixture {
     secret: SignedSecretKey,
-    key: String,
+    pub(super) key: String,
     sig: Vec<u8>,
 }
 
@@ -191,10 +191,10 @@ impl Fixture {
     }
 }
 
-struct Fixtures {
-    ed25519: Fixture,
+pub(super) struct Fixtures {
+    pub(super) ed25519: Fixture,
     rsa3072: Fixture,
-    nistp256: Fixture,
+    pub(super) nistp256: Fixture,
     nistp384: Fixture,
     nistp521: Fixture,
     secp256k1: Fixture,
@@ -205,7 +205,7 @@ struct Fixtures {
     v6: Fixture,
     rsa1024: Fixture,
     dsa1024: Fixture,
-    revoked: Fixture,
+    pub(super) revoked: Fixture,
     revoked_subkey: Fixture,
     /// Keys that expire a day after they were made, signed then: the primary
     /// key, the subkey, and the primary key of one signed by its subkey.
@@ -220,7 +220,7 @@ struct Fixtures {
     two_certs: String,
 }
 
-static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
+pub(super) static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
     use KeyVersion::{V4, V6};
 
     let key = |name, key_type| Fixture::new(generate(name, V4, key_type, None));
@@ -476,7 +476,7 @@ fn post_quantum() {
         assert!(!verify(&key, &sig, &tampered).unwrap(), "{name}");
         let certs = parse_certs(&key).unwrap();
         assert!(
-            signing_keys(&certs[0]).all(|k| weak_key(k).is_none()),
+            signing_keys(&certs[0], Timestamp::now()).all(|k| weak_key(k).is_none()),
             "{name}"
         );
     }
@@ -526,7 +526,9 @@ fn weak_keys() {
     // What each signing key of the certificate is warned about.
     let weak = |key: &str| {
         let certs = parse_certs(key).unwrap();
-        signing_keys(&certs[0]).map(weak_key).collect::<Vec<_>>()
+        signing_keys(&certs[0], Timestamp::now())
+            .map(weak_key)
+            .collect::<Vec<_>>()
     };
     let some = |s: &str| Some(s.to_owned());
     assert_eq!(weak(&f.ed25519.key), [some("an Ed25519")]);
@@ -748,6 +750,116 @@ fn signature_verifier_pubtime() {
     assert_eq!(published(None), None);
 }
 
+/// Revocations in the published keys apply too, if made by the key.
+#[test]
+fn published_revocations() {
+    let f = &*FIXTURES;
+    let verifier = |pubkey: &str, sig: &[u8], other: &[&str]| {
+        let other: Vec<_> = other
+            .iter()
+            .flat_map(|p| parse_certs(p).unwrap_or_default())
+            .collect();
+        OpenPgpVerifier::with_revocations(pubkey, sig, &other)
+    };
+    let accepted = |pubkey: &str, sig: &[u8], other: &[&str]| {
+        let verifier = verifier(pubkey, sig, other).unwrap();
+        let mut data_verifier = verifier.data_verifier();
+        data_verifier.update(&Bytes::from_static(MESSAGE));
+        data_verifier.validate()
+    };
+
+    for revoked in [&f.revoked, &f.revoked_subkey] {
+        let unrevoked = armored(&revoked.secret.to_public_key());
+        assert!(accepted(&unrevoked, &revoked.sig, &[]));
+        assert!(verifier(&unrevoked, &revoked.sig, &[&revoked.key]).is_err());
+        // Other keys, and invalid ones, change nothing.
+        assert!(accepted(
+            &unrevoked,
+            &revoked.sig,
+            &[&f.ed25519.key, "junk"]
+        ));
+    }
+
+    // Revocations not made by the key are ignored.
+    let secret = &f.revoked.secret;
+    let other = &f.ed25519.secret.primary_key;
+    let mut cert = secret.to_public_key();
+    let forged = revocation(other, SignatureType::KeyRevocation)
+        .sign_key(other, &Password::empty(), &cert.primary_key)
+        .unwrap();
+    cert.details.revocation_signatures.push(forged);
+    let unrevoked = armored(&secret.to_public_key());
+    assert!(accepted(&unrevoked, &f.revoked.sig, &[&armored(&cert)]));
+
+    // A key superseded or retired made the signatures before that.
+    let key = &secret.primary_key;
+    let made = |secs| {
+        f.revoked.sign_with(|c| {
+            c.hashed_subpackets[0] = Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Timestamp::from_secs(created().as_secs() + secs),
+            ))
+            .unwrap();
+        })
+    };
+    for code in [RevocationCode::KeySuperseded, RevocationCode::KeyRetired] {
+        let mut cert = secret.to_public_key();
+        let mut config = revocation(key, SignatureType::KeyRevocation);
+        config.hashed_subpackets = [
+            SubpacketData::SignatureCreationTime(Timestamp::from_secs(created().as_secs() + 60)),
+            SubpacketData::RevocationReason(code, "rotated".into()),
+        ]
+        .into_iter()
+        .map(|data| Subpacket::regular(data).unwrap())
+        .collect();
+        let soft = config
+            .sign_key(key, &Password::empty(), &cert.primary_key)
+            .unwrap();
+        cert.details.revocation_signatures.push(soft);
+        let soft = armored(&cert);
+        for pubkey in [&soft, &unrevoked] {
+            let other: &[&str] = if pubkey == &soft { &[] } else { &[&soft] };
+            assert!(accepted(pubkey, &made(0), other));
+            assert!(verifier(pubkey, &made(60), other).is_err());
+        }
+    }
+}
+
+/// The keys that could have made the signature are looked up, and the
+/// revocations found apply.
+#[tokio::test]
+async fn published_lookup() {
+    let f = &*FIXTURES;
+    let rsa = parse_certs(&f.rsa3072.key).unwrap()[0].fingerprint();
+    let verifier = OpenPgpVerifier::with_lookup(&f.two_certs, &f.rsa3072.sig, async |signers| {
+        let signers: Vec<_> = signers.iter().map(|cert| cert.fingerprint()).collect();
+        assert_eq!(signers, [rsa]);
+        Vec::new()
+    });
+    assert!(verifier.await.is_ok());
+
+    let revoked = &f.revoked;
+    let unrevoked = armored(&revoked.secret.to_public_key());
+    let verifier = OpenPgpVerifier::with_lookup(&unrevoked, &revoked.sig, async |_| Vec::new());
+    assert!(verifier.await.is_ok());
+    let verifier = OpenPgpVerifier::with_lookup(&unrevoked, &revoked.sig, async |_| {
+        parse_certs(&revoked.key).unwrap()
+    });
+    assert!(verifier.await.is_err());
+}
+
+/// Only the keys that could have made the signature are looked up.
+#[test]
+fn signers_of_signature() {
+    let f = &*FIXTURES;
+    let found = signers(&f.two_certs, &f.rsa3072.sig);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        armored(&found[0]),
+        armored(&f.rsa3072.secret.to_public_key())
+    );
+    assert!(signers(&f.two_certs, b"junk").is_empty());
+}
+
 #[test]
 fn malformed() {
     let f = &*FIXTURES;
@@ -850,4 +962,93 @@ fn gnupg() {
         .trim_matches(':');
     run(&["--quick-add-key", fingerprint, "ed25519", "sign", "never"]);
     check(uid);
+}
+
+/// Subkey revocations made by another key, several revocations of one key,
+/// and the subkeys of a superseded primary key.
+#[test]
+fn revocation_combinations() {
+    let f = &*FIXTURES;
+    let verifier = |pubkey: &str, sig: &[u8], other: &[&str]| {
+        let other: Vec<_> = other
+            .iter()
+            .flat_map(|p| parse_certs(p).unwrap_or_default())
+            .collect();
+        OpenPgpVerifier::with_revocations(pubkey, sig, &other)
+    };
+    let accepted = |pubkey: &str, sig: &[u8], other: &[&str]| {
+        let verifier = verifier(pubkey, sig, other).unwrap();
+        let mut data_verifier = verifier.data_verifier();
+        data_verifier.update(&Bytes::from_static(MESSAGE));
+        data_verifier.validate()
+    };
+    let at = |secs| {
+        move |c: &mut SignatureConfig| {
+            c.hashed_subpackets[0] = Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Timestamp::from_secs(created().as_secs() + secs),
+            ))
+            .unwrap();
+        }
+    };
+    let soft = |key: &pgp::composed::SignedSecretKey, cert: &SignedPublicKey| {
+        let mut config = revocation(&key.primary_key, SignatureType::KeyRevocation);
+        config.hashed_subpackets = [
+            SubpacketData::SignatureCreationTime(Timestamp::from_secs(created().as_secs() + 60)),
+            SubpacketData::RevocationReason(RevocationCode::KeySuperseded, "rotated".into()),
+        ]
+        .into_iter()
+        .map(|data| Subpacket::regular(data).unwrap())
+        .collect();
+        config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()
+    };
+
+    // A subkey revocation not made by the primary key is ignored.
+    {
+        let secret = &f.revoked_subkey.secret;
+        let other = &f.ed25519.secret.primary_key;
+        let mut cert = secret.to_public_key();
+        let primary = cert.primary_key.clone();
+        let subkey = &mut cert.public_subkeys[0];
+        let forged = revocation(other, SignatureType::SubkeyRevocation)
+            .sign_subkey_binding(other, &primary, &Password::empty(), &subkey.key)
+            .unwrap();
+        subkey.signatures.push(forged);
+        let unrevoked = armored(&secret.to_public_key());
+        assert!(accepted(
+            &unrevoked,
+            &f.revoked_subkey.sig,
+            &[&armored(&cert)]
+        ));
+    }
+
+    // Superseded, then compromised: the hard one wins.
+    {
+        let secret = &f.revoked.secret;
+        let mut cert = secret.to_public_key();
+        let s = soft(secret, &cert);
+        cert.details.revocation_signatures.push(s);
+        let hard = revocation(&secret.primary_key, SignatureType::KeyRevocation)
+            .sign_key(&secret.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap();
+        cert.details.revocation_signatures.push(hard);
+        let both = armored(&cert);
+        let unrevoked = armored(&secret.to_public_key());
+        let sig = f.revoked.sign_with(at(0));
+        assert!(verifier(&both, &sig, &[]).is_err());
+        assert!(verifier(&unrevoked, &sig, &[&both]).is_err());
+    }
+
+    // Primary key superseded: its subkeys' later signatures are refused.
+    {
+        let secret = &f.revoked_subkey.secret;
+        let mut cert = secret.to_public_key();
+        let s = soft(secret, &cert);
+        cert.details.revocation_signatures.push(s);
+        let pubkey = armored(&cert);
+        let sub = &secret.secret_subkeys[0].key;
+        assert!(accepted(&pubkey, &sign_with(sub, MESSAGE, at(0)), &[]));
+        assert!(verifier(&pubkey, &sign_with(sub, MESSAGE, at(60)), &[]).is_err());
+    }
 }
