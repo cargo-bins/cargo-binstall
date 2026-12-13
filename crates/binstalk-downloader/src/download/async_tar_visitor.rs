@@ -13,7 +13,7 @@ use super::{
     TarBasedFmt::{self, *},
 };
 
-pub trait TarEntry: AsyncRead + Send + Sync + Unpin + Debug {
+pub trait TarEntry: AsyncRead + Send + Unpin + Debug {
     /// Returns the path name for this entry.
     ///
     /// This method may fail if the pathname is not valid Unicode and
@@ -42,7 +42,7 @@ impl<T: TarEntry + ?Sized> TarEntry for &mut T {
     }
 }
 
-impl<R: AsyncRead + Unpin + Send + Sync> TarEntry for Entry<R> {
+impl<R: AsyncRead + Unpin + Send> TarEntry for Entry<R> {
     fn path(&self) -> io::Result<Cow<'_, Path>> {
         Entry::path(self)
     }
@@ -94,12 +94,12 @@ pub(crate) async fn extract_tar_based_stream_and_visit<S>(
     visitor: &mut dyn TarEntriesVisitor,
 ) -> Result<(), DownloadError>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync,
+    S: Stream<Item = Result<Bytes, DownloadError>> + Send,
 {
     debug!("Extracting from {fmt} archive to process it in memory");
 
     let reader = StreamReader::new(stream);
-    let decoder: Pin<Box<dyn AsyncRead + Send + Sync>> = match fmt {
+    let decoder: Pin<Box<dyn AsyncRead + Send>> = match fmt {
         Tar => Box::pin(reader),
         Tbz2 => Box::pin(bufread::BzDecoder::new(reader)),
         Tgz => Box::pin(bufread::GzipDecoder::new(reader)),

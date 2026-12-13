@@ -1,9 +1,11 @@
+use std::time::SystemTime;
+
 use binstalk_downloader::download::DataVerifier;
-use binstalk_git_repo_api::gh_api_client::GhApiClient;
+use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
-use tracing::{error, trace};
+use tracing::trace;
 
 use crate::FetchError;
 
@@ -15,17 +17,21 @@ mod sigstore;
 mod sigstore_common;
 
 #[cfg(feature = "github-attestations")]
+use github_attestations::GithubAttestationsDataVerifier;
+#[cfg(feature = "github-attestations")]
 pub use github_attestations::GithubAttestationsVerifier;
+#[cfg(feature = "sigstore-signing")]
+use sigstore::SigstoreDataVerifier;
 #[cfg(feature = "sigstore-signing")]
 pub use sigstore::SigstoreVerifier;
 #[cfg(feature = "ssh-signing")]
 mod ssh;
 #[cfg(feature = "ssh-signing")]
-use ssh::SshVerifier;
+use ssh::{SshDataVerifier, SshVerifier};
 #[cfg(feature = "openpgp-signing")]
 mod openpgp;
 #[cfg(feature = "openpgp-signing")]
-use openpgp::OpenPgpVerifier;
+use openpgp::{OpenPgpDataVerifier, OpenPgpVerifier};
 
 pub enum SignatureVerifier {
     Noop,
@@ -52,7 +58,7 @@ impl SignatureVerifier {
                 .map(Self::OpenPgp),
             #[cfg(not(feature = "openpgp-signing"))]
             SigningAlgorithm::OpenPgp => {
-                error!("Built without the `openpgp-signing` feature");
+                tracing::error!("Built without the `openpgp-signing` feature");
                 Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm))
             }
             #[cfg(feature = "ssh-signing")]
@@ -61,7 +67,7 @@ impl SignatureVerifier {
                 .map(Self::Ssh),
             #[cfg(not(feature = "ssh-signing"))]
             SigningAlgorithm::Ssh => {
-                error!("Built without the `ssh-signing` feature");
+                tracing::error!("Built without the `ssh-signing` feature");
                 Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm))
             }
             SigningAlgorithm::Unknown => Err(FetchError::UnknownSigningAlgorithm),
@@ -70,21 +76,28 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the GitHub attestations of the package at `url`, if it
-    /// is a GitHub release asset of a repository private or not.
+    /// is a GitHub release asset of a repository private or not, which looks
+    /// them up with `gh_api_client`.
     #[cfg(feature = "github-attestations")]
-    pub fn github_attestations(url: &url::Url, is_repo_private: bool) -> Option<Self> {
-        use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
-
+    pub fn github_attestations(
+        url: &url::Url,
+        is_repo_private: bool,
+        gh_api_client: &GhApiClient,
+    ) -> Option<Self> {
         let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
         Some(Self::GithubAttestations(Box::new(
-            GithubAttestationsVerifier::new(artifact.release, is_repo_private),
+            GithubAttestationsVerifier::new(artifact.release, is_repo_private, gh_api_client),
         )))
     }
 
     /// GitHub attestations cannot be verified without the
     /// `github-attestations` feature.
     #[cfg(not(feature = "github-attestations"))]
-    pub fn github_attestations(_url: &url::Url, _is_repo_private: bool) -> Option<Self> {
+    pub fn github_attestations(
+        _url: &url::Url,
+        _is_repo_private: bool,
+        _gh_api_client: &GhApiClient,
+    ) -> Option<Self> {
         None
     }
 
@@ -100,70 +113,27 @@ impl SignatureVerifier {
     /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
     /// the package at `url`.
     pub fn has_github_attestations(url: &url::Url) -> bool {
-        Self::github_attestations(url, false).is_some()
+        cfg!(feature = "github-attestations")
+            && GhReleaseArtifact::try_extract_from_url(url).is_some()
     }
 
-    pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
-        match self {
-            Self::Noop => Ok(Box::new(())),
-            Self::Minisign(v) => v.data_verifier(),
+    /// Hashes the package as it downloads, to check it against the
+    /// signature with [`SignatureDataVerifier::finish`] once it is done.
+    pub fn data_verifier(&self) -> Result<SignatureDataVerifier<'_>, FetchError> {
+        Ok(match self {
+            Self::Noop => SignatureDataVerifier::Noop,
+            Self::Minisign(v) => SignatureDataVerifier::Minisign(Box::new(v.data_verifier()?)),
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => Ok(v.data_verifier()),
+            Self::GithubAttestations(v) => {
+                SignatureDataVerifier::GithubAttestations(v.data_verifier())
+            }
             #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(v) => Ok(v.data_verifier()),
+            Self::Sigstore(v) => SignatureDataVerifier::Sigstore(v.data_verifier()),
             #[cfg(feature = "ssh-signing")]
-            Self::Ssh(v) => Ok(v.data_verifier()),
+            Self::Ssh(v) => SignatureDataVerifier::Ssh(v.data_verifier()),
             #[cfg(feature = "openpgp-signing")]
-            Self::OpenPgp(v) => Ok(v.data_verifier()),
-        }
-    }
-
-    pub fn info(&self) -> Option<String> {
-        match self {
-            Self::Noop => None,
-            Self::Minisign(v) => Some(v.signature.trusted_comment().into()),
-            #[cfg(feature = "openpgp-signing")]
-            Self::OpenPgp(v) => Some(v.info()),
-            #[cfg(feature = "ssh-signing")]
-            Self::Ssh(v) => Some(v.info()),
-            #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(_) => None,
-            #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(v) => Some(v.info()),
-        }
-    }
-
-    /// Finish verifying the data once its data verifier has validated it,
-    /// returning what to report about the signature.
-    #[cfg_attr(
-        not(feature = "github-attestations"),
-        expect(unused_variables, reason = "only attestations are looked up")
-    )]
-    pub async fn verify(&self, gh_api_client: &GhApiClient) -> Result<Option<String>, FetchError> {
-        match self {
-            #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.verify(gh_api_client).await.map(Some),
-            verifier => Ok(verifier.info()),
-        }
-    }
-
-    /// What is weak about the key that made the signature, if anything, and
-    /// what to use instead: such keys are accepted with a warning. Only known
-    /// once the data verifier has validated the data.
-    pub fn weak_key(&self) -> Option<String> {
-        match self {
-            // Minisign offers no stronger classical key than Ed25519.
-            Self::Noop | Self::Minisign(_) => None,
-            #[cfg(feature = "openpgp-signing")]
-            Self::OpenPgp(v) => v.weak_key(),
-            #[cfg(feature = "ssh-signing")]
-            Self::Ssh(v) => v.weak_key(),
-            // Keyless: the signer picks no key to warn about.
-            #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(_) => None,
-            #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(_) => None,
-        }
+            Self::OpenPgp(v) => SignatureDataVerifier::OpenPgp(v.data_verifier()),
+        })
     }
 
     /// The signature's trusted comment. It is only authenticated once the
@@ -194,47 +164,119 @@ impl MinisignVerifier {
     pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self, FetchError> {
         trace!(key=?config.pubkey, "parsing public key");
         let pubkey = PublicKey::from_base64(&config.pubkey).map_err(|err| {
-            error!("Package public key is invalid: {err}");
-            FetchError::InvalidSignature
+            FetchError::invalid_signature(format_args!("Package public key is invalid: {err}"))
         })?;
 
         trace!(?signature, "parsing signature");
         let signature = Signature::decode(std::str::from_utf8(signature).map_err(|err| {
-            error!(?signature, "Signature file is not UTF-8! {err}");
-            FetchError::InvalidSignature
+            FetchError::invalid_signature(format_args!("Signature file is not UTF-8! {err}"))
         })?)
         .map_err(|err| {
-            error!("Signature file is invalid: {err}");
-            FetchError::InvalidSignature
+            FetchError::invalid_signature(format_args!("Signature file is invalid: {err}"))
         })?;
 
         Ok(Self { pubkey, signature })
     }
 
-    pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
-        self.pubkey
-            .verify_stream(&self.signature)
-            .map(|vs| Box::new(MinisignDataVerifier(vs)) as _)
-            .map_err(|err| {
-                error!("Failed to setup stream verifier: {err}");
-                FetchError::InvalidSignature
-            })
+    fn data_verifier(&self) -> Result<MinisignDataVerifier<'_>, FetchError> {
+        let stream = self.pubkey.verify_stream(&self.signature).map_err(|err| {
+            FetchError::invalid_signature(format_args!("Failed to setup stream verifier: {err}"))
+        })?;
+        Ok(MinisignDataVerifier {
+            stream,
+            trusted_comment: self.signature.trusted_comment(),
+        })
     }
 }
 
-pub struct MinisignDataVerifier<'a>(StreamVerifier<'a>);
+pub struct MinisignDataVerifier<'a> {
+    stream: StreamVerifier<'a>,
+    trusted_comment: &'a str,
+}
 
-impl DataVerifier for MinisignDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        self.0.update(data);
+impl MinisignDataVerifier<'_> {
+    fn finish(mut self) -> Result<Verified, FetchError> {
+        self.stream.finalize().map_err(|err| {
+            FetchError::invalid_signature(format_args!(
+                "Minisign signature does not match the package: {err}"
+            ))
+        })?;
+        Ok(Verified {
+            info: Some(self.trusted_comment.into()),
+            weak_key: None,
+        })
+    }
+}
+
+/// What verified a package.
+#[derive(Debug, Default)]
+pub struct Verified {
+    /// What signed it, to report, unless it wasn't verified.
+    pub info: Option<String>,
+    /// What is weak about the key that signed it, if anything, and what to
+    /// use instead: such keys are accepted with a warning.
+    pub weak_key: Option<String>,
+}
+
+/// Hashes a package as it downloads, as the signature of
+/// [`SignatureVerifier::data_verifier`] needs.
+pub enum SignatureDataVerifier<'a> {
+    Noop,
+    /// Boxed as its hasher's state is the largest by far.
+    Minisign(Box<MinisignDataVerifier<'a>>),
+    #[cfg(feature = "github-attestations")]
+    GithubAttestations(GithubAttestationsDataVerifier<'a>),
+    #[cfg(feature = "sigstore-signing")]
+    Sigstore(SigstoreDataVerifier<'a>),
+    #[cfg(feature = "ssh-signing")]
+    Ssh(SshDataVerifier<'a>),
+    #[cfg(feature = "openpgp-signing")]
+    OpenPgp(OpenPgpDataVerifier<'a>),
+}
+
+impl SignatureDataVerifier<'_> {
+    /// Check the downloaded package against the signature, returning what
+    /// verified it, or why it doesn't verify.
+    pub async fn finish(self) -> Result<Verified, FetchError> {
+        match self {
+            Self::Noop => Ok(Verified::default()),
+            Self::Minisign(v) => v.finish(),
+            #[cfg(feature = "github-attestations")]
+            Self::GithubAttestations(v) => v.finish().await,
+            #[cfg(feature = "sigstore-signing")]
+            Self::Sigstore(v) => v.finish(),
+            #[cfg(feature = "ssh-signing")]
+            Self::Ssh(v) => v.finish(),
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(v) => v.finish(),
+        }
+    }
+}
+
+impl DataVerifier for SignatureDataVerifier<'_> {
+    #[cfg_attr(
+        not(feature = "openpgp-signing"),
+        expect(unused_variables, reason = "only OpenPGP checks the upload time")
+    )]
+    fn last_modified(&mut self, time: SystemTime) {
+        #[cfg(feature = "openpgp-signing")]
+        if let Self::OpenPgp(v) = self {
+            v.last_modified(time);
+        }
     }
 
-    fn validate(&mut self) -> bool {
-        if let Err(err) = self.0.finalize() {
-            error!("Failed to finalize signature verify: {err}");
-            false
-        } else {
-            true
+    fn update(&mut self, data: &Bytes) {
+        match self {
+            Self::Noop => {}
+            Self::Minisign(v) => v.stream.update(data),
+            #[cfg(feature = "github-attestations")]
+            Self::GithubAttestations(v) => v.update(data),
+            #[cfg(feature = "sigstore-signing")]
+            Self::Sigstore(v) => v.update(data),
+            #[cfg(feature = "ssh-signing")]
+            Self::Ssh(v) => v.update(data),
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(v) => v.update(data),
         }
     }
 }

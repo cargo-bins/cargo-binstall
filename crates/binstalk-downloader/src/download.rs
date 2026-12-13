@@ -88,7 +88,11 @@ impl From<DownloadError> for io::Error {
     }
 }
 
-pub trait DataVerifier: Send + Sync {
+/// Sees the data of a [`Download`] as it arrives, e.g. to hash it.
+///
+/// It only takes the data in: its owner checks the result once the download
+/// is done, and reports why the data is invalid, if it is.
+pub trait DataVerifier: Send {
     /// When the data was last modified, e.g. uploaded, as its server says in
     /// the `Last-Modified` header of its response. Called before
     /// [`DataVerifier::update`], and not at all if the response doesn't say.
@@ -99,18 +103,10 @@ pub trait DataVerifier: Send + Sync {
     /// This method can be called repeatedly for use with streaming messages,
     /// it will be called in the order of the message received.
     fn update(&mut self, data: &Bytes);
-
-    /// Finalise the data verification.
-    ///
-    /// Return false if the data is invalid.
-    fn validate(&mut self) -> bool;
 }
 
 impl DataVerifier for () {
     fn update(&mut self, _: &Bytes) {}
-    fn validate(&mut self) -> bool {
-        true
-    }
 }
 
 #[derive(Debug)]
@@ -324,7 +320,7 @@ impl<'a> Download<'a> {
     async fn get_stream(
         self,
     ) -> Result<
-        impl FusedStream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin + 'a,
+        impl FusedStream<Item = Result<Bytes, DownloadError>> + Send + Unpin + 'a,
         DownloadError,
     > {
         let mut data_verifier = self.data_verifier;
@@ -471,9 +467,6 @@ mod test {
             }
             fn update(&mut self, _: &Bytes) {
                 self.seen_data_first |= self.last_modified.is_none();
-            }
-            fn validate(&mut self) -> bool {
-                true
             }
         }
 

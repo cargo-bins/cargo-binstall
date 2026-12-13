@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::{
     Data, Extracted, FetchError, Fetched, Found, InvalidPkgFmtError, RepoInfo, SignaturePolicy,
-    SignatureVerifier, TargetDataErased, common::*, fetch_context::PackageId,
+    SignatureVerifier, TargetDataErased, Verified, common::*, fetch_context::PackageId,
 };
 
 pub const FETCHER_GH_CRATE_META: &str = "GhCrateMeta";
@@ -565,8 +565,9 @@ fn sigstore_signer<'a>(
     config: &'a PkgSigning,
 ) -> Result<(String, &'a str), FetchError> {
     let (Some(identity), Some(issuer)) = (&config.identity, &config.issuer) else {
-        error!("Sigstore signing requires both `identity` and `issuer`");
-        return Err(FetchError::InvalidSignature);
+        return Err(FetchError::invalid_signature(
+            "Sigstore signing requires both `identity` and `issuer`",
+        ));
     };
     let identity = Template::parse(identity)?.render(&context(fetcher, resolved))?;
     Ok((identity, issuer))
@@ -648,6 +649,7 @@ impl GhCrateMetaFound {
                 match SignatureVerifier::github_attestations(
                     &resolved.url,
                     resolved.is_repo_private,
+                    &fetcher.gh_api_client,
                 ) {
                     Some(verifier) => verifier,
                     None => return Err(FetchError::MissingSignature),
@@ -670,14 +672,18 @@ impl GhCrateMetaFound {
             }
             #[cfg(feature = "github-attestations")]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private)
-                    .ok_or_else(|| {
-                        error!(
-                            url=%resolved.url,
-                            "Only GitHub release assets can have GitHub attestations"
-                        );
-                        FetchError::MissingSignature
-                    })?
+                SignatureVerifier::github_attestations(
+                    &resolved.url,
+                    resolved.is_repo_private,
+                    &fetcher.gh_api_client,
+                )
+                .ok_or_else(|| {
+                    error!(
+                        url=%resolved.url,
+                        "Only GitHub release assets can have GitHub attestations"
+                    );
+                    FetchError::MissingSignature
+                })?
             }
             #[cfg(not(feature = "sigstore-signing"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
@@ -721,13 +727,13 @@ impl GhCrateMetaFound {
                 .gh_api_client
                 .download_artifact(artifact_url.clone())
                 .await?
-                .with_data_verifier(data_verifier.as_mut()),
+                .with_data_verifier(&mut data_verifier),
             _ => resolved
                 .response
                 .take()
                 .map(Download::from)
                 .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
-                .with_data_verifier(data_verifier.as_mut()),
+                .with_data_verifier(&mut data_verifier),
         }
         .and_extract(
             resolved.pkg_fmt,
@@ -737,12 +743,9 @@ impl GhCrateMetaFound {
         .await?
         .into_extracted_files();
         trace!("validating signature (if any)");
-        if !data_verifier.validate() {
-            return Err(FetchError::InvalidSignature);
-        }
-        drop(data_verifier);
+        let Verified { info, weak_key } = data_verifier.finish().await?;
 
-        if let Some(info) = verifier.verify(&fetcher.gh_api_client).await? {
+        if let Some(info) = info {
             match &resolved.bin {
                 Some(bin) => info!(
                     "Verified signature for package of '{}' bin '{bin}': {info}",
@@ -754,7 +757,7 @@ impl GhCrateMetaFound {
                 ),
             }
         }
-        if let Some(weak) = verifier.weak_key() {
+        if let Some(weak) = weak_key {
             match &resolved.bin {
                 Some(bin) => warn!(
                     "Package of '{}' bin '{bin}' is signed with {weak}",

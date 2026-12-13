@@ -16,8 +16,6 @@
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
 
-use std::sync::OnceLock;
-
 use aws_lc_rs::digest;
 use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiError, GhRelease};
@@ -31,7 +29,10 @@ use sigstore_verify::{
 use tokio::time::sleep;
 use tracing::{debug, error};
 
-use super::sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle};
+use super::{
+    Verified,
+    sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle},
+};
 use crate::{FetchError, gh_api_rate_limit_wait};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
@@ -45,32 +46,29 @@ const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/"
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
     is_repo_private: bool,
-    digest: OnceLock<Sha256Hash>,
+    gh_api_client: GhApiClient,
 }
 
 impl GithubAttestationsVerifier {
-    pub fn new(release: GhRelease, is_repo_private: bool) -> Self {
+    pub fn new(release: GhRelease, is_repo_private: bool, gh_api_client: &GhApiClient) -> Self {
         Self {
             release,
             is_repo_private,
-            digest: OnceLock::new(),
+            gh_api_client: gh_api_client.clone(),
         }
     }
 
-    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
-        Box::new(DigestRecorder {
-            digest: &self.digest,
-            context: Some(digest::Context::new(&digest::SHA256)),
-        })
+    pub fn data_verifier(&self) -> GithubAttestationsDataVerifier<'_> {
+        GithubAttestationsDataVerifier {
+            verifier: self,
+            context: digest::Context::new(&digest::SHA256),
+        }
     }
 
-    /// Verify the attestations of the downloaded data, returning what
+    /// Verify the attestations of the data with `digest`, returning what
     /// attested it.
-    pub async fn verify(&self, gh_api_client: &GhApiClient) -> Result<String, FetchError> {
-        let digest = self
-            .digest
-            .get()
-            .expect("the data verifier must be validated before verify()");
+    async fn verify(&self, digest: &Sha256Hash) -> Result<String, FetchError> {
+        let gh_api_client = &self.gh_api_client;
         let repo = &self.release.repo;
 
         let bundles: Vec<Value> = loop {
@@ -114,14 +112,13 @@ impl GithubAttestationsVerifier {
             }
         }
 
-        error!(
+        Err(FetchError::invalid_signature(format_args!(
             "None of the {} GitHub attestations of the package is valid and made by {}/{}: {}",
             reasons.len(),
             repo.owner,
             repo.repo,
             reasons.join("; ")
-        );
-        Err(FetchError::InvalidSignature)
+        )))
     }
 
     /// Verify `bundle` and check that it was made for this release.
@@ -209,29 +206,34 @@ impl GithubAttestationsVerifier {
     }
 }
 
-struct DigestRecorder<'a> {
-    digest: &'a OnceLock<Sha256Hash>,
-    context: Option<digest::Context>,
+pub struct GithubAttestationsDataVerifier<'a> {
+    verifier: &'a GithubAttestationsVerifier,
+    context: digest::Context,
 }
 
-impl DataVerifier for DigestRecorder<'_> {
+impl DataVerifier for GithubAttestationsDataVerifier<'_> {
     fn update(&mut self, data: &Bytes) {
-        if let Some(context) = &mut self.context {
-            context.update(data);
-        }
+        self.context.update(data);
     }
+}
 
-    /// The digest is checked by [`GithubAttestationsVerifier::verify`].
-    fn validate(&mut self) -> bool {
-        if let Some(context) = self.context.take() {
-            let _ = self.digest.set(sha256(context));
-        }
-        true
+impl GithubAttestationsDataVerifier<'_> {
+    /// Look up the attestations of the data and verify them.
+    pub async fn finish(self) -> Result<Verified, FetchError> {
+        let attested_by = self.verifier.verify(&sha256(self.context)).await?;
+        Ok(Verified {
+            info: Some(attested_by),
+            // Keyless: the signer picks no key to warn about.
+            weak_key: None,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU16, NonZeroU64};
+
+    use binstalk_downloader::remote::Client;
     use binstalk_git_repo_api::gh_api_client::GhRepo;
 
     use super::*;
@@ -253,6 +255,17 @@ mod tests {
     }
 
     fn verifier(owner: &str, repo: &str, tag: &str) -> GithubAttestationsVerifier {
+        // Never used: the tests check bundles without looking them up.
+        let client = Client::new(
+            "binstall-test",
+            None,
+            false,
+            Default::default(),
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+            [],
+        )
+        .unwrap();
         GithubAttestationsVerifier::new(
             GhRelease {
                 repo: GhRepo {
@@ -262,6 +275,7 @@ mod tests {
                 tag: tag.into(),
             },
             false,
+            &GhApiClient::new(client, None),
         )
     }
 

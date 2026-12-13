@@ -153,12 +153,10 @@ impl QuickInstall {
         if signed == Some(expected.as_str()) {
             Ok(())
         } else {
-            error!(
-                expected,
-                signed = signed.unwrap_or("<none>"),
-                "Signature is for a different file"
-            );
-            Err(FetchError::InvalidSignature)
+            Err(FetchError::invalid_signature(format_args!(
+                "Signature is for a different file: {}, expected {expected}",
+                signed.unwrap_or("<none>")
+            )))
         }
     }
 
@@ -252,7 +250,7 @@ impl super::Fetcher for QuickInstall {
             // Reported by `QuickInstallFound::fetch_and_extract`.
             Ok(Some(_)) => None,
             Ok(None) => Some(Status::NotFound),
-            Err(FetchError::InvalidSignature) => Some(Status::InvalidSignature),
+            Err(FetchError::InvalidSignature(_)) => Some(Status::InvalidSignature),
             Err(_) => Some(Status::Start),
         };
         if let Some(status) = status {
@@ -293,7 +291,7 @@ impl QuickInstallFound {
         let files = response
             .map(Download::from)
             .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
-            .with_data_verifier(data_verifier.as_mut())
+            .with_data_verifier(&mut data_verifier)
             .and_extract(
                 self.pkg_fmt(),
                 ExtractDir::new(dst, fetcher.client.unpack_limit())
@@ -302,17 +300,13 @@ impl QuickInstallFound {
             .await?
             .into_extracted_files();
         trace!("validating signature (if any)");
-        if data_verifier.validate() {
-            if let Some(info) = self.verifier.info() {
-                info!(
-                    "Verified signature for package '{}': {info}",
-                    fetcher.package
-                );
-            }
-            Ok(files)
-        } else {
-            Err(FetchError::InvalidSignature)
+        if let Some(info) = data_verifier.finish().await?.info {
+            info!(
+                "Verified signature for package '{}': {info}",
+                fetcher.package
+            );
         }
+        Ok(files)
     }
 }
 
@@ -335,7 +329,7 @@ impl Found for QuickInstallFound {
 
         self.fetcher.clone().send_report(match &ret {
             Ok(_) => Status::InstalledFromTarball,
-            Err(FetchError::InvalidSignature) => Status::InvalidSignature,
+            Err(FetchError::InvalidSignature(_)) => Status::InvalidSignature,
             Err(_) => Status::AttemptingInstall,
         });
 

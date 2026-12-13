@@ -8,6 +8,11 @@
 //!
 //! [Sigstore]: https://www.sigstore.dev/
 
+use super::{
+    Verified,
+    sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle},
+};
+use crate::FetchError;
 use aws_lc_rs::digest;
 use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
@@ -15,10 +20,6 @@ use sigstore_verify::{
     VerificationPolicy,
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
-use tracing::error;
-
-use super::sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle};
-use crate::FetchError;
 
 pub struct SigstoreVerifier {
     bundle: Bundle,
@@ -29,21 +30,22 @@ pub struct SigstoreVerifier {
 impl SigstoreVerifier {
     pub fn new(bundle: &[u8], identity: String, issuer: String) -> Result<Self, FetchError> {
         let bundle: Bundle = serde_json::from_slice(bundle).map_err(|err| {
-            error!("Signature file is not a valid Sigstore bundle: {err}");
-            FetchError::InvalidSignature
+            FetchError::invalid_signature(format_args!(
+                "Signature file is not a valid Sigstore bundle: {err}"
+            ))
         })?;
         if let SignatureContent::DsseEnvelope(envelope) = &bundle.content {
             let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
                 .map_err(|err| {
-                    error!("Sigstore bundle has a malformed in-toto statement: {err}");
-                    FetchError::InvalidSignature
+                    FetchError::invalid_signature(format_args!(
+                        "Sigstore bundle has a malformed in-toto statement: {err}"
+                    ))
                 })?;
             let predicate_type = statement.predicate_type;
             if predicate_type != SLSA_PROVENANCE {
-                error!(
+                return Err(FetchError::invalid_signature(format_args!(
                     "Sigstore bundle is an attestation of {predicate_type:?}, not SLSA provenance ({SLSA_PROVENANCE})"
-                );
-                return Err(FetchError::InvalidSignature);
+                )));
             }
         }
         Ok(Self {
@@ -53,41 +55,43 @@ impl SigstoreVerifier {
         })
     }
 
-    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
-        Box::new(SigstoreDataVerifier {
+    pub fn data_verifier(&self) -> SigstoreDataVerifier<'_> {
+        SigstoreDataVerifier {
             verifier: self,
-            context: Some(digest::Context::new(&digest::SHA256)),
-        })
+            context: digest::Context::new(&digest::SHA256),
+        }
     }
 
-    pub fn info(&self) -> String {
-        format!("Sigstore signature by {} ({})", self.identity, self.issuer)
-    }
-
-    fn verify(&self, digest: &Sha256Hash) -> bool {
+    fn verify(&self, digest: &Sha256Hash) -> Result<Verified, FetchError> {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
-        verify_bundle(&self.bundle, digest, policy)
-            .inspect_err(|err| error!("Sigstore bundle does not verify: {err}"))
-            .is_ok()
+        verify_bundle(&self.bundle, digest, policy).map_err(|err| {
+            FetchError::invalid_signature(format_args!("Sigstore bundle does not verify: {err}"))
+        })?;
+        Ok(Verified {
+            info: Some(format!(
+                "Sigstore signature by {} ({})",
+                self.identity, self.issuer
+            )),
+            // Keyless: the signer picks no key to warn about.
+            weak_key: None,
+        })
     }
 }
 
-struct SigstoreDataVerifier<'a> {
+pub struct SigstoreDataVerifier<'a> {
     verifier: &'a SigstoreVerifier,
-    context: Option<digest::Context>,
+    context: digest::Context,
 }
 
 impl DataVerifier for SigstoreDataVerifier<'_> {
     fn update(&mut self, data: &Bytes) {
-        if let Some(context) = &mut self.context {
-            context.update(data);
-        }
+        self.context.update(data);
     }
+}
 
-    fn validate(&mut self) -> bool {
-        self.context
-            .take()
-            .is_some_and(|context| self.verifier.verify(&sha256(context)))
+impl SigstoreDataVerifier<'_> {
+    pub fn finish(self) -> Result<Verified, FetchError> {
+        self.verifier.verify(&sha256(self.context))
     }
 }
 
@@ -119,7 +123,7 @@ mod tests {
         let (a, b) = data.split_at(data.len() / 2);
         data_verifier.update(&Bytes::copy_from_slice(a));
         data_verifier.update(&Bytes::copy_from_slice(b));
-        data_verifier.validate()
+        data_verifier.finish().is_ok()
     }
 
     #[test]
@@ -146,8 +150,8 @@ mod tests {
             "dad3d904258f50b0cc5ac34e6a6e8cefbada8bf65ab3da063faa1d6b534ad28a",
         )
         .unwrap();
-        assert!(verifier.verify(&digest));
-        assert!(!verifier.verify(&Sha256Hash::new([0; 32])));
+        assert!(verifier.verify(&digest).is_ok());
+        assert!(verifier.verify(&Sha256Hash::new([0; 32])).is_err());
         assert!(!verify(&bundle, identity, issuer, b"tampered"));
     }
 

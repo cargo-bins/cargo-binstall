@@ -347,6 +347,17 @@ fn verify_uploaded(
     message: &[u8],
     uploaded: Option<SystemTime>,
 ) -> Result<bool, FetchError> {
+    check(key, signature, message, uploaded).map(|res| res.is_ok())
+}
+
+/// `Err` if the signature can't be used at all, `Ok(Err)` if it doesn't
+/// verify `message`, uploaded at `uploaded` if known.
+fn check(
+    key: &str,
+    signature: &[u8],
+    message: &[u8],
+    uploaded: Option<SystemTime>,
+) -> Result<Result<Verified, FetchError>, FetchError> {
     let verifier = OpenPgpVerifier::new(key, signature)?;
     let mut data_verifier = verifier.data_verifier();
     if let Some(uploaded) = uploaded {
@@ -356,7 +367,12 @@ fn verify_uploaded(
     let (a, b) = message.split_at(message.len() / 2);
     data_verifier.update(&Bytes::copy_from_slice(a));
     data_verifier.update(&Bytes::copy_from_slice(b));
-    Ok(data_verifier.validate())
+    Ok(data_verifier.finish())
+}
+
+/// What verified [`MESSAGE`] signed with `signature`.
+fn verified_message(key: &str, signature: &[u8]) -> Verified {
+    check(key, signature, MESSAGE, None).unwrap().unwrap()
 }
 
 /// A signature by the Ed25519 key, changed by `edit`.
@@ -452,7 +468,7 @@ fn tampered_message() {
 fn info() {
     let f = &*FIXTURES;
     let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
-    let info = verifier.info();
+    let info = verified_message(&f.subkey.key, &f.subkey.sig).info.unwrap();
     // The primary key's fingerprint, not the signing subkey's.
     let fingerprint = format!("{:X}", verifier.certs[0].fingerprint());
     assert_eq!(fingerprint.len(), 40);
@@ -465,14 +481,10 @@ fn info() {
     assert_eq!(format!("{:X}", verifier.certs[0].fingerprint()).len(), 64);
 
     // The certificate that verified the package.
-    let verifier = OpenPgpVerifier::new(&f.two_certs, &f.rsa3072.sig).unwrap();
-    let mut data_verifier = verifier.data_verifier();
-    data_verifier.update(&Bytes::from_static(MESSAGE));
-    assert!(data_verifier.validate());
-    drop(data_verifier);
     assert!(
-        verifier
-            .info()
+        verified_message(&f.two_certs, &f.rsa3072.sig)
+            .info
+            .unwrap()
             .ends_with("(binstall-test-rsa3072 <rsa3072@example.com>)")
     );
 }
@@ -503,29 +515,24 @@ fn weak_keys() {
     assert_eq!(weak(&f.ed448_v6.key), [None]);
 }
 
-/// The warning names the (sub)key that verified the package, once it has.
+/// The warning names the (sub)key that verified the package.
 #[test]
 fn weak_key_warning() {
     let f = &*FIXTURES;
     let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
-    assert_eq!(verifier.weak_key(), None);
-    let mut data_verifier = verifier.data_verifier();
-    data_verifier.update(&Bytes::from_static(MESSAGE));
-    assert!(data_verifier.validate());
-    drop(data_verifier);
     // Made by the Ed25519 subkey, not the RSA primary key.
     let subkey = verifier.certs[0].public_subkeys[0].fingerprint();
     assert_eq!(
-        verifier.weak_key().unwrap(),
+        verified_message(&f.subkey.key, &f.subkey.sig)
+            .weak_key
+            .unwrap(),
         format!("an Ed25519 key {subkey:X}; a P-384, P-521 or Ed448 key is recommended")
     );
 
-    let verifier = OpenPgpVerifier::new(&f.rsa3072.key, &f.rsa3072.sig).unwrap();
-    let mut data_verifier = verifier.data_verifier();
-    data_verifier.update(&Bytes::from_static(MESSAGE));
-    assert!(data_verifier.validate());
-    drop(data_verifier);
-    assert_eq!(verifier.weak_key(), None);
+    assert_eq!(
+        verified_message(&f.rsa3072.key, &f.rsa3072.sig).weak_key,
+        None
+    );
 }
 
 #[test]
