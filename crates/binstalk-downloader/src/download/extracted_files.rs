@@ -211,8 +211,8 @@ impl ExtractedFiles {
     }
 
     /// `path` with the symlinks in the dirs it is in followed, but not
-    /// itself, as [`ExtractedFiles::get_file`] looks it up, and as the paths
-    /// in an [`ExtractedFile`] are, or `None` if a dir it is in isn't there.
+    /// itself, as [`ExtractedFiles::get_file`] looks it up, or `None` if a
+    /// dir it is in isn't there.
     pub fn entry_path(&self, path: &Path) -> Option<PathBuf> {
         let path = normalize(path)?;
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {

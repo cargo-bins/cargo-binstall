@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap, hash_map::Entry as HashMapEntry},
+    collections::{BTreeSet, HashMap},
     io, iter, mem,
     path::{Path, PathBuf},
     str::FromStr,
@@ -487,22 +487,22 @@ fn link_bin_files(
         .collect();
     let mut first_bin_of = HashMap::new();
     for (i, bin) in bin_files.iter().enumerate() {
-        let Some((kind, to)) = linked_bin(extracted_files, &bin.archive_source_path, |path| {
+        let Some((kind, to)) = link_target(extracted_files, &bin.archive_source_path, |path| {
             bin_at.get(&*extracted_files.entry_path(path)?).copied()
         }) else {
             continue;
         };
         let to = match to {
             LinkTarget::Bin(to) => to,
-            LinkTarget::Stored(stored) => match first_bin_of.entry(stored) {
-                HashMapEntry::Vacant(vacant) => {
-                    vacant.insert(i);
+            LinkTarget::Stored(stored) => {
+                let first = *first_bin_of.entry(stored).or_insert(i);
+                if first == i {
                     continue;
                 }
-                HashMapEntry::Occupied(first) => *first.get(),
-            },
+                first
+            }
         };
-        links[to].push((kind.unwrap_or(bins::LinkKind::HardLink), i));
+        links[to].push((kind, i));
         is_link[i] = true;
     }
     drop(bin_at);
@@ -531,33 +531,36 @@ fn link_bin_files(
         .collect()
 }
 
-/// Where a link in the package leads, as [`linked_bin`] finds it.
+/// Where a link in the package leads, as [`link_target`] finds it.
 enum LinkTarget {
     /// The bin with this index.
     Bin(usize),
-    /// The file stored here, which is not a bin.
+    /// The file stored here, with no bin on the way to it.
     Stored(PathBuf),
 }
 
 /// Where `path` in the package leads, following links, at most as many as
 /// [`ExtractedFiles::MAX_SYMLINKS`]: the first bin on the way, by `bin_at`,
-/// or else the file it is stored as, and how `path` itself is a link, if it
-/// is one.
-fn linked_bin<'a>(
+/// or else the file it is stored as, and how `path` itself is a link, a hard
+/// link if it is the file itself.
+fn link_target<'a>(
     extracted_files: &'a ExtractedFiles,
     mut path: &'a Path,
     bin_at: impl Fn(&Path) -> Option<usize>,
-) -> Option<(Option<bins::LinkKind>, LinkTarget)> {
+) -> Option<(bins::LinkKind, LinkTarget)> {
     let mut kind = None;
     for _ in 0..=ExtractedFiles::MAX_SYMLINKS {
         let (link_kind, to) = match extracted_files.get_file(path)? {
-            ExtractedFile::RegularFile(stored) => return Some((kind, LinkTarget::Stored(stored))),
+            ExtractedFile::RegularFile(stored) => {
+                let kind = kind.unwrap_or(bins::LinkKind::HardLink);
+                return Some((kind, LinkTarget::Stored(stored)));
+            }
             ExtractedFile::Symlink(to) => (bins::LinkKind::Symlink, to),
             ExtractedFile::HardLink(to) => (bins::LinkKind::HardLink, to),
         };
-        kind.get_or_insert(link_kind);
+        let link_kind = *kind.get_or_insert(link_kind);
         if let Some(bin) = bin_at(to) {
-            return Some((kind, LinkTarget::Bin(bin)));
+            return Some((link_kind, LinkTarget::Bin(bin)));
         }
         path = to;
     }
