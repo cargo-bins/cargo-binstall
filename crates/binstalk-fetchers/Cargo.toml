@@ -6,7 +6,7 @@ edition = "2024"
 description = "The binstall fetchers"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-fetchers"
-rust-version = "1.88.0"
+rust-version = "1.95.0"
 authors = ["Jiahao XU <Jiahao_XU@outlook.com>"]
 license = "GPL-3.0-only"
 
@@ -24,6 +24,8 @@ compact_str = { version = "0.10.0" }
 digest = { version = "0.10.7", optional = true }
 directories = { version = "6.0.0", optional = true }
 either = "1.11.0"
+httpdate = { version = "1.0.2", optional = true }
+jiff = { version = "1.0.1", optional = true, default-features = false, features = ["std"] }
 itertools = "0.15.0"
 leon = "3.0.0"
 leon-macros = "1.0.1"
@@ -76,7 +78,7 @@ quickinstall = []
 github-attestations = ["sigstore-signing"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
-openpgp-signing = ["dep:pgp", "dep:digest", "dep:rsa"]
+openpgp-signing = ["dep:pgp", "dep:digest", "dep:httpdate", "dep:jiff", "dep:rsa"]
 
 # Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
 sigstore-signing = [

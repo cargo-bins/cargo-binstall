@@ -150,11 +150,14 @@ Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall
 (Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical subpackets other than the creation time, expiry and issuer (such as `--sig-notation '!...'` or `--sig-policy-url '!...'`), are not supported.
 `pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
-Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binstall doesn't check their self-signatures, key flags, or whether they have expired.
+Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binstall doesn't check their self-signatures or key flags.
 To stop trusting a key or subkey, remove it from `pubkey`.
 Revoking it in GnuPG only changes your keyring, but a fresh `gpg --armor --export` carries the revocation, and Binstall skips revoked keys and subkeys, so pasting that in works too.
 Versions already published keep their old `pubkey`, and still trust the key.
-Signatures that have expired (`gpg --default-sig-expire`) are rejected.
+A key or subkey that had expired (as its newest self-signature says) when the signature was made, or when the package was uploaded if that is later, is not accepted, nor is a signature that had expired when the package was uploaded (`gpg --default-sig-expire`), so old releases keep installing after their key expires.
+The upload time is the `Last-Modified` date the package's server sends, such as GitHub's for release assets. Without it, the crate version's publish time in the registry index is used instead, but only for signatures made before it; failing that, signature expiry is checked against the current time.
+A mirror should keep the original `Last-Modified` (as `wget` and `rsync -t` do), or packages signed by a key that expired since may be refused through it.
+On a server that isn't GitHub, signature expiry is only as trustworthy as that server's `Last-Modified`: one that sends an old date makes an expired signature pass.
 
 OpenPGP verification is part of the `openpgp-signing` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "openpgp"` as an unsupported algorithm.

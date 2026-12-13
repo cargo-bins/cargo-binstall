@@ -2,6 +2,7 @@ use std::{
     fmt, io,
     path::Path,
     pin::{Pin, pin},
+    time::SystemTime,
 };
 
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
@@ -88,6 +89,11 @@ impl From<DownloadError> for io::Error {
 }
 
 pub trait DataVerifier: Send + Sync {
+    /// When the data was last modified, e.g. uploaded, as its server says in
+    /// the `Last-Modified` header of its response. Called before
+    /// [`DataVerifier::update`], and not at all if the response doesn't say.
+    fn last_modified(&mut self, _time: SystemTime) {}
+
     /// Digest input data.
     ///
     /// This method can be called repeatedly for use with streaming messages,
@@ -126,17 +132,27 @@ impl DownloadContent {
     /// [`Response`] came from a request that isn't ours to repeat, since its
     /// headers and its authorisation are not recorded here, so its body is read
     /// as-is.
+    ///
+    /// Also returns the response's `Last-Modified` time, if any.
     async fn into_byte_stream(
         self,
         resume: bool,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, RemoteError>> + Send + Sync>>, DownloadError>
-    {
-        Ok(match self.into_response().await? {
+    ) -> Result<
+        (
+            Option<SystemTime>,
+            Pin<Box<dyn Stream<Item = Result<Bytes, RemoteError>> + Send + Sync>>,
+        ),
+        DownloadError,
+    > {
+        let response = self.into_response().await?;
+        let last_modified = last_modified(&response.1);
+        let stream: Pin<Box<dyn Stream<Item = _> + Send + Sync>> = match response {
             (Some((client, url)), response) if resume => {
                 Box::pin(resumable_stream(client, url, response))
             }
             (_, response) => Box::pin(response.bytes_stream()),
-        })
+        };
+        Ok((last_modified, stream))
     }
 
     /// The response to read the body of, with what to continue it with if it
@@ -157,15 +173,26 @@ impl DownloadContent {
     }
 
     /// The whole body in memory, continuing it with `Range` requests if it
-    /// breaks partway, as [`Self::into_byte_stream`] does.
-    async fn into_bytes(self, resume: bool) -> Result<Bytes, RemoteError> {
-        match self.into_response().await? {
+    /// breaks partway, as [`Self::into_byte_stream`] does, with its
+    /// `Last-Modified` time.
+    async fn into_bytes(self, resume: bool) -> Result<(Option<SystemTime>, Bytes), RemoteError> {
+        let response = self.into_response().await?;
+        let last_modified = last_modified(&response.1);
+        let bytes = match response {
             (Some((client, url)), response) if resume => {
                 collect_bytes(pin!(resumable_stream(client, url, response))).await
             }
             (_, response) => response.bytes().await,
-        }
+        }?;
+        Ok((last_modified, bytes))
     }
+}
+
+/// The time in the `Last-Modified` header of `response`, if it has a valid
+/// one.
+fn last_modified(response: &Response) -> Option<SystemTime> {
+    let value = response.headers().get(reqwest::header::LAST_MODIFIED)?;
+    httpdate::parse_http_date(value.to_str().ok()?).ok()
 }
 
 /// Join a body's chunks into one buffer, copying each byte at most once.
@@ -301,10 +328,11 @@ impl<'a> Download<'a> {
         DownloadError,
     > {
         let mut data_verifier = self.data_verifier;
-        Ok(self
-            .content
-            .into_byte_stream(self.resume)
-            .await?
+        let (last_modified, stream) = self.content.into_byte_stream(self.resume).await?;
+        if let (Some(data_verifier), Some(time)) = (&mut data_verifier, last_modified) {
+            data_verifier.last_modified(time);
+        }
+        Ok(stream
             .map(move |res| {
                 let bytes = res?;
 
@@ -406,8 +434,11 @@ impl Download<'_> {
 
     #[instrument(skip(self))]
     pub async fn into_bytes(self) -> Result<Bytes, DownloadError> {
-        let bytes = self.content.into_bytes(self.resume).await?;
+        let (last_modified, bytes) = self.content.into_bytes(self.resume).await?;
         if let Some(verifier) = self.data_verifier {
+            if let Some(time) = last_modified {
+                verifier.last_modified(time);
+            }
             verifier.update(&bytes);
         }
         Ok(bytes)
@@ -423,6 +454,70 @@ mod test {
 
     fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
         dir.unwrap().collect()
+    }
+
+    /// The data verifier learns when the data was uploaded, before the data.
+    #[tokio::test]
+    async fn last_modified_reaches_the_data_verifier() {
+        #[derive(Default)]
+        struct Recorder {
+            last_modified: Option<std::time::SystemTime>,
+            seen_data_first: bool,
+        }
+
+        impl DataVerifier for Recorder {
+            fn last_modified(&mut self, time: std::time::SystemTime) {
+                self.last_modified = Some(time);
+            }
+            fn update(&mut self, _: &Bytes) {
+                self.seen_data_first |= self.last_modified.is_none();
+            }
+            fn validate(&mut self) -> bool {
+                true
+            }
+        }
+
+        let client = crate::remote::Client::new(
+            "cargo-binstall-test",
+            None,
+            true,
+            Default::default(),
+            NonZeroU16::new(10).unwrap(),
+            1.try_into().unwrap(),
+            [],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (header, expected) in [
+            (
+                "Last-Modified: Sat, 21 Nov 2026 15:42:00 GMT\r\n",
+                Some(httpdate::parse_http_date("Sat, 21 Nov 2026 15:42:00 GMT").unwrap()),
+            ),
+            ("", None),
+        ] {
+            for into_bytes in [false, true] {
+                let server = crate::test_server::TestServer::bind().await;
+                let url = server.url("/bin");
+                server.serve([format!(
+                    "HTTP/1.1 200 OK\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nbody"
+                )]);
+                let mut recorder = Recorder::default();
+                let download = Download::new_with_data_verifier(client.clone(), url, &mut recorder);
+                if into_bytes {
+                    download.into_bytes().await.unwrap();
+                } else {
+                    download
+                        .and_extract(
+                            PkgFmt::Bin,
+                            ExtractDir::new(dir.path(), UnpackLimit::DEFAULT),
+                        )
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(recorder.last_modified, expected);
+                assert!(!recorder.seen_data_first || expected.is_none());
+            }
+        }
     }
 
     #[tokio::test]
