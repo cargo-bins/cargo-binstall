@@ -154,10 +154,11 @@ Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binsta
 To stop trusting a key or subkey, remove it from `pubkey`.
 Revoking it in GnuPG only changes your keyring, but a fresh `gpg --armor --export` carries the revocation, and Binstall skips revoked keys and subkeys, so pasting that in works too.
 When installing an older version of a crate signed with OpenPGP, Binstall also downloads the newest version's `.crate` (whatever `min-publish-age` says, since revocations only reduce trust), and applies the revocations in its `pubkey` that the revoked key made to the older version's keys. So publishing a new version with the revoked key exported again also stops older versions from trusting it.
-A key revoked as compromised, or without a reason, is no longer trusted at all, but one revoked as superseded or retired (`gpg --gen-revoke`, reasons 1 and 3) is still trusted for signatures made before the revocation, so older versions keep installing after a key rotation.
+A key revoked as compromised, or without a reason, is no longer trusted at all, but one revoked as superseded or retired (`gpg --gen-revoke`'s "Key has been superseded" or "Key is no longer used") is still trusted for signatures made before the revocation, so older versions keep installing after a key rotation.
+Only versions that aren't yanked count as the newest, so yanking it also drops its revocations.
+Nothing else is taken from it, so removing a key there doesn't affect older versions.
 With `--check-openpgp-revocations` (or `BINSTALL_CHECK_OPENPGP_REVOCATIONS=true`), Binstall also looks the key that made the signature up where its owner publishes it, the [Web Key Directory](https://datatracker.ietf.org/doc/draft-koch-openpgp-webkey-service/) of each of its email addresses' domains, else [keys.openpgp.org](https://keys.openpgp.org), and applies the revocations found there that the key made.
 This is off by default, since it tells those servers which keys are used, and costs up to two requests per email address plus one per key, within 10 seconds; a key that isn't found is only warned about.
-Nothing else is taken from it, so removing a key there doesn't affect older versions.
 Signatures that have expired (`gpg --default-sig-expire`) are rejected.
 
 OpenPGP verification is part of the `openpgp-signing` cargo feature of cargo-binstall, which is on by default.

@@ -655,7 +655,8 @@ impl PackageInfo {
         } else {
             let openpgp_revocations = match newest {
                 Some((newest, manifest))
-                    if opts.signature_policy != SignaturePolicy::Ignore
+                    if cfg!(feature = "openpgp-signing")
+                        && opts.signature_policy != SignaturePolicy::Ignore
                         && openpgp_pubkeys(&meta).next().is_some() =>
                 {
                     newest_openpgp_revocations(&name, &newest, manifest).await

@@ -651,3 +651,93 @@ fn gnupg() {
     run(&["--quick-add-key", fingerprint, "ed25519", "sign", "never"]);
     check(uid);
 }
+
+/// Scratch tests for the re-review (not committed).
+#[test]
+fn review2_scratch() {
+    let f = &*FIXTURES;
+    let verifier = |pubkey: &str, sig: &[u8], other: &[&str]| {
+        let revocations = OpenPgpRevocations::new("foo v2.0.0".into(), other.iter().copied());
+        OpenPgpVerifier::with_revocations(pubkey, sig, &revocations)
+    };
+    let accepted = |pubkey: &str, sig: &[u8], other: &[&str]| {
+        let verifier = verifier(pubkey, sig, other).unwrap();
+        let mut data_verifier = verifier.data_verifier();
+        data_verifier.update(&Bytes::from_static(MESSAGE));
+        data_verifier.validate()
+    };
+    let at = |secs| {
+        move |c: &mut SignatureConfig| {
+            c.hashed_subpackets[0] = Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Timestamp::from_secs(created().as_secs() + secs),
+            ))
+            .unwrap();
+        }
+    };
+    let soft = |key: &pgp::composed::SignedSecretKey, cert: &SignedPublicKey| {
+        let mut config = revocation(&key.primary_key, SignatureType::KeyRevocation);
+        config.hashed_subpackets = [
+            SubpacketData::SignatureCreationTime(Timestamp::from_secs(created().as_secs() + 60)),
+            SubpacketData::RevocationReason(RevocationCode::KeySuperseded, "rotated".into()),
+        ]
+        .into_iter()
+        .map(|data| Subpacket::regular(data).unwrap())
+        .collect();
+        config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()
+    };
+
+    // (a) A subkey revocation not made by the primary key is ignored.
+    {
+        let secret = &f.revoked_subkey.secret;
+        let other = &f.ed25519.secret.primary_key;
+        let mut cert = secret.to_public_key();
+        let primary = cert.primary_key.clone();
+        let subkey = &mut cert.public_subkeys[0];
+        let forged = revocation(other, SignatureType::SubkeyRevocation)
+            .sign_subkey_binding(other, &primary, &Password::empty(), &subkey.key)
+            .unwrap();
+        subkey.signatures.push(forged);
+        let unrevoked = armored(&secret.to_public_key());
+        assert!(
+            accepted(&unrevoked, &f.revoked_subkey.sig, &[&armored(&cert)]),
+            "a"
+        );
+    }
+
+    // (b) Superseded, then compromised: the hard one wins.
+    {
+        let secret = &f.revoked.secret;
+        let mut cert = secret.to_public_key();
+        let s = soft(secret, &cert);
+        cert.details.revocation_signatures.push(s);
+        let hard = revocation(&secret.primary_key, SignatureType::KeyRevocation)
+            .sign_key(&secret.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap();
+        cert.details.revocation_signatures.push(hard);
+        let both = armored(&cert);
+        let unrevoked = armored(&secret.to_public_key());
+        let sig = f.revoked.sign_with(at(0));
+        assert!(verifier(&both, &sig, &[]).is_err(), "b own");
+        assert!(verifier(&unrevoked, &sig, &[&both]).is_err(), "b newest");
+    }
+
+    // (c) Primary key superseded: its subkeys' later signatures are refused.
+    {
+        let secret = &f.revoked_subkey.secret;
+        let mut cert = secret.to_public_key();
+        let s = soft(secret, &cert);
+        cert.details.revocation_signatures.push(s);
+        let pubkey = armored(&cert);
+        let sub = &secret.secret_subkeys[0].key;
+        assert!(
+            accepted(&pubkey, &sign_with(sub, MESSAGE, at(0)), &[]),
+            "c before"
+        );
+        assert!(
+            verifier(&pubkey, &sign_with(sub, MESSAGE, at(60)), &[]).is_err(),
+            "c after"
+        );
+    }
+}
