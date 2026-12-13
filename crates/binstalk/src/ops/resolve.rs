@@ -416,7 +416,7 @@ fn collect_bin_files(
             bin.name.as_str(),
             &template,
             &mut |p| extracted_files.get_dir(p).is_some(),
-            &mut |p| extracted_files.stored_file(p),
+            &mut |p| package_file(extracted_files, p),
             no_symlinks,
             aliases,
         );
@@ -458,49 +458,19 @@ But since it requires features {features}, this bin is ignored."
         }
     }
 
-    Ok(link_bin_files(bin_files, extracted_files))
+    Ok(bins::link_bins(bin_files))
 }
 
-/// `bin_files`, with the bins of the same file in the package, such as a
-/// multicall binary under several names, added with
-/// [`bins::BinFile::add_link`] to one of them, so that they are installed as
-/// links to it.
-///
-/// That one is the first that is a file in the package, or else a hard link,
-/// or else a symlink, so that symlinks in the package stay symlinks. The
-/// others are symlinks to it if they are symlinks in the package, or else
-/// hard links.
-fn link_bin_files(
-    bin_files: Vec<bins::BinFile>,
-    extracted_files: &ExtractedFiles,
-) -> Vec<bins::BinFile> {
-    let mut bin_files: Vec<_> = (bin_files.into_iter())
-        .map(|bin| {
-            let kind = match extracted_files.get_file(&bin.archive_source_path) {
-                Some(ExtractedFile::Symlink(_)) => Some(bins::LinkKind::Symlink),
-                Some(ExtractedFile::HardLink(_)) => Some(bins::LinkKind::HardLink),
-                _ => None,
-            };
-            (kind, bin)
-        })
-        .collect();
-    bin_files.sort_by_key(|(kind, _)| match kind {
-        None => 0,
-        Some(bins::LinkKind::HardLink) => 1,
-        Some(bins::LinkKind::Symlink) => 2,
-    });
-
-    let mut roots: Vec<bins::BinFile> = Vec::with_capacity(bin_files.len());
-    for (kind, bin) in bin_files {
-        match roots.iter_mut().find(|root| root.source() == bin.source()) {
-            // No kind only if both are files in the package, which are the
-            // same file only if one was linked to before it was replaced, as
-            // in a tar appended to.
-            Some(root) => root.add_link(kind.unwrap_or(bins::LinkKind::HardLink), bin),
-            None => roots.push(bin),
-        }
-    }
-    roots
+/// The file `path` in the extracted package, for [`bins::BinFile::new`].
+fn package_file(extracted_files: &ExtractedFiles, path: &Path) -> Option<bins::PackageFile> {
+    Some(bins::PackageFile {
+        source: extracted_files.stored_file(path)?,
+        link_kind: match extracted_files.get_file(path)? {
+            ExtractedFile::RegularFile(_) => None,
+            ExtractedFile::Symlink(_) => Some(bins::LinkKind::Symlink),
+            ExtractedFile::HardLink(_) => Some(bins::LinkKind::HardLink),
+        },
+    })
 }
 
 struct PackageInfo {
@@ -878,7 +848,7 @@ mod link_tests {
                 bin,
                 &tt,
                 &mut |_| false,
-                &mut |p| files.stored_file(p),
+                &mut |p| package_file(&files, p),
                 true,
                 &[],
             )
@@ -886,13 +856,13 @@ mod link_tests {
         });
 
         fn tree(bin: &bins::BinFile) -> String {
-            let links = bin
-                .links()
-                .iter()
-                .map(|(kind, link)| format!("{kind:?} {}", tree(link)));
+            let links = (bin.links().iter()).map(|link| {
+                let kind = link.link_kind().unwrap_or(bins::LinkKind::HardLink);
+                format!("{kind:?} {}", link.base_name)
+            });
             format!("{}[{}]", bin.base_name, links.format(", "))
         }
-        link_bin_files(bin_files.collect(), &files)
+        bins::link_bins(bin_files.collect())
             .iter()
             .map(tree)
             .collect()
@@ -907,7 +877,7 @@ mod link_tests {
                 linked(&bins, bin_dir),
                 [
                     "cat[]",
-                    "multi[HardLink cp[], Symlink ls[], Symlink rm[], Symlink other[]]"
+                    "multi[HardLink cp, Symlink ls, Symlink rm, Symlink other]"
                 ],
                 "{bin_dir}"
             );
@@ -918,7 +888,7 @@ mod link_tests {
     fn bins_of_one_file_are_added_to_a_hard_link_before_a_symlink() {
         assert_eq!(
             linked(&["ls", "rm", "cp", "cat", "other"], "pkg-1.0/{ bin }"),
-            ["cat[]", "cp[Symlink ls[], Symlink rm[], Symlink other[]]"]
+            ["cat[]", "cp[Symlink ls, Symlink rm, Symlink other]"]
         );
     }
 }
