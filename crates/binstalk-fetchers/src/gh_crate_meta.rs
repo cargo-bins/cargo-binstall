@@ -731,7 +731,8 @@ impl GhCrateMetaFound {
         }
         .and_extract(
             resolved.pkg_fmt,
-            ExtractDir::new(dst, fetcher.client.unpack_limit()),
+            ExtractDir::new(dst, fetcher.client.unpack_limit())
+                .keep(fetcher.data.context.keep_extracted),
         )
         .await?
         .into_extracted_files();
