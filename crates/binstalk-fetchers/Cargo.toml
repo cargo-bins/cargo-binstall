@@ -34,6 +34,9 @@ minisign-verify = "0.3.2"
 pgp = { version = "0.21.1", optional = true, default-features = false, features = ["pqc"] }
 rsa = { version = "0.9.10", optional = true, default-features = false }
 serde_json = { version = "1.0.149", optional = true }
+# To read the TUF caches of cosign and `gh` like a TUF repository: bump
+# together with sigstore-verify.
+sigstore-tuf = { version = "0.18.0", default-features = false, optional = true }
 # Its `tuf` feature updates the trusted roots, through binstall's own
 # reqwest client.
 sigstore-verify = { version = "0.18.0", default-features = false, features = [
@@ -85,6 +88,8 @@ sigstore-signing = [
     "dep:aws-lc-rs",
     "dep:directories",
     "dep:serde_json",
+    "dep:jiff",
+    "dep:sigstore-tuf",
     "dep:sigstore-verify",
 ]
 
