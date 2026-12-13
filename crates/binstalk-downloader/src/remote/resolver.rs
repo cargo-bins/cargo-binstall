@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
@@ -19,7 +19,7 @@ use hickory_resolver::{
     net::{DnsError, NetError},
     proto::{
         dnssec::TrustAnchors,
-        rr::{Name as DnsName, RecordType},
+        rr::{IntoName, Name as DnsName, RecordType},
     },
 };
 
@@ -54,10 +54,10 @@ struct Resolvers {
     plain: TokioAsyncResolver,
     /// Whether the nameservers serve DNSSEC records, probed on the first bogus answer.
     serves_dnssec: tokio::sync::OnceCell<bool>,
-    /// Names that failed validation, resolved without it from then on.
-    unvalidated_names: Mutex<HashSet<Box<str>>>,
+    /// Names looked up before: the FQDN they were validated as, asked directly from then on
+    /// instead of walking the search list again, or `None` once they failed validation.
+    names: Mutex<HashMap<Box<str>, Option<DnsName>>>,
 }
-
 /// Validation plus the probe may take this long before validation is skipped for the run,
 /// e.g. behind a middlebox that drops queries with the DNSSEC OK bit.
 const VALIDATION_DEADLINE: Duration = Duration::from_secs(2);
@@ -92,16 +92,22 @@ impl Resolvers {
             validating: validating.build()?,
             plain: builder(config).build()?,
             serves_dnssec: Default::default(),
-            unvalidated_names: Default::default(),
+            names: Default::default(),
         })
     }
 
     async fn lookup_ip(&self, name: &str) -> Result<Vec<IpAddr>, NetError> {
-        if self.serves_dnssec.get() != Some(&false)
-            && !self.unvalidated_names.lock().unwrap().contains(name)
-        {
-            match timeout(VALIDATION_DEADLINE, self.validated_lookup_ip(name)).await {
-                Ok(Some(res)) => return res,
+        let known = self.names.lock().unwrap().get(name).cloned();
+        if self.serves_dnssec.get() != Some(&false) && known != Some(None) {
+            let fqdn = match known.flatten() {
+                Some(fqdn) => fqdn,
+                None => name.into_name()?,
+            };
+            match timeout(VALIDATION_DEADLINE, self.validated_lookup_ip(name, fqdn)).await {
+                Ok(Some((ips, fqdn))) => {
+                    self.names.lock().unwrap().insert(name.into(), Some(fqdn));
+                    return Ok(ips);
+                }
                 Ok(None) => (),
                 Err(_) => {
                     debug!("DNSSEC validation of {name} timed out, resolving it without");
@@ -109,17 +115,21 @@ impl Resolvers {
                     let _ = self.serves_dnssec.set(false);
                 }
             }
-            self.unvalidated_names.lock().unwrap().insert(name.into());
+            self.names.lock().unwrap().insert(name.into(), None);
         }
         Ok(self.plain.lookup_ip(name).await?.iter().collect())
     }
 
-    /// Looks up `name`, validated, or returns `None` when it has to be resolved without
-    /// validation.
-    async fn validated_lookup_ip(&self, name: &str) -> Option<Result<Vec<IpAddr>, NetError>> {
+    /// Looks up `name` as `fqdn`, validated, returning its addresses and the FQDN that
+    /// answered, or `None` when it has to be resolved without validation.
+    async fn validated_lookup_ip(
+        &self,
+        name: &str,
+        fqdn: DnsName,
+    ) -> Option<(Vec<IpAddr>, DnsName)> {
         // `lookup_ip` reports only the AAAA error of the last search name, which may hide a
         // bogus A or an earlier search name that failed validation, so no error is final.
-        let lookup = match self.validating.lookup_ip(name).await {
+        let lookup = match self.validating.lookup_ip(fqdn).await {
             Ok(lookup) => lookup,
             Err(err) => return self.validation_failed(name, err).await,
         };
@@ -132,7 +142,7 @@ impl Resolvers {
         } else if !ips.iter().any(IpAddr::is_ipv4) {
             RecordType::A
         } else {
-            return Some(Ok(ips));
+            return Some((ips, lookup.query().name().clone()));
         };
         // Ask the name that answered, not the search list again.
         match self
@@ -140,7 +150,7 @@ impl Resolvers {
             .lookup(lookup.query().name().clone(), missing)
             .await
         {
-            Err(err) if err.is_no_records_found() => Some(Ok(ips)),
+            Err(err) if err.is_no_records_found() => Some((ips, lookup.query().name().clone())),
             Ok(_) => {
                 debug!("{missing} records of {name} appeared, resolving it without validation");
                 None
@@ -150,14 +160,10 @@ impl Resolvers {
     }
 
     /// Always returns `None`, typed for `validated_lookup_ip`.
-    async fn validation_failed(
-        &self,
-        name: &str,
-        err: NetError,
-    ) -> Option<Result<Vec<IpAddr>, NetError>> {
+    async fn validation_failed(&self, name: &str, err: NetError) -> Option<(Vec<IpAddr>, DnsName)> {
         if matches!(err, NetError::Dns(DnsError::DnssecBogus)) {
             if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await
-                && self.unvalidated_names.lock().unwrap().insert(name.into())
+                && self.names.lock().unwrap().insert(name.into(), None) != Some(None)
             {
                 warn!(
                     "DNSSEC validation failed for {name}, resolving it without validation \
@@ -642,8 +648,9 @@ mod dnssec_tests {
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
     /// Serves `zone` over UDP on 127.0.0.1, NSEC records in the authority section: SERVFAIL
-    /// for `servfail.`, NOERROR with no records for anything else not in `zone`. Queries with the DNSSEC OK bit get no answer
-    /// for `slow.`, or for any name with `drop_dnssec_ok`. Counts the queries it gets.
+    /// for `servfail.`, NOERROR with no records for anything else not in `zone`. Queries with
+    /// the DNSSEC OK bit get no answer for `slow.`, or for any name with `drop_dnssec_ok`.
+    /// Counts the queries it gets.
     async fn resolvers(
         zone: Zone,
         trust_anchor: TrustAnchors,
@@ -856,6 +863,9 @@ mod dnssec_tests {
         let [a, aaaa] = host_records("mixed.", 5);
         add(RecordType::A, a.clone(), Some(a));
         add(RecordType::AAAA, aaaa, None);
+        let [a, aaaa] = host_records("mixed6.", 15);
+        add(RecordType::A, a, None);
+        add(RecordType::AAAA, aaaa.clone(), Some(aaaa));
         let [_, v6only] = host_records("v6only.", 7);
         add(RecordType::AAAA, v6only.clone(), Some(v6only));
         let [a, _] = host_records("v4bogus.", 8);
@@ -912,7 +922,12 @@ mod dnssec_tests {
 
         // Lax: names failing validation, in either family, are resolved again without it,
         // and skip validation from then on: one A and one AAAA query.
-        for (host, last) in [("bad.", 2), ("unsigned.", 3), ("mixed.", 5)] {
+        for (host, last) in [
+            ("bad.", 2),
+            ("unsigned.", 3),
+            ("mixed.", 5),
+            ("mixed6.", 15),
+        ] {
             assert_eq!(lookup(&resolvers, host).await.unwrap(), ips(last), "{host}");
             assert_eq!(queries_of(host).await, (Ok(ips(last)), 2), "{host}");
         }
@@ -935,7 +950,14 @@ mod dnssec_tests {
         let v6: Vec<IpAddr> = vec![ip(7).to_ipv6_mapped().into()];
         assert_eq!(lookup(&resolvers, "v6only.").await.unwrap(), v6);
         assert_eq!(resolvers.serves_dnssec.get(), None);
-        assert!(resolvers.unvalidated_names.lock().unwrap().is_empty());
+        assert!(
+            !resolvers
+                .names
+                .lock()
+                .unwrap()
+                .values()
+                .any(Option::is_none)
+        );
 
         // The proven absent AAAA is cached too.
         let before = queries.load(Ordering::Relaxed);
@@ -946,13 +968,7 @@ mod dnssec_tests {
         // reports only the AAAA error, so it is resolved without validation, unwarned.
         let v4: Vec<IpAddr> = vec![ip(8).into()];
         assert_eq!(lookup(&resolvers, "v4bogus.").await.unwrap(), v4);
-        assert!(
-            resolvers
-                .unvalidated_names
-                .lock()
-                .unwrap()
-                .contains("v4bogus.")
-        );
+        assert_eq!(resolvers.names.lock().unwrap()["v4bogus."], None);
     }
 
     #[tokio::test]
@@ -972,10 +988,36 @@ mod dnssec_tests {
         let from_hosts: Vec<IpAddr> = vec![ip(9).into()];
         assert_eq!(lookup(&resolvers, "mirror").await.unwrap(), from_hosts);
         assert_eq!(resolvers.serves_dnssec.get(), None);
-        assert!(resolvers.unvalidated_names.lock().unwrap().is_empty());
+        assert!(
+            !resolvers
+                .names
+                .lock()
+                .unwrap()
+                .values()
+                .any(Option::is_none)
+        );
 
         // `intra.corp.` fails validation, `intra.` is proven absent: still resolved.
         assert_eq!(lookup(&resolvers, "intra").await.unwrap(), ips(10));
+    }
+
+    #[tokio::test]
+    async fn search_names_before_the_name_are_not_asked_again() {
+        let (zone, trust_anchor) = signed_zone();
+        // Like a k8s pod: `good.corp.` gets an unsigned empty answer, which is never cached.
+        let (resolvers, queries) = resolvers(
+            zone,
+            trust_anchor,
+            false,
+            ResolverOpts::default(),
+            vec![name("corp.")],
+        )
+        .await;
+
+        assert_eq!(lookup(&resolvers, "good").await.unwrap(), ips(1));
+        let before = queries.load(Ordering::Relaxed);
+        assert_eq!(lookup(&resolvers, "good").await.unwrap(), ips(1));
+        assert_eq!(queries.load(Ordering::Relaxed), before);
     }
 
     #[tokio::test]
@@ -988,6 +1030,13 @@ mod dnssec_tests {
 
         let v4: Vec<IpAddr> = vec![ip(6).into()];
         assert_eq!(lookup(&resolvers, "v4only").await.unwrap(), v4);
-        assert!(resolvers.unvalidated_names.lock().unwrap().is_empty());
+        assert!(
+            !resolvers
+                .names
+                .lock()
+                .unwrap()
+                .values()
+                .any(Option::is_none)
+        );
     }
 }

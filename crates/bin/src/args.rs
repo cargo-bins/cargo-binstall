@@ -550,10 +550,10 @@ pub struct Args {
     ///
     /// `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself
     /// and falls back to public DNS. It validates answers with DNSSEC: a name that fails
-    /// validation is resolved again without it, with a warning if the answer was proven bogus,
-    /// and validation is skipped when the nameservers serve no DNSSEC records or it times out.
-    /// Validation never blocks a lookup, so it does not protect against forged answers (HTTPS
-    /// certificate checks do). `system` uses the operating system's resolver (`getaddrinfo`)
+    /// validation is resolved again without it, and validation is skipped when the nameservers
+    /// serve no DNSSEC records or it times out. Validation never blocks a lookup, failures are
+    /// at most warned about, so it does not protect against forged answers (HTTPS certificate
+    /// checks do). `system` uses the operating system's resolver (`getaddrinfo`)
     /// instead, which helps on hosts where hickory-dns cannot resolve names, for example behind
     /// some VPNs or in containers that rely on NSS. The value can also be set with the
     /// `BINSTALL_DNS` environment variable.
