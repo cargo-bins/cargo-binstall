@@ -44,6 +44,28 @@ pub enum SignatureVerifier {
 }
 
 impl SignatureVerifier {
+    /// [`Self::new`], but OpenPGP keys are also looked up where their owners
+    /// publish them, and the revocations found there apply.
+    pub async fn with_published_revocations(
+        config: &PkgSigning,
+        signature: &[u8],
+        client: &binstalk_downloader::remote::Client,
+    ) -> Result<Self, FetchError> {
+        match config.algorithm {
+            #[cfg(feature = "openpgp-signing")]
+            SigningAlgorithm::OpenPgp => {
+                OpenPgpVerifier::with_published_revocations(client, &config.pubkey, signature)
+                    .await
+                    .map(Box::new)
+                    .map(Self::OpenPgp)
+            }
+            _ => {
+                let _ = client;
+                Self::new(config, signature)
+            }
+        }
+    }
+
     pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self, FetchError> {
         match config.algorithm {
             SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)

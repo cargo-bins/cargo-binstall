@@ -762,8 +762,17 @@ impl GhCrateMetaFound {
                     leon_macros::template!("{ url }.sig"),
                 )
                 .await?;
-                SignatureVerifier::new(config, &signature)?
-                    .with_pubtime(fetcher.data.pubtime.as_deref())
+                let verifier = if fetcher.data.context.check_published_revocations {
+                    SignatureVerifier::with_published_revocations(
+                        config,
+                        &signature,
+                        &fetcher.client,
+                    )
+                    .await?
+                } else {
+                    SignatureVerifier::new(config, &signature)?
+                };
+                verifier.with_pubtime(fetcher.data.pubtime.as_deref())
             }
         };
         let verifier = match attestations {

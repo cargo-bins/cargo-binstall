@@ -315,6 +315,7 @@ pub fn install_crates(
         fetch_context: Arc::new(
             FetchContext::default()
                 .keep_extracted(args.no_cleanup)
+                .check_published_revocations(args.check_openpgp_revocations)
                 .temp_dir(&temp_dir),
         ),
     });
