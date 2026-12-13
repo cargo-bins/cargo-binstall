@@ -25,7 +25,7 @@ pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
 mod extractor;
 
 mod extracted_files;
-pub use extracted_files::{ExtractedFile, ExtractedFiles};
+pub use extracted_files::ExtractedFiles;
 
 mod zip_extraction;
 
@@ -55,6 +55,13 @@ pub enum DownloadError {
         *limit as f64 / (1024.0 * 1024.0)
     )]
     UnpackLimitExceeded { limit: u64 },
+
+    /// The archive has more files than an [`ExtractDir`] extracts, each of
+    /// which is held open, which is most likely a bomb.
+    #[error(
+        "Archive has more than {limit} files, refusing to extract further (possible decompression bomb)"
+    )]
+    TooManyFiles { limit: u32 },
 
     /// A generic I/O error.
     ///

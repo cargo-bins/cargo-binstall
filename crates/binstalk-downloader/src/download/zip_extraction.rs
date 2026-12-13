@@ -240,7 +240,7 @@ mod tests {
     }
 
     fn read(files: &ExtractedFiles, name: &str) -> Vec<u8> {
-        fs::read(files.stored_file(Path::new(name)).unwrap()).unwrap()
+        fs::read(files.stored_file(Path::new(name)).unwrap().path()).unwrap()
     }
 
     #[test]
