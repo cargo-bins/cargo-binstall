@@ -82,7 +82,7 @@ impl From<DownloadError> for io::Error {
 }
 
 pub trait DataVerifier: Send + Sync {
-    /// When the data was last modified, i.e. uploaded, as its server says in
+    /// When the data was last modified, e.g. uploaded, as its server says in
     /// the `Last-Modified` header of its response. Called before
     /// [`DataVerifier::update`], and not at all if the response doesn't say.
     fn last_modified(&mut self, _time: SystemTime) {}
@@ -126,21 +126,26 @@ impl DownloadContent {
     /// headers and its authorisation are not recorded here, so its body is read
     /// as-is.
     ///
-    /// `on_response` is called with the response first.
+    /// Also returns the response's `Last-Modified` time, if any.
     async fn into_byte_stream(
         self,
         resume: bool,
-        on_response: impl FnOnce(&Response),
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, RemoteError>> + Send + Sync>>, DownloadError>
-    {
+    ) -> Result<
+        (
+            Option<SystemTime>,
+            Pin<Box<dyn Stream<Item = Result<Bytes, RemoteError>> + Send + Sync>>,
+        ),
+        DownloadError,
+    > {
         let response = self.into_response().await?;
-        on_response(&response.1);
-        Ok(match response {
+        let last_modified = last_modified(&response.1);
+        let stream: Pin<Box<dyn Stream<Item = _> + Send + Sync>> = match response {
             (Some((client, url)), response) if resume => {
                 Box::pin(resumable_stream(client, url, response))
             }
             (_, response) => Box::pin(response.bytes_stream()),
-        })
+        };
+        Ok((last_modified, stream))
     }
 
     /// The response to read the body of, with what to continue it with if it
@@ -161,15 +166,26 @@ impl DownloadContent {
     }
 
     /// The whole body in memory, continuing it with `Range` requests if it
-    /// breaks partway, as [`Self::into_byte_stream`] does.
-    async fn into_bytes(self, resume: bool) -> Result<Bytes, RemoteError> {
-        match self.into_response().await? {
+    /// breaks partway, as [`Self::into_byte_stream`] does, with its
+    /// `Last-Modified` time.
+    async fn into_bytes(self, resume: bool) -> Result<(Option<SystemTime>, Bytes), RemoteError> {
+        let response = self.into_response().await?;
+        let last_modified = last_modified(&response.1);
+        let bytes = match response {
             (Some((client, url)), response) if resume => {
                 collect_bytes(pin!(resumable_stream(client, url, response))).await
             }
             (_, response) => response.bytes().await,
-        }
+        }?;
+        Ok((last_modified, bytes))
     }
+}
+
+/// The time in the `Last-Modified` header of `response`, if it has a valid
+/// one.
+fn last_modified(response: &Response) -> Option<SystemTime> {
+    let value = response.headers().get(reqwest::header::LAST_MODIFIED)?;
+    httpdate::parse_http_date(value.to_str().ok()?).ok()
 }
 
 /// Join a body's chunks into one buffer, copying each byte at most once.
@@ -318,20 +334,11 @@ impl<'a> Download<'a> {
         DownloadError,
     > {
         let mut data_verifier = self.data_verifier;
-        Ok(self
-            .content
-            .into_byte_stream(self.resume, |response| {
-                if let Some(data_verifier) = &mut data_verifier
-                    && let Some(time) = response
-                        .headers()
-                        .get(reqwest::header::LAST_MODIFIED)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| httpdate::parse_http_date(value).ok())
-                {
-                    data_verifier.last_modified(time);
-                }
-            })
-            .await?
+        let (last_modified, stream) = self.content.into_byte_stream(self.resume).await?;
+        if let (Some(data_verifier), Some(time)) = (&mut data_verifier, last_modified) {
+            data_verifier.last_modified(time);
+        }
+        Ok(stream
             .map(move |res| {
                 let bytes = res?;
 
@@ -456,8 +463,11 @@ impl Download<'_> {
 
     #[instrument(skip(self))]
     pub async fn into_bytes(self) -> Result<Bytes, DownloadError> {
-        let bytes = self.content.into_bytes(self.resume).await?;
+        let (last_modified, bytes) = self.content.into_bytes(self.resume).await?;
         if let Some(verifier) = self.data_verifier {
+            if let Some(time) = last_modified {
+                verifier.last_modified(time);
+            }
             verifier.update(&bytes);
         }
         Ok(bytes)

@@ -417,6 +417,7 @@ dependencies = [
  "compact_str",
  "digest 0.10.7",
  "either",
+ "httpdate",
  "itertools",
  "leon",
  "leon-macros",

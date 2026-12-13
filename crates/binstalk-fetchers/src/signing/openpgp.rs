@@ -3,10 +3,11 @@
 //!
 //! The public keys come from the crate's own `Cargo.toml`, so every key and
 //! subkey in it is trusted as is, unless it carries a revocation signature:
-//! binding signatures are not checked. Key expiry is checked against when the
-//! package was uploaded, if its server says, as is signature expiry (else
-//! against now). Only binary-document signatures over SHA-256 or stronger are
-//! accepted.
+//! binding signatures are not checked. A key must not have expired when the
+//! signature was made, nor when the package was uploaded; a signature must
+//! not have expired when the package was uploaded, or now if its server
+//! doesn't say when that was. Only binary-document signatures over SHA-256 or
+//! stronger are accepted.
 //!
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
 
@@ -240,14 +241,25 @@ fn key_expired<'a>(
 fn signing_key_expired(cert: &SignedPublicKey, key: &dyn Key, at: SystemTime) -> bool {
     let fingerprint = cert.fingerprint();
     let key_id = cert.legacy_key_id();
+    // Direct-key signatures and certifications of its user IDs, but not their
+    // revocations, which say nothing about expiry.
     let self_signatures = cert
         .details
         .direct_signatures
         .iter()
         .chain(cert.details.users.iter().flat_map(|user| &user.signatures))
         .filter(|signature| {
-            signature.issuer_fingerprint().contains(&&fingerprint)
-                || signature.issuer_key_id().contains(&&key_id)
+            matches!(
+                signature.typ(),
+                Some(
+                    SignatureType::Key
+                        | SignatureType::CertGeneric
+                        | SignatureType::CertPersona
+                        | SignatureType::CertCasual
+                        | SignatureType::CertPositive
+                )
+            ) && (signature.issuer_fingerprint().contains(&&fingerprint)
+                || signature.issuer_key_id().contains(&&key_id))
         });
     if key_expired(cert.created_at(), self_signatures, at) {
         return true;
@@ -395,7 +407,14 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             verified,
         } = self.verifier;
         // Old releases stay installable once their signature or key expires.
-        let at = self.uploaded.unwrap_or_else(SystemTime::now);
+        let uploaded = self.uploaded.map(|uploaded| {
+            let when = format!(
+                "when the package was uploaded (Last-Modified: {})",
+                httpdate::fmt_http_date(uploaded)
+            );
+            (uploaded, when)
+        });
+        let now = SystemTime::now();
         let mut rejected = Vec::new();
         for (signature, hasher) in signatures.iter().zip(hashers) {
             let (Some(config), Some(bytes)) = (signature.config(), signature.signature()) else {
@@ -415,26 +434,33 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             let Some((i, cert, key)) = signed_by else {
                 continue;
             };
-            let when = if self.uploaded.is_some() {
-                "when the package was uploaded"
-            } else {
-                "now"
+            let fingerprint = key.fingerprint();
+            let expired = match &uploaded {
+                Some((uploaded, when)) => signature_expired(signature, *uploaded)
+                    .then(|| format!("signature by {fingerprint:X} had expired {when}")),
+                None => signature_expired(signature, now)
+                    .then(|| format!("signature by {fingerprint:X} has expired")),
             };
-            if signature_expired(signature, at) {
-                rejected.push(format!(
-                    "signature by {:X} had expired {when}",
-                    key.fingerprint()
-                ));
+            // `check_signature` made sure it has a creation time. It is set
+            // by the signer, but only ever makes the check stricter here.
+            let made = signature.created().map_or(now, SystemTime::from);
+            let expired = expired.or_else(|| match &uploaded {
+                Some((uploaded, when)) if *uploaded >= made => {
+                    signing_key_expired(cert, key, *uploaded)
+                        .then(|| format!("key {fingerprint:X} had expired {when}"))
+                }
+                _ => signing_key_expired(cert, key, made).then(|| {
+                    format!(
+                        "key {fingerprint:X} had expired when the signature was made ({})",
+                        httpdate::fmt_http_date(made)
+                    )
+                }),
+            });
+            if let Some(expired) = expired {
+                rejected.push(expired);
                 continue;
             }
-            // Without the upload time, key expiry would break old releases.
-            if let Some(uploaded) = self.uploaded
-                && signing_key_expired(cert, key, uploaded)
-            {
-                rejected.push(format!("key {:X} had expired {when}", key.fingerprint()));
-                continue;
-            }
-            let weak_key = weak_key(key).map(|weak| format!("{weak} key {:X}", key.fingerprint()));
+            let weak_key = weak_key(key).map(|weak| format!("{weak} key {fingerprint:X}"));
             let _ = verified.set(Verified { cert: i, weak_key });
             return true;
         }
