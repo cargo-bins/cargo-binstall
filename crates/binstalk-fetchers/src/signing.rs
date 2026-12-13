@@ -1,8 +1,8 @@
 use std::time::SystemTime;
 
-use binstalk_downloader::download::DataVerifier;
+use binstalk_downloader::download::{DataVerifier, Download, ExtractDir, ExtractedFiles};
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
-use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
+use binstalk_types::cargo_toml_binstall::{PkgFmt, PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use tracing::trace;
@@ -117,9 +117,29 @@ impl SignatureVerifier {
             && GhReleaseArtifact::try_extract_from_url(url).is_some()
     }
 
+    /// Download the package and extract it to `dir`, checking it against
+    /// the signature as it arrives. Returns what verified it, unless it is
+    /// [`SignatureVerifier::Noop`].
+    pub async fn extract(
+        &self,
+        download: Download<'_>,
+        fmt: PkgFmt,
+        dir: ExtractDir,
+    ) -> Result<(ExtractedFiles, Option<Verified>), FetchError> {
+        let mut data_verifier = self.data_verifier()?;
+        let files = download
+            .with_data_verifier(&mut data_verifier)
+            .and_extract(fmt, dir)
+            .await?
+            .into_extracted_files();
+        trace!("validating signature (if any)");
+        let verified = data_verifier.finish().await?;
+        Ok((files, verified))
+    }
+
     /// Hashes the package as it downloads, to check it against the
     /// signature with [`SignatureDataVerifier::finish`] once it is done.
-    pub fn data_verifier(&self) -> Result<SignatureDataVerifier<'_>, FetchError> {
+    fn data_verifier(&self) -> Result<SignatureDataVerifier<'_>, FetchError> {
         Ok(match self {
             Self::Noop => SignatureDataVerifier::Noop,
             Self::Minisign(v) => SignatureDataVerifier::Minisign(Box::new(v.data_verifier()?)),
@@ -136,8 +156,8 @@ impl SignatureVerifier {
         })
     }
 
-    /// The signature's trusted comment. It is only authenticated once the
-    /// data verifier has validated the data.
+    /// The signature's trusted comment. It is only authenticated once
+    /// [`SignatureVerifier::extract`] has verified the package.
     #[cfg(feature = "quickinstall")]
     pub fn trusted_comment(&self) -> Option<&str> {
         match self {
@@ -194,6 +214,12 @@ pub struct MinisignDataVerifier<'a> {
     trusted_comment: &'a str,
 }
 
+impl DataVerifier for MinisignDataVerifier<'_> {
+    fn update(&mut self, data: &Bytes) {
+        self.stream.update(data);
+    }
+}
+
 impl MinisignDataVerifier<'_> {
     fn finish(mut self) -> Result<Verified, FetchError> {
         self.stream.finalize().map_err(|err| {
@@ -202,17 +228,18 @@ impl MinisignDataVerifier<'_> {
             ))
         })?;
         Ok(Verified {
-            info: Some(self.trusted_comment.into()),
+            info: self.trusted_comment.into(),
+            // Minisign offers no stronger classical key than Ed25519.
             weak_key: None,
         })
     }
 }
 
 /// What verified a package.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Verified {
-    /// What signed it, to report, unless it wasn't verified.
-    pub info: Option<String>,
+    /// What signed it, to report.
+    pub info: String,
     /// What is weak about the key that signed it, if anything, and what to
     /// use instead: such keys are accepted with a warning.
     pub weak_key: Option<String>,
@@ -220,7 +247,7 @@ pub struct Verified {
 
 /// Hashes a package as it downloads, as the signature of
 /// [`SignatureVerifier::data_verifier`] needs.
-pub enum SignatureDataVerifier<'a> {
+enum SignatureDataVerifier<'a> {
     Noop,
     /// Boxed as its hasher's state is the largest by far.
     Minisign(Box<MinisignDataVerifier<'a>>),
@@ -236,19 +263,19 @@ pub enum SignatureDataVerifier<'a> {
 
 impl SignatureDataVerifier<'_> {
     /// Check the downloaded package against the signature, returning what
-    /// verified it, or why it doesn't verify.
-    pub async fn finish(self) -> Result<Verified, FetchError> {
+    /// verified it, if anything, or why it doesn't verify.
+    async fn finish(self) -> Result<Option<Verified>, FetchError> {
         match self {
-            Self::Noop => Ok(Verified::default()),
-            Self::Minisign(v) => v.finish(),
+            Self::Noop => Ok(None),
+            Self::Minisign(v) => v.finish().map(Some),
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.finish().await,
+            Self::GithubAttestations(v) => v.finish().await.map(Some),
             #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(v) => v.finish(),
+            Self::Sigstore(v) => v.finish().map(Some),
             #[cfg(feature = "ssh-signing")]
-            Self::Ssh(v) => v.finish(),
+            Self::Ssh(v) => v.finish().map(Some),
             #[cfg(feature = "openpgp-signing")]
-            Self::OpenPgp(v) => v.finish(),
+            Self::OpenPgp(v) => v.finish().map(Some),
         }
     }
 }
@@ -268,7 +295,7 @@ impl DataVerifier for SignatureDataVerifier<'_> {
     fn update(&mut self, data: &Bytes) {
         match self {
             Self::Noop => {}
-            Self::Minisign(v) => v.stream.update(data),
+            Self::Minisign(v) => v.update(data),
             #[cfg(feature = "github-attestations")]
             Self::GithubAttestations(v) => v.update(data),
             #[cfg(feature = "sigstore-signing")]

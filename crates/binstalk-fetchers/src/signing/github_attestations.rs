@@ -222,7 +222,7 @@ impl GithubAttestationsDataVerifier<'_> {
     pub async fn finish(self) -> Result<Verified, FetchError> {
         let attested_by = self.verifier.verify(&sha256(self.context)).await?;
         Ok(Verified {
-            info: Some(attested_by),
+            info: attested_by,
             // Keyless: the signer picks no key to warn about.
             weak_key: None,
         })

@@ -8,11 +8,6 @@
 //!
 //! [Sigstore]: https://www.sigstore.dev/
 
-use super::{
-    Verified,
-    sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle},
-};
-use crate::FetchError;
 use aws_lc_rs::digest;
 use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
@@ -20,6 +15,12 @@ use sigstore_verify::{
     VerificationPolicy,
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
+
+use super::{
+    Verified,
+    sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle},
+};
+use crate::FetchError;
 
 pub struct SigstoreVerifier {
     bundle: Bundle,
@@ -68,10 +69,7 @@ impl SigstoreVerifier {
             FetchError::invalid_signature(format_args!("Sigstore bundle does not verify: {err}"))
         })?;
         Ok(Verified {
-            info: Some(format!(
-                "Sigstore signature by {} ({})",
-                self.identity, self.issuer
-            )),
+            info: format!("Sigstore signature by {} ({})", self.identity, self.issuer),
             // Keyless: the signer picks no key to warn about.
             weak_key: None,
         })

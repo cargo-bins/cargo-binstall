@@ -468,7 +468,7 @@ fn tampered_message() {
 fn info() {
     let f = &*FIXTURES;
     let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
-    let info = verified_message(&f.subkey.key, &f.subkey.sig).info.unwrap();
+    let info = verified_message(&f.subkey.key, &f.subkey.sig).info;
     // The primary key's fingerprint, not the signing subkey's.
     let fingerprint = format!("{:X}", verifier.certs[0].fingerprint());
     assert_eq!(fingerprint.len(), 40);
@@ -484,7 +484,6 @@ fn info() {
     assert!(
         verified_message(&f.two_certs, &f.rsa3072.sig)
             .info
-            .unwrap()
             .ends_with("(binstall-test-rsa3072 <rsa3072@example.com>)")
     );
 }

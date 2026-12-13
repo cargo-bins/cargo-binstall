@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::{
     Data, Extracted, FetchError, Fetched, Found, SignaturePolicy, SignatureVerifier,
-    SigningAlgorithm, TargetDataErased, common::*,
+    SigningAlgorithm, TargetDataErased, Verified, common::*,
 };
 
 const BASE_URL: &str = "https://github.com/cargo-bins/cargo-quickinstall/releases/download";
@@ -287,20 +287,19 @@ impl QuickInstallFound {
         let fetcher = &self.fetcher;
 
         debug!(url=%fetcher.package_url, dst=%dst.display(), "Downloading package");
-        let mut data_verifier = self.verifier.data_verifier()?;
-        let files = response
+        let download = response
             .map(Download::from)
-            .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
-            .with_data_verifier(&mut data_verifier)
-            .and_extract(
+            .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()));
+        let (files, verified) = self
+            .verifier
+            .extract(
+                download,
                 self.pkg_fmt(),
                 ExtractDir::new(dst, fetcher.client.unpack_limit())
                     .keep(fetcher.data.context.keep_extracted),
             )
-            .await?
-            .into_extracted_files();
-        trace!("validating signature (if any)");
-        if let Some(info) = data_verifier.finish().await?.info {
+            .await?;
+        if let Some(Verified { info, .. }) = verified {
             info!(
                 "Verified signature for package '{}': {info}",
                 fetcher.package

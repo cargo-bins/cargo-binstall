@@ -130,10 +130,7 @@ fn verified(cert: &SignedPublicKey, key: &dyn Key) -> Verified {
             key.fingerprint()
         )
     });
-    Verified {
-        info: Some(info),
-        weak_key,
-    }
+    Verified { info, weak_key }
 }
 
 /// Reject signatures that aren't binary-document ones over SHA-256 or

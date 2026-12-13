@@ -138,11 +138,11 @@ impl SshVerifier {
                 ))
             })?;
         Ok(Verified {
-            info: Some(format!(
+            info: format!(
                 "{} key {}",
                 self.key.algorithm(),
                 self.key.fingerprint(HashAlg::Sha256)
-            )),
+            ),
             weak_key: weak_key(self.key.key_data())
                 .map(|weak| format!("{weak} key; a P-384 or P-521 key is recommended")),
         })
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn info() {
         let (key, sig) = fixture("ed25519");
-        let info = verified(key, sig, MESSAGE).unwrap().unwrap().info.unwrap();
+        let info = verified(key, sig, MESSAGE).unwrap().unwrap().info;
         let fingerprint = ssh_keygen(&["-l", "-f", "-"], key.as_bytes());
         let fingerprint = fingerprint.split_whitespace().nth(1).unwrap();
         assert_eq!(info, format!("ssh-ed25519 key {fingerprint}"));

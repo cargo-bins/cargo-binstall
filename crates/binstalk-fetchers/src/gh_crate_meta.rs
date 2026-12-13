@@ -721,31 +721,29 @@ impl GhCrateMetaFound {
             fmt=?resolved.pkg_fmt,
             "Downloading package",
         );
-        let mut data_verifier = verifier.data_verifier()?;
-        let files = match resolved.gh_release_artifact_url.as_ref() {
-            Some(artifact_url) if resolved.is_repo_private => fetcher
-                .gh_api_client
-                .download_artifact(artifact_url.clone())
-                .await?
-                .with_data_verifier(&mut data_verifier),
+        let download = match resolved.gh_release_artifact_url.as_ref() {
+            Some(artifact_url) if resolved.is_repo_private => {
+                fetcher
+                    .gh_api_client
+                    .download_artifact(artifact_url.clone())
+                    .await?
+            }
             _ => resolved
                 .response
                 .take()
                 .map(Download::from)
-                .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
-                .with_data_verifier(&mut data_verifier),
-        }
-        .and_extract(
-            resolved.pkg_fmt,
-            ExtractDir::new(dst, fetcher.client.unpack_limit())
-                .keep(fetcher.data.context.keep_extracted),
-        )
-        .await?
-        .into_extracted_files();
-        trace!("validating signature (if any)");
-        let Verified { info, weak_key } = data_verifier.finish().await?;
+                .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone())),
+        };
+        let (files, verified) = verifier
+            .extract(
+                download,
+                resolved.pkg_fmt,
+                ExtractDir::new(dst, fetcher.client.unpack_limit())
+                    .keep(fetcher.data.context.keep_extracted),
+            )
+            .await?;
 
-        if let Some(info) = info {
+        if let Some(Verified { info, weak_key }) = verified {
             match &resolved.bin {
                 Some(bin) => info!(
                     "Verified signature for package of '{}' bin '{bin}': {info}",
@@ -756,14 +754,14 @@ impl GhCrateMetaFound {
                     fetcher.data.name
                 ),
             }
-        }
-        if let Some(weak) = weak_key {
-            match &resolved.bin {
-                Some(bin) => warn!(
-                    "Package of '{}' bin '{bin}' is signed with {weak}",
-                    fetcher.data.name
-                ),
-                None => warn!("Package '{}' is signed with {weak}", fetcher.data.name),
+            if let Some(weak) = weak_key {
+                match &resolved.bin {
+                    Some(bin) => warn!(
+                        "Package of '{}' bin '{bin}' is signed with {weak}",
+                        fetcher.data.name
+                    ),
+                    None => warn!("Package '{}' is signed with {weak}", fetcher.data.name),
+                }
             }
         }
         Ok(files)
