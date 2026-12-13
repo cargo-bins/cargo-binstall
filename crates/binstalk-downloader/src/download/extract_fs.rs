@@ -4,7 +4,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -211,8 +211,7 @@ impl ExtractFs for ExtractDir {
             .make_in(&self.root, |path| File::create_new(path))?;
         let mut writer = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file.as_file()));
         io::copy(content, &mut writer)?;
-        writer.flush()?;
-        drop(writer);
+        writer.into_inner()?;
 
         // Held open only for reading, or a bin installed as a hard link to
         // it can't be run while it is (ETXTBSY).

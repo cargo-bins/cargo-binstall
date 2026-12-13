@@ -58,7 +58,9 @@ rustc-llvm-version: {rustc_llvm_version}"#
 
         let start = Instant::now();
 
-        // Each file extracted is held open until installed.
+        // Each file extracted is held open until installed, so the soft limit
+        // is raised to the hard limit (on macOS, at most
+        // `kern.maxfilesperproc`, as more fails there).
         #[cfg(unix)]
         match rlimit::increase_nofile_limit(u64::MAX) {
             Ok(limit) => debug!("open files limit: {limit}"),
