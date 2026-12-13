@@ -232,7 +232,12 @@ impl ExtractFs for ExtractDir {
         // symlinks, which would make each hard link cost a lookup the archive
         // can make slow.
         let entry = match self.extracted_files.entry(target.as_path()) {
-            Some(ExtractedFilesEntry::File(file)) => ExtractedFilesEntry::File(file.clone()),
+            Some(ExtractedFilesEntry::File(file) | ExtractedFilesEntry::HardLink { file, .. }) => {
+                ExtractedFilesEntry::HardLink {
+                    file: file.clone(),
+                    to: target.as_path().into(),
+                }
+            }
             Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
             _ => {
                 warn!(
@@ -320,7 +325,7 @@ mod tests {
     use binstalk_types::TempDir;
 
     use super::*;
-    use crate::download::UnpackLimit;
+    use crate::download::{ExtractedFile, UnpackLimit};
 
     fn name(path: &str) -> EntryName {
         EntryName::new(Path::new(path)).unwrap()
@@ -331,7 +336,7 @@ mod tests {
     }
 
     fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
-        fs::read(files.get_file(Path::new(path)).unwrap().path()).unwrap()
+        fs::read(files.stored_file(Path::new(path)).unwrap().path()).unwrap()
     }
 
     #[test]
@@ -360,8 +365,8 @@ mod tests {
         let files = dir.into_extracted_files();
         assert_eq!(read(&files, "b"), b"x");
         assert_eq!(
-            files.get_file(Path::new("l")).map(|file| file.path()),
-            files.get_file(Path::new("b")).map(|file| file.path())
+            files.stored_file(Path::new("l")).map(|file| file.path()),
+            files.stored_file(Path::new("b")).map(|file| file.path())
         );
         assert!(files.get_dir(Path::new("d")).is_some());
 
@@ -435,6 +440,28 @@ mod tests {
             drop(dir.into_extracted_files());
             let left = fs::read_dir(tmp.path()).unwrap().count();
             assert_eq!(left, if keep { 2 } else { 0 }, "{keep}");
+        }
+    }
+
+    #[test]
+    fn hard_links_name_what_they_link_to() {
+        let tmp = TempDir::new().unwrap();
+        let mut dir = extract_dir(tmp.path());
+        dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
+        dir.hard_link(&name("g"), &name("f")).unwrap();
+        dir.hard_link(&name("h"), &name("g")).unwrap();
+
+        let files = dir.into_extracted_files();
+        assert!(matches!(
+            files.get_file(Path::new("f")),
+            Some(ExtractedFile::RegularFile(_))
+        ));
+        for (path, to) in [("g", "f"), ("h", "g")] {
+            assert_eq!(
+                files.get_file(Path::new(path)),
+                Some(ExtractedFile::HardLink(Path::new(to))),
+                "{path}"
+            );
         }
     }
 

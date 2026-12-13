@@ -25,7 +25,7 @@ pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
 mod extractor;
 
 mod extracted_files;
-pub use extracted_files::ExtractedFiles;
+pub use extracted_files::{ExtractedFile, ExtractedFiles};
 
 mod zip_extraction;
 
