@@ -1,3 +1,6 @@
+//! [Minisign](https://jedisct1.github.io/minisign/) signatures, made with
+//! `minisign` or `rsign2`.
+
 use binstalk_downloader::download::DataVerifier;
 use binstalk_types::cargo_toml_binstall::PkgSigning;
 use bytes::Bytes;
