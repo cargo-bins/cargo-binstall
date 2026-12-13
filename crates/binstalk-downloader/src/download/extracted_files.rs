@@ -45,7 +45,8 @@ pub enum ExtractedFile<'a> {
     Symlink(&'a Path),
     /// Another name of a regular file, made by a hard link to the entry at
     /// this path in the package, which may have been replaced since, as in a
-    /// tar appended to.
+    /// tar appended to. The path is only for information: the file is the one
+    /// [`ExtractedFiles::stored_file`] gives.
     HardLink(&'a Path),
 }
 
