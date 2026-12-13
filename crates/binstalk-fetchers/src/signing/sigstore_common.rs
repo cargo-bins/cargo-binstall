@@ -190,38 +190,40 @@ async fn import(instance: SigstoreInstance, from: &Path, to: &Path) -> Option<Tr
 /// A TUF cache of sigstore-go, read as the TUF repository it was updated
 /// from. It keeps only the newest version of each file, without the
 /// version or hash prefixes of consistent snapshots.
+///
+/// Delegated roles and target paths with a `/` aren't found, as sigstore-go
+/// escapes them: only `trusted_root.json` is needed here.
 struct SigstoreGoCache(PathBuf);
 
-impl SigstoreGoCache {
-    /// The file `name`, if it's a regular file of at most `max_length`
-    /// bytes: checked before opening it, which blocks on a FIFO.
-    fn read(&self, name: &str, max_length: u64) -> Option<Vec<u8>> {
-        if name.contains(['/', '\\']) || name.starts_with('.') {
-            return None;
-        }
-        let path = self.0.join(name);
-        if !fs::metadata(&path).ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(&path)
-            .ok()?
-            .take(max_length + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() as u64 <= max_length).then_some(bytes)
+/// The file `name` in `dir`, if it's a regular file of at most `max_length`
+/// bytes: checked before opening it, which blocks on a FIFO.
+fn read(dir: &Path, name: &str, max_length: u64) -> Option<Vec<u8>> {
+    if name.contains(['/', '\\']) || name.starts_with('.') {
+        return None;
     }
+    let path = dir.join(name);
+    if !fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(max_length + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max_length).then_some(bytes)
 }
 
 impl Repository for SigstoreGoCache {
     fn fetch_metadata<'a>(&'a self, name: &'a str, max_length: u64) -> FetchFuture<'a> {
         let bytes = match name.split_once('.') {
             // Only the newest root is kept.
-            Some((version, "root.json")) => self
-                .read("root.json", max_length)
+            Some((version, "root.json")) => read(&self.0, "root.json", max_length)
                 .filter(|root| root_version(root).is_some_and(|v| v.to_string() == version)),
-            Some((version, role)) if version.parse::<u64>().is_ok() => self.read(role, max_length),
-            _ => self.read(name, max_length),
+            Some((version, role)) if version.parse::<u64>().is_ok() => {
+                read(&self.0, role, max_length)
+            }
+            _ => read(&self.0, name, max_length),
         };
         Box::pin(async move { Ok(bytes) })
     }
@@ -232,7 +234,7 @@ impl Repository for SigstoreGoCache {
             .split_once('.')
             .filter(|(hash, _)| hash.len() >= 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .map_or(path, |(_, name)| name);
-        let bytes = SigstoreGoCache(self.0.join("targets")).read(name, max_length);
+        let bytes = read(&self.0.join("targets"), name, max_length);
         Box::pin(async move { Ok(bytes) })
     }
 }
@@ -355,9 +357,8 @@ mod tests {
             .unwrap();
         assert!(status.success());
         fs::create_dir(dir.path().join("targets.json")).unwrap();
-        let cache = SigstoreGoCache(dir.path().into());
-        assert_eq!(cache.read("snapshot.json", 1024), None);
-        assert_eq!(cache.read("targets.json", 1024), None);
+        assert_eq!(read(dir.path(), "snapshot.json", 1024), None);
+        assert_eq!(read(dir.path(), "targets.json", 1024), None);
     }
 
     /// A cache that doesn't verify is not used, nothing of it is kept, and
