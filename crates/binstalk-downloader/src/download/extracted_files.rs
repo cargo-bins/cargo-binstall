@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 
@@ -236,6 +237,24 @@ impl ExtractedFiles {
     pub fn has_file(&self, path: &Path) -> bool {
         self.get_entry(path)
             .is_some_and(|(_, entry)| entry.stored().is_some())
+    }
+}
+
+impl PackageFiles for ExtractedFiles {
+    fn has_dir(&self, path: &Path) -> bool {
+        self.get_dir(path).is_some()
+    }
+
+    fn package_file(&self, path: &Path) -> Option<PackageFile> {
+        let (source, link_kind) = match self.get_file(path)? {
+            ExtractedFile::RegularFile(file) => (file, None),
+            ExtractedFile::Symlink(_) => (self.stored_file(path)?, Some(LinkKind::Symlink)),
+            ExtractedFile::HardLink(_) => (self.stored_file(path)?, Some(LinkKind::HardLink)),
+        };
+        Some(PackageFile {
+            source: source.clone(),
+            link_kind,
+        })
     }
 }
 

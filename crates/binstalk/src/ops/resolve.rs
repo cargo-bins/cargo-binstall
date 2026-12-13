@@ -19,11 +19,8 @@ use crate::{
     errors::{BinstallError, VersionParseError},
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
-        cargo_toml::Manifest,
-        cargo_toml_workspace::load_manifest_from_workspace,
-        download::{ExtractedFile, ExtractedFiles},
-        remote::Client,
-        target_triple::TargetTriple,
+        cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
+        download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -383,11 +380,7 @@ fn collect_bin_files(
                 .and_then(|names| names.exactly_one().ok())
                 .filter(|name| extracted_files.get_dir(Path::new(name)).is_some())
                 .and_then(|name| name.to_str());
-            bins::infer_bin_dir_template(
-                &bin_data,
-                &mut |p| extracted_files.get_dir(p).is_some(),
-                sole_root_dir,
-            )
+            bins::infer_bin_dir_template(&bin_data, extracted_files, sole_root_dir)
         });
 
     let template = Template::parse(&bin_dir)?;
@@ -415,8 +408,7 @@ fn collect_bin_files(
             &bin_data,
             bin.name.as_str(),
             &template,
-            &mut |p| extracted_files.get_dir(p).is_some(),
-            &mut |p| package_file(extracted_files, p),
+            extracted_files,
             no_symlinks,
             aliases,
         );
@@ -459,25 +451,6 @@ But since it requires features {features}, this bin is ignored."
     }
 
     Ok(bins::link_bins(bin_files))
-}
-
-/// The file `path` in the extracted package, for [`bins::BinFile::new`].
-fn package_file(extracted_files: &ExtractedFiles, path: &Path) -> Option<bins::PackageFile> {
-    let (source, link_kind) = match extracted_files.get_file(path)? {
-        ExtractedFile::RegularFile(file) => (file, None),
-        ExtractedFile::Symlink(_) => (
-            extracted_files.stored_file(path)?,
-            Some(bins::LinkKind::Symlink),
-        ),
-        ExtractedFile::HardLink(_) => (
-            extracted_files.stored_file(path)?,
-            Some(bins::LinkKind::HardLink),
-        ),
-    };
-    Some(bins::PackageFile {
-        source: source.clone(),
-        link_kind,
-    })
 }
 
 struct PackageInfo {
@@ -854,18 +827,9 @@ mod link_tests {
             target_related_info: &NoValues,
         };
         let tt = Template::parse(bin_dir).unwrap();
-        let bin_files = bins.iter().map(|bin| {
-            bins::BinFile::new(
-                &data,
-                bin,
-                &tt,
-                &mut |_| false,
-                &mut |p| package_file(&files, p),
-                true,
-                &[],
-            )
-            .unwrap()
-        });
+        let bin_files = bins
+            .iter()
+            .map(|bin| bins::BinFile::new(&data, bin, &tt, &files, true, &[]).unwrap());
 
         fn tree(bin: &bins::BinFile) -> String {
             let links = (bin.links().iter()).map(|link| {

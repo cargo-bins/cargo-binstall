@@ -12,6 +12,7 @@ use atomic_file_install::{
     atomic_symlink_file_noclobber,
 };
 use binstalk_types::cargo_toml_binstall::{PkgFmt, PkgMeta};
+pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use compact_str::{CompactString, format_compact};
 use itertools::Itertools;
 use leon::Template;
@@ -195,7 +196,7 @@ pub fn possible_bin_dirs<'a>(
 ///   like them.
 pub fn infer_bin_dir_template(
     data: &Data,
-    has_dir: &mut dyn FnMut(&Path) -> bool,
+    files: &dyn PackageFiles,
     sole_root_dir: Option<&str>,
 ) -> Cow<'static, str> {
     let name = data.name;
@@ -205,7 +206,7 @@ pub fn infer_bin_dir_template(
     let default_bin_dir_template = Cow::Borrowed("{ bin }{ binary-ext }");
 
     possible_bin_dirs(name, target, version)
-        .find(|dirname| has_dir(Path::new(&dirname)))
+        .find(|dirname| files.has_dir(Path::new(&dirname)))
         .or_else(|| {
             // It is a file name in the archive, not a template.
             let mut dir = String::new();
@@ -225,25 +226,6 @@ pub fn infer_bin_dir_template(
         })
         // Fallback to no dir
         .unwrap_or(default_bin_dir_template)
-}
-
-/// How a bin is a link to another file in the package.
-///
-/// Ordered by how much it is a file of its own, as [`link_bins`] picks the
-/// bin to link others to by it, so keep the variants in that order.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum LinkKind {
-    HardLink,
-    Symlink,
-}
-
-/// A file in the extracted package, as [`BinFile::new`] looks it up.
-#[derive(Clone, Debug)]
-pub struct PackageFile {
-    /// The file on disk, following symlinks.
-    pub source: Arc<NamedTempFile>,
-    /// How it is a link in the package, if it is one.
-    pub link_kind: Option<LinkKind>,
 }
 
 pub struct BinFile {
@@ -269,18 +251,15 @@ pub struct BinFile {
 impl BinFile {
     /// * `tt` - the `bin-dir` template, rendering to the path of the binary
     ///   in the extracted archive, or to the dir holding it.
-    /// * `has_dir` - returns true if the path is a dir in the extracted
-    ///   archive. If the rendered `tt` is one, the binary is looked up in
-    ///   it as `{ bin }{ binary-ext }`.
-    /// * `get_file` - returns the file at the path in the extracted archive,
-    ///   which the binary is installed from, or `None` if there is no such
-    ///   file, which makes this return [`Error::BinFileNotFound`].
+    /// * `files` - the extracted package. If the rendered `tt` is a dir in
+    ///   it, the binary is looked up in it as `{ bin }{ binary-ext }`. The
+    ///   binary is installed from the file found, and if there is none, this
+    ///   returns [`Error::BinFileNotFound`].
     pub fn new(
         data: &Data<'_>,
         base_name: &str,
         tt: &Template<'_>,
-        has_dir: &mut dyn FnMut(&Path) -> bool,
-        get_file: &mut dyn FnMut(&Path) -> Option<PackageFile>,
+        files: &dyn PackageFiles,
         no_symlinks: bool,
         aliases: &[CompactString],
     ) -> Result<Self, Error> {
@@ -332,7 +311,7 @@ impl BinFile {
             // `bin-dir` may name the dir holding the binary instead of the
             // binary itself. `base_name` is a plain file name, so this
             // cannot leave the dir.
-            if has_dir(&path_normalized) {
+            if files.has_dir(&path_normalized) {
                 path_normalized.push(bin_file_name(base_name, binary_ext));
             }
 
@@ -357,7 +336,8 @@ impl BinFile {
             .map(|alias| install_file_path(data.install_path, alias, binary_ext))
             .collect();
 
-        let PackageFile { source, link_kind } = get_file(&archive_source_path)
+        let PackageFile { source, link_kind } = files
+            .package_file(&archive_source_path)
             .ok_or_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
 
         Ok(Self {
@@ -652,6 +632,28 @@ mod tests {
         })
     }
 
+    /// Package files with dirs where `has_dir` says, and files from
+    /// `package_file`.
+    struct Files<H, G>(H, G);
+
+    impl<H: Fn(&Path) -> bool, G: Fn(&Path) -> Option<PackageFile>> PackageFiles for Files<H, G> {
+        fn has_dir(&self, path: &Path) -> bool {
+            (self.0)(path)
+        }
+
+        fn package_file(&self, path: &Path) -> Option<PackageFile> {
+            (self.1)(path)
+        }
+    }
+
+    /// No dirs, and every path a file of its own, `source_file` of it.
+    fn files_at_their_paths() -> impl PackageFiles {
+        Files(
+            |_: &Path| false,
+            |p: &Path| Some(package_file(source_file(p))),
+        )
+    }
+
     /// A file of its own, `source`.
     fn package_file(source: Arc<NamedTempFile>) -> PackageFile {
         PackageFile {
@@ -674,7 +676,10 @@ mod tests {
         let infer = |dirs: &[&str], sole_root_dir| {
             infer_bin_dir_template(
                 &data,
-                &mut |path| dirs.iter().any(|dir| Path::new(dir) == path),
+                &Files(
+                    |path: &Path| dirs.iter().any(|dir| Path::new(dir) == path),
+                    |_: &Path| None,
+                ),
                 sole_root_dir,
             )
         };
@@ -781,13 +786,15 @@ mod tests {
                 &data,
                 "mycrate",
                 &tt,
-                &mut |_| false,
                 // Next to the install dir, as `aliases_are_relative_symlinks` has it.
-                &mut |_| {
-                    Some(package_file(source_file(
-                        &install_path.with_file_name("pkg").join("mycrate"),
-                    )))
-                },
+                &Files(
+                    |_: &Path| false,
+                    |_: &Path| {
+                        Some(package_file(source_file(
+                            &install_path.with_file_name("pkg").join("mycrate"),
+                        )))
+                    },
+                ),
                 no_symlinks,
                 &aliases,
             )
@@ -838,17 +845,9 @@ mod tests {
                     target_related_info: &NoValues,
                 };
                 let tt = Template::parse("mycrate-dir/{ bin }{ binary-ext }").unwrap();
-                BinFile::new(
-                    &data,
-                    "mycrate",
-                    &tt,
-                    &mut |_| false,
-                    &mut |p| Some(package_file(source_file(p))),
-                    true,
-                    &[],
-                )
-                .unwrap()
-                .archive_source_path
+                BinFile::new(&data, "mycrate", &tt, &files_at_their_paths(), true, &[])
+                    .unwrap()
+                    .archive_source_path
             };
 
             // The file the download was decompressed to is the binary, and
@@ -918,8 +917,7 @@ mod tests {
                     &data,
                     name,
                     &tt,
-                    &mut |_| false,
-                    &mut |p| Some(package_file(source_file(p))),
+                    &files_at_their_paths(),
                     no_symlinks,
                     &aliases,
                 )
@@ -1029,13 +1027,12 @@ mod tests {
                 target_related_info: &NoValues,
             };
             let tt = Template::parse(bin_dir).unwrap();
-            let mut has_dir = |p: &Path| dirs.iter().any(|dir| p == Path::new(dir));
+            let has_dir = |p: &Path| dirs.iter().any(|dir| p == Path::new(dir));
             let bin = BinFile::new(
                 &data,
                 "mybin",
                 &tt,
-                &mut has_dir,
-                &mut |p| Some(package_file(source_file(p))),
+                &Files(has_dir, |p: &Path| Some(package_file(source_file(p)))),
                 true,
                 &[],
             )
@@ -1059,8 +1056,7 @@ mod tests {
                 &data,
                 "mybin",
                 &tt,
-                &mut |_| false,
-                &mut |_| None,
+                &Files(|_: &Path| false, |_: &Path| None),
                 true,
                 &[],
             );
@@ -1157,13 +1153,15 @@ mod tests {
                 &data(install),
                 name,
                 &Template::parse("{ bin }").unwrap(),
-                &mut |_| false,
-                &mut |_| {
-                    Some(PackageFile {
-                        source: source.clone(),
-                        link_kind: kind,
-                    })
-                },
+                &Files(
+                    |_: &Path| false,
+                    |_: &Path| {
+                        Some(PackageFile {
+                            source: source.clone(),
+                            link_kind: kind,
+                        })
+                    },
+                ),
                 true,
                 &[],
             )
