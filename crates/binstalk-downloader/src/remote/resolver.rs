@@ -56,8 +56,12 @@ struct Resolvers {
     serves_dnssec: tokio::sync::OnceCell<bool>,
     /// Names looked up before: the FQDN they were validated as, asked directly from then on
     /// instead of walking the search list again, or `None` once they failed validation.
+    ///
+    /// So a search name that starts to exist mid-run is ignored, and one that exists but
+    /// fails validation loses to a later one that validates, unlike without validation.
     names: Mutex<HashMap<Box<str>, Option<DnsName>>>,
 }
+
 /// Validation plus the probe may take this long before validation is skipped for the run,
 /// e.g. behind a middlebox that drops queries with the DNSSEC OK bit.
 const VALIDATION_DEADLINE: Duration = Duration::from_secs(2);
@@ -134,6 +138,7 @@ impl Resolvers {
             Err(err) => return self.validation_failed(name, err).await,
         };
         let ips: Vec<IpAddr> = lookup.iter().collect();
+        let answered = lookup.query().name().clone();
 
         // hickory's `lookup_ip` silently drops an address family that fails, so ask for a
         // missing one again to tell a proven absence from a failure.
@@ -142,15 +147,11 @@ impl Resolvers {
         } else if !ips.iter().any(IpAddr::is_ipv4) {
             RecordType::A
         } else {
-            return Some((ips, lookup.query().name().clone()));
+            return Some((ips, answered));
         };
         // Ask the name that answered, not the search list again.
-        match self
-            .validating
-            .lookup(lookup.query().name().clone(), missing)
-            .await
-        {
-            Err(err) if err.is_no_records_found() => Some((ips, lookup.query().name().clone())),
+        match self.validating.lookup(answered.clone(), missing).await {
+            Err(err) if err.is_no_records_found() => Some((ips, answered)),
             Ok(_) => {
                 debug!("{missing} records of {name} appeared, resolving it without validation");
                 None
@@ -1014,10 +1015,13 @@ mod dnssec_tests {
         )
         .await;
 
-        assert_eq!(lookup(&resolvers, "good").await.unwrap(), ips(1));
-        let before = queries.load(Ordering::Relaxed);
-        assert_eq!(lookup(&resolvers, "good").await.unwrap(), ips(1));
-        assert_eq!(queries.load(Ordering::Relaxed), before);
+        let v4: Vec<IpAddr> = vec![ip(6).into()];
+        for (host, ips) in [("good", ips(1)), ("v4only", v4)] {
+            assert_eq!(lookup(&resolvers, host).await.unwrap(), ips);
+            let before = queries.load(Ordering::Relaxed);
+            assert_eq!(lookup(&resolvers, host).await.unwrap(), ips);
+            assert_eq!(queries.load(Ordering::Relaxed), before, "{host}");
+        }
     }
 
     #[tokio::test]
