@@ -103,6 +103,13 @@ impl ExtractDir {
         }
         self.budget.take(added)
     }
+
+    /// A hard link to the `n`th file written, by its name `to`.
+    fn hard_link_entry(&mut self, n: u32, to: Box<Path>) -> ExtractedFilesEntry {
+        // Counted before `add`, which may replace the same file at `name`.
+        *self.names.entry(n).or_insert(1) += 1;
+        ExtractedFilesEntry::HardLink { n, to }
+    }
 }
 
 /// The name of an archive entry, relative to the extraction root: normalized,
@@ -210,10 +217,8 @@ impl ExtractFs for ExtractDir {
         // symlinks, which would make each hard link cost a lookup the archive
         // can make slow.
         let entry = match self.extracted_files.entry(target.as_path()) {
-            Some(&ExtractedFilesEntry::File(n)) => {
-                // Counted before `add`, which may replace the same file at `name`.
-                *self.names.entry(n).or_insert(1) += 1;
-                ExtractedFilesEntry::File(n)
+            Some(&(ExtractedFilesEntry::File(n) | ExtractedFilesEntry::HardLink { n, .. })) => {
+                self.hard_link_entry(n, target.as_path().into())
             }
             Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
             _ => {
@@ -302,7 +307,7 @@ mod tests {
     use binstalk_types::TempDir;
 
     use super::*;
-    use crate::download::UnpackLimit;
+    use crate::download::{ExtractedFile, UnpackLimit};
 
     fn name(path: &str) -> EntryName {
         EntryName::new(Path::new(path)).unwrap()
@@ -313,7 +318,7 @@ mod tests {
     }
 
     fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
-        fs::read(files.get_file(Path::new(path)).unwrap()).unwrap()
+        fs::read(files.stored_file(Path::new(path)).unwrap()).unwrap()
     }
 
     #[test]
@@ -342,8 +347,8 @@ mod tests {
         let files = dir.into_extracted_files();
         assert_eq!(read(&files, "b"), b"x");
         assert_eq!(
-            files.get_file(Path::new("l")),
-            files.get_file(Path::new("b"))
+            files.stored_file(Path::new("l")),
+            files.stored_file(Path::new("b"))
         );
         assert!(files.get_dir(Path::new("d")).is_some());
 
@@ -405,6 +410,28 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
         dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
+    }
+
+    #[test]
+    fn hard_links_name_what_they_link_to() {
+        let tmp = TempDir::new().unwrap();
+        let mut dir = extract_dir(tmp.path());
+        dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
+        dir.hard_link(&name("g"), &name("f")).unwrap();
+        dir.hard_link(&name("h"), &name("g")).unwrap();
+
+        let files = dir.into_extracted_files();
+        assert!(matches!(
+            files.get_file(Path::new("f")),
+            Some(ExtractedFile::RegularFile(_))
+        ));
+        for (path, to) in [("g", "f"), ("h", "g")] {
+            assert_eq!(
+                files.get_file(Path::new(path)),
+                Some(ExtractedFile::HardLink(Path::new(to))),
+                "{path}"
+            );
+        }
     }
 
     #[test]

@@ -350,7 +350,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_extracted_files();
-            let bin = files.get_file(Path::new("bin")).unwrap();
+            let bin = files.stored_file(Path::new("bin")).unwrap();
             assert_eq!(fs::metadata(bin).unwrap().len(), 4 << 20, "{fmt}");
         }
     }
