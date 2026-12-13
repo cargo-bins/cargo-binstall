@@ -23,9 +23,12 @@ use itertools::Itertools;
 use pgp::{
     composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
     packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
-    types::{EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, Timestamp, VerifyingKey},
+    ser::Serialize,
+    types::{
+        EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, RsaPublicParams, Timestamp,
+        VerifyingKey,
+    },
 };
-use rsa::traits::PublicKeyParts;
 use tracing::{debug, trace, warn};
 
 use super::{Verified, weak_key::WeakKey};
@@ -307,7 +310,7 @@ impl<K: KeyDetails + VerifyingKey> Key for K {}
 /// keys under 2048 bits are never trusted.
 fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     match key.public_params() {
-        PublicParams::RSA(params) if params.key.n().bits() < 2048 => return false,
+        PublicParams::RSA(params) if rsa_bits(params) < 2048 => return false,
         PublicParams::DSA(params) if params.key.components().p().bits() < 2048 => return false,
         _ => {}
     }
@@ -325,11 +328,23 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     }
 }
 
+/// Bit length of an RSA key's modulus, read from the MPI that starts the key's
+/// OpenPGP encoding: rPGP only exposes it through its own `rsa` version. The
+/// encoding is rebuilt from the parsed modulus, so the bit count is exact,
+/// whatever the key file said.
+fn rsa_bits(params: &RsaPublicParams) -> u16 {
+    match params.to_bytes().as_deref() {
+        Ok([hi, lo, ..]) => u16::from_be_bytes([*hi, *lo]),
+        // Writing to a `Vec` cannot fail; 0 bits is never trusted anyway.
+        _ => 0,
+    }
+}
+
 /// What is weak about `key`, if anything: such keys are accepted with a
 /// warning.
 fn weak_key(key: &dyn Key) -> Option<WeakKey> {
     match key.public_params() {
-        PublicParams::RSA(params) => WeakKey::rsa(params.key.n().bits()),
+        PublicParams::RSA(params) => WeakKey::rsa(rsa_bits(params).into()),
         PublicParams::DSA(params) => WeakKey::dsa(params.key.components().p().bits()),
         PublicParams::ECDSA(EcdsaPublicParams::P256 { .. }) => Some(WeakKey::P256),
         PublicParams::ECDSA(EcdsaPublicParams::Secp256k1 { .. }) => Some(WeakKey::Secp256k1),
