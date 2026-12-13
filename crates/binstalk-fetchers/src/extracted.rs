@@ -25,7 +25,8 @@ impl Extracted {
     /// decompression bomb, is removed in the background, unless
     /// [`FetchContext::keep_extracted`] (`--no-cleanup`), and so is a
     /// cancelled one. One that extracted is removed with the install's temp
-    /// dir.
+    /// dir, or, file by file, once its [`ExtractedFiles`] is dropped, unless
+    /// `extract` keeps them as well.
     pub(crate) async fn extract_to(
         context: &FetchContext,
         dst: &Path,
@@ -47,7 +48,6 @@ impl Extracted {
             None => TempDir::with_prefix_in(name, parent),
         }
         .map_err(DownloadError::from)?;
-        // A package of a single binary is extracted to the file `dir`.
         let dir = temp_dir.path().join(name);
         let res = extract(&dir).await;
         if res.is_ok() || context.keep_extracted {
