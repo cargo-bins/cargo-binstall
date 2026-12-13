@@ -534,18 +534,25 @@ mod test {
             ),
             ("", None),
         ] {
-            let server = crate::test_server::TestServer::bind().await;
-            let url = server.url("/bin");
-            server.serve([format!(
-                "HTTP/1.1 200 OK\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nbody"
-            )]);
-            let mut recorder = Recorder::default();
-            Download::new_with_data_verifier(client.clone(), url, &mut recorder)
-                .and_extract(PkgFmt::Bin, dir.path().join("bin"))
-                .await
-                .unwrap();
-            assert_eq!(recorder.last_modified, expected);
-            assert!(!recorder.seen_data_first || expected.is_none());
+            for into_bytes in [false, true] {
+                let server = crate::test_server::TestServer::bind().await;
+                let url = server.url("/bin");
+                server.serve([format!(
+                    "HTTP/1.1 200 OK\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nbody"
+                )]);
+                let mut recorder = Recorder::default();
+                let download = Download::new_with_data_verifier(client.clone(), url, &mut recorder);
+                if into_bytes {
+                    download.into_bytes().await.unwrap();
+                } else {
+                    download
+                        .and_extract(PkgFmt::Bin, dir.path().join("bin"))
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(recorder.last_modified, expected);
+                assert!(!recorder.seen_data_first || expected.is_none());
+            }
         }
     }
 

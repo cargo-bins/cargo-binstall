@@ -407,13 +407,13 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             verified,
         } = self.verifier;
         // Old releases stay installable once their signature or key expires.
-        let uploaded = self.uploaded.map(|uploaded| {
-            let when = format!(
+        let uploaded = self.uploaded;
+        let when_uploaded = |uploaded| {
+            format!(
                 "when the package was uploaded (Last-Modified: {})",
                 httpdate::fmt_http_date(uploaded)
-            );
-            (uploaded, when)
-        });
+            )
+        };
         let now = SystemTime::now();
         let mut rejected = Vec::new();
         for (signature, hasher) in signatures.iter().zip(hashers) {
@@ -435,27 +435,31 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
                 continue;
             };
             let fingerprint = key.fingerprint();
-            let expired = match &uploaded {
-                Some((uploaded, when)) => signature_expired(signature, *uploaded)
-                    .then(|| format!("signature by {fingerprint:X} had expired {when}")),
-                None => signature_expired(signature, now)
-                    .then(|| format!("signature by {fingerprint:X} has expired")),
-            };
-            // `check_signature` made sure it has a creation time. It is set
-            // by the signer, but only ever makes the check stricter here.
-            let made = signature.created().map_or(now, SystemTime::from);
-            let expired = expired.or_else(|| match &uploaded {
-                Some((uploaded, when)) if *uploaded >= made => {
-                    signing_key_expired(cert, key, *uploaded)
-                        .then(|| format!("key {fingerprint:X} had expired {when}"))
+            // The signer sets the creation time, but it only ever makes the
+            // key expiry check stricter here.
+            let made = SystemTime::from(signature.created().expect("checked in new()"));
+            let expired = match uploaded {
+                Some(uploaded) if signature_expired(signature, uploaded) => Some(format!(
+                    "signature by {fingerprint:X} had expired {}",
+                    when_uploaded(uploaded)
+                )),
+                None if signature_expired(signature, now) => {
+                    Some(format!("signature by {fingerprint:X} has expired"))
                 }
+                Some(uploaded) if uploaded >= made => signing_key_expired(cert, key, uploaded)
+                    .then(|| {
+                        format!(
+                            "key {fingerprint:X} had expired {}",
+                            when_uploaded(uploaded)
+                        )
+                    }),
                 _ => signing_key_expired(cert, key, made).then(|| {
                     format!(
                         "key {fingerprint:X} had expired when the signature was made ({})",
                         httpdate::fmt_http_date(made)
                     )
                 }),
-            });
+            };
             if let Some(expired) = expired {
                 rejected.push(expired);
                 continue;
