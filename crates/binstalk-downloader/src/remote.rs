@@ -442,8 +442,7 @@ impl Client {
                 })
             })
             .map(move |response| {
-                let mut response = response?;
-                response.unpack_limit = self.unpack_limit();
+                let response = response?;
                 if error_for_status {
                     response.error_for_status()
                 } else {

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.15.0...binstalk-downloader-v0.16.0) - 2026-12-12
+
+### Added
+
+- Cap how much a download may write to disk, against decompression bombs ([#2801](https://github.com/cargo-bins/cargo-binstall/pull/2801))
+- `--mirror FROM=TO` to send requests for a url prefix to a mirror ([#2894](https://github.com/cargo-bins/cargo-binstall/pull/2894))
+- keep the client-side rate limit per host ([#2838](https://github.com/cargo-bins/cargo-binstall/pull/2838))
+
+### Fixed
+
+- keep mirror credentials out of errors ([#2906](https://github.com/cargo-bins/cargo-binstall/pull/2906))
+- reject non-success statuses reqwest lets through, e.g. 618 ([#2897](https://github.com/cargo-bins/cargo-binstall/pull/2897))
+
+### Other
+
+- Store extracted files flat, keep the tree in ExtractedFiles ([#2921](https://github.com/cargo-bins/cargo-binstall/pull/2921))
+- *(binstalk-downloader)* extract through an ExtractFs trait ([#2909](https://github.com/cargo-bins/cargo-binstall/pull/2909))
+- move Settings into binstalk-manifests ([#2905](https://github.com/cargo-bins/cargo-binstall/pull/2905))
+- build the registry token header once, not per request ([#2904](https://github.com/cargo-bins/cargo-binstall/pull/2904))
+- *(deps)* bump netdev from 0.47.0 to 0.48.0 in the deps group ([#2901](https://github.com/cargo-bins/cargo-binstall/pull/2901))
+
 ## [0.15.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.14.2...binstalk-downloader-v0.15.0) - 2026-11-28
 
 ### Added
