@@ -507,7 +507,10 @@ mod test {
                     download.into_bytes().await.unwrap();
                 } else {
                     download
-                        .and_extract(PkgFmt::Bin, dir.path().join("bin"))
+                        .and_extract(
+                            PkgFmt::Bin,
+                            ExtractDir::new(dir.path(), UnpackLimit::DEFAULT),
+                        )
                         .await
                         .unwrap();
                 }
