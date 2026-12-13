@@ -292,8 +292,7 @@ pub(super) fn verify_bundle(
         .map_err(|err| format!("{instance:?} instance: {err}"))
 }
 
-pub(super) fn sha256(context: digest::Context) -> Sha256Hash {
-    let digest = context.finish();
+pub(super) fn sha256(digest: digest::Digest) -> Sha256Hash {
     Sha256Hash::new(
         digest
             .as_ref()

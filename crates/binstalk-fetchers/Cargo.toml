@@ -94,7 +94,7 @@ sigstore-signing = [
 ]
 
 # Verify SSH signatures (sshsig) of packages.
-ssh-signing = ["dep:signature", "dep:ssh-key"]
+ssh-signing = ["dep:aws-lc-rs", "dep:signature", "dep:ssh-key"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
