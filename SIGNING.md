@@ -1,6 +1,6 @@
 # Signature support
 
-Binstall supports verifying signatures of downloaded files, made with [minisign](#minisign), [SSH keys](#ssh) or keyless with [Sigstore](#sigstore), and [GitHub artifact attestations](#github-artifact-attestations) of GitHub release assets.
+Binstall supports verifying signatures of downloaded files, made with [minisign](#minisign), [OpenPGP (GnuPG)](#openpgp-gnupg) or [SSH keys](#ssh), keyless with [Sigstore](#sigstore), and [GitHub artifact attestations](#github-artifact-attestations) of GitHub release assets.
 
 This feature requires adding to the Cargo.toml metadata: no autodiscovery here!
 
@@ -118,6 +118,47 @@ An exact-target override, or an earlier matching `cfg` override, that has its ow
 
 Binstall's own releases are signed this way, with two just-in-time keys.
 
+### OpenPGP (GnuPG)
+
+`algorithm` must be `"openpgp"` (or `"gpg"`).
+
+The `pubkey` is the ASCII-armored public key, as `gpg --armor --export` prints it:
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "openpgp"
+pubkey = """
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEawVXwhYJKwYBBAHaRw8BAQdAS8/geE9fslMGYfmX3EqOgx7zQeDVhuk59GWW
+...
+-----END PGP PUBLIC KEY BLOCK-----
+"""
+```
+
+Sign each package with a detached signature:
+
+```console
+gpg --detach-sign package-name.tar.zst
+```
+
+This writes the binary `package-name.tar.zst.sig`, the default signature file name; armored signatures (`--armor`, usually named `.asc`, see `file` above) work too.
+A signature from any key or subkey in `pubkey` is accepted, and when the signature file holds several signatures (in one armored block, not several `.asc` files concatenated), one valid signature among the first 16 is enough.
+
+Supported are v4 and v6 (RFC 9580) keys using RSA (2048 to 8192 bits), DSA (2048 bits or more), ECDSA over NIST P-256/384/521 or secp256k1, Ed25519 or Ed448, and signatures over SHA-256 or stronger.
+Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384, P-521 or Ed448 key.
+(Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
+Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical subpackets other than the creation time, expiry and issuer (such as `--sig-notation '!...'` or `--sig-policy-url '!...'`), are not supported.
+`pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
+Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binstall doesn't check their self-signatures, key flags, or whether they have expired.
+To stop trusting a key or subkey, remove it from `pubkey`.
+Revoking it in GnuPG only changes your keyring, but a fresh `gpg --armor --export` carries the revocation, and Binstall skips revoked keys and subkeys, so pasting that in works too.
+Versions already published keep their old `pubkey`, and still trust the key.
+Signatures that have expired (`gpg --default-sig-expire`) are rejected.
+
+OpenPGP verification is part of the `openpgp-signing` cargo feature of cargo-binstall, which is on by default.
+A build without it treats `algorithm = "openpgp"` as an unsupported algorithm.
+
 ### SSH
 
 `algorithm` must be `"ssh"`.
@@ -140,6 +181,7 @@ At install time, it prints the SHA256 fingerprint of the key, the same as `ssh-k
 
 SSH verification is part of the `ssh-signing` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "ssh"` as an unsupported algorithm.
+
 ### Sigstore
 
 `algorithm` must be `"sigstore"`; `pubkey` is not used, `identity` and `issuer` are required.
@@ -219,7 +261,7 @@ The solution here is either:
 - Omit the `[...signing]` section in the source, and write the entire section on publish instead of just filling in the `pubkey`; signatures won't be checked for `--git` installs. Binstall uses this approach.
 - Instruct your users to use `--skip-signatures` if they want to install with `--git`.
 
-## Why not X? (GPG, signify, ...)
+## Why not X? (signify, ...)
 
 We're open to pull requests adding algorithms!
 Sigstore's "keyless" signing is supported, both [generally](#sigstore) and through [GitHub artifact attestations](#github-artifact-attestations).

@@ -336,6 +336,11 @@ pub enum SigningAlgorithm {
     /// of the release asset, made by the repository hosting the release
     GithubAttestations,
 
+    /// Detached [OpenPGP](https://www.rfc-editor.org/rfc/rfc9580) signatures,
+    /// as made by `gpg --detach-sign`
+    #[serde(rename = "openpgp", alias = "gpg")]
+    OpenPgp,
+
     /// [Sigstore](https://www.sigstore.dev/) bundles of keyless signatures,
     /// as made by `cosign sign-blob --new-bundle-format --bundle`, or of SLSA
     /// provenance
