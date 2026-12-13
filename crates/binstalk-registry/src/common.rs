@@ -26,35 +26,11 @@ pub(super) struct RegistryConfig {
     pub(super) auth_required: bool,
 }
 
-struct Sha256Digest {
-    expected: Vec<u8>,
-    actual: Option<Vec<u8>>,
-    state: Option<Sha256>,
-}
-
-impl Sha256Digest {
-    fn new(checksum: Vec<u8>) -> Self {
-        Self {
-            expected: checksum,
-            actual: None,
-            state: Some(Sha256::new()),
-        }
-    }
-}
+struct Sha256Digest(Sha256);
 
 impl DataVerifier for Sha256Digest {
     fn update(&mut self, data: &Bytes) {
-        if let Some(state) = &mut self.state {
-            state.update(data);
-        }
-    }
-
-    fn validate(&mut self) -> bool {
-        if let Some(state) = self.state.take() {
-            self.actual = Some(state.finalize().to_vec());
-        }
-
-        self.actual.as_ref().unwrap() == &self.expected
+        self.0.update(data);
     }
 }
 
@@ -76,7 +52,7 @@ async fn parse_manifest(
     let mut manifest_visitor = ManifestVisitor::new(format!("{crate_name}-{version}").into());
 
     let checksum = decode_base16(cksum.as_bytes()).map_err(RegistryError::from)?;
-    let mut digest = Sha256Digest::new(checksum);
+    let mut digest = Sha256Digest(Sha256::new());
 
     Download::from_response_with_data_verifier(
         apply_auth(client.get(crate_url), auth).send(true).await?,
@@ -85,10 +61,11 @@ async fn parse_manifest(
     .and_visit_tar(TarBasedFmt::Tgz, &mut manifest_visitor)
     .await?;
 
-    if !digest.validate() {
+    let actual = digest.0.finalize();
+    if actual[..] != checksum[..] {
         Err(RegistryError::UnmatchedChecksum {
-            expected: encode_base16(digest.expected.as_slice()).into(),
-            actual: encode_base16(digest.actual.unwrap().as_slice()).into(),
+            expected: encode_base16(&checksum).into(),
+            actual: encode_base16(&actual).into(),
         })
     } else {
         manifest_visitor.load_manifest()

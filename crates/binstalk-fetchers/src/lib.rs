@@ -1,6 +1,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
+use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
 use binstalk_downloader::{
     download::DownloadError,
@@ -103,14 +103,18 @@ pub enum FetchError {
     #[error("No signature present")]
     MissingSignature,
 
-    #[error("Failed to verify signature")]
-    InvalidSignature,
+    #[error("Failed to verify signature: {0}")]
+    InvalidSignature(Box<str>),
 
     #[error("Failed to wait for task: {0}")]
     TaskJoinError(#[from] JoinError),
 }
 
 impl FetchError {
+    pub(crate) fn invalid_signature(reason: impl fmt::Display) -> Self {
+        Self::InvalidSignature(reason.to_string().into())
+    }
+
     /// Whether a mirror answered 401, as it then does for every other request.
     pub(crate) fn is_mirror_unauthorized(&self) -> bool {
         matches!(
