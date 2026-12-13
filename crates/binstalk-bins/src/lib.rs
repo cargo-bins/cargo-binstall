@@ -223,8 +223,8 @@ pub struct BinFile {
     ///
     /// They are created whether or not `link` is.
     pub aliases: Vec<PathBuf>,
-    /// The bins that are links to this one in the package, installed with it
-    /// as the same kind of link to it.
+    /// The bins of the same file in the package, installed with this one as
+    /// links of their kind to it.
     links: Vec<(LinkKind, BinFile)>,
 }
 
@@ -392,20 +392,16 @@ impl BinFile {
         self.links.push((kind, bin));
     }
 
-    /// The bins that are links to this one, from [`BinFile::add_link`].
+    /// The bins installed as links to this one, from [`BinFile::add_link`].
     pub fn links(&self) -> &[(LinkKind, BinFile)] {
         &self.links
     }
 
     /// This bin, then the bins that are links to it, and the bins that are
     /// links to those, and so on.
-    pub fn iter(&self) -> impl Iterator<Item = &BinFile> {
-        let mut todo = vec![self];
-        iter::from_fn(move || {
-            let bin = todo.pop()?;
-            todo.extend(bin.links.iter().rev().map(|(_, bin)| bin));
-            Some(bin)
-        })
+    pub fn iter(&self) -> Box<dyn Iterator<Item = &BinFile> + '_> {
+        let links = self.links.iter().flat_map(|(_, bin)| bin.iter());
+        Box::new(iter::once(self).chain(links))
     }
 
     /// Install the binary, then the bins that are links to it.

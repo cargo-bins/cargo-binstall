@@ -9,6 +9,9 @@ use normalize_path::NormalizePath;
 
 use super::EntryName;
 
+/// Symlinks followed in one lookup at most, as Linux does.
+const MAX_SYMLINKS: usize = 40;
+
 #[derive(Debug)]
 pub(super) enum ExtractedFilesEntry {
     /// A dir, named in the archive or with something in it.
@@ -68,9 +71,6 @@ pub struct ExtractedFiles {
 }
 
 impl ExtractedFiles {
-    /// Symlinks followed in one lookup at most, as Linux does.
-    pub const MAX_SYMLINKS: usize = 40;
-
     pub(super) fn new(dir: &Path) -> Self {
         Self {
             dir: dir.into(),
@@ -145,7 +145,7 @@ impl ExtractedFiles {
     /// `..` is resolved by name, before any symlink is followed.
     fn get_entry(&self, path: &Path) -> Option<(PathBuf, &ExtractedFilesEntry)> {
         let mut path = normalize(path)?;
-        for _ in 0..=Self::MAX_SYMLINKS {
+        for _ in 0..=MAX_SYMLINKS {
             // Keep to `PATH_MAX`, as `EntryName` does, or a symlink leading
             // into itself makes each hop longer, and `ancestors` quadratic.
             if path.as_os_str().len() > 4096 {
@@ -196,7 +196,19 @@ impl ExtractedFiles {
     /// The file `path`, or the link it is, following symlinks only in the
     /// dirs it is in, as `lstat(2)` does, or `None` if it is none of these.
     pub fn get_file(&self, path: &Path) -> Option<ExtractedFile<'_>> {
-        let path = self.entry_path(path)?;
+        let path = normalize(path)?;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return None;
+        };
+        // The root has no entry to look up.
+        let path = if parent.as_os_str().is_empty() {
+            path
+        } else {
+            match self.get_entry(parent)? {
+                (parent, ExtractedFilesEntry::Dir) => parent.join(name),
+                _ => return None,
+            }
+        };
         Some(match self.entries.get(path.as_os_str())? {
             ExtractedFilesEntry::Dir => return None,
             ExtractedFilesEntry::File(n) => ExtractedFile::RegularFile(self.stored_at(*n)),
@@ -208,24 +220,6 @@ impl ExtractedFiles {
             },
             ExtractedFilesEntry::Symlink(to) => ExtractedFile::Symlink(to),
         })
-    }
-
-    /// `path` with the symlinks in the dirs it is in followed, but not
-    /// itself, as [`ExtractedFiles::get_file`] looks it up, or `None` if a
-    /// dir it is in isn't there.
-    pub fn entry_path(&self, path: &Path) -> Option<PathBuf> {
-        let path = normalize(path)?;
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return None;
-        };
-        // The root has no entry to look up.
-        if parent.as_os_str().is_empty() {
-            return Some(path);
-        }
-        match self.get_entry(parent)? {
-            (parent, ExtractedFilesEntry::Dir) => Some(parent.join(name)),
-            _ => None,
-        }
     }
 
     /// Where the file `path` leads to is stored on disk, following symlinks.
@@ -352,15 +346,6 @@ mod tests {
         for path in ["pkg/bin", "pkg/bin/missing", "missing/bar", "", "."] {
             assert_eq!(files.get_file(Path::new(path)), None, "{path}");
         }
-        assert_eq!(
-            files.entry_path(Path::new("pkg/bin/bar")),
-            Some(foo.with_file_name("bar"))
-        );
-        assert_eq!(
-            files.entry_path(Path::new("pkg")),
-            Some(PathBuf::from("pkg"))
-        );
-        assert_eq!(files.entry_path(Path::new("missing/bar")), None);
     }
 
     #[test]
