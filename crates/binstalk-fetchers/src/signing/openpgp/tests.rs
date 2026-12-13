@@ -254,6 +254,17 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         c.hashed_subpackets
             .push(Subpacket::regular(notation).unwrap());
     });
+    // Expires a day after it was made, or never (0), as GnuPG writes it.
+    let expiring = |secs: u64| {
+        ed25519_sig(|c| {
+            c.hashed_subpackets.push(
+                Subpacket::critical(SubpacketData::SignatureExpirationTime(
+                    Duration::from_secs(secs).try_into().unwrap(),
+                ))
+                .unwrap(),
+            )
+        })
+    };
     vec![
         (&f.ed25519.key, f.ed25519.sig.clone()),
         (
@@ -292,6 +303,8 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         (&f.two_certs, f.rsa3072.sig.clone()),
         // A notation that isn't critical is ignored.
         (&f.ed25519.key, notation),
+        (&f.ed25519.key, expiring(86400)),
+        (&f.ed25519.key, expiring(0)),
     ]
     .into_iter()
     .map(|(key, sig)| (key.as_str(), sig))
