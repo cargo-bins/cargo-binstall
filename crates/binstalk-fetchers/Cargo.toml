@@ -28,7 +28,7 @@ leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
 minisign-verify = "0.3.2"
-pgp = { version = "0.21.1", optional = true, default-features = false }
+pgp = { version = "0.21.1", optional = true, default-features = false, features = ["pqc"] }
 rsa = { version = "0.9.10", optional = true, default-features = false }
 serde_json = { version = "1.0.149", optional = true }
 # Only verifies against the trusted roots embedded in sigstore-trust-root:

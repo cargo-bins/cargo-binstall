@@ -145,8 +145,8 @@ gpg --detach-sign package-name.tar.zst
 This writes the binary `package-name.tar.zst.sig`, the default signature file name; armored signatures (`--armor`, usually named `.asc`, see `file` above) work too.
 A signature from any key or subkey in `pubkey` is accepted, and when the signature file holds several signatures (in one armored block, not several `.asc` files concatenated), one valid signature among the first 16 is enough.
 
-Supported are v4 and v6 (RFC 9580) keys using RSA (2048 to 8192 bits), DSA (2048 bits or more), ECDSA over NIST P-256/384/521 or secp256k1, Ed25519 or Ed448, and signatures over SHA-256 or stronger.
-Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384, P-521 or Ed448 key.
+Supported are v4 and v6 (RFC 9580) keys using RSA (2048 to 8192 bits), DSA (2048 bits or more), ECDSA over NIST P-256/384/521 or secp256k1, Ed25519 or Ed448, v6 keys using the post-quantum (RFC 9980) ML-DSA-65+Ed25519, ML-DSA-87+Ed448 or SLH-DSA-SHAKE-128s/128f/256s, and signatures over SHA-256 or stronger.
+Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall warns about them: prefer a P-384, P-521, Ed448 or post-quantum key.
 (Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical subpackets other than the creation time, expiry and issuer (such as `--sig-notation '!...'` or `--sig-policy-url '!...'`), are not supported.
 `pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
