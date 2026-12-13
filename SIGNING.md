@@ -157,8 +157,8 @@ When installing an older version of a crate signed with OpenPGP, Binstall also d
 A key revoked as compromised, or without a reason, is no longer trusted at all, but one revoked as superseded or retired (`gpg --gen-revoke`'s "Key has been superseded" or "Key is no longer used") is still trusted for signatures made before the revocation, so older versions keep installing after a key rotation.
 Only versions that aren't yanked count as the newest, so yanking it also drops its revocations.
 Nothing else is taken from it, so removing a key there doesn't affect older versions.
-With `--check-openpgp-revocations` (or `BINSTALL_CHECK_OPENPGP_REVOCATIONS=true`), Binstall also looks the key that made the signature up where its owner publishes it, the [Web Key Directory](https://datatracker.ietf.org/doc/draft-koch-openpgp-webkey-service/) of each of its email addresses' domains, else [keys.openpgp.org](https://keys.openpgp.org), and applies the revocations found there that the key made.
-This is off by default, since it tells those servers which keys are used, and costs up to two requests per email address plus one per key, within 10 seconds; a key that isn't found is only warned about.
+With `--check-openpgp-revocations` (or `BINSTALL_CHECK_OPENPGP_REVOCATIONS=true`), Binstall also looks the key that made the signature up where its owner publishes it, the [Web Key Directory](https://datatracker.ietf.org/doc/draft-koch-openpgp-webkey-service/) of each of its email addresses' domains, and [keys.openpgp.org](https://keys.openpgp.org), and applies the revocations found there that the key made.
+This is off by default, since it tells those servers which keys are used, and costs up to two requests per email address (at most four) plus one per key, each place within 10 seconds, with connection errors retried; a key that isn't found is only warned about.
 Signatures that have expired (`gpg --default-sig-expire`) are rejected.
 
 OpenPGP verification is part of the `openpgp-signing` cargo feature of cargo-binstall, which is on by default.

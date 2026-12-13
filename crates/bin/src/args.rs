@@ -667,10 +667,10 @@ pub struct Args {
     ///
     /// Before verifying a package signed with an OpenPGP key, also look the
     /// key that made the signature up in the Web Key Directory of each of its
-    /// email addresses' domains, else on keys.openpgp.org, and refuse it if it
+    /// email addresses' domains and on keys.openpgp.org, and refuse it if it
     /// is revoked there. This tells those servers which keys are used, and
-    /// costs up to two requests per email address plus one, within 10
-    /// seconds. A key that isn't found is warned about. Needs the
+    /// costs up to two requests per email address (at most four) plus one,
+    /// each place within 10 seconds. A key that isn't found is warned about. Needs the
     /// `openpgp-signing` feature, which is on by default.
     #[clap(
         help_heading = "Options",

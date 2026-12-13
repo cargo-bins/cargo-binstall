@@ -9,7 +9,8 @@
 use std::{pin::pin, time::Duration};
 
 use binstalk_downloader::remote::{Client, Url};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::join_all};
+use itertools::Itertools;
 use pgp::{
     composed::{Deserializable, SignedPublicKey},
     crypto::hash::HashAlgorithm,
@@ -18,8 +19,8 @@ use pgp::{
 use tracing::{debug, warn};
 use url::Host;
 
-/// How long all the lookups of a package's keys may take. They are on the
-/// install's critical path, and a server that doesn't answer only costs the
+/// How long each lookup of a key may take. They are on the install's
+/// critical path, and a server that doesn't answer only costs the
 /// revocations it would have had.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -27,34 +28,53 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// than 100 KB with many signatures on them.
 const MAX_KEY_SIZE: usize = 1024 * 1024;
 
-/// The published versions of `certs`, one or none per cert. Keys that can't
-/// be found are skipped with a warning.
+/// Most email addresses of a key looked up.
+const MAX_EMAILS: usize = 4;
+
+/// The published versions of `certs`: from the Web Key Directory and from
+/// keys.openpgp.org, as a stale copy in one mustn't hide a revocation in
+/// the other. Keys that can't be found are skipped with a warning.
 pub(crate) async fn published_keys(
     client: &Client,
     certs: &[&SignedPublicKey],
 ) -> Vec<SignedPublicKey> {
-    let lookups = async {
-        let mut found = Vec::new();
-        for cert in certs {
-            match find(client, cert, &urls(cert)).await {
-                Some(key) => found.push(key),
-                None => warn!(
+    lookup(
+        client,
+        certs,
+        |cert| [wkd_urls_of(cert), vec![keys_openpgp_org_url(cert)]],
+        TIMEOUT,
+    )
+    .await
+}
+
+/// [`published_keys`], with the URLs of each place a key is published at
+/// from `urls`, in order, each looked up within `timeout`.
+async fn lookup<const N: usize>(
+    client: &Client,
+    certs: &[&SignedPublicKey],
+    urls: impl Fn(&SignedPublicKey) -> [Vec<Url>; N],
+    timeout: Duration,
+) -> Vec<SignedPublicKey> {
+    let lookups = certs.iter().map(|cert| {
+        let places = urls(cert);
+        async move {
+            let finds = places.map(|urls| async move {
+                tokio::time::timeout(timeout, find(client, cert, &urls))
+                    .await
+                    .ok()
+                    .flatten()
+            });
+            let found: Vec<_> = join_all(finds).await.into_iter().flatten().collect();
+            if found.is_empty() {
+                warn!(
                     "OpenPGP key {:X} could not be found where its owner publishes it, so revocations published there are not checked",
                     cert.fingerprint()
-                ),
+                );
             }
+            found
         }
-        found
-    };
-    tokio::time::timeout(TIMEOUT, lookups)
-        .await
-        .unwrap_or_else(|_| {
-            warn!(
-                "Looking up the published OpenPGP keys took over {} s, so revocations published there are not checked",
-                TIMEOUT.as_secs()
-            );
-            Vec::new()
-        })
+    });
+    join_all(lookups).await.into_iter().flatten().collect()
 }
 
 /// The published version of `cert`, from the first of `urls` that has it.
@@ -77,28 +97,32 @@ async fn find(client: &Client, cert: &SignedPublicKey, urls: &[Url]) -> Option<S
     None
 }
 
-/// Where `cert` may be published, in order: the Web Key Directory of the
-/// domain of each of its email addresses, then keys.openpgp.org.
-fn urls(cert: &SignedPublicKey) -> Vec<Url> {
+/// Where `cert` may be published in the Web Key Directory: that of the
+/// domain of each of its first [`MAX_EMAILS`] email addresses.
+fn wkd_urls_of(cert: &SignedPublicKey) -> Vec<Url> {
     let mut urls: Vec<Url> = Vec::new();
     let emails = cert
         .details
         .users
         .iter()
-        .filter_map(|user| email(&String::from_utf8_lossy(user.id.id())));
+        .filter_map(|user| email(&String::from_utf8_lossy(user.id.id())))
+        .unique()
+        .take(MAX_EMAILS);
     for url in emails.flat_map(|(local, domain)| wkd_urls(&local, &domain)) {
         if !urls.contains(&url) {
             urls.push(url);
         }
     }
-    urls.extend(
-        Url::parse(&format!(
-            "https://keys.openpgp.org/vks/v1/by-fingerprint/{:X}",
-            cert.fingerprint()
-        ))
-        .ok(),
-    );
     urls
+}
+
+/// Where keys.openpgp.org publishes `cert`.
+fn keys_openpgp_org_url(cert: &SignedPublicKey) -> Url {
+    Url::parse(&format!(
+        "https://keys.openpgp.org/vks/v1/by-fingerprint/{:X}",
+        cert.fingerprint()
+    ))
+    .expect("a valid URL")
 }
 
 /// The local part and the domain of the email address in `user_id`, such as
@@ -115,7 +139,9 @@ fn email(user_id: &str) -> Option<(String, String)> {
 
 /// Whether `domain` is a public-looking domain name: at least two labels of
 /// letters, digits and inner `-`, and not an IP address, so that it can't
-/// change the URL or point at the local network by address.
+/// change the URL or point at the local network by address. Where it
+/// resolves to, or redirects to, isn't checked, as for any other URL a
+/// crate names. Internationalized domains aren't supported.
 fn is_domain_name(domain: &str) -> bool {
     let labels_ok = domain.split('.').all(|label| {
         !label.is_empty()
@@ -328,17 +354,58 @@ mod tests {
 
     #[test]
     fn key_urls() {
-        let cert = cert(&FIXTURES.revoked.key);
-        let urls: Vec<_> = urls(&cert).iter().map(Url::to_string).collect();
-        assert_eq!(urls.len(), 3, "{urls:?}");
+        let mut cert = cert(&FIXTURES.revoked.key);
+        // The same address twice is looked up once.
+        cert.details.users.push(cert.details.users[0].clone());
+        let urls: Vec<_> = wkd_urls_of(&cert).iter().map(Url::to_string).collect();
+        assert_eq!(urls.len(), 2, "{urls:?}");
         assert!(urls[0].starts_with("https://openpgpkey.example.com/"));
         assert!(urls[1].starts_with("https://example.com/"));
         assert_eq!(
-            urls[2],
+            keys_openpgp_org_url(&cert).as_str(),
             format!(
                 "https://keys.openpgp.org/vks/v1/by-fingerprint/{:X}",
                 cert.fingerprint()
             )
+        );
+    }
+
+    /// Every place a key is published at is looked up, and what was found is
+    /// kept even if another lookup times out.
+    #[tokio::test]
+    async fn lookup_keys() {
+        let client = client();
+        let revoked = cert(&FIXTURES.revoked.key);
+        let ed25519 = cert(&FIXTURES.ed25519.key);
+        let (wkd, kop, hangs) = (
+            TestServer::bind().await,
+            TestServer::bind().await,
+            TestServer::bind().await,
+        );
+        let (wkd_url, kop_url, hangs_url) = (wkd.url("/k"), kop.url("/k"), hangs.url("/k"));
+        wkd.serve([response(FIXTURES.revoked.key.as_bytes())]);
+        kop.serve([response(FIXTURES.revoked.key.as_bytes())]);
+        // Accepts, but never answers.
+        let _hangs = hangs;
+
+        let found = lookup(
+            &client,
+            &[&revoked, &ed25519],
+            |cert| {
+                if cert.fingerprint() == revoked.fingerprint() {
+                    [vec![wkd_url.clone()], vec![kop_url.clone()]]
+                } else {
+                    [vec![hangs_url.clone()], vec![]]
+                }
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(found.len(), 2);
+        assert!(
+            found
+                .iter()
+                .all(|key| key.fingerprint() == revoked.fingerprint())
         );
     }
 

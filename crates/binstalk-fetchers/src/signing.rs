@@ -110,7 +110,7 @@ impl OpenPgpRevocations {
         let signers = openpgp::signers(pubkey, signature);
         let signers: Vec<_> = signers.iter().collect();
         let published = openpgp::published::published_keys(client, &signers).await;
-        self.with("the key as its owner publishes it".into(), published)
+        self.with("its published key".into(), published)
     }
 }
 
