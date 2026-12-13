@@ -34,6 +34,7 @@ grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F ", 
 # With "if-present", they are checked too since it has some.
 sed 's/^github-attestations = true$/github-attestations = "if-present"/' \
     manifests/github-attestations-minisign-Cargo.toml >"$root/if-present-Cargo.toml"
+grep -Fx 'github-attestations = "if-present"' "$root/if-present-Cargo.toml"
 install "$1" "$root/if-present-Cargo.toml"
 grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F ", GitHub"
 
@@ -70,6 +71,7 @@ grep -F "cargo-bins/cargo-binstall has no GitHub attestation for this package" "
 # With "if-present", only its signature is checked.
 sed -i.bak 's/^github-attestations = true$/github-attestations = "if-present"/' \
     "$root/v1.15.0/Cargo.toml"
+grep -Fx 'github-attestations = "if-present"' "$root/v1.15.0/Cargo.toml"
 install "$1" "$root/v1.15.0/Cargo.toml"
 grep -F "Verified signature for package 'cargo-binstall': " "$log"
 if grep -F "Verified signature for package 'cargo-binstall': " "$log" | grep -F ", GitHub"; then

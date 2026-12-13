@@ -209,11 +209,13 @@ github-attestations = true
 Binstall then accepts the package only if both its signature and one of its attestations verify, so a forged package needs both the signing key and control of the repository's releases or GitHub Actions.
 It does not help if the crate's metadata on crates.io is compromised, since that holds both the key and the setting.
 With `algorithm = "github-attestations"`, the setting changes nothing.
-Binstall older than 1.30 ignores `github-attestations` and checks only the signature.
+Binstall older than 1.31 ignores `github-attestations` and checks only the signature.
 
 With `github-attestations = "if-present"`, the attestations are checked only if the package has any: if it has none, or they can't be looked up, only the signature is checked.
-If it has some, one of them must verify.
-This lets a crate start making attestations, or stop, without a new release of its metadata, but an attacker who can replace the package and its signature can also drop its attestations.
+If it has some, one of them must verify, so the package is refused if it only has attestations Binstall doesn't accept, such as SBOMs, or ones its built-in trusted roots are too old for.
+This does not protect against a forged package: attestations are looked up by the package's digest, so a forged one has none.
+It only catches a package swapped for another attested one, such as one from another release; use `true` to require them.
+It still costs a GitHub API request per install.
 
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.

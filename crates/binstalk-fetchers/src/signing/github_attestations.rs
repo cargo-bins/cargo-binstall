@@ -101,14 +101,14 @@ impl GithubAttestationsVerifier {
             }
             Err(err) => return Err(err.into()),
         };
-        if bundles.is_empty() && !self.required {
-            debug!(
-                "{}/{} has no GitHub attestation for this package",
-                repo.owner, repo.repo
-            );
-            return Ok(None);
-        }
         if bundles.is_empty() {
+            if !self.required {
+                debug!(
+                    "{}/{} has no GitHub attestation for this package",
+                    repo.owner, repo.repo
+                );
+                return Ok(None);
+            }
             error!(
                 "{}/{} has no GitHub attestation for this package{}",
                 repo.owner,

@@ -671,11 +671,20 @@ impl GhCrateMetaFound {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
             // Only GitHub release assets can have any.
-            GithubAttestations::IfPresent => SignatureVerifier::github_attestations(
-                &self.resolved.url,
-                self.resolved.is_repo_private,
-                false,
-            ),
+            GithubAttestations::IfPresent => {
+                let verifier = SignatureVerifier::github_attestations(
+                    &self.resolved.url,
+                    self.resolved.is_repo_private,
+                    false,
+                );
+                if verifier.is_none() {
+                    debug!(
+                        url=%self.resolved.url,
+                        "Not checking GitHub attestations: not a GitHub release asset, or built without the `github-attestations` feature"
+                    );
+                }
+                verifier
+            }
             GithubAttestations::Required => Some(github_attestations(&self.resolved)?),
         };
         let Self { fetcher, resolved } = self;
