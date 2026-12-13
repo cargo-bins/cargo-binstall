@@ -82,15 +82,19 @@ fn armored(cert: &SignedPublicKey) -> String {
 
 /// A signature over `data` by `key`, with the subpackets GnuPG writes,
 /// changed by `edit`.
+///
+/// Takes any key as `&dyn`, so it's only compiled once: rPGP implements
+/// its key traits for `Box<&dyn SigningKey>`.
 fn sign_with(
-    key: &impl SigningKey,
+    key: &dyn SigningKey,
     data: &[u8],
     edit: impl FnOnce(&mut SignatureConfig),
 ) -> Vec<u8> {
-    let mut config = SignatureConfig::from_key(rng(""), key, SignatureType::Binary).unwrap();
+    let key = Box::new(key);
+    let mut config = SignatureConfig::from_key(rng(""), &key, SignatureType::Binary).unwrap();
     config.hashed_subpackets = subpackets(Timestamp::now(), key.fingerprint(), None);
     edit(&mut config);
-    let signature = config.sign(key, &Password::empty(), data).unwrap();
+    let signature = config.sign(&key, &Password::empty(), data).unwrap();
     DetachedSignature::new(signature).to_bytes().unwrap()
 }
 
@@ -101,14 +105,15 @@ fn sign_at(secret: &SignedSecretKey, at: Timestamp) -> Vec<u8> {
         c.hashed_subpackets[0] =
             Subpacket::regular(SubpacketData::SignatureCreationTime(at)).unwrap();
     };
-    match secret.secret_subkeys.first() {
-        Some(subkey) => sign_with(&subkey.key, MESSAGE, at),
-        None => sign_with(&secret.primary_key, MESSAGE, at),
-    }
+    let key = secret
+        .secret_subkeys
+        .first()
+        .map_or(&secret.primary_key as &dyn SigningKey, |subkey| &subkey.key);
+    sign_with(key, MESSAGE, at)
 }
 
 /// A revocation signature of type `typ` by `key`.
-fn revocation(key: &impl SigningKey, typ: SignatureType) -> SignatureConfig {
+fn revocation(key: &pgp::packet::SecretKey, typ: SignatureType) -> SignatureConfig {
     let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
     config.hashed_subpackets =
         vec![Subpacket::regular(SubpacketData::SignatureCreationTime(created())).unwrap()];
@@ -121,7 +126,7 @@ fn revocation(key: &impl SigningKey, typ: SignatureType) -> SignatureConfig {
 /// rPGP dates the self-signatures of the keys it makes now, so with `later`
 /// at 1 or more this one is newer than those.
 fn self_signature(
-    key: &impl SigningKey,
+    key: &pgp::packet::SecretKey,
     typ: SignatureType,
     later: u32,
     days: Option<u32>,

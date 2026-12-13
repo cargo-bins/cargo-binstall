@@ -12,12 +12,14 @@
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
 
 use std::{
+    fmt,
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
 use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
+use httpdate::HttpDate;
 use itertools::Itertools;
 use pgp::{
     composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
@@ -437,7 +439,9 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             .or_else(|| {
                 published.map(|at| (at, "when the crate version was published", "pubtime"))
             });
-        let time = |at, what, source| format!("{what} ({source}: {})", httpdate::fmt_http_date(at));
+        let time = |at, what: &'static str, source: &'static str| {
+            fmt::from_fn(move |f| write!(f, "{what} ({source}: {})", HttpDate::from(at)))
+        };
         let now = SystemTime::now();
         let mut rejected = Vec::new();
         for (signature, hasher) in signatures.iter().zip(hashers) {
@@ -477,7 +481,7 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
                 None => signing_key_expired(cert, key, made).then(|| {
                     format!(
                         "key {fingerprint:X} had expired when the signature was made ({})",
-                        httpdate::fmt_http_date(made)
+                        HttpDate::from(made)
                     )
                 }),
             };
