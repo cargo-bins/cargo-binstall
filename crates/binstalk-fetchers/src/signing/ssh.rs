@@ -197,7 +197,7 @@ pub type SshDataVerifier<'a> = Hashing<'a, SshVerifier>;
 
 impl SshDataVerifier<'_> {
     pub fn finish(self) -> Result<Verified, FetchError> {
-        let (verifier, digest) = self.digest();
+        let (verifier, digest) = self.into_parts();
         verifier.verify(digest.as_ref())?;
         Ok(Verified {
             info: verifier.info(),

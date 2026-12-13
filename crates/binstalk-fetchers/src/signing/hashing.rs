@@ -21,7 +21,7 @@ impl<'a, V> Hashing<'a, V> {
     }
 
     /// The verifier, and the digest of the package.
-    pub(super) fn digest(self) -> (&'a V, Digest) {
+    pub(super) fn into_parts(self) -> (&'a V, Digest) {
         (self.verifier, self.context.finish())
     }
 }

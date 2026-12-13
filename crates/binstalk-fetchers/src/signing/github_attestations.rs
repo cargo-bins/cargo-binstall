@@ -244,7 +244,7 @@ impl GithubAttestationsDataVerifier<'_> {
     /// Look up the attestations of the data and verify them.
     /// `None` if none is required and the package has none.
     pub async fn finish(self) -> Result<Option<Verified>, FetchError> {
-        let (verifier, digest) = self.digest();
+        let (verifier, digest) = self.into_parts();
         let attested_by = verifier.verify(&sha256(digest)).await?;
         Ok(attested_by.map(|info| Verified {
             info,

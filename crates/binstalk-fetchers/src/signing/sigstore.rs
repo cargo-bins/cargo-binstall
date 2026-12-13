@@ -99,7 +99,7 @@ pub type SigstoreDataVerifier<'a> = Hashing<'a, SigstoreVerifier>;
 
 impl SigstoreDataVerifier<'_> {
     pub fn finish(self) -> Result<Verified, FetchError> {
-        let (verifier, digest) = self.digest();
+        let (verifier, digest) = self.into_parts();
         verifier.verify(&sha256(digest))?;
         Ok(Verified {
             info: verifier.info(),
