@@ -11,10 +11,14 @@
 //!
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
 
-use std::time::{Duration, SystemTime};
+use std::{
+    fmt,
+    time::{Duration, SystemTime},
+};
 
 use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
+use httpdate::HttpDate;
 use itertools::Itertools;
 use pgp::{
     composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
@@ -22,7 +26,7 @@ use pgp::{
     types::{EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, Timestamp, VerifyingKey},
 };
 use rsa::traits::PublicKeyParts;
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 use super::Verified;
 use crate::FetchError;
@@ -37,6 +41,8 @@ pub struct OpenPgpVerifier {
     /// The certificates in the package's `pubkey` that aren't revoked.
     certs: Vec<SignedPublicKey>,
     signatures: Vec<Signature>,
+    /// When the crate version was published, see [`Self::set_pubtime`].
+    published: Option<SystemTime>,
 }
 
 impl OpenPgpVerifier {
@@ -89,7 +95,24 @@ impl OpenPgpVerifier {
             )));
         }
 
-        Ok(Self { certs, signatures })
+        Ok(Self {
+            certs,
+            signatures,
+            published: None,
+        })
+    }
+
+    /// When the crate version was published, `pubtime` in the registry
+    /// index (RFC 3339): expiry is checked then if the package's server
+    /// doesn't say when the package was uploaded. Only signatures made
+    /// before publishing are bounded by it, as with cargo-dist, which builds
+    /// and uploads packages before it publishes the crate.
+    pub fn set_pubtime(&mut self, pubtime: &str) {
+        self.published = pubtime
+            .parse::<jiff::Timestamp>()
+            .inspect_err(|err| debug!("Invalid publish time {pubtime:?}: {err}"))
+            .ok()
+            .and_then(|pubtime| SystemTime::try_from(pubtime).ok());
     }
 
     pub fn data_verifier(&self) -> OpenPgpDataVerifier<'_> {
@@ -198,6 +221,8 @@ fn expired(
     })
 }
 
+/// Whether `signature` had expired at `at`, as its own Signature Expiration
+/// Time says: unlike key expiry, the signer sets it per signature.
 fn signature_expired(signature: &Signature, at: SystemTime) -> bool {
     signature
         .created()
@@ -205,8 +230,9 @@ fn signature_expired(signature: &Signature, at: SystemTime) -> bool {
 }
 
 /// Whether the key made at `created` had expired at `at`, as the newest of
-/// its self-signatures `signatures` says. They are not checked, as `pubkey`
-/// is trusted.
+/// its self-signatures `signatures` says: as in GnuPG, the newest one
+/// supersedes the others, so its owner can shorten or extend the expiry.
+/// They are not checked, as `pubkey` is trusted.
 fn key_expired<'a>(
     created: Timestamp,
     signatures: impl Iterator<Item = &'a Signature>,
@@ -219,7 +245,9 @@ fn key_expired<'a>(
 }
 
 /// Whether `key`, the primary key of `cert` or one of its subkeys, had
-/// expired at `at`: subkeys expire with their primary key.
+/// expired at `at`, as the Key Expiration Time of their self-signatures
+/// says: subkeys expire with their primary key. This is about the key, for
+/// every signature it makes; [`signature_expired`] is about one signature.
 fn signing_key_expired(cert: &SignedPublicKey, key: &dyn Key, at: SystemTime) -> bool {
     let fingerprint = cert.fingerprint();
     let key_id = cert.legacy_key_id();
@@ -383,14 +411,22 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
 
 impl OpenPgpDataVerifier<'_> {
     pub fn finish(self) -> Result<Verified, FetchError> {
-        let OpenPgpVerifier { certs, signatures } = self.verifier;
-        // Old releases stay installable once their signature or key expires.
-        let uploaded = self.uploaded;
-        let when_uploaded = |uploaded| {
-            format!(
-                "when the package was uploaded (Last-Modified: {})",
-                httpdate::fmt_http_date(uploaded)
-            )
+        let OpenPgpVerifier {
+            certs,
+            signatures,
+            published,
+        } = self.verifier;
+        // Old releases stay installable once their signature or key expires:
+        // expiry is checked when the package was uploaded, else when its
+        // crate version was published.
+        let uploaded = self
+            .uploaded
+            .map(|at| (at, "when the package was uploaded", "Last-Modified"))
+            .or_else(|| {
+                published.map(|at| (at, "when the crate version was published", "pubtime"))
+            });
+        let time = |at, what: &'static str, source: &'static str| {
+            fmt::from_fn(move |f| write!(f, "{what} ({source}: {})", HttpDate::from(at)))
         };
         let now = SystemTime::now();
         let mut rejected = Vec::new();
@@ -416,25 +452,22 @@ impl OpenPgpDataVerifier<'_> {
             // The signer sets the creation time, but it only ever makes the
             // key expiry check stricter here.
             let made = SystemTime::from(signature.created().expect("checked in new()"));
-            let expired = match uploaded {
-                Some(uploaded) if signature_expired(signature, uploaded) => Some(format!(
+            // Only a signature made before the upload (or publish) time is
+            // bounded by it: otherwise it's as if there were none.
+            let expired = match uploaded.filter(|(at, ..)| *at >= made) {
+                Some((at, what, source)) if signature_expired(signature, at) => Some(format!(
                     "signature by {fingerprint:X} had expired {}",
-                    when_uploaded(uploaded)
+                    time(at, what, source)
                 )),
+                Some((at, what, source)) => signing_key_expired(cert, key, at)
+                    .then(|| format!("key {fingerprint:X} had expired {}", time(at, what, source))),
                 None if signature_expired(signature, now) => {
                     Some(format!("signature by {fingerprint:X} has expired"))
                 }
-                Some(uploaded) if uploaded >= made => signing_key_expired(cert, key, uploaded)
-                    .then(|| {
-                        format!(
-                            "key {fingerprint:X} had expired {}",
-                            when_uploaded(uploaded)
-                        )
-                    }),
-                _ => signing_key_expired(cert, key, made).then(|| {
+                None => signing_key_expired(cert, key, made).then(|| {
                     format!(
                         "key {fingerprint:X} had expired when the signature was made ({})",
-                        httpdate::fmt_http_date(made)
+                        HttpDate::from(made)
                     )
                 }),
             };

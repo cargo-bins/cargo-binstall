@@ -132,7 +132,8 @@ async fn resolve_inner(
         package_info.version_str.clone(),
         package_info.repo.clone(),
     )
-    .with_bins(bin_infos);
+    .with_bins(bin_infos)
+    .with_pubtime(package_info.pubtime.clone());
     let data = Arc::new(match pkg_url_hint {
         Some((target, hint)) => data.with_pkg_url_hint(target, hint),
         None => data,

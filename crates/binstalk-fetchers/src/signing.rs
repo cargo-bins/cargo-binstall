@@ -123,6 +123,20 @@ impl SignatureVerifier {
             && GhReleaseArtifact::try_extract_from_url(url).is_some()
     }
 
+    /// When the crate version was published, `pubtime` in the registry
+    /// index: OpenPGP checks expiry then when the package's server doesn't
+    /// say when it was uploaded.
+    pub fn with_pubtime(self, pubtime: Option<&str>) -> Self {
+        match (self, pubtime) {
+            #[cfg(feature = "openpgp-signing")]
+            (Self::OpenPgp(mut verifier), Some(pubtime)) => {
+                verifier.set_pubtime(pubtime);
+                Self::OpenPgp(verifier)
+            }
+            (verifier, _) => verifier,
+        }
+    }
+
     /// Download the package and extract it to `dir`, checking it against
     /// the signature as it arrives. Returns what verified it, unless it is
     /// [`SignatureVerifier::Noop`]. The files are only trusted on `Ok`: on
