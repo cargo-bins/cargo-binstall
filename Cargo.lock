@@ -474,6 +474,7 @@ dependencies = [
  "rsa 0.9.10",
  "serde_json",
  "signature 3.0.0",
+ "sigstore-tuf",
  "sigstore-verify",
  "ssh-key",
  "strum",
