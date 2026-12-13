@@ -763,6 +763,7 @@ impl GhCrateMetaFound {
                 )
                 .await?;
                 SignatureVerifier::new(config, &signature)?
+                    .with_pubtime(fetcher.data.pubtime.as_deref())
             }
         };
         let verifier = match attestations {

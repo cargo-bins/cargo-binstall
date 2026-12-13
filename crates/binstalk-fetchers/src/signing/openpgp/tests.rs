@@ -11,7 +11,7 @@ use pgp::{
     crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm},
     packet::{Notation, SignatureConfig, Subpacket, SubpacketData},
     ser::Serialize,
-    types::{KeyVersion, Password, SigningKey, Timestamp},
+    types::{Fingerprint, KeyVersion, Password, SigningKey, Tag, Timestamp},
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -82,32 +82,76 @@ fn armored(cert: &SignedPublicKey) -> String {
 
 /// A signature over `data` by `key`, with the subpackets GnuPG writes,
 /// changed by `edit`.
+///
+/// Takes any key as `&dyn`, so it's only compiled once: rPGP implements
+/// its key traits for `Box<&dyn SigningKey>`.
 fn sign_with(
-    key: &impl SigningKey,
+    key: &dyn SigningKey,
     data: &[u8],
     edit: impl FnOnce(&mut SignatureConfig),
 ) -> Vec<u8> {
-    let mut config = SignatureConfig::from_key(rng(""), key, SignatureType::Binary).unwrap();
-    config.hashed_subpackets = vec![
-        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
-        Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint())).unwrap(),
-    ];
+    let key = Box::new(key);
+    let mut config = SignatureConfig::from_key(rng(""), &key, SignatureType::Binary).unwrap();
+    config.hashed_subpackets = subpackets(Timestamp::now(), key.fingerprint(), None);
     edit(&mut config);
-    let signature = config.sign(key, &Password::empty(), data).unwrap();
+    let signature = config.sign(&key, &Password::empty(), data).unwrap();
     DetachedSignature::new(signature).to_bytes().unwrap()
 }
 
-fn sign(key: &impl SigningKey) -> Vec<u8> {
-    sign_with(key, MESSAGE, |_| {})
+/// A signature of [`MESSAGE`] made at `at` by the signing subkey of
+/// `secret` if it has one, else by its primary key.
+fn sign_at(secret: &SignedSecretKey, at: Timestamp) -> Vec<u8> {
+    let at = |c: &mut SignatureConfig| {
+        c.hashed_subpackets[0] =
+            Subpacket::regular(SubpacketData::SignatureCreationTime(at)).unwrap();
+    };
+    let key = secret
+        .secret_subkeys
+        .first()
+        .map_or(&secret.primary_key as &dyn SigningKey, |subkey| &subkey.key);
+    sign_with(key, MESSAGE, at)
 }
 
 /// A revocation signature of type `typ` by `key`.
-fn revocation(key: &impl SigningKey, typ: SignatureType) -> SignatureConfig {
+fn revocation(key: &pgp::packet::SecretKey, typ: SignatureType) -> SignatureConfig {
     let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
     config.hashed_subpackets =
         vec![Subpacket::regular(SubpacketData::SignatureCreationTime(created())).unwrap()];
     config
 }
+
+/// A self-signature by `key` of type `typ`, made `later` seconds from now,
+/// saying that the key expires `days` days after it was made, if any.
+///
+/// rPGP dates the self-signatures of the keys it makes now, so with `later`
+/// at 1 or more this one is newer than those.
+fn self_signature(
+    key: &pgp::packet::SecretKey,
+    typ: SignatureType,
+    later: u32,
+    days: Option<u32>,
+) -> SignatureConfig {
+    let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
+    let made = Timestamp::from_secs(Timestamp::now().as_secs() + later);
+    config.hashed_subpackets = subpackets(made, key.fingerprint(), days);
+    config
+}
+
+/// The hashed subpackets GnuPG writes in a signature made at `made` by the
+/// key `issuer`, and with `days`, that the key expires that many days after
+/// it was made.
+fn subpackets(made: Timestamp, issuer: Fingerprint, days: Option<u32>) -> Vec<Subpacket> {
+    [
+        SubpacketData::SignatureCreationTime(made),
+        SubpacketData::IssuerFingerprint(issuer),
+    ]
+    .into_iter()
+    .chain(days.map(|days| SubpacketData::KeyExpirationTime((DAY * days).try_into().unwrap())))
+    .map(|data| Subpacket::regular(data).unwrap())
+    .collect()
+}
+
+const DAY: Duration = Duration::from_hours(24);
 
 /// A key, its certificate and a signature of [`MESSAGE`] by its signing
 /// subkey if it has one, else by its primary key.
@@ -124,10 +168,16 @@ impl Fixture {
 
     /// With `cert` as its certificate, e.g. with a revocation added.
     fn with_cert(cert: SignedPublicKey, secret: SignedSecretKey) -> Self {
-        let sig = match secret.secret_subkeys.first() {
-            Some(subkey) => sign(&subkey.key),
-            None => sign(&secret.primary_key),
-        };
+        Self::signed_at(cert, secret, Timestamp::now())
+    }
+
+    /// [`Fixture::with_cert`], with the signature made when the key was.
+    fn signed_when_made(cert: SignedPublicKey, secret: SignedSecretKey) -> Self {
+        Self::signed_at(cert, secret, created())
+    }
+
+    fn signed_at(cert: SignedPublicKey, secret: SignedSecretKey, at: Timestamp) -> Self {
+        let sig = sign_at(&secret, at);
         Self {
             key: armored(&cert),
             secret,
@@ -157,6 +207,15 @@ struct Fixtures {
     dsa1024: Fixture,
     revoked: Fixture,
     revoked_subkey: Fixture,
+    /// Keys that expire a day after they were made, signed then: the primary
+    /// key, the subkey, and the primary key of one signed by its subkey.
+    expiring: Fixture,
+    expiring_subkey: Fixture,
+    expiring_primary: Fixture,
+    /// A key whose expiry was put off from one day to ten.
+    extended: Fixture,
+    /// [`Fixtures::expiring`], whose user ID it then revoked.
+    expiring_revoked_user: Fixture,
     /// Both the Ed25519 and the RSA-3072 certificates, in one armored block.
     two_certs: String,
 }
@@ -204,6 +263,57 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
         Fixture::with_cert(cert, secret)
     };
 
+    // A key with direct-key self-signatures saying it expires after each of
+    // `days`, newest last, and a signing subkey if `subkey`.
+    let expiring = |name, days: &[u32], subkey: bool| {
+        let subkey = subkey.then_some(KeyType::Ed25519Legacy);
+        let secret = generate(name, V4, KeyType::Ed25519Legacy, subkey);
+        let mut cert = secret.to_public_key();
+        let key = &secret.primary_key;
+        for (later, days) in (1..).zip(days) {
+            let signature = self_signature(key, SignatureType::Key, later, Some(*days))
+                .sign_key(key, &Password::empty(), &cert.primary_key)
+                .unwrap();
+            cert.details.direct_signatures.push(signature);
+        }
+        (secret, cert)
+    };
+    let expiring_subkey = {
+        let (secret, mut cert) = expiring("expiring-subkey", &[], true);
+        let key = &secret.primary_key;
+        let subkey = &mut cert.public_subkeys[0];
+        let binding = self_signature(key, SignatureType::SubkeyBinding, 1, Some(1))
+            .sign_subkey_binding(key, &cert.primary_key, &Password::empty(), &subkey.key)
+            .unwrap();
+        subkey.signatures.push(binding);
+        Fixture::signed_when_made(cert, secret)
+    };
+    let expiring_revoked_user = {
+        let (secret, mut cert) = expiring("expiring-revoked-user", &[1], false);
+        let key = &secret.primary_key;
+        let user = &mut cert.details.users[0];
+        let revocation = self_signature(key, SignatureType::CertRevocation, 2, None)
+            .sign_certification(
+                key,
+                &cert.primary_key,
+                &Password::empty(),
+                Tag::UserId,
+                &user.id,
+            )
+            .unwrap();
+        user.signatures.push(revocation);
+        Fixture::signed_when_made(cert, secret)
+    };
+    let [expiring, expiring_primary, extended] = [
+        ("expiring", &[1][..], false),
+        ("expiring-primary", &[1], true),
+        ("extended", &[1, 10], false),
+    ]
+    .map(|(name, days, subkey)| {
+        let (secret, cert) = expiring(name, days, subkey);
+        Fixture::signed_when_made(cert, secret)
+    });
+
     Fixtures {
         ed25519,
         rsa3072,
@@ -224,13 +334,45 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
         dsa1024: key("dsa1024", KeyType::Dsa(DsaKeySize::B1024)),
         revoked,
         revoked_subkey,
+        expiring,
+        expiring_subkey,
+        expiring_primary,
+        extended,
+        expiring_revoked_user,
         two_certs,
     }
 });
 
 fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
-    let verifier = OpenPgpVerifier::new(key, signature)?;
+    verify_uploaded(key, signature, message, None)
+}
+
+/// [`verify`], for a package uploaded at `uploaded`, if known.
+fn verify_uploaded(
+    key: &str,
+    signature: &[u8],
+    message: &[u8],
+    uploaded: Option<SystemTime>,
+) -> Result<bool, FetchError> {
+    verify_when(key, signature, message, uploaded, None)
+}
+
+/// [`verify_uploaded`], with the crate version published at `pubtime`.
+fn verify_when(
+    key: &str,
+    signature: &[u8],
+    message: &[u8],
+    uploaded: Option<SystemTime>,
+    pubtime: Option<&str>,
+) -> Result<bool, FetchError> {
+    let mut verifier = OpenPgpVerifier::new(key, signature)?;
+    if let Some(pubtime) = pubtime {
+        verifier.set_pubtime(pubtime);
+    }
     let mut data_verifier = verifier.data_verifier();
+    if let Some(uploaded) = uploaded {
+        data_verifier.last_modified(uploaded);
+    }
     // Feed in two chunks to exercise the streaming path.
     let (a, b) = message.split_at(message.len() / 2);
     data_verifier.update(&Bytes::copy_from_slice(a));
@@ -254,12 +396,12 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         c.hashed_subpackets
             .push(Subpacket::regular(notation).unwrap());
     });
-    // Expires a day after it was made, or never (0), as GnuPG writes it.
-    let expiring = |secs: u64| {
+    // Expires a day after it was made, or never (zero), as GnuPG writes it.
+    let expiring = |expires: Duration| {
         ed25519_sig(|c| {
             c.hashed_subpackets.push(
                 Subpacket::critical(SubpacketData::SignatureExpirationTime(
-                    Duration::from_secs(secs).try_into().unwrap(),
+                    expires.try_into().unwrap(),
                 ))
                 .unwrap(),
             )
@@ -303,8 +445,8 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         (&f.two_certs, f.rsa3072.sig.clone()),
         // A notation that isn't critical is ignored.
         (&f.ed25519.key, notation),
-        (&f.ed25519.key, expiring(86400)),
-        (&f.ed25519.key, expiring(0)),
+        (&f.ed25519.key, expiring(DAY)),
+        (&f.ed25519.key, expiring(Duration::ZERO)),
     ]
     .into_iter()
     .map(|(key, sig)| (key.as_str(), sig))
@@ -452,18 +594,6 @@ fn rejected_signatures() {
     assert!(rejected(ed25519_sig(|c| {
         c.hashed_subpackets.remove(0);
     })));
-    // Expired.
-    assert!(rejected(ed25519_sig(|c| {
-        let created = Timestamp::from_secs(Timestamp::now().as_secs() - 7200);
-        c.hashed_subpackets[0] =
-            Subpacket::regular(SubpacketData::SignatureCreationTime(created)).unwrap();
-        c.hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::SignatureExpirationTime(
-                Duration::from_secs(3600).try_into().unwrap(),
-            ))
-            .unwrap(),
-        );
-    })));
     // A critical notation, which can't be honoured, and a critical policy
     // URL, which GnuPG accepts but isn't read here.
     for data in [
@@ -484,6 +614,138 @@ fn rejected_signatures() {
     // Revoked keys and subkeys.
     assert!(OpenPgpVerifier::new(&f.revoked.key, &f.revoked.sig).is_err());
     assert!(OpenPgpVerifier::new(&f.revoked_subkey.key, &f.revoked_subkey.sig).is_err());
+}
+
+/// A signature must not have expired when the package was uploaded (or now,
+/// if its server doesn't say), and its key neither then nor when it was made.
+#[test]
+fn expiry() {
+    let f = &*FIXTURES;
+    let hour = Duration::from_hours(1);
+    let accepted = |f: &Fixture, sig: &[u8], uploaded| {
+        verify_uploaded(&f.key, sig, MESSAGE, uploaded).unwrap()
+    };
+
+    // Made two hours ago, expired an hour after.
+    let made = Timestamp::from_secs(Timestamp::now().as_secs() - 2 * hour.as_secs() as u32);
+    let sig = ed25519_sig(|c| {
+        c.hashed_subpackets[0] =
+            Subpacket::regular(SubpacketData::SignatureCreationTime(made)).unwrap();
+        c.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                hour.try_into().unwrap(),
+            ))
+            .unwrap(),
+        );
+    });
+    let made = SystemTime::from(made);
+    assert!(!accepted(&f.ed25519, &sig, None));
+    assert!(accepted(&f.ed25519, &sig, Some(made + hour / 2)));
+    assert!(!accepted(&f.ed25519, &sig, Some(made + 2 * hour)));
+
+    let born = SystemTime::from(created());
+    for f in [
+        &f.expiring,
+        &f.expiring_subkey,
+        &f.expiring_primary,
+        &f.expiring_revoked_user,
+    ] {
+        // Signed while the key was alive: old releases keep installing.
+        assert!(accepted(f, &f.sig, None));
+        assert!(accepted(f, &f.sig, Some(born + hour)));
+        assert!(!accepted(f, &f.sig, Some(born + 2 * DAY)));
+        // Signed after the key had expired.
+        let late = sign_at(
+            &f.secret,
+            Timestamp::from_secs(created().as_secs() + 2 * DAY.as_secs() as u32),
+        );
+        assert!(!accepted(f, &late, None));
+        assert!(!accepted(f, &late, Some(born + hour)));
+    }
+    // Only the newest self-signature counts.
+    assert!(accepted(&f.extended, &f.extended.sig, Some(born + 2 * DAY)));
+    assert!(!accepted(
+        &f.extended,
+        &f.extended.sig,
+        Some(born + 11 * DAY)
+    ));
+    // These keys don't expire.
+    let now = Some(SystemTime::now());
+    assert!(accepted(&f.ed25519, &f.ed25519.sig, now));
+    assert!(accepted(&f.subkey, &f.subkey.sig, now));
+}
+
+/// Without Last-Modified, expiry is checked when the crate version was
+/// published, if the signature was made before then.
+#[test]
+fn expiry_when_published() {
+    let f = &*FIXTURES;
+    let hour = Duration::from_hours(1);
+    let pubtime = |at: SystemTime| jiff::Timestamp::try_from(at).unwrap().to_string();
+    let accepted = |f: &Fixture, sig: &[u8], uploaded, published: Option<SystemTime>| {
+        verify_when(
+            &f.key,
+            sig,
+            MESSAGE,
+            uploaded,
+            published.map(pubtime).as_deref(),
+        )
+        .unwrap()
+    };
+
+    // Made two hours ago, expired an hour after.
+    let made = Timestamp::from_secs(Timestamp::now().as_secs() - 2 * hour.as_secs() as u32);
+    let sig = ed25519_sig(|c| {
+        c.hashed_subpackets[0] =
+            Subpacket::regular(SubpacketData::SignatureCreationTime(made)).unwrap();
+        c.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                hour.try_into().unwrap(),
+            ))
+            .unwrap(),
+        );
+    });
+    let made = SystemTime::from(made);
+    assert!(accepted(&f.ed25519, &sig, None, Some(made + hour / 2)));
+    assert!(!accepted(&f.ed25519, &sig, None, Some(made + 2 * hour)));
+    // Last-Modified comes first.
+    assert!(!accepted(
+        &f.ed25519,
+        &sig,
+        Some(made + 2 * hour),
+        Some(made + hour / 2)
+    ));
+    // Signed after it was published, so as if there were no time at all.
+    assert!(!accepted(&f.ed25519, &sig, None, Some(made - hour)));
+    // An invalid time is ignored.
+    let (key, sig) = (&f.ed25519.key, &f.ed25519.sig);
+    assert!(verify_when(key, sig, MESSAGE, None, Some("yesterday")).unwrap());
+
+    let born = SystemTime::from(created());
+    let f = &f.expiring;
+    assert!(accepted(f, &f.sig, None, Some(born + hour)));
+    assert!(!accepted(f, &f.sig, None, Some(born + 2 * DAY)));
+}
+
+/// [`SignatureVerifier::with_pubtime`] passes the publish time on.
+#[test]
+fn signature_verifier_pubtime() {
+    use crate::signing::SignatureVerifier;
+
+    let f = &*FIXTURES;
+    let published = |pubtime| {
+        let verifier = OpenPgpVerifier::new(&f.ed25519.key, &f.ed25519.sig).unwrap();
+        match SignatureVerifier::OpenPgp(Box::new(verifier)).with_pubtime(pubtime) {
+            SignatureVerifier::OpenPgp(verifier) => verifier.published,
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(
+        published(Some("2023-06-27T04:27:43Z")),
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_687_840_063))
+    );
+    assert_eq!(published(Some("yesterday")), None);
+    assert_eq!(published(None), None);
 }
 
 #[test]
