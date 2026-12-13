@@ -16,7 +16,7 @@ where
     E: From<io::Error>,
     E: From<StreamError>,
     S: Stream<Item = Result<Bytes, StreamError>> + Send + Sync + Unpin,
-    F: FnOnce(mpsc::Receiver<Bytes>) -> io::Result<T> + Send + Sync + 'static,
+    F: FnOnce(mpsc::Receiver<Bytes>) -> io::Result<T> + Send + 'static,
 {
     async fn inner<S, StreamError, Fut, T, E>(
         mut stream: S,

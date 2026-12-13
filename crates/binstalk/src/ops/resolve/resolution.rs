@@ -91,6 +91,7 @@ impl ResolutionFetch {
         };
 
         info!("Installing binaries...");
+        // Bins that are links to another in the package are installed with it.
         for file in &self.bin_files {
             install_bin(file)?;
         }
@@ -107,14 +108,14 @@ impl ResolutionFetch {
             current_version: self.new_version,
             source: self.source,
             target: self.found.target().to_compact_string(),
-            bins: Self::resolve_bins(&opts.bins, self.bin_files),
+            bins: Self::resolve_bins(&opts.bins, &self.bin_files),
             pkg_url_hint: self.found.pkg_url_hint(),
         })
     }
 
     fn resolve_bins(
         user_specified_bins: &Option<Vec<CompactString>>,
-        crate_bin_files: Vec<BinFile>,
+        crate_bin_files: &[BinFile],
     ) -> Vec<CompactString> {
         // We need to filter crate_bin_files by user_specified_bins in case the prebuilt doesn't
         // have featured-gated (optional) binary (gated behind feature).
@@ -122,28 +123,24 @@ impl ResolutionFetch {
         // Aliases follow their parent binary: they are recorded (so uninstall
         // removes them) whenever the binary they point at is installed.
         crate_bin_files
-            .into_iter()
+            .iter()
+            .flat_map(BinFile::iter)
             .filter(|bin| {
                 user_specified_bins
                     .as_ref()
                     .is_none_or(|bins| bins.binary_search(&bin.base_name).is_ok())
             })
-            .flat_map(
-                |BinFile {
-                     base_name, aliases, ..
-                 }| {
-                    let aliases = aliases
-                        .into_iter()
-                        .map(|alias| alias.file_name().unwrap().to_string_lossy().into());
-                    iter::once(base_name).chain(aliases)
-                },
-            )
+            .flat_map(|bin| {
+                let aliases = (bin.aliases.iter())
+                    .map(|alias| alias.file_name().unwrap().to_string_lossy().into());
+                iter::once(bin.base_name.clone()).chain(aliases)
+            })
             .collect()
     }
 
     pub fn print(&self, opts: &Options) {
         let found = &self.found;
-        let bin_files = &self.bin_files;
+        let bin_files = || self.bin_files.iter().flat_map(BinFile::iter);
         let name = &self.name;
         let new_version = &self.new_version;
         let target = found.target();
@@ -169,13 +166,13 @@ impl ResolutionFetch {
         );
 
         info!("This will install the following binaries:");
-        for file in bin_files {
+        for file in bin_files() {
             info!("  - {}", file.preview_bin());
         }
 
         if !opts.no_symlinks {
             info!("And create (or update) the following symlinks:");
-            for file in bin_files {
+            for file in bin_files() {
                 info!("  - {}", file.preview_link());
             }
         }
@@ -183,7 +180,7 @@ impl ResolutionFetch {
         let Some(path) = env::var_os("PATH") else {
             return;
         };
-        for file in bin_files {
+        for file in bin_files() {
             let Some(other) = shadowing_file(&path, &opts.install_path, &file.base_name) else {
                 continue;
             };

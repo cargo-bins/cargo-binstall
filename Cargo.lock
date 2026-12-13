@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-file-install"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "reflink-copy",
  "tempfile",
@@ -321,7 +321,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "binstalk"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "binstalk-bins",
  "binstalk-downloader",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-bins"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "atomic-file-install",
  "binstalk-types",
@@ -361,13 +361,14 @@ dependencies = [
  "leon",
  "miette",
  "normalize-path",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "binstalk-downloader"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -405,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-fetchers"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -440,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-git-repo-api"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "binstalk-downloader",
  "compact_str",
@@ -460,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-manifests"
-version = "0.19.14"
+version = "0.19.15"
 dependencies = [
  "binstalk-types",
  "compact_str",
@@ -484,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-registry"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "base16",
@@ -513,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-types"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cargo-platform",
  "compact_str",
@@ -762,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-binstall"
-version = "1.29.0"
+version = "1.30.0"
 dependencies = [
  "atomic-file-install",
  "binstalk",
@@ -780,6 +781,7 @@ dependencies = [
  "log",
  "miette",
  "mimalloc",
+ "rlimit",
  "semver",
  "serde_json",
  "strum",
@@ -1638,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "detect-targets"
-version = "0.1.99"
+version = "0.1.100"
 dependencies = [
  "goblin",
  "guess_host_triple",
@@ -1655,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "detect-wasi"
-version = "1.0.61"
+version = "1.0.62"
 dependencies = [
  "tempfile",
 ]
@@ -5287,6 +5289,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd124222d17ad93a644ed9d011a40f4fb64aa54275c08cc216524a9ea82fb09f"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "rlimit"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89be6f31978e7fb890f29af88b6040c1524cb9b254d20724190c2bb4d438d550"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

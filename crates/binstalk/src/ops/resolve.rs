@@ -4,6 +4,7 @@ use std::{
 };
 
 use binstalk_types::{
+    PackageFiles,
     cargo_toml_binstall::{BinaryMeta, SigningAlgorithm, Strategy},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
@@ -310,30 +311,23 @@ async fn download_extract_and_verify(
             .collect::<Vec<_>>();
         let extracted = &package.extracted;
 
-        let files = collect_bin_files(
+        bin_files.extend(collect_bin_files(
             found,
             package_info,
             &binaries,
+            bins,
             package.meta,
-            extracted.dir(),
             install_path,
             no_symlinks,
             extracted.files(),
-        )?;
-
-        bin_files.extend(verify_bin_files(
-            package_info,
-            &binaries,
-            files,
-            extracted.files(),
-            bins,
         )?);
     }
 
     bins::check_aliases_unique(&bin_files)?;
 
+    // Bins that are links to these are of the same file, so need no check.
     for bin_file in &bin_files {
-        if let Err(reason) = desired_targets.check_binary(&bin_file.source).await {
+        if let Err(reason) = desired_targets.check_binary(bin_file.source()).await {
             return Err(BinstallError::IncompatibleBinary {
                 bin: bin_file.base_name.clone(),
                 target: found.target().into(),
@@ -351,63 +345,15 @@ fn is_requested(bins: &Option<Vec<CompactString>>, bin: &Bin) -> bool {
         .is_none_or(|bins| bins.iter().any(|b| b == bin.name))
 }
 
-/// Verify that all non-optional `bin_files`, made for `binaries`, exist.
-fn verify_bin_files(
-    package_info: &PackageInfo,
-    binaries: &[&Bin],
-    bin_files: Vec<bins::BinFile>,
-    extracted_files: &ExtractedFiles,
-    bins: &Option<Vec<CompactString>>,
-) -> Result<Vec<bins::BinFile>, BinstallError> {
-    let name = &package_info.name;
-
-    binaries
-        .iter()
-        .zip(bin_files)
-        .filter_map(|(bin, bin_file)| {
-            // skip binaries that were not requested by user
-            if !is_requested(bins, bin) {
-                return None;
-            }
-            match bin_file.check_source_exists(&mut |p| extracted_files.has_file(p)) {
-                Ok(()) => Some(Ok(bin_file)),
-
-                // This binary is optional
-                Err(err) => {
-                    let required_features = &bin.required_features;
-                    let bin_name = bin.name.as_str();
-
-                    if required_features.is_empty() {
-                        error!(
-                            "When resolving {name} bin {bin_name} is not found. \
-This binary is not optional so it must be included in the archive, please contact with \
-upstream to fix this issue."
-                        );
-                        // This bin is not optional, error
-                        Some(Err(err))
-                    } else {
-                        // Optional, print a warning and continue.
-                        let features = required_features.iter().format(",");
-                        warn!(
-                            "When resolving {name} bin {bin_name} is not found. \
-But since it requires features {features}, this bin is ignored."
-                        );
-                        None
-                    }
-                }
-            }
-        })
-        .collect::<Result<Vec<bins::BinFile>, bins::Error>>()
-        .map_err(BinstallError::from)
-}
-
+/// The bin files of `binaries` requested with `bins`, found in the package.
+/// A missing one is an error, unless it is optional.
 #[allow(clippy::too_many_arguments)]
 fn collect_bin_files(
     found: &dyn Found,
     package_info: &PackageInfo,
     binaries: &[&Bin],
+    bins: &Option<Vec<CompactString>>,
     meta: PkgMeta,
-    bin_path: &Path,
     install_path: &Path,
     no_symlinks: bool,
     extracted_files: &ExtractedFiles,
@@ -427,7 +373,6 @@ fn collect_bin_files(
         version: &package_info.version_str,
         repo: package_info.repo.as_deref(),
         meta,
-        bin_path,
         install_path,
         target_related_info: &target_related_info,
     };
@@ -440,14 +385,10 @@ fn collect_bin_files(
         .unwrap_or_else(|| {
             let sole_root_dir = extracted_files
                 .get_dir(Path::new("."))
-                .and_then(|names| names.iter().exactly_one().ok())
-                .filter(|name| extracted_files.get_dir(Path::new(name)).is_some())
+                .and_then(|names| names.exactly_one().ok())
+                .filter(|name| extracted_files.has_dir(Path::new(name)))
                 .and_then(|name| name.to_str());
-            bins::infer_bin_dir_template(
-                &bin_data,
-                &mut |p| extracted_files.get_dir(p).is_some(),
-                sole_root_dir,
-            )
+            bins::infer_bin_dir_template(&bin_data, extracted_files, sole_root_dir)
         });
 
     let template = Template::parse(&bin_dir)?;
@@ -461,40 +402,63 @@ fn collect_bin_files(
         return Err(bins::Error::UnknownBinary(name.clone()).into());
     }
 
-    // Create bin_files
-    let bin_files = binaries
-        .iter()
-        .map(|bin| {
-            let aliases = bin_data
-                .meta
-                .binary
-                .get(bin.name.as_str())
-                .map(|bin_meta| &*bin_meta.aliases)
-                .unwrap_or_default();
-            bins::BinFile::new(
-                &bin_data,
-                bin.name.as_str(),
-                &template,
-                &mut |p| extracted_files.get_dir(p).is_some(),
-                no_symlinks,
-                aliases,
-            )
-        })
-        .collect::<Result<Vec<_>, bins::Error>>()?;
+    let name = &package_info.name;
+    let mut bin_files = Vec::with_capacity(binaries.len());
+    // skip binaries that were not requested by user
+    for bin in binaries.iter().filter(|bin| is_requested(bins, bin)) {
+        let aliases = bin_data
+            .meta
+            .binary
+            .get(bin.name.as_str())
+            .map(|bin_meta| &*bin_meta.aliases)
+            .unwrap_or_default();
+        let res = bins::BinFile::new(
+            &bin_data,
+            bin.name.as_str(),
+            &template,
+            extracted_files,
+            no_symlinks,
+            aliases,
+        );
+        let err = match res {
+            Ok(bin_file) => {
+                bin_files.push(bin_file);
+                continue;
+            }
+            Err(err @ bins::Error::BinFileNotFound(_)) => err,
+            Err(err) => return Err(err.into()),
+        };
 
-    bins::check_aliases_unique(&bin_files)?;
+        let required_features = &bin.required_features;
+        let bin_name = bin.name.as_str();
+        if required_features.is_empty() {
+            error!(
+                "When resolving {name} bin {bin_name} is not found. \
+This binary is not optional so it must be included in the archive, please contact with \
+upstream to fix this issue."
+            );
+            // This bin is not optional, error
+            return Err(err.into());
+        }
+        // Optional, print a warning and continue.
+        let features = required_features.iter().format(",");
+        warn!(
+            "When resolving {name} bin {bin_name} is not found. \
+But since it requires features {features}, this bin is ignored."
+        );
+    }
 
     let mut source_set = BTreeSet::new();
 
     for bin in &bin_files {
-        if !source_set.insert(&bin.source) {
+        if !source_set.insert(&bin.archive_source_path) {
             return Err(BinstallError::DuplicateSourceFilePath {
-                path: bin.source.clone(),
+                path: bin.archive_source_path.clone(),
             });
         }
     }
 
-    Ok(bin_files)
+    Ok(bins::link_bins(bin_files))
 }
 
 struct PackageInfo {
@@ -882,6 +846,112 @@ mod path_source_tests {
         assert_eq!(
             path_source_url(Path::new("Cargo.toml")).unwrap(),
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::helpers::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
+
+    struct NoValues;
+    impl leon::Values for NoValues {
+        fn get_value(&self, _key: &str) -> Option<Cow<'_, str>> {
+            None
+        }
+    }
+
+    /// The bins `bins` of a package with symlinks and a hard link to a
+    /// multicall binary, at `bin-dir`, linked, as the names of each bin and
+    /// its links. With `replace_multi`, the multicall binary is replaced by
+    /// a later entry, as in a tar appended to.
+    fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
+        let tmp = binstalk_types::TempDir::new().unwrap();
+        let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
+        let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
+        for file in ["multi", "cat"] {
+            dir.write_file(&name(&format!("pkg-1.0/{file}")), &mut &b"bin"[..])
+                .unwrap();
+        }
+        for (link, to) in [
+            ("pkg", "pkg-1.0"),
+            ("pkg-1.0/ls", "pkg-1.0/multi"),
+            ("pkg-1.0/rm", "pkg-1.0/ls"),
+            ("pkg-1.0/hidden", "pkg-1.0/multi"),
+            ("pkg-1.0/other", "pkg-1.0/hidden"),
+        ] {
+            dir.symlink(&name(link), &name(to)).unwrap();
+        }
+        dir.hard_link(&name("pkg-1.0/cp"), &name("pkg-1.0/multi"))
+            .unwrap();
+        if replace_multi {
+            dir.write_file(&name("pkg-1.0/multi"), &mut &b"new"[..])
+                .unwrap();
+        }
+        let files = dir.into_extracted_files();
+
+        let data = bins::Data {
+            name: "multicall",
+            target: "x86_64-unknown-linux-gnu",
+            version: "1.0.0",
+            repo: None,
+            meta: PkgMeta::default(),
+            install_path: &tmp.path().join("bin"),
+            target_related_info: &NoValues,
+        };
+        let tt = Template::parse(bin_dir).unwrap();
+        let bin_files = bins
+            .iter()
+            .map(|bin| bins::BinFile::new(&data, bin, &tt, &files, true, &[]).unwrap());
+
+        fn tree(bin: &bins::BinFile) -> String {
+            let links = (bin.links().iter()).map(|link| {
+                let kind = link.link_kind().unwrap_or(bins::LinkKind::HardLink);
+                format!("{kind:?} {}", link.base_name)
+            });
+            format!("{}[{}]", bin.base_name, links.format(", "))
+        }
+        bins::link_bins(bin_files.collect())
+            .iter()
+            .map(tree)
+            .collect()
+    }
+
+    #[test]
+    fn bins_of_one_file_are_added_to_the_one_that_is_not_a_link() {
+        let bins = ["ls", "rm", "cp", "cat", "other", "multi"];
+        // Also through a symlink to the dir they are in, and with a bin-dir
+        // that is the dir or that symlink.
+        for bin_dir in ["pkg-1.0/{ bin }", "pkg/{ bin }", "pkg-1.0", "pkg"] {
+            assert_eq!(
+                linked(&bins, bin_dir, false),
+                [
+                    "cat[]",
+                    "multi[HardLink cp, Symlink ls, Symlink rm, Symlink other]"
+                ],
+                "{bin_dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn bins_of_one_file_are_added_to_a_hard_link_before_a_symlink() {
+        assert_eq!(
+            linked(
+                &["ls", "rm", "cp", "cat", "other"],
+                "pkg-1.0/{ bin }",
+                false
+            ),
+            ["cat[]", "cp[Symlink ls, Symlink rm, Symlink other]"]
+        );
+    }
+
+    #[test]
+    fn a_hard_link_to_a_replaced_file_is_a_file_of_its_own() {
+        assert_eq!(
+            linked(&["ls", "cp", "multi"], "pkg-1.0/{ bin }", true),
+            ["multi[Symlink ls]", "cp[]"]
         );
     }
 }

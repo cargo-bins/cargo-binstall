@@ -3,7 +3,7 @@
 use std::{future::Future, sync::Once};
 
 pub(super) use binstalk_downloader::{
-    download::{Download, ExtractedFiles},
+    download::{Download, ExtractDir, ExtractedFiles},
     remote::{Client, GetResponse, Url},
 };
 pub(super) use binstalk_git_repo_api::gh_api_client::GhApiClient;
