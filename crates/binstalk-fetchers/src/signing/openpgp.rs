@@ -216,6 +216,8 @@ fn expired(
     })
 }
 
+/// Whether `signature` had expired at `at`, as its own Signature Expiration
+/// Time says: unlike key expiry, the signer sets it per signature.
 fn signature_expired(signature: &Signature, at: SystemTime) -> bool {
     signature
         .created()
@@ -223,8 +225,9 @@ fn signature_expired(signature: &Signature, at: SystemTime) -> bool {
 }
 
 /// Whether the key made at `created` had expired at `at`, as the newest of
-/// its self-signatures `signatures` says. They are not checked, as `pubkey`
-/// is trusted.
+/// its self-signatures `signatures` says: as in GnuPG, the newest one
+/// supersedes the others, so its owner can shorten or extend the expiry.
+/// They are not checked, as `pubkey` is trusted.
 fn key_expired<'a>(
     created: Timestamp,
     signatures: impl Iterator<Item = &'a Signature>,
@@ -237,7 +240,9 @@ fn key_expired<'a>(
 }
 
 /// Whether `key`, the primary key of `cert` or one of its subkeys, had
-/// expired at `at`: subkeys expire with their primary key.
+/// expired at `at`, as the Key Expiration Time of their self-signatures
+/// says: subkeys expire with their primary key. This is about the key, for
+/// every signature it makes; [`signature_expired`] is about one signature.
 fn signing_key_expired(cert: &SignedPublicKey, key: &dyn Key, at: SystemTime) -> bool {
     let fingerprint = cert.fingerprint();
     let key_id = cert.legacy_key_id();

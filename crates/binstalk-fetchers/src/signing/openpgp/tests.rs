@@ -144,7 +144,9 @@ fn self_signature(
     config
 }
 
-const DAY: u64 = 86400;
+/// Seconds in a day: std's `Duration::from_days` is unstable, and
+/// `from_hours` is newer than the crate's `rust-version`.
+const DAY: u64 = 24 * 60 * 60;
 
 /// A key, its certificate and a signature of [`MESSAGE`] by its signing
 /// subkey if it has one, else by its primary key.
