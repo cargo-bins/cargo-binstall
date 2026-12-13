@@ -27,7 +27,7 @@ use sigstore_verify::{
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
 use tokio::time::sleep;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use super::sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle};
 use crate::{FetchError, gh_api_rate_limit_wait};
@@ -43,14 +43,18 @@ const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/"
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
     is_repo_private: bool,
+    /// Whether the package must have an attestation. If not, it is only
+    /// checked if it has any.
+    required: bool,
     digest: OnceLock<Sha256Hash>,
 }
 
 impl GithubAttestationsVerifier {
-    pub fn new(release: GhRelease, is_repo_private: bool) -> Self {
+    pub fn new(release: GhRelease, is_repo_private: bool, required: bool) -> Self {
         Self {
             release,
             is_repo_private,
+            required,
             digest: OnceLock::new(),
         }
     }
@@ -63,33 +67,50 @@ impl GithubAttestationsVerifier {
     }
 
     /// Verify the attestations of the downloaded data, returning what
-    /// attested it.
+    /// attested it, or `None` if none is required and it has none.
     pub async fn verify(
         &self,
         gh_api_client: &GhApiClient,
         client: &remote::Client,
-    ) -> Result<String, FetchError> {
+    ) -> Result<Option<String>, FetchError> {
         let digest = self
             .digest
             .get()
             .expect("the data verifier must be validated before verify()");
         let repo = &self.release.repo;
 
-        let bundles: Vec<Value> = loop {
+        let bundles = loop {
             match gh_api_client
-                .get_attestations(repo, &digest.to_hex(), self.is_repo_private)
+                .get_attestations::<Value>(repo, &digest.to_hex(), self.is_repo_private)
                 .await
             {
                 Err(GhApiError::RateLimit { retry_after }) => {
                     match gh_api_rate_limit_wait(retry_after) {
                         Some(wait) => sleep(wait).await,
-                        None => return Err(GhApiError::RateLimit { retry_after }.into()),
+                        None => break Err(GhApiError::RateLimit { retry_after }),
                     }
                 }
-                res => break res?,
+                res => break res,
             }
         };
+        let bundles = match bundles {
+            Ok(bundles) => bundles,
+            Err(err) if !self.required => {
+                warn!(
+                    "Failed to look up the GitHub attestations of the package, so they are not checked: {err}"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
         if bundles.is_empty() {
+            if !self.required {
+                debug!(
+                    "{}/{} has no GitHub attestation for this package",
+                    repo.owner, repo.repo
+                );
+                return Ok(None);
+            }
             error!(
                 "{}/{} has no GitHub attestation for this package{}",
                 repo.owner,
@@ -114,7 +135,7 @@ impl GithubAttestationsVerifier {
                 self.attested_by(&bundle, digest, root)
             };
             match attested_by.await {
-                Ok(attested_by) => return Ok(attested_by),
+                Ok(attested_by) => return Ok(Some(attested_by)),
                 Err(reason) => {
                     debug!("Rejected a GitHub attestation of the package: {reason}");
                     reasons.push(reason);
@@ -274,6 +295,7 @@ mod tests {
                 tag: tag.into(),
             },
             false,
+            true,
         )
     }
 
