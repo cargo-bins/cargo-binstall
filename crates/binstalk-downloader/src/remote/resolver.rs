@@ -117,11 +117,13 @@ impl Resolvers {
     /// Looks up `name`, validated, or returns `None` when it has to be resolved without
     /// validation.
     async fn validated_lookup_ip(&self, name: &str) -> Option<Result<Vec<IpAddr>, NetError>> {
-        let ips: Vec<IpAddr> = match self.validating.lookup_ip(name).await {
-            Ok(lookup) => lookup.iter().collect(),
-            Err(err) if err.is_no_records_found() => return Some(Err(err)),
+        // `lookup_ip` reports only the AAAA error of the last search name, which may hide a
+        // bogus A or an earlier search name that failed validation, so no error is final.
+        let lookup = match self.validating.lookup_ip(name).await {
+            Ok(lookup) => lookup,
             Err(err) => return self.validation_failed(name, err).await,
         };
+        let ips: Vec<IpAddr> = lookup.iter().collect();
 
         // hickory's `lookup_ip` silently drops an address family that fails, so ask for a
         // missing one again to tell a proven absence from a failure.
@@ -132,7 +134,12 @@ impl Resolvers {
         } else {
             return Some(Ok(ips));
         };
-        match self.validating.lookup(name, missing).await {
+        // Ask the name that answered, not the search list again.
+        match self
+            .validating
+            .lookup(lookup.query().name().clone(), missing)
+            .await
+        {
             Err(err) if err.is_no_records_found() => Some(Ok(ips)),
             Ok(_) => {
                 debug!("{missing} records of {name} appeared, resolving it without validation");
@@ -787,8 +794,10 @@ mod dnssec_tests {
 
     /// A root zone signed with a test key: `good.` is signed, `bad.` carries signatures over
     /// other addresses, `unsigned.` (like an intranet name) and `slow.` have no signatures,
-    /// `mixed.` has a signed A and an unsigned AAAA, `v4only.` has a signed A and a proven
-    /// absent AAAA, `mirror.` and `mirror.corp.` are proven to have no addresses.
+    /// `mixed.` has a signed A and an unsigned AAAA, `v4only.` (`v6only.`) has a signed A
+    /// (AAAA) and a proven absent AAAA (A), `v4bogus.` has a forged A and a proven absent AAAA,
+    /// `intra.corp.` has unsigned records, `mirror.`, `mirror.corp.` and `intra.` are proven to
+    /// have no addresses.
     fn signed_zone() -> (Zone, TrustAnchors) {
         let key =
             Ed25519SigningKey::from_pkcs8(&Ed25519SigningKey::generate_pkcs8().unwrap()).unwrap();
@@ -847,12 +856,23 @@ mod dnssec_tests {
         let [a, aaaa] = host_records("mixed.", 5);
         add(RecordType::A, a.clone(), Some(a));
         add(RecordType::AAAA, aaaa, None);
+        let [_, v6only] = host_records("v6only.", 7);
+        add(RecordType::AAAA, v6only.clone(), Some(v6only));
+        let [a, _] = host_records("v4bogus.", 8);
+        let [forged, _] = host_records("v4bogus.", 88);
+        add(RecordType::A, a, Some(forged));
+        for record in host_records("intra.corp.", 10) {
+            add(record.record_type(), record, None);
+        }
 
         // NSEC records proving that their owner has only the listed types.
         let absent = [
             ("v4only.", &[RecordType::A][..], &[RecordType::AAAA][..]),
+            ("v6only.", &[RecordType::AAAA], &[RecordType::A]),
+            ("v4bogus.", &[RecordType::A], &[RecordType::AAAA]),
             ("mirror.", &[], &[RecordType::A, RecordType::AAAA]),
             ("mirror.corp.", &[], &[RecordType::A, RecordType::AAAA]),
+            ("intra.", &[], &[RecordType::A, RecordType::AAAA]),
         ];
         for (host, types, absent) in absent {
             let types = types
@@ -912,12 +932,27 @@ mod dnssec_tests {
 
         let v4: Vec<IpAddr> = vec![ip(6).into()];
         assert_eq!(lookup(&resolvers, "v4only.").await.unwrap(), v4);
+        let v6: Vec<IpAddr> = vec![ip(7).to_ipv6_mapped().into()];
+        assert_eq!(lookup(&resolvers, "v6only.").await.unwrap(), v6);
         assert_eq!(resolvers.serves_dnssec.get(), None);
+        assert!(resolvers.unvalidated_names.lock().unwrap().is_empty());
 
         // The proven absent AAAA is cached too.
         let before = queries.load(Ordering::Relaxed);
         assert_eq!(lookup(&resolvers, "v4only.").await.unwrap(), v4);
         assert_eq!(queries.load(Ordering::Relaxed), before);
+
+        // A forged A next to a proven absent AAAA is not taken for an absence: hickory
+        // reports only the AAAA error, so it is resolved without validation, unwarned.
+        let v4: Vec<IpAddr> = vec![ip(8).into()];
+        assert_eq!(lookup(&resolvers, "v4bogus.").await.unwrap(), v4);
+        assert!(
+            resolvers
+                .unvalidated_names
+                .lock()
+                .unwrap()
+                .contains("v4bogus.")
+        );
     }
 
     #[tokio::test]
@@ -934,11 +969,25 @@ mod dnssec_tests {
         resolvers.plain.set_hosts(hosts);
 
         // `mirror.corp.` is tried first, then `mirror.` comes from the hosts file.
-        let ips: Vec<IpAddr> = vec![ip(9).into()];
-        assert_eq!(lookup(&resolvers, "mirror").await.unwrap(), ips);
-        // A proven absence is final.
-        lookup(&resolvers, "mirror.corp.").await.unwrap_err();
+        let from_hosts: Vec<IpAddr> = vec![ip(9).into()];
+        assert_eq!(lookup(&resolvers, "mirror").await.unwrap(), from_hosts);
         assert_eq!(resolvers.serves_dnssec.get(), None);
+        assert!(resolvers.unvalidated_names.lock().unwrap().is_empty());
+
+        // `intra.corp.` fails validation, `intra.` is proven absent: still resolved.
+        assert_eq!(lookup(&resolvers, "intra").await.unwrap(), ips(10));
+    }
+
+    #[tokio::test]
+    async fn search_names_after_the_name_are_not_asked_again() {
+        let (zone, trust_anchor) = signed_zone();
+        let mut opts = uncached();
+        opts.ndots = 0;
+        // `v4only.lan.` gets an unsigned empty answer.
+        let (resolvers, _) = resolvers(zone, trust_anchor, false, opts, vec![name("lan.")]).await;
+
+        let v4: Vec<IpAddr> = vec![ip(6).into()];
+        assert_eq!(lookup(&resolvers, "v4only").await.unwrap(), v4);
         assert!(resolvers.unvalidated_names.lock().unwrap().is_empty());
     }
 }
