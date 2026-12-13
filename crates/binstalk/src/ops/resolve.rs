@@ -1,4 +1,11 @@
-use std::{borrow::Cow, collections::BTreeSet, io, iter, mem, path::Path, str::FromStr, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    io, iter, mem,
+    path::Path,
+    str::FromStr,
+    sync::Arc,
+};
 
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy},
@@ -19,8 +26,11 @@ use crate::{
     errors::{BinstallError, VersionParseError},
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
-        cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
-        download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
+        cargo_toml::Manifest,
+        cargo_toml_workspace::load_manifest_from_workspace,
+        download::{ExtractedFile, ExtractedFiles},
+        remote::Client,
+        target_triple::TargetTriple,
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -412,14 +422,12 @@ fn collect_bin_files(
             bin.name.as_str(),
             &template,
             &mut |p| extracted_files.get_dir(p).is_some(),
-            &mut |p| extracted_files.get_file(p),
+            &mut |p| extracted_files.stored_file(p),
             no_symlinks,
             aliases,
         );
         let err = match res {
-            Ok(mut bin_file) => {
-                bin_file.symlink_in_package =
-                    extracted_files.is_symlink(&bin_file.archive_source_path);
+            Ok(bin_file) => {
                 bin_files.push(bin_file);
                 continue;
             }
@@ -456,7 +464,78 @@ But since it requires features {features}, this bin is ignored."
         }
     }
 
-    Ok(bin_files)
+    Ok(link_bin_files(bin_files, extracted_files))
+}
+
+/// `bin_files`, with each one that is a link to another one in the package
+/// added to that one with [`bins::BinFile::add_link`] instead.
+fn link_bin_files(
+    bin_files: Vec<bins::BinFile>,
+    extracted_files: &ExtractedFiles,
+) -> Vec<bins::BinFile> {
+    let mut links = vec![Vec::new(); bin_files.len()];
+    let mut is_link = vec![false; bin_files.len()];
+    let bin_at: HashMap<&Path, usize> = (bin_files.iter())
+        .enumerate()
+        .map(|(i, bin)| (&*bin.archive_source_path, i))
+        .collect();
+    for (i, bin) in bin_files.iter().enumerate() {
+        let linked = linked_bin(extracted_files, &bin.archive_source_path, |path| {
+            bin_at.get(path).copied()
+        });
+        if let Some((kind, to)) = linked {
+            links[to].push((kind, i));
+            is_link[i] = true;
+        }
+    }
+    drop(bin_at);
+
+    fn take(
+        i: usize,
+        bin_files: &mut [Option<bins::BinFile>],
+        links: &[Vec<(bins::LinkKind, usize)>],
+    ) -> Option<bins::BinFile> {
+        let mut bin = bin_files[i].take()?;
+        for &(kind, link) in &links[i] {
+            if let Some(link) = take(link, bin_files, links) {
+                bin.add_link(kind, link);
+            }
+        }
+        Some(bin)
+    }
+
+    let mut bin_files: Vec<_> = bin_files.into_iter().map(Some).collect();
+    // Links lead to a file, so they can't make a loop, but any bin not taken
+    // with the others is kept anyway.
+    (0..bin_files.len())
+        .filter(|&i| !is_link[i])
+        .chain(0..bin_files.len())
+        .filter_map(|i| take(i, &mut bin_files, &links))
+        .collect()
+}
+
+/// The bin that `path` in the package is a link to, by `bin_at`, and how
+/// `path` itself is a link, following the links on the way, at most as many
+/// as Linux follows.
+fn linked_bin<'a>(
+    extracted_files: &'a ExtractedFiles,
+    mut path: &'a Path,
+    bin_at: impl Fn(&Path) -> Option<usize>,
+) -> Option<(bins::LinkKind, usize)> {
+    let mut kind = None;
+    for _ in 0..=40 {
+        let (link_kind, to) = match extracted_files.get_file(path)? {
+            ExtractedFile::RegularFile(_) => return None,
+            ExtractedFile::Symlink(to) => (bins::LinkKind::Symlink, to),
+            ExtractedFile::HardLink(to) => (bins::LinkKind::HardLink, to),
+        };
+        let kind = *kind.get_or_insert(link_kind);
+        if let Some(bin) = bin_at(to) {
+            return Some((kind, bin));
+        }
+        path = to;
+    }
+    None
 }
 
 struct PackageInfo {
@@ -778,6 +857,78 @@ mod path_source_tests {
         assert_eq!(
             path_source_url(Path::new("Cargo.toml")).unwrap(),
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::helpers::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
+
+    struct NoValues;
+    impl leon::Values for NoValues {
+        fn get_value(&self, _key: &str) -> Option<Cow<'_, str>> {
+            None
+        }
+    }
+
+    #[test]
+    fn bins_that_are_links_are_added_to_the_bin_they_link_to() {
+        let tmp = binstalk_types::TempDir::new().unwrap();
+        let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
+        let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
+        for file in ["multi", "cat"] {
+            dir.write_file(&name(file), &mut &b"bin"[..]).unwrap();
+        }
+        for (link, to) in [
+            ("ls", "multi"),
+            ("rm", "ls"),
+            ("hidden", "multi"),
+            ("other", "hidden"),
+        ] {
+            dir.symlink(&name(link), &name(to)).unwrap();
+        }
+        dir.hard_link(&name("cp"), &name("multi")).unwrap();
+        let files = dir.into_extracted_files();
+
+        let data = bins::Data {
+            name: "multicall",
+            target: "x86_64-unknown-linux-gnu",
+            version: "1.0.0",
+            repo: None,
+            meta: PkgMeta::default(),
+            install_path: &tmp.path().join("bin"),
+            target_related_info: &NoValues,
+        };
+        let tt = Template::parse("{ bin }").unwrap();
+        let bin_files = ["ls", "rm", "cp", "cat", "other", "multi"].map(|bin| {
+            bins::BinFile::new(
+                &data,
+                bin,
+                &tt,
+                &mut |_| false,
+                &mut |p| files.stored_file(p),
+                true,
+                &[],
+            )
+            .unwrap()
+        });
+
+        fn tree(bin: &bins::BinFile) -> String {
+            let links = bin
+                .links()
+                .iter()
+                .map(|(kind, link)| format!("{kind:?} {}", tree(link)));
+            format!("{}[{}]", bin.base_name, links.format(", "))
+        }
+        let bin_files = link_bin_files(bin_files.into(), &files);
+        assert_eq!(
+            bin_files.iter().map(tree).collect::<Vec<_>>(),
+            [
+                "cat[]",
+                "multi[Symlink ls[Symlink rm[]], HardLink cp[], Symlink other[]]"
+            ]
         );
     }
 }

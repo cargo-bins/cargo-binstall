@@ -18,8 +18,34 @@ pub(super) enum ExtractedFilesEntry {
     Dir,
     /// A file, stored on disk as the `n`th file written.
     File(u32),
+    /// Another name of the `n`th file written, made by a hard link to the
+    /// entry `to`, the name it had before if that was a hard link too.
+    HardLink { n: u32, to: Box<Path> },
     /// A symlink to the entry at this path.
     Symlink(Box<Path>),
+}
+
+impl ExtractedFilesEntry {
+    /// The file stored for it, if it is one.
+    pub(super) fn stored(&self) -> Option<u32> {
+        match self {
+            Self::File(n) | Self::HardLink { n, .. } => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+/// An entry of [`ExtractedFiles`] that is a file, or a link to one, as
+/// [`ExtractedFiles::get_file`] finds it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExtractedFile<'a> {
+    /// A file of its own, stored on disk here.
+    RegularFile(PathBuf),
+    /// A symlink to this path in the package, which may lead anywhere.
+    Symlink(&'a Path),
+    /// Another name of the regular file at this path in the package, made
+    /// by a hard link to it.
+    HardLink(&'a Path),
 }
 
 /// The tree of an extracted package.
@@ -69,7 +95,8 @@ impl ExtractedFiles {
     ) -> io::Result<(u64, Option<u32>)> {
         let path = name.as_path();
         let target_len = match &entry {
-            ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
+            ExtractedFilesEntry::Symlink(target)
+            | ExtractedFilesEntry::HardLink { to: target, .. } => target.as_os_str().len() as u64,
             _ => 0,
         };
 
@@ -80,10 +107,7 @@ impl ExtractedFiles {
                 (ExtractedFilesEntry::Dir, _) | (_, ExtractedFilesEntry::Dir) => {
                     Err(conflict(path, "listed as a dir and as a file or symlink"))
                 }
-                (old, entry) => match mem::replace(old, entry) {
-                    ExtractedFilesEntry::File(n) => Ok((target_len, Some(n))),
-                    _ => Ok((target_len, None)),
-                },
+                (old, entry) => Ok((target_len, mem::replace(old, entry).stored())),
             };
         }
 
@@ -165,43 +189,44 @@ impl ExtractedFiles {
         self.entries.get(name.as_os_str())
     }
 
-    /// Where the file `path` is stored on disk, following symlinks.
-    pub fn get_file(&self, path: &Path) -> Option<PathBuf> {
-        match self.get_entry(path)?.1 {
-            ExtractedFilesEntry::File(n) => Some(self.stored_at(*n)),
-            _ => None,
-        }
-    }
-
-    /// Whether `path` itself is a symlink, following symlinks only in the
-    /// dirs it is in.
-    pub fn is_symlink(&self, path: &Path) -> bool {
-        let Some(path) = normalize(path) else {
-            return false;
-        };
+    /// The file `path`, or the link it is, following symlinks only in the
+    /// dirs it is in, as `lstat(2)` does, or `None` if it is none of these.
+    pub fn get_file(&self, path: &Path) -> Option<ExtractedFile<'_>> {
+        let path = normalize(path)?;
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return false;
+            return None;
         };
+        // The root has no entry to look up.
         let path = if parent.as_os_str().is_empty() {
             path
         } else {
-            match self.get_entry(parent) {
-                Some((parent, ExtractedFilesEntry::Dir)) => parent.join(name),
-                _ => return false,
+            match self.get_entry(parent)? {
+                (parent, ExtractedFilesEntry::Dir) => parent.join(name),
+                _ => return None,
             }
         };
-        matches!(
-            self.entries.get(path.as_os_str()),
-            Some(ExtractedFilesEntry::Symlink(_))
-        )
+        Some(match self.entries.get(path.as_os_str())? {
+            ExtractedFilesEntry::Dir => return None,
+            ExtractedFilesEntry::File(n) => ExtractedFile::RegularFile(self.stored_at(*n)),
+            // Unless that name has been replaced since, so that it can't lead
+            // back here.
+            ExtractedFilesEntry::HardLink { n, to } => match self.entries.get(to.as_os_str()) {
+                Some(ExtractedFilesEntry::File(m)) if m == n => ExtractedFile::HardLink(to),
+                _ => ExtractedFile::RegularFile(self.stored_at(*n)),
+            },
+            ExtractedFilesEntry::Symlink(to) => ExtractedFile::Symlink(to),
+        })
+    }
+
+    /// Where the file `path` leads to is stored on disk, following symlinks.
+    pub fn stored_file(&self, path: &Path) -> Option<PathBuf> {
+        self.get_entry(path)?.1.stored().map(|n| self.stored_at(n))
     }
 
     /// Whether `path` is a file, following symlinks.
     pub fn has_file(&self, path: &Path) -> bool {
-        matches!(
-            self.get_entry(path),
-            Some((_, ExtractedFilesEntry::File(_)))
-        )
+        self.get_entry(path)
+            .is_some_and(|(_, entry)| entry.stored().is_some())
     }
 }
 
@@ -267,9 +292,9 @@ mod tests {
         files.add(&EntryName::new(Path::new(path)).unwrap(), entry)
     }
 
-    fn get_file(files: &ExtractedFiles, path: &str) -> Option<String> {
+    fn stored_file(files: &ExtractedFiles, path: &str) -> Option<String> {
         files
-            .get_file(Path::new(path))
+            .stored_file(Path::new(path))
             .map(|p| p.into_os_string().into_string().unwrap())
     }
 
@@ -282,34 +307,74 @@ mod tests {
             ("up", Some("pkg/bin/..")),
         ]);
 
-        assert_eq!(get_file(&files, "pkg/bin/foo").as_deref(), Some("0"));
-        assert_eq!(get_file(&files, "pkg/bin/bar").as_deref(), Some("0"));
-        assert_eq!(get_file(&files, "up/bin/bar").as_deref(), Some("0"));
+        assert_eq!(stored_file(&files, "pkg/bin/foo").as_deref(), Some("0"));
+        assert_eq!(stored_file(&files, "pkg/bin/bar").as_deref(), Some("0"));
+        assert_eq!(stored_file(&files, "up/bin/bar").as_deref(), Some("0"));
         assert!(files.get_dir(Path::new("pkg/bin")).is_some());
         assert!(files.get_dir(Path::new("up")).is_some());
         assert!(!files.has_file(Path::new("pkg")));
     }
 
     #[test]
-    fn only_the_last_component_is_checked_for_a_symlink() {
+    fn get_file_follows_symlinks_only_in_dirs() {
         let files = files(&[
             ("pkg-1.0/bin/foo", None),
             ("pkg", Some("pkg-1.0")),
             ("pkg-1.0/bin/bar", Some("foo")),
         ]);
+        let foo = Path::new("pkg-1.0").join("bin").join("foo");
 
-        assert!(files.is_symlink(Path::new("pkg")));
-        assert!(files.is_symlink(Path::new("pkg/bin/bar")));
-        assert!(files.is_symlink(Path::new("./pkg-1.0/bin/bar")));
-        for path in [
-            "pkg/bin/foo",
-            "pkg/bin",
-            "pkg/bin/missing",
-            "missing/bar",
-            "",
-        ] {
-            assert!(!files.is_symlink(Path::new(path)), "{path}");
+        assert_eq!(
+            files.get_file(Path::new("pkg/bin/foo")),
+            Some(ExtractedFile::RegularFile(PathBuf::from("0")))
+        );
+        assert_eq!(
+            files.get_file(Path::new("pkg")),
+            Some(ExtractedFile::Symlink(Path::new("pkg-1.0")))
+        );
+        for path in ["pkg/bin/bar", "./pkg-1.0/bin/bar"] {
+            assert_eq!(
+                files.get_file(Path::new(path)),
+                Some(ExtractedFile::Symlink(&foo)),
+                "{path}"
+            );
         }
+        for path in ["pkg/bin", "pkg/bin/missing", "missing/bar", "", "."] {
+            assert_eq!(files.get_file(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn hard_links_are_found_while_the_name_they_link_to_is_there() {
+        let mut files = files(&[("f", None), ("g", None)]);
+        let link = |to: &str| ExtractedFilesEntry::HardLink {
+            n: 0,
+            to: Path::new(to).into(),
+        };
+        add(&mut files, "h", link("f")).unwrap();
+        add(&mut files, "i", link("f")).unwrap();
+
+        for path in ["h", "i"] {
+            assert_eq!(
+                files.get_file(Path::new(path)),
+                Some(ExtractedFile::HardLink(Path::new("f"))),
+                "{path}"
+            );
+            assert_eq!(stored_file(&files, path).as_deref(), Some("0"), "{path}");
+        }
+
+        // `f` is another file now, so `h` is a file of its own.
+        add(&mut files, "f", ExtractedFilesEntry::File(1)).unwrap();
+        assert_eq!(
+            files.get_file(Path::new("h")),
+            Some(ExtractedFile::RegularFile(PathBuf::from("0")))
+        );
+        // Nor does a link to itself lead anywhere else.
+        add(&mut files, "g", link("g")).unwrap();
+        assert_eq!(
+            files.get_file(Path::new("g")),
+            Some(ExtractedFile::RegularFile(PathBuf::from("0")))
+        );
     }
 
     #[test]
@@ -341,8 +406,8 @@ mod tests {
     fn dotdot_is_resolved_by_name_first() {
         let files = files(&[("f", None), ("d/x/f", None), ("l", Some("d/x"))]);
 
-        assert_eq!(get_file(&files, "l/../f").as_deref(), Some("0"));
-        assert_eq!(get_file(&files, "l/f").as_deref(), Some("1"));
+        assert_eq!(stored_file(&files, "l/../f").as_deref(), Some("0"));
+        assert_eq!(stored_file(&files, "l/f").as_deref(), Some("1"));
     }
 
     #[test]
@@ -372,7 +437,7 @@ mod tests {
     #[test]
     fn later_file_or_symlink_replaces_earlier_one() {
         let files = files(&[("x", None), ("x", Some("y")), ("y", None)]);
-        assert_eq!(get_file(&files, "x").as_deref(), Some("2"));
+        assert_eq!(stored_file(&files, "x").as_deref(), Some("2"));
     }
 
     #[test]
