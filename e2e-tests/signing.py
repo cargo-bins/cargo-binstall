@@ -63,6 +63,19 @@ with HttpsServer(serve_dir) as server:
     expect_failure(not_found, "unsigned.tar", "--only-signed")
     install("unsigned.tar", "--skip-signatures")
 
+    # Signed with an algorithm this Binstall doesn't know: skipped with a
+    # warning, refused with --only-signed before any request, and no
+    # signature is asked for either way.
+    manifest = "manifests/signing-unknown-Cargo.toml"
+    server.clear()
+    result = install("unsigned.tar", capture=True)
+    assert "skipping signature verification" in result.stdout
+    sig_requests = [r for r in server.requests() if r.path.endswith(".sig")]
+    assert not sig_requests, f"No signature should be requested: {sig_requests}"
+    server.clear()
+    expect_failure("algorithm from a newer Binstall", "unsigned.tar", "--only-signed")
+    assert not server.requests(), f"--only-signed should refuse before any request: {server.requests()}"
+
     manifest = "manifests/signing-ssh-Cargo.toml"
     result = install("ssh.tar", capture=True)
     assert "Verified signature for package 'signing-test': ssh-ed25519 key SHA256:" in result.stdout

@@ -200,7 +200,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Disabled by default, since `cargo install` does not honor Cargo's `min-publish-age` config for the installed crate either. It does not apply to `--manifest-path` or `--git`.
 
    It is forwarded to the `cargo install` fallback via `--config`, but cargo 1.100 ignores it there, so the dependencies built by the fallback are not filtered.
-* `--max-unpack-size <SIZE>` — The most extracting a package may write to disk, against decompression bombs.
+* `--max-unpack-size <SIZE>` — The most extracting a package may write to disk, plus what it keeps in memory of the package's layout, against decompression bombs.
 
    A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB` (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.
 
@@ -268,6 +268,8 @@ Some crate installation strategies may collect anonymized usage statistics by de
 * `--only-signed` — Only install packages that are signed
 
    The default is to verify signatures if they are available, but to allow unsigned packages as well.
+
+   Packages of crates without signing information are accepted if they were downloaded from a GitHub release and have a valid GitHub artifact attestation from the repository.
 * `--skip-signatures` — Don't check any signatures
 
    The default is to verify signatures if they are available. This option disables that behaviour entirely, which will also stop downloading signature files in the first place.

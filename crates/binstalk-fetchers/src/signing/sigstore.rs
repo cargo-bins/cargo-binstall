@@ -1,0 +1,165 @@
+//! [Sigstore] bundles of keyless signatures, as made by
+//! `cosign sign-blob --new-bundle-format --bundle`, or of SLSA provenance, as
+//! made by `actions/attest-build-provenance`.
+//!
+//! The signing certificate must be issued to the `identity` and by the OIDC
+//! `issuer` of the crate's signing section. Bundles are verified against the
+//! trusted roots embedded in `sigstore-trust-root`: no request is made.
+//!
+//! [Sigstore]: https://www.sigstore.dev/
+
+use aws_lc_rs::digest;
+use binstalk_downloader::download::DataVerifier;
+use bytes::Bytes;
+use sigstore_verify::{
+    VerificationPolicy,
+    types::{Bundle, Sha256Hash, SignatureContent, Statement},
+};
+use tracing::error;
+
+use super::sigstore_common::{SLSA_PROVENANCE, sha256, verify_bundle};
+use crate::FetchError;
+
+pub struct SigstoreVerifier {
+    bundle: Bundle,
+    identity: String,
+    issuer: String,
+}
+
+impl SigstoreVerifier {
+    pub fn new(bundle: &[u8], identity: String, issuer: String) -> Result<Self, FetchError> {
+        let bundle: Bundle = serde_json::from_slice(bundle).map_err(|err| {
+            error!("Signature file is not a valid Sigstore bundle: {err}");
+            FetchError::InvalidSignature
+        })?;
+        if let SignatureContent::DsseEnvelope(envelope) = &bundle.content {
+            let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
+                .map_err(|err| {
+                    error!("Sigstore bundle has a malformed in-toto statement: {err}");
+                    FetchError::InvalidSignature
+                })?;
+            let predicate_type = statement.predicate_type;
+            if predicate_type != SLSA_PROVENANCE {
+                error!(
+                    "Sigstore bundle is an attestation of {predicate_type:?}, not SLSA provenance ({SLSA_PROVENANCE})"
+                );
+                return Err(FetchError::InvalidSignature);
+            }
+        }
+        Ok(Self {
+            bundle,
+            identity,
+            issuer,
+        })
+    }
+
+    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
+        Box::new(SigstoreDataVerifier {
+            verifier: self,
+            context: Some(digest::Context::new(&digest::SHA256)),
+        })
+    }
+
+    pub fn info(&self) -> String {
+        format!("Sigstore signature by {} ({})", self.identity, self.issuer)
+    }
+
+    fn verify(&self, digest: &Sha256Hash) -> bool {
+        let policy = VerificationPolicy::new(&self.identity, &self.issuer);
+        verify_bundle(&self.bundle, digest, policy)
+            .inspect_err(|err| error!("Sigstore bundle does not verify: {err}"))
+            .is_ok()
+    }
+}
+
+struct SigstoreDataVerifier<'a> {
+    verifier: &'a SigstoreVerifier,
+    context: Option<digest::Context>,
+}
+
+impl DataVerifier for SigstoreDataVerifier<'_> {
+    fn update(&mut self, data: &Bytes) {
+        if let Some(context) = &mut self.context {
+            context.update(data);
+        }
+    }
+
+    fn validate(&mut self) -> bool {
+        self.context
+            .take()
+            .is_some_and(|context| self.verifier.verify(&sha256(context)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cosign sign-blob --bundle` of `cosign-v3-blob.txt`, from
+    /// sigstore-rust's test data.
+    const BUNDLE: &[u8] = include_bytes!("../../tests/sigstore/cosign-v3-blob.sigstore.json");
+    const BLOB: &[u8] = include_bytes!("../../tests/sigstore/cosign-v3-blob.txt");
+    const IDENTITY: &str = "w.vollprecht@gmail.com";
+    const ISSUER: &str = "https://github.com/login/oauth";
+
+    /// Attestation `i` of cargo-binstall v1.28.0's
+    /// `x86_64-unknown-linux-musl.tgz`: 0 is its immutable release
+    /// attestation, 1 its `actions/attest` provenance, as
+    /// `cosign attest-blob` would make.
+    fn attestation(i: usize) -> Vec<u8> {
+        let response: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/github-attestations/v1.28.0.json"))
+                .unwrap();
+        serde_json::to_vec(&response["attestations"][i]["bundle"]).unwrap()
+    }
+
+    fn verify(bundle: &[u8], identity: &str, issuer: &str, data: &[u8]) -> bool {
+        let verifier = SigstoreVerifier::new(bundle, identity.into(), issuer.into()).unwrap();
+        let mut data_verifier = verifier.data_verifier();
+        let (a, b) = data.split_at(data.len() / 2);
+        data_verifier.update(&Bytes::copy_from_slice(a));
+        data_verifier.update(&Bytes::copy_from_slice(b));
+        data_verifier.validate()
+    }
+
+    #[test]
+    fn message_signature() {
+        assert!(verify(BUNDLE, IDENTITY, ISSUER, BLOB));
+        assert!(!verify(BUNDLE, IDENTITY, ISSUER, b"tampered"));
+        assert!(!verify(BUNDLE, "someone@example.com", ISSUER, BLOB));
+        assert!(!verify(
+            BUNDLE,
+            IDENTITY,
+            "https://accounts.google.com",
+            BLOB
+        ));
+    }
+
+    #[test]
+    fn dsse() {
+        let identity = "https://github.com/cargo-bins/cargo-binstall/.github/workflows/release-cli.yml@refs/heads/main";
+        let issuer = "https://token.actions.githubusercontent.com";
+        let bundle = attestation(1);
+        // The digest is all that's checked, not the bytes behind it.
+        let verifier = SigstoreVerifier::new(&bundle, identity.into(), issuer.into()).unwrap();
+        let digest = Sha256Hash::from_hex(
+            "dad3d904258f50b0cc5ac34e6a6e8cefbada8bf65ab3da063faa1d6b534ad28a",
+        )
+        .unwrap();
+        assert!(verifier.verify(&digest));
+        assert!(!verifier.verify(&Sha256Hash::new([0; 32])));
+        assert!(!verify(&bundle, identity, issuer, b"tampered"));
+    }
+
+    /// Only SLSA provenance is accepted from DSSE bundles.
+    #[test]
+    fn other_predicate() {
+        assert!(SigstoreVerifier::new(&attestation(0), IDENTITY.into(), ISSUER.into()).is_err());
+    }
+
+    #[test]
+    fn malformed() {
+        assert!(SigstoreVerifier::new(b"{}", IDENTITY.into(), ISSUER.into()).is_err());
+        assert!(SigstoreVerifier::new(b"", IDENTITY.into(), ISSUER.into()).is_err());
+    }
+}

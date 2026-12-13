@@ -118,6 +118,8 @@ impl QuickInstall {
                             algorithm: SigningAlgorithm::Minisign,
                             pubkey: QUICKINSTALL_SIGN_KEY,
                             file: None,
+                            identity: None,
+                            issuer: None,
                         };
                         let verifier = SignatureVerifier::new(&config, &signature)?;
                         self.check_signed_file_name(&verifier)?;
@@ -286,14 +288,19 @@ impl QuickInstallFound {
     ) -> Result<ExtractedFiles, FetchError> {
         let fetcher = &self.fetcher;
 
-        debug!(url=%fetcher.package_url, "Downloading package");
+        debug!(url=%fetcher.package_url, dst=%dst.display(), "Downloading package");
         let mut data_verifier = self.verifier.data_verifier()?;
         let files = response
             .map(Download::from)
             .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
             .with_data_verifier(data_verifier.as_mut())
-            .and_extract(self.pkg_fmt(), dst)
-            .await?;
+            .and_extract(
+                self.pkg_fmt(),
+                ExtractDir::new(dst, fetcher.client.unpack_limit())
+                    .keep(fetcher.data.context.keep_extracted),
+            )
+            .await?
+            .into_extracted_files();
         trace!("validating signature (if any)");
         if data_verifier.validate() {
             if let Some(info) = self.verifier.info() {
