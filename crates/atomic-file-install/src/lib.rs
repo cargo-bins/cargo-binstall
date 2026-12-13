@@ -250,12 +250,10 @@ fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 mod win {
-    use std::{ffi::OsString, fs, io, os::windows::ffi::OsStrExt, path::Path, ptr};
+    use std::{ffi::OsString, fs, io, path::Path};
 
     use tracing::{debug, warn};
-    use windows_sys::Win32::{
-        Foundation::ERROR_NOT_SAME_DEVICE, Storage::FileSystem::ReplaceFileW,
-    };
+    use windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE;
 
     use super::parent;
 
@@ -271,15 +269,10 @@ mod win {
     /// So `dst` is moved aside first, to a name in the same dir that doesn't
     /// run from `PATH`, and removed once `src` is in its place, or the next
     /// time a file is installed as `dst`, if it is still running.
+    ///
+    /// `ReplaceFileW` does the same, but leaves `dst` behind as
+    /// `{name}~RF{random}.TMP`, which nothing removes.
     pub(super) fn rename_replacing(src: &Path, dst: &Path) -> io::Result<()> {
-        match replace_file(src, dst) {
-            Ok(()) => {
-                debug!("ReplaceFileW succeeded.");
-                return Ok(());
-            }
-            Err(err) => debug!("ReplaceFileW failed: {err}, fallback to moving dst aside"),
-        }
-
         let aside = tempfile::Builder::new()
             .prefix(&moved_aside_prefix(dst)?)
             .suffix(MOVED_ASIDE_SUFFIX)
@@ -349,37 +342,6 @@ mod win {
                     Err(err) => debug!("Failed to remove '{name}', which may still run: {err}"),
                 }
             }
-        }
-    }
-
-    fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-        let mut src: Vec<_> = src.as_os_str().encode_wide().collect();
-        let mut dst: Vec<_> = dst.as_os_str().encode_wide().collect();
-
-        // Ensure it is terminated with 0
-        src.push(0);
-        dst.push(0);
-
-        // SAFETY: We use it according its doc
-        // https://learn.microsoft.com/en-nz/windows/win32/api/winbase/nf-winbase-replacefilew
-        //
-        // NOTE that this function is available since windows XP, so we don't need to
-        // lazily load this function.
-        let ret = unsafe {
-            ReplaceFileW(
-                dst.as_ptr(), // lpreplacedfilename
-                src.as_ptr(), // lpreplacementfilename
-                ptr::null(),  // lpbackupfilename, null for no backup file
-                0,            // dwreplaceflags
-                ptr::null(),  // lpexclude, unused
-                ptr::null(),  // lpreserved, unused
-            )
-        };
-
-        if ret == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
         }
     }
 }
