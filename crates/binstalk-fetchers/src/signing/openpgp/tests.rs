@@ -144,7 +144,7 @@ impl Fixture {
 pub(super) struct Fixtures {
     pub(super) ed25519: Fixture,
     rsa3072: Fixture,
-    nistp256: Fixture,
+    pub(super) nistp256: Fixture,
     nistp384: Fixture,
     nistp521: Fixture,
     secp256k1: Fixture,

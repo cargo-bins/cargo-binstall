@@ -277,7 +277,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Note that this is insecure and not recommended outside of testing.
 * `--check-openpgp-revocations` — Check OpenPGP keys for revocations where their owners publish them
 
-   Before verifying a package signed with an OpenPGP key, also look the key that made the signature up in the Web Key Directory of each of its email addresses' domains and on keys.openpgp.org, and refuse it if it is revoked there. This tells those servers which keys are used, and costs up to two requests per email address (at most four) plus one, each place within 10 seconds. A key that isn't found is warned about. Needs the `openpgp-signing` feature, which is on by default.
+   Before verifying a package signed with an OpenPGP key, also look the key that made the signature up in the Web Key Directory of each of its email addresses' domains and on keys.openpgp.org, and refuse it if it is revoked there. This tells those servers which keys are used, and costs two requests for each of up to four email addresses, plus one, each place within 10 seconds. A key that isn't found is warned about. Needs the `openpgp-signing` feature, which is on by default.
 * `--settings <SETTINGS>` — Custom settings file
 
    The default is to read a binstall.toml file from CARGO_HOME or the cargo root directory.

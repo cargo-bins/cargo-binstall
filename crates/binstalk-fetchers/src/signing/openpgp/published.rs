@@ -1,5 +1,5 @@
 //! The keys as their owners publish them, for the revocations in them: from
-//! the [Web Key Directory] of the domain of a key's email address, else from
+//! the [Web Key Directory] of the domain of a key's email address, and from
 //! [keys.openpgp.org]. Opt-in, as it asks third parties about the keys of
 //! the crates being installed.
 //!
@@ -38,13 +38,13 @@ pub(crate) async fn published_keys(
     client: &Client,
     certs: &[&SignedPublicKey],
 ) -> Vec<SignedPublicKey> {
-    lookup(
-        client,
-        certs,
-        |cert| [wkd_urls_of(cert), vec![keys_openpgp_org_url(cert)]],
-        TIMEOUT,
-    )
-    .await
+    lookup(client, certs, places, TIMEOUT).await
+}
+
+/// The URLs of each place `cert` may be published at: its email addresses'
+/// Web Key Directories, and keys.openpgp.org.
+fn places(cert: &SignedPublicKey) -> [Vec<Url>; 2] {
+    [wkd_urls_of(cert), vec![keys_openpgp_org_url(cert)]]
 }
 
 /// [`published_keys`], with the URLs of each place a key is published at
@@ -61,8 +61,13 @@ async fn lookup<const N: usize>(
             let finds = places.map(|urls| async move {
                 tokio::time::timeout(timeout, find(client, cert, &urls))
                     .await
-                    .ok()
-                    .flatten()
+                    .unwrap_or_else(|_| {
+                        debug!(
+                            "Looking up OpenPGP key {:X} at {urls:?} took over {timeout:?}",
+                            cert.fingerprint()
+                        );
+                        None
+                    })
             });
             let found: Vec<_> = join_all(finds).await.into_iter().flatten().collect();
             if found.is_empty() {
@@ -77,7 +82,8 @@ async fn lookup<const N: usize>(
     join_all(lookups).await.into_iter().flatten().collect()
 }
 
-/// The published version of `cert`, from the first of `urls` that has it.
+/// The published version of `cert`, from the first of `urls` that has it:
+/// within the Web Key Directory, the first of its domains that has it wins.
 async fn find(client: &Client, cert: &SignedPublicKey, urls: &[Url]) -> Option<SignedPublicKey> {
     let fingerprint = cert.fingerprint();
     for url in urls {
@@ -100,20 +106,14 @@ async fn find(client: &Client, cert: &SignedPublicKey, urls: &[Url]) -> Option<S
 /// Where `cert` may be published in the Web Key Directory: that of the
 /// domain of each of its first [`MAX_EMAILS`] email addresses.
 fn wkd_urls_of(cert: &SignedPublicKey) -> Vec<Url> {
-    let mut urls: Vec<Url> = Vec::new();
-    let emails = cert
-        .details
+    cert.details
         .users
         .iter()
         .filter_map(|user| email(&String::from_utf8_lossy(user.id.id())))
         .unique()
-        .take(MAX_EMAILS);
-    for url in emails.flat_map(|(local, domain)| wkd_urls(&local, &domain)) {
-        if !urls.contains(&url) {
-            urls.push(url);
-        }
-    }
-    urls
+        .take(MAX_EMAILS)
+        .flat_map(|(local, domain)| wkd_urls(&local, &domain))
+        .collect()
 }
 
 /// Where keys.openpgp.org publishes `cert`.
@@ -260,8 +260,8 @@ mod tests {
             // Plain HTTP, for the test server.
             true,
             Default::default(),
-            NonZeroU16::new(300).unwrap(),
-            NonZeroU64::new(1).unwrap(),
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU64::new(100).unwrap(),
             [],
         )
         .unwrap()
@@ -357,16 +357,17 @@ mod tests {
         let mut cert = cert(&FIXTURES.revoked.key);
         // The same address twice is looked up once.
         cert.details.users.push(cert.details.users[0].clone());
-        let urls: Vec<_> = wkd_urls_of(&cert).iter().map(Url::to_string).collect();
-        assert_eq!(urls.len(), 2, "{urls:?}");
-        assert!(urls[0].starts_with("https://openpgpkey.example.com/"));
-        assert!(urls[1].starts_with("https://example.com/"));
+        let [wkd, kop] =
+            places(&cert).map(|urls| urls.iter().map(Url::to_string).collect::<Vec<_>>());
+        assert_eq!(wkd.len(), 2, "{wkd:?}");
+        assert!(wkd[0].starts_with("https://openpgpkey.example.com/"));
+        assert!(wkd[1].starts_with("https://example.com/"));
         assert_eq!(
-            keys_openpgp_org_url(&cert).as_str(),
-            format!(
+            kop,
+            [format!(
                 "https://keys.openpgp.org/vks/v1/by-fingerprint/{:X}",
                 cert.fingerprint()
-            )
+            )]
         );
     }
 
@@ -375,38 +376,56 @@ mod tests {
     #[tokio::test]
     async fn lookup_keys() {
         let client = client();
-        let revoked = cert(&FIXTURES.revoked.key);
-        let ed25519 = cert(&FIXTURES.ed25519.key);
-        let (wkd, kop, hangs) = (
-            TestServer::bind().await,
-            TestServer::bind().await,
-            TestServer::bind().await,
-        );
-        let (wkd_url, kop_url, hangs_url) = (wkd.url("/k"), kop.url("/k"), hangs.url("/k"));
-        wkd.serve([response(FIXTURES.revoked.key.as_bytes())]);
-        kop.serve([response(FIXTURES.revoked.key.as_bytes())]);
-        // Accepts, but never answers.
-        let _hangs = hangs;
+        let keys = [
+            &FIXTURES.revoked.key,
+            &FIXTURES.ed25519.key,
+            &FIXTURES.nistp256.key,
+        ];
+        let certs = keys.map(|key| cert(key));
+        // A cert found in both places, and two each found in one place while
+        // the other hangs.
+        let mut servers = Vec::new();
+        for key in [keys[0], keys[0], keys[1], keys[2]] {
+            let server = TestServer::bind().await;
+            let url = server.url("/k");
+            server.serve([response(key.as_bytes())]);
+            servers.push(url);
+        }
+        let hangs = TestServer::bind().await;
+        let hangs_url = hangs.url("/k");
 
+        let start = std::time::Instant::now();
         let found = lookup(
             &client,
-            &[&revoked, &ed25519],
-            |cert| {
-                if cert.fingerprint() == revoked.fingerprint() {
-                    [vec![wkd_url.clone()], vec![kop_url.clone()]]
-                } else {
-                    [vec![hangs_url.clone()], vec![]]
-                }
+            &certs.each_ref(),
+            |cert| match certs
+                .iter()
+                .position(|c| c.fingerprint() == cert.fingerprint())
+            {
+                Some(0) => [vec![servers[0].clone()], vec![servers[1].clone()]],
+                Some(1) => [vec![hangs_url.clone()], vec![servers[2].clone()]],
+                _ => [vec![servers[3].clone()], vec![hangs_url.clone()]],
             },
             Duration::from_secs(1),
         )
         .await;
-        assert_eq!(found.len(), 2);
+        let mut fingerprints: Vec<_> = found
+            .iter()
+            .map(|key| format!("{:X}", key.fingerprint()))
+            .collect();
+        fingerprints.sort();
+        let mut expected: Vec<_> = [0, 0, 1, 2]
+            .map(|i| format!("{:X}", certs[i].fingerprint()))
+            .into();
+        expected.sort();
+        assert_eq!(fingerprints, expected);
+        // Certs are looked up concurrently.
         assert!(
-            found
-                .iter()
-                .all(|key| key.fingerprint() == revoked.fingerprint())
+            start.elapsed() < Duration::from_millis(1900),
+            "{:?}",
+            start.elapsed()
         );
+        drop(hangs);
     }
 
     #[test]
