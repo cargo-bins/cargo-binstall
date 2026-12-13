@@ -464,8 +464,8 @@ pub struct Args {
     )]
     pub(crate) min_publish_age: Option<Duration>,
 
-    /// The most extracting a package may write to disk, against
-    /// decompression bombs.
+    /// The most extracting a package may write to disk, plus what it keeps
+    /// in memory of the package's layout, against decompression bombs.
     ///
     /// A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB`
     /// (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.

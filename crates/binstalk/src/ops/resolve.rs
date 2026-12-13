@@ -303,30 +303,22 @@ async fn download_extract_and_verify(
             .collect::<Vec<_>>();
         let extracted = &package.extracted;
 
-        let files = collect_bin_files(
+        bin_files.extend(collect_bin_files(
             found,
             package_info,
             &binaries,
+            bins,
             package.meta,
-            extracted.dir(),
             install_path,
             no_symlinks,
             extracted.files(),
-        )?;
-
-        bin_files.extend(verify_bin_files(
-            package_info,
-            &binaries,
-            files,
-            extracted.files(),
-            bins,
         )?);
     }
 
     bins::check_aliases_unique(&bin_files)?;
 
     for bin_file in &bin_files {
-        if let Err(reason) = desired_targets.check_binary(&bin_file.source).await {
+        if let Err(reason) = desired_targets.check_binary(bin_file.source()).await {
             return Err(BinstallError::IncompatibleBinary {
                 bin: bin_file.base_name.clone(),
                 target: found.target().into(),
@@ -344,63 +336,15 @@ fn is_requested(bins: &Option<Vec<CompactString>>, bin: &Bin) -> bool {
         .is_none_or(|bins| bins.iter().any(|b| b == bin.name))
 }
 
-/// Verify that all non-optional `bin_files`, made for `binaries`, exist.
-fn verify_bin_files(
-    package_info: &PackageInfo,
-    binaries: &[&Bin],
-    bin_files: Vec<bins::BinFile>,
-    extracted_files: &ExtractedFiles,
-    bins: &Option<Vec<CompactString>>,
-) -> Result<Vec<bins::BinFile>, BinstallError> {
-    let name = &package_info.name;
-
-    binaries
-        .iter()
-        .zip(bin_files)
-        .filter_map(|(bin, bin_file)| {
-            // skip binaries that were not requested by user
-            if !is_requested(bins, bin) {
-                return None;
-            }
-            match bin_file.check_source_exists(&mut |p| extracted_files.has_file(p)) {
-                Ok(()) => Some(Ok(bin_file)),
-
-                // This binary is optional
-                Err(err) => {
-                    let required_features = &bin.required_features;
-                    let bin_name = bin.name.as_str();
-
-                    if required_features.is_empty() {
-                        error!(
-                            "When resolving {name} bin {bin_name} is not found. \
-This binary is not optional so it must be included in the archive, please contact with \
-upstream to fix this issue."
-                        );
-                        // This bin is not optional, error
-                        Some(Err(err))
-                    } else {
-                        // Optional, print a warning and continue.
-                        let features = required_features.iter().format(",");
-                        warn!(
-                            "When resolving {name} bin {bin_name} is not found. \
-But since it requires features {features}, this bin is ignored."
-                        );
-                        None
-                    }
-                }
-            }
-        })
-        .collect::<Result<Vec<bins::BinFile>, bins::Error>>()
-        .map_err(BinstallError::from)
-}
-
+/// The bin files of `binaries` requested with `bins`, found in the package.
+/// A missing one is an error, unless it is optional.
 #[allow(clippy::too_many_arguments)]
 fn collect_bin_files(
     found: &dyn Found,
     package_info: &PackageInfo,
     binaries: &[&Bin],
+    bins: &Option<Vec<CompactString>>,
     meta: PkgMeta,
-    bin_path: &Path,
     install_path: &Path,
     no_symlinks: bool,
     extracted_files: &ExtractedFiles,
@@ -420,7 +364,6 @@ fn collect_bin_files(
         version: &package_info.version_str,
         repo: package_info.repo.as_deref(),
         meta,
-        bin_path,
         install_path,
         target_related_info: &target_related_info,
     };
@@ -433,7 +376,7 @@ fn collect_bin_files(
         .unwrap_or_else(|| {
             let sole_root_dir = extracted_files
                 .get_dir(Path::new("."))
-                .and_then(|names| names.iter().exactly_one().ok())
+                .and_then(|names| names.exactly_one().ok())
                 .filter(|name| extracted_files.get_dir(Path::new(name)).is_some())
                 .and_then(|name| name.to_str());
             bins::infer_bin_dir_template(
@@ -454,35 +397,59 @@ fn collect_bin_files(
         return Err(bins::Error::UnknownBinary(name.clone()).into());
     }
 
-    // Create bin_files
-    let bin_files = binaries
-        .iter()
-        .map(|bin| {
-            let aliases = bin_data
-                .meta
-                .binary
-                .get(bin.name.as_str())
-                .map(|bin_meta| &*bin_meta.aliases)
-                .unwrap_or_default();
-            bins::BinFile::new(
-                &bin_data,
-                bin.name.as_str(),
-                &template,
-                &mut |p| extracted_files.get_dir(p).is_some(),
-                no_symlinks,
-                aliases,
-            )
-        })
-        .collect::<Result<Vec<_>, bins::Error>>()?;
+    let name = &package_info.name;
+    let mut bin_files = Vec::with_capacity(binaries.len());
+    // skip binaries that were not requested by user
+    for bin in binaries.iter().filter(|bin| is_requested(bins, bin)) {
+        let aliases = bin_data
+            .meta
+            .binary
+            .get(bin.name.as_str())
+            .map(|bin_meta| &*bin_meta.aliases)
+            .unwrap_or_default();
+        let res = bins::BinFile::new(
+            &bin_data,
+            bin.name.as_str(),
+            &template,
+            &mut |p| extracted_files.get_dir(p).is_some(),
+            &mut |p| extracted_files.get_file(p),
+            no_symlinks,
+            aliases,
+        );
+        let err = match res {
+            Ok(bin_file) => {
+                bin_files.push(bin_file);
+                continue;
+            }
+            Err(err @ bins::Error::BinFileNotFound(_)) => err,
+            Err(err) => return Err(err.into()),
+        };
 
-    bins::check_aliases_unique(&bin_files)?;
+        let required_features = &bin.required_features;
+        let bin_name = bin.name.as_str();
+        if required_features.is_empty() {
+            error!(
+                "When resolving {name} bin {bin_name} is not found. \
+This binary is not optional so it must be included in the archive, please contact with \
+upstream to fix this issue."
+            );
+            // This bin is not optional, error
+            return Err(err.into());
+        }
+        // Optional, print a warning and continue.
+        let features = required_features.iter().format(",");
+        warn!(
+            "When resolving {name} bin {bin_name} is not found. \
+But since it requires features {features}, this bin is ignored."
+        );
+    }
 
     let mut source_set = BTreeSet::new();
 
     for bin in &bin_files {
-        if !source_set.insert(&bin.source) {
+        if !source_set.insert(&bin.archive_source_path) {
             return Err(BinstallError::DuplicateSourceFilePath {
-                path: bin.source.clone(),
+                path: bin.archive_source_path.clone(),
             });
         }
     }

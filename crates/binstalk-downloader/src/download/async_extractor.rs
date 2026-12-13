@@ -1,4 +1,4 @@
-use std::{future::Future, io, path::Path, pin::Pin};
+use std::{future::Future, io, pin::Pin};
 
 use async_compression::tokio::bufread;
 use bytes::Bytes;
@@ -6,21 +6,24 @@ use futures_util::{Stream, StreamExt};
 use tokio_util::io::{ReaderStream, StreamReader};
 use tracing::debug;
 
-use super::{CompressionFmt, DownloadError, TarBasedFmt, extract_fs::ExtractFs, extractor::*};
+use super::{
+    CompressionFmt, DownloadError, TarBasedFmt,
+    extract_fs::{EntryName, ExtractFs},
+    extractor::*,
+};
 use crate::{
     download::zip_extraction::do_extract_zip,
     utils::{StreamReadable, extract_with_blocking_task},
 };
 
 /// Write the download as the single file `name` in `fs`.
-pub async fn extract_bin<S, F>(stream: S, fs: F, name: &Path) -> Result<F, DownloadError>
+pub async fn extract_bin<S, F>(stream: S, fs: F, name: EntryName) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
-    debug!("Writing to `{}`", name.display());
+    debug!("Writing to `{}`", name.as_path().display());
 
-    let name = name.to_owned();
     extract_with_blocking_fs(stream, fs, move |mut content, fs| {
         fs.write_file(&name, &mut content)
     })
@@ -32,12 +35,12 @@ where
 pub async fn extract_compressed_bin<S, F>(
     stream: S,
     fs: F,
-    name: &Path,
+    name: EntryName,
     fmt: CompressionFmt,
 ) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     debug!("Decompressing {fmt} stream");
 
@@ -72,7 +75,7 @@ where
 pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Unpin + Send + Sync,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     debug!("Downloading from zip archive to tempfile");
 
@@ -86,7 +89,7 @@ where
     .await
 }
 
-/// Extract the regular files and directories of a tar archive.
+/// Extract the regular files, directories and symlinks of a tar archive.
 pub async fn extract_tar_based_stream<S, F>(
     stream: S,
     fs: F,
@@ -94,7 +97,7 @@ pub async fn extract_tar_based_stream<S, F>(
 ) -> Result<F, DownloadError>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     debug!("Extracting from {fmt} archive");
 
@@ -104,12 +107,24 @@ where
         for entry in tar.entries()? {
             let mut entry = entry?;
 
+            let Some(name) = EntryName::new(&entry.path()?) else {
+                continue;
+            };
+
             match entry.header().entry_type() {
-                tar::EntryType::Regular => {
-                    let path = entry.path()?.into_owned();
-                    fs.write_file(&path, &mut entry)?;
+                tar::EntryType::Regular => fs.write_file(&name, &mut entry)?,
+                tar::EntryType::Directory => fs.create_dir(&name)?,
+                tar::EntryType::Symlink => {
+                    let target = entry.link_name()?;
+                    if let Some(target) = target.and_then(|target| name.resolve(&target)) {
+                        fs.symlink(&name, &target)?;
+                    }
                 }
-                tar::EntryType::Directory => fs.create_dir(&entry.path()?)?,
+                // Its target, unlike a symlink's, is relative to the root.
+                tar::EntryType::Link => debug!(
+                    "Skip tar hard link {}, which is not supported",
+                    name.as_path().display()
+                ),
                 _ => (),
             }
         }
@@ -124,11 +139,11 @@ where
 fn extract_with_blocking_fs<S, F>(
     stream: S,
     mut fs: F,
-    f: impl FnOnce(StreamReadable, &mut F) -> io::Result<()> + Send + Sync + 'static,
+    f: impl FnOnce(StreamReadable, &mut F) -> io::Result<()> + Send + 'static,
 ) -> impl Future<Output = Result<F, DownloadError>>
 where
     S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
-    F: ExtractFs + Send + Sync + 'static,
+    F: ExtractFs + Send + 'static,
 {
     extract_with_blocking_task(stream, move |rx| {
         f(StreamReadable::new(rx), &mut fs)?;
@@ -140,14 +155,14 @@ where
 mod tests {
     use super::*;
     use crate::download::{
-        UnpackBudget, UnpackLimit,
+        UnpackLimit,
         extract_fs::{
             ExtractDir,
             mem::{MemFs, Node},
         },
     };
 
-    use std::{fs, io::Write};
+    use std::{fs, io::Write, path::Path};
 
     use futures_util::stream;
 
@@ -190,6 +205,10 @@ mod tests {
         CompressionFmt::Zst,
     ];
 
+    fn bin() -> EntryName {
+        EntryName::new(Path::new("bin")).unwrap()
+    }
+
     #[tokio::test]
     async fn compressed_bin_is_decompressed_to_path() {
         let content: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
@@ -198,7 +217,7 @@ mod tests {
             let mem = extract_compressed_bin(
                 chunked(compress(fmt, &content)),
                 MemFs::default(),
-                Path::new("bin-mycrate"),
+                EntryName::new(Path::new("bin-mycrate")).unwrap(),
                 fmt,
             )
             .await
@@ -218,10 +237,9 @@ mod tests {
             let mut data = compress(fmt, b"hello, ");
             data.extend(compress(fmt, b"world"));
 
-            let mem =
-                extract_compressed_bin(chunked(data), MemFs::default(), Path::new("bin"), fmt)
-                    .await
-                    .unwrap();
+            let mem = extract_compressed_bin(chunked(data), MemFs::default(), bin(), fmt)
+                .await
+                .unwrap();
 
             assert_eq!(
                 mem.0[Path::new("bin")],
@@ -237,7 +255,7 @@ mod tests {
             let mut data = compress(fmt, &[0x42; 4096]);
             data.truncate(data.len() / 2);
 
-            extract_compressed_bin(chunked(data), MemFs::default(), Path::new("bin"), fmt)
+            extract_compressed_bin(chunked(data), MemFs::default(), bin(), fmt)
                 .await
                 .unwrap_err();
         }
@@ -249,13 +267,16 @@ mod tests {
             extract_compressed_bin(
                 chunked(b"\x7fELF not compressed".to_vec()),
                 MemFs::default(),
-                Path::new("bin"),
+                bin(),
                 fmt,
             )
             .await
             .unwrap_err();
         }
     }
+
+    /// Room in the budget for the tree of what is extracted.
+    const NAMES: u64 = 1024;
 
     #[tokio::test]
     async fn tar_bomb_is_stopped() {
@@ -276,10 +297,7 @@ mod tests {
         let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path().join("out");
 
-        let dir = ExtractDir::new(
-            &path,
-            UnpackBudget::new(UnpackLimit::new((1 << 20) + (1 << 19))),
-        );
+        let dir = ExtractDir::new(&path, UnpackLimit::new((1 << 20) + (1 << 19)));
         let err = extract_tar_based_stream(chunked(tgz.clone()), dir, TarBasedFmt::Tgz)
             .await
             .unwrap_err();
@@ -287,11 +305,12 @@ mod tests {
             matches!(err, DownloadError::UnpackLimitExceeded { .. }),
             "{err:?}"
         );
-        let written = fs::metadata(path.join("b")).map_or(0, |m| m.len());
+        // `b` is the second file written.
+        let written = fs::metadata(path.join("1")).map_or(0, |m| m.len());
         assert!(written <= 1 << 19, "{written}");
 
         fs::remove_dir_all(&path).unwrap();
-        let dir = ExtractDir::new(&path, UnpackBudget::new(UnpackLimit::new(2 << 20)));
+        let dir = ExtractDir::new(&path, UnpackLimit::new((2 << 20) + NAMES));
         let extracted = extract_tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
             .await
             .unwrap()
@@ -306,29 +325,56 @@ mod tests {
         for fmt in FMTS {
             let data = compress(fmt, &zeros);
             let tmp = binstalk_types::TempDir::new().unwrap();
-            let path = tmp.path().join("bin");
+            let (failed, ok) = (tmp.path().join("failed"), tmp.path().join("ok"));
 
-            let dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(1 << 20)));
-            let err = extract_compressed_bin(chunked(data.clone()), dir, Path::new("bin"), fmt)
+            let dir = ExtractDir::new(&failed, UnpackLimit::new(1 << 20));
+            let err = extract_compressed_bin(chunked(data.clone()), dir, bin(), fmt)
                 .await
                 .unwrap_err();
             assert!(
                 matches!(err, DownloadError::UnpackLimitExceeded { limit } if limit == 1 << 20),
                 "{fmt}: {err:?}"
             );
-            let written = fs::metadata(&path).map_or(0, |m| m.len());
+            let written = fs::metadata(failed.join("0")).map_or(0, |m| m.len());
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
-            let dir = ExtractDir::new(tmp.path(), UnpackBudget::new(UnpackLimit::new(4 << 20)));
-            extract_compressed_bin(chunked(data), dir, Path::new("bin"), fmt)
+            let dir = ExtractDir::new(&ok, UnpackLimit::new((4 << 20) + NAMES));
+            let files = extract_compressed_bin(chunked(data), dir, bin(), fmt)
                 .await
-                .unwrap();
-            assert_eq!(fs::metadata(&path).unwrap().len(), 4 << 20, "{fmt}");
+                .unwrap()
+                .into_extracted_files();
+            let bin = files.get_file(Path::new("bin")).unwrap();
+            assert_eq!(fs::metadata(bin).unwrap().len(), 4 << 20, "{fmt}");
         }
     }
 
     #[tokio::test]
-    async fn tar_files_and_dirs_are_passed_on_as_named() {
+    async fn tar_symlinks_are_passed_on_resolved() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, target) in [("d/l", "../f"), ("up", ".."), ("abs", "/f"), ("e", "")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            // Set by hand, as the builder refuses some of these.
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.as_old_mut().linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            builder.append(&header, &b""[..]).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+
+        let mem = extract_tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            mem.0.into_iter().collect::<Vec<_>>(),
+            [("d/l".into(), Node::Symlink("f".into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn tar_files_and_dirs_are_passed_on_normalized() {
         let mut builder = tar::Builder::new(Vec::new());
         let mut add = |entry_type, name: &str, data: &[u8]| {
             let mut header = tar::Header::new_gnu();
@@ -343,6 +389,7 @@ mod tests {
         add(tar::EntryType::Directory, "d/", b"");
         add(tar::EntryType::Regular, "d/bin", b"elf");
         add(tar::EntryType::Regular, "./a/../x", b"x");
+        add(tar::EntryType::Regular, "../escape", b"x");
         add(tar::EntryType::Fifo, "fifo", b"");
         let tar = builder.into_inner().unwrap();
 
@@ -353,9 +400,9 @@ mod tests {
         assert_eq!(
             mem.0.into_iter().collect::<Vec<_>>(),
             [
-                ("./a/../x".into(), Node::File(b"x".to_vec())),
                 ("d".into(), Node::Dir),
                 ("d/bin".into(), Node::File(b"elf".to_vec())),
+                ("x".into(), Node::File(b"x".to_vec())),
             ]
         );
     }
@@ -369,12 +416,11 @@ mod tests {
             Err(DownloadError::from(io::Error::other("connection reset"))),
         ]);
 
-        let out = ExtractDir::new(dir.path(), UnpackBudget::new(UnpackLimit::DEFAULT));
-        extract_bin(chunks, out, Path::new("bin"))
-            .await
-            .unwrap_err();
+        let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);
+        extract_bin(chunks, out, bin()).await.unwrap_err();
 
-        // Nothing writes to `bin` any more, so it can be removed.
-        assert_eq!(fs::metadata(dir.path().join("bin")).unwrap().len(), 2 << 20);
+        // Nothing writes to `bin`, stored as the first file, any more, so it
+        // can be removed.
+        assert_eq!(fs::metadata(dir.path().join("0")).unwrap().len(), 2 << 20);
     }
 }
