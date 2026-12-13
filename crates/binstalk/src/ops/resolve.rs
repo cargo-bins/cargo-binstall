@@ -847,8 +847,9 @@ mod link_tests {
     #[test]
     fn bins_of_one_file_are_added_to_the_one_that_is_not_a_link() {
         let bins = ["ls", "rm", "cp", "cat", "other", "multi"];
-        // Also through a symlink to the dir they are in.
-        for bin_dir in ["pkg-1.0/{ bin }", "pkg/{ bin }"] {
+        // Also through a symlink to the dir they are in, and with a bin-dir
+        // that is the dir.
+        for bin_dir in ["pkg-1.0/{ bin }", "pkg/{ bin }", "pkg-1.0"] {
             assert_eq!(
                 linked(&bins, bin_dir, false),
                 [

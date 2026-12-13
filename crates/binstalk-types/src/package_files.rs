@@ -6,8 +6,9 @@ use tempfile::NamedTempFile;
 
 /// How a file in a package is a link to another.
 ///
-/// Ordered by how much it is a file of its own, as bins of one file are
-/// linked to the one most a file, so keep the variants in that order.
+/// Ordered by how much it is a file of its own, as `binstalk_bins::link_bins`
+/// picks by it which bin of one file the others are linked to, so keep the
+/// variants in that order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LinkKind {
     HardLink,
@@ -29,6 +30,8 @@ pub trait PackageFiles {
     /// Whether `path` is a dir, following symlinks.
     fn has_dir(&self, path: &Path) -> bool;
 
-    /// The file `path`, or `None` if it is not one, following symlinks.
+    /// The file `path`, or `None` if it is not one. Its
+    /// [`PackageFile::source`] is what `path` leads to, following symlinks,
+    /// and its [`PackageFile::link_kind`] is what `path` itself is.
     fn package_file(&self, path: &Path) -> Option<PackageFile>;
 }
