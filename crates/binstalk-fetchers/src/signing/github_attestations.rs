@@ -23,7 +23,7 @@ use sigstore_verify::{
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
 use tokio::time::sleep;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use super::{
     Verified,
@@ -44,14 +44,23 @@ pub struct GithubAttestationsVerifier {
     release: GhRelease,
     is_repo_private: bool,
     gh_api_client: GhApiClient,
+    /// Whether the package must have an attestation. If not, it is only
+    /// checked if it has any.
+    required: bool,
 }
 
 impl GithubAttestationsVerifier {
-    pub fn new(release: GhRelease, is_repo_private: bool, gh_api_client: &GhApiClient) -> Self {
+    pub fn new(
+        release: GhRelease,
+        is_repo_private: bool,
+        gh_api_client: &GhApiClient,
+        required: bool,
+    ) -> Self {
         Self {
             release,
             is_repo_private,
             gh_api_client: gh_api_client.clone(),
+            required,
         }
     }
 
@@ -60,28 +69,45 @@ impl GithubAttestationsVerifier {
     }
 
     /// Verify the attestations of the data with `digest`, returning what
-    /// attested it.
-    async fn verify(&self, digest: &Sha256Hash) -> Result<String, FetchError> {
+    /// attested it, or `None` if none is required and it has none.
+    async fn verify(&self, digest: &Sha256Hash) -> Result<Option<String>, FetchError> {
         let gh_api_client = &self.gh_api_client;
         // The fetcher's own client: GhApiClient is built from it.
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
-        let bundles: Vec<Value> = loop {
+        let bundles = loop {
             match gh_api_client
-                .get_attestations(repo, &digest.to_hex(), self.is_repo_private)
+                .get_attestations::<Value>(repo, &digest.to_hex(), self.is_repo_private)
                 .await
             {
                 Err(GhApiError::RateLimit { retry_after }) => {
                     match gh_api_rate_limit_wait(retry_after) {
                         Some(wait) => sleep(wait).await,
-                        None => return Err(GhApiError::RateLimit { retry_after }.into()),
+                        None => break Err(GhApiError::RateLimit { retry_after }),
                     }
                 }
-                res => break res?,
+                res => break res,
             }
         };
+        let bundles = match bundles {
+            Ok(bundles) => bundles,
+            Err(err) if !self.required => {
+                warn!(
+                    "Failed to look up the GitHub attestations of the package, so they are not checked: {err}"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
         if bundles.is_empty() {
+            if !self.required {
+                debug!(
+                    "{}/{} has no GitHub attestation for this package",
+                    repo.owner, repo.repo
+                );
+                return Ok(None);
+            }
             error!(
                 "{}/{} has no GitHub attestation for this package{}",
                 repo.owner,
@@ -106,7 +132,7 @@ impl GithubAttestationsVerifier {
                 self.attested_by(&bundle, digest, root)
             };
             match attested_by.await {
-                Ok(attested_by) => return Ok(attested_by),
+                Ok(attested_by) => return Ok(Some(attested_by)),
                 Err(reason) => {
                     debug!("Rejected a GitHub attestation of the package: {reason}");
                     reasons.push(reason);
@@ -216,14 +242,15 @@ pub type GithubAttestationsDataVerifier<'a> = Hashing<'a, GithubAttestationsVeri
 
 impl GithubAttestationsDataVerifier<'_> {
     /// Look up the attestations of the data and verify them.
-    pub async fn finish(self) -> Result<Verified, FetchError> {
+    /// `None` if none is required and the package has none.
+    pub async fn finish(self) -> Result<Option<Verified>, FetchError> {
         let (verifier, digest) = self.digest();
         let attested_by = verifier.verify(&sha256(digest)).await?;
-        Ok(Verified {
-            info: attested_by,
+        Ok(attested_by.map(|info| Verified {
+            info,
             // Keyless: the signer picks no key to warn about.
             weak_key: None,
-        })
+        }))
     }
 }
 
@@ -274,6 +301,7 @@ mod tests {
             },
             false,
             &GhApiClient::new(client, None),
+            true,
         )
     }
 

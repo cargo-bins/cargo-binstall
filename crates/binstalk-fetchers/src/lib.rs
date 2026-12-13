@@ -95,6 +95,11 @@ pub enum FetchError {
     #[error("Package is signed with an algorithm from a newer Binstall, please upgrade Binstall")]
     UnknownSigningAlgorithm,
 
+    #[error(
+        "Package's `github-attestations` setting is misspelled or from a newer Binstall, please upgrade Binstall"
+    )]
+    UnknownGithubAttestations,
+
     #[error("No signature present")]
     MissingSignature,
 

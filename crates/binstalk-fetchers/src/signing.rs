@@ -48,6 +48,9 @@ pub enum SignatureVerifier {
     Ssh(Box<SshVerifier>),
     #[cfg(feature = "openpgp-signing")]
     OpenPgp(Box<OpenPgpVerifier>),
+    /// Both must verify, e.g. a signature and the GitHub attestations of the
+    /// package.
+    And(Box<[Self; 2]>),
 }
 
 impl SignatureVerifier {
@@ -81,16 +84,23 @@ impl SignatureVerifier {
 
     /// A verifier of the GitHub attestations of the package at `url`, if it
     /// is a GitHub release asset of a repository private or not, which looks
-    /// them up with `gh_api_client`.
+    /// them up with `gh_api_client`. Unless `required`, they are only checked
+    /// if it has any.
     #[cfg(feature = "github-attestations")]
     pub fn github_attestations(
         url: &url::Url,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
+        required: bool,
     ) -> Option<Self> {
         let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
         Some(Self::GithubAttestations(Box::new(
-            GithubAttestationsVerifier::new(artifact.release, is_repo_private, gh_api_client),
+            GithubAttestationsVerifier::new(
+                artifact.release,
+                is_repo_private,
+                gh_api_client,
+                required,
+            ),
         )))
     }
 
@@ -101,6 +111,7 @@ impl SignatureVerifier {
         _url: &url::Url,
         _is_repo_private: bool,
         _gh_api_client: &GhApiClient,
+        _required: bool,
     ) -> Option<Self> {
         None
     }
@@ -118,6 +129,11 @@ impl SignatureVerifier {
             .await
             .map(Box::new)
             .map(Self::Sigstore)
+    }
+
+    /// A verifier that requires both `self` and `other` to verify.
+    pub fn and(self, other: Self) -> Self {
+        Self::And(Box::new([self, other]))
     }
 
     /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
@@ -157,6 +173,9 @@ impl SignatureVerifier {
             Self::Ssh(v) => SignatureDataVerifier::Ssh(v.data_verifier()),
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(v) => SignatureDataVerifier::OpenPgp(v.data_verifier()),
+            Self::And(v) => {
+                SignatureDataVerifier::And(Box::new(v.each_ref().map(Self::data_verifier)))
+            }
         }
     }
 
@@ -175,6 +194,7 @@ impl SignatureVerifier {
             Self::Sigstore(_) => None,
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(_) => None,
+            Self::And(v) => v.iter().find_map(Self::trusted_comment),
         }
     }
 }
@@ -271,6 +291,7 @@ pub enum SignatureDataVerifier<'a> {
     Ssh(SshDataVerifier<'a>),
     #[cfg(feature = "openpgp-signing")]
     OpenPgp(OpenPgpDataVerifier<'a>),
+    And(Box<[Self; 2]>),
 }
 
 impl SignatureDataVerifier<'_> {
@@ -281,26 +302,48 @@ impl SignatureDataVerifier<'_> {
             Self::Noop => Ok(None),
             Self::Minisign(v) => v.finish().map(Some),
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.finish().await.map(Some),
+            Self::GithubAttestations(v) => v.finish().await,
             #[cfg(feature = "sigstore-signing")]
             Self::Sigstore(v) => v.finish().map(Some),
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(v) => v.finish().map(Some),
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(v) => v.finish().map(Some),
+            Self::And(v) => {
+                let [a, b] = *v;
+                let a = Box::pin(a.finish()).await?;
+                let b = Box::pin(b.finish()).await?;
+                Ok(both(a, b))
+            }
         }
+    }
+}
+
+/// What to report about a package that both `a` and `b` verified.
+fn both(a: Option<Verified>, b: Option<Verified>) -> Option<Verified> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Verified {
+            info: format!("{}, {}", a.info, b.info),
+            weak_key: a.weak_key.or(b.weak_key),
+        }),
+        (a, b) => a.or(b),
     }
 }
 
 impl DataVerifier for SignatureDataVerifier<'_> {
     #[cfg_attr(
         not(feature = "openpgp-signing"),
-        expect(unused_variables, reason = "only OpenPGP checks the upload time")
+        expect(
+            clippy::only_used_in_recursion,
+            reason = "only OpenPGP checks the upload time"
+        )
     )]
     fn last_modified(&mut self, time: SystemTime) {
-        #[cfg(feature = "openpgp-signing")]
-        if let Self::OpenPgp(v) = self {
-            v.last_modified(time);
+        match self {
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(v) => v.last_modified(time),
+            Self::And(v) => v.iter_mut().for_each(|v| v.last_modified(time)),
+            _ => {}
         }
     }
 
@@ -316,6 +359,30 @@ impl DataVerifier for SignatureDataVerifier<'_> {
             Self::Ssh(v) => v.update(data),
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(v) => v.update(data),
+            Self::And(v) => v.iter_mut().for_each(|v| v.update(data)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verified(info: &str, weak_key: Option<&str>) -> Option<Verified> {
+        Some(Verified {
+            info: info.into(),
+            weak_key: weak_key.map(Into::into),
+        })
+    }
+
+    #[test]
+    fn both_reports_each() {
+        let v = both(verified("a", None), verified("b", Some("weak"))).unwrap();
+        assert_eq!(v.info, "a, b");
+        assert_eq!(v.weak_key.as_deref(), Some("weak"));
+
+        assert_eq!(both(None, verified("b", None)).unwrap().info, "b");
+        assert_eq!(both(verified("a", None), None).unwrap().info, "a");
+        assert!(both(None, None).is_none());
     }
 }
