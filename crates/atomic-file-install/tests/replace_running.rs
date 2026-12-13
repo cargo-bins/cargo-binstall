@@ -62,6 +62,11 @@ fn moved_aside(dir: &Path) -> Vec<String> {
 
 #[test]
 fn installing_over_running_exes() {
+    // Shown if it fails, to see which step did.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
     let tmp = tempfile::tempdir().unwrap();
     let (pkg, dir) = (tmp.path().join("pkg"), tmp.path().join("bin"));
     fs::create_dir(&pkg).unwrap();
