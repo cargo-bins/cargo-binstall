@@ -226,7 +226,7 @@ dependencies = [
  "reflink-copy",
  "tempfile",
  "tracing",
- "windows-sys 0.101.0",
+ "tracing-subscriber",
 ]
 
 [[package]]
