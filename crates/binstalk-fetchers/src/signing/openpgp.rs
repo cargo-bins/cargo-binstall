@@ -80,18 +80,19 @@ impl OpenPgpVerifier {
             }
             !revoked
         });
-        add_revocations(&mut certs, &revocations.certs);
-        certs.retain(|cert| {
-            let revoked = is_revoked(cert);
-            if revoked {
-                warn!(
-                    "Package public key {:X} is revoked in {}",
-                    cert.fingerprint(),
-                    revocations.source
-                );
-            }
-            !revoked
-        });
+        for (source, other) in &revocations.sources {
+            add_revocations(&mut certs, other);
+            certs.retain(|cert| {
+                let revoked = is_revoked(cert);
+                if revoked {
+                    warn!(
+                        "Package public key {:X} is revoked in {source}",
+                        cert.fingerprint()
+                    );
+                }
+                !revoked
+            });
+        }
         if certs.is_empty() {
             error!("All of the package's public keys are revoked");
             return Err(FetchError::InvalidSignature);
@@ -457,6 +458,24 @@ fn finish_hash(signature: &Signature, mut hasher: Hasher) -> Option<Box<[u8]>> {
     hash.starts_with(&signature.signed_hash_value()?)
         .then_some(hash)
 }
+
+/// The certificates in `pubkey` whose keys could have made one of the
+/// signatures in `signature`, none if either is invalid.
+pub(super) fn signers(pubkey: &str, signature: &[u8]) -> Vec<SignedPublicKey> {
+    let (Ok(certs), Ok(signatures)) = (parse_certs(pubkey), parse_signatures(signature)) else {
+        return Vec::new();
+    };
+    certs
+        .into_iter()
+        .filter(|cert| {
+            signatures.iter().any(|signature| {
+                signing_keys(cert, made(signature)).any(|key| may_be_made_by(signature, key))
+            })
+        })
+        .collect()
+}
+
+pub(super) mod published;
 
 #[cfg(test)]
 mod tests;

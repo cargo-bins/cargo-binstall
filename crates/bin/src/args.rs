@@ -663,6 +663,22 @@ pub struct Args {
     #[clap(help_heading = "Options", long, conflicts_with = "only_signed")]
     pub(crate) skip_signatures: bool,
 
+    /// Check OpenPGP keys for revocations where their owners publish them
+    ///
+    /// Before verifying a package signed with an OpenPGP key, also look the
+    /// key that made the signature up in the Web Key Directory of each of its
+    /// email addresses' domains, else on keys.openpgp.org, and refuse it if it
+    /// is revoked there. This tells those servers which keys are used, and
+    /// costs up to two requests per email address plus one, within 10
+    /// seconds. A key that isn't found is warned about. Needs the
+    /// `openpgp-signing` feature, which is on by default.
+    #[clap(
+        help_heading = "Options",
+        long,
+        env = "BINSTALL_CHECK_OPENPGP_REVOCATIONS"
+    )]
+    pub(crate) check_openpgp_revocations: bool,
+
     /// Custom settings file
     ///
     /// The default is to read a binstall.toml file from CARGO_HOME or the cargo root directory.

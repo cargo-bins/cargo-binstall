@@ -111,9 +111,9 @@ fn revocation(key: &impl SigningKey, typ: SignatureType) -> SignatureConfig {
 
 /// A key, its certificate and a signature of [`MESSAGE`] by its signing
 /// subkey if it has one, else by its primary key.
-struct Fixture {
+pub(super) struct Fixture {
     secret: SignedSecretKey,
-    key: String,
+    pub(super) key: String,
     sig: Vec<u8>,
 }
 
@@ -141,8 +141,8 @@ impl Fixture {
     }
 }
 
-struct Fixtures {
-    ed25519: Fixture,
+pub(super) struct Fixtures {
+    pub(super) ed25519: Fixture,
     rsa3072: Fixture,
     nistp256: Fixture,
     nistp384: Fixture,
@@ -155,13 +155,13 @@ struct Fixtures {
     v6: Fixture,
     rsa1024: Fixture,
     dsa1024: Fixture,
-    revoked: Fixture,
+    pub(super) revoked: Fixture,
     revoked_subkey: Fixture,
     /// Both the Ed25519 and the RSA-3072 certificates, in one armored block.
     two_certs: String,
 }
 
-static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
+pub(super) static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
     use KeyVersion::{V4, V6};
 
     let key = |name, key_type| Fixture::new(generate(name, V4, key_type, None));
@@ -533,6 +533,19 @@ fn other_version_revocations() {
             assert!(verifier(pubkey, &made(60), other).is_err());
         }
     }
+}
+
+/// Only the keys that could have made the signature are looked up.
+#[test]
+fn signers_of_signature() {
+    let f = &*FIXTURES;
+    let found = signers(&f.two_certs, &f.rsa3072.sig);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        armored(&found[0]),
+        armored(&f.rsa3072.secret.to_public_key())
+    );
+    assert!(signers(&f.two_certs, b"junk").is_empty());
 }
 
 #[test]

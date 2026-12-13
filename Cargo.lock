@@ -418,6 +418,7 @@ dependencies = [
  "compact_str",
  "digest 0.10.7",
  "either",
+ "futures-util",
  "itertools",
  "leon",
  "leon-macros",

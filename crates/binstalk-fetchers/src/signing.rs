@@ -46,10 +46,10 @@ pub enum SignatureVerifier {
 /// [`crate::Data::with_openpgp_revocations`].
 #[derive(Clone, Debug, Default)]
 pub struct OpenPgpRevocations {
-    /// Where they are from, such as `foo v1.3.0`.
-    source: CompactString,
+    /// The certificates they are in, by where they are from, such as
+    /// `foo v1.3.0`.
     #[cfg(feature = "openpgp-signing")]
-    certs: Vec<pgp::composed::SignedPublicKey>,
+    sources: Vec<(CompactString, Vec<pgp::composed::SignedPublicKey>)>,
 }
 
 impl OpenPgpRevocations {
@@ -57,33 +57,60 @@ impl OpenPgpRevocations {
     /// about and skipped, since they only reduce trust.
     pub fn new<'a>(source: CompactString, pubkeys: impl IntoIterator<Item = &'a str>) -> Self {
         #[cfg(feature = "openpgp-signing")]
-        let certs = pubkeys
-            .into_iter()
-            .filter_map(|pubkey| {
-                openpgp::parse_certs(pubkey)
-                    .inspect_err(|err| {
-                        tracing::warn!("The public key of {source} is invalid: {err}")
-                    })
-                    .ok()
-            })
-            .flatten()
-            .collect();
+        {
+            let certs = pubkeys
+                .into_iter()
+                .filter_map(|pubkey| {
+                    openpgp::parse_certs(pubkey)
+                        .inspect_err(|err| {
+                            tracing::warn!("The public key of {source} is invalid: {err}")
+                        })
+                        .ok()
+                })
+                .flatten()
+                .collect();
+            Self::default().with(source, certs)
+        }
         #[cfg(not(feature = "openpgp-signing"))]
-        let _ = pubkeys;
-        Self {
-            source,
-            #[cfg(feature = "openpgp-signing")]
-            certs,
+        {
+            let _ = (source, pubkeys);
+            Self::default()
         }
     }
 
+    /// These and the revocations in `certs`, from `source`.
+    #[cfg(feature = "openpgp-signing")]
+    fn with(mut self, source: CompactString, certs: Vec<pgp::composed::SignedPublicKey>) -> Self {
+        if !certs.is_empty() {
+            self.sources.push((source, certs));
+        }
+        self
+    }
+
     /// Where they are from, if there are any.
-    pub(crate) fn source(&self) -> Option<&str> {
+    pub(crate) fn sources(&self) -> Option<Box<str>> {
         #[cfg(feature = "openpgp-signing")]
-        let any = !self.certs.is_empty();
-        #[cfg(not(feature = "openpgp-signing"))]
-        let any = false;
-        any.then_some(&*self.source)
+        if !self.sources.is_empty() {
+            return Some(
+                itertools::join(self.sources.iter().map(|(source, _)| source), ", ").into(),
+            );
+        }
+        None
+    }
+
+    /// These and the revocations in the keys of `pubkey` that could have made
+    /// `signature`, as their owners publish them, see [`openpgp::published`].
+    #[cfg(feature = "openpgp-signing")]
+    pub(crate) async fn with_published(
+        self,
+        client: &binstalk_downloader::remote::Client,
+        pubkey: &str,
+        signature: &[u8],
+    ) -> Self {
+        let signers = openpgp::signers(pubkey, signature);
+        let signers: Vec<_> = signers.iter().collect();
+        let published = openpgp::published::published_keys(client, &signers).await;
+        self.with("the key as its owner publishes it".into(), published)
     }
 }
 

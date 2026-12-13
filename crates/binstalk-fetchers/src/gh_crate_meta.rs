@@ -631,8 +631,7 @@ impl GhCrateMetaFound {
         let revocations_from = signing
             .as_ref()
             .filter(|(algorithm, _)| *algorithm == SigningAlgorithm::OpenPgp)
-            .and_then(|_| fetcher.data.openpgp_revocations.source())
-            .map(Into::into);
+            .and_then(|_| fetcher.data.openpgp_revocations.sources());
         Ok(PackageId {
             url: resolved.url.clone(),
             pkg_fmt: resolved.pkg_fmt,
@@ -712,7 +711,22 @@ impl GhCrateMetaFound {
                     leon_macros::template!("{ url }.sig"),
                 )
                 .await?;
-                SignatureVerifier::new(config, &signature, &fetcher.data.openpgp_revocations)?
+                let revocations = &fetcher.data.openpgp_revocations;
+                #[cfg(feature = "openpgp-signing")]
+                let published;
+                #[cfg(feature = "openpgp-signing")]
+                let revocations = if config.algorithm == SigningAlgorithm::OpenPgp
+                    && fetcher.data.context.check_published_revocations
+                {
+                    published = revocations
+                        .clone()
+                        .with_published(&fetcher.client, &config.pubkey, &signature)
+                        .await;
+                    &published
+                } else {
+                    revocations
+                };
+                SignatureVerifier::new(config, &signature, revocations)?
             }
         };
 
