@@ -298,7 +298,8 @@ impl SignatureDataVerifier<'_> {
             Self::Noop => Ok(None),
             Self::Minisign(v) => v.finish().map(Some),
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.finish().await,
+            // Boxed as its future is large, and few packages need it.
+            Self::GithubAttestations(v) => Box::pin(v.finish()).await,
             #[cfg(feature = "sigstore-signing")]
             Self::Sigstore(v) => v.finish().map(Some),
             #[cfg(feature = "ssh-signing")]
