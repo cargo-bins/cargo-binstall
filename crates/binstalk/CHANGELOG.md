@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-v0.32.0...binstalk-v0.33.0) - 2026-12-12
+
+### Added
+
+- verify GitHub artifact attestations of release assets ([#2826](https://github.com/cargo-bins/cargo-binstall/pull/2826))
+- verify SSH signatures (sshsig) of packages ([#2822](https://github.com/cargo-bins/cargo-binstall/pull/2822))
+- Cap how much a download may write to disk, against decompression bombs ([#2801](https://github.com/cargo-bins/cargo-binstall/pull/2801))
+- Add `cfg(binstall_version_at_least = "MAJOR.MINOR")` for overrides ([#2889](https://github.com/cargo-bins/cargo-binstall/pull/2889))
+
+### Fixed
+
+- keep mirror credentials out of errors ([#2906](https://github.com/cargo-bins/cargo-binstall/pull/2906))
+
+### Other
+
+- Store extracted files flat, keep the tree in ExtractedFiles ([#2921](https://github.com/cargo-bins/cargo-binstall/pull/2921))
+
 ## [0.32.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-v0.31.0...binstalk-v0.32.0) - 2026-11-28
 
 ### Added

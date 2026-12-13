@@ -56,9 +56,9 @@ impl ClientBuilder {
     }
 
     /// Cap how much extracting what the client downloads may write to disk,
-    /// [`UnpackLimit::DEFAULT`] unless set: every
-    /// [`Download`](crate::download::Download) made from the client or from
-    /// its responses uses it.
+    /// [`UnpackLimit::DEFAULT`] unless set, for the
+    /// [`ExtractDir`](crate::download::ExtractDir)s made with
+    /// [`Client::unpack_limit`](super::Client::unpack_limit).
     ///
     /// Extraction fails with
     /// [`DownloadError::UnpackLimitExceeded`](crate::download::DownloadError::UnpackLimitExceeded)
