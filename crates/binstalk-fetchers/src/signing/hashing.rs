@@ -1,5 +1,5 @@
 //! Hashing a package with aws-lc-rs as it downloads, for the verifiers that
-//! only need its digest: SSH, Sigstore and GitHub attestations.
+//! only need its digest.
 
 use aws_lc_rs::digest::{Algorithm, Context, Digest};
 use binstalk_downloader::download::DataVerifier;

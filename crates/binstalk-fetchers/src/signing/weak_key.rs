@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-/// A key with less than 192-bit security (NIST SP 800-57) that isn't
-/// post-quantum: a signature by it is accepted, with a warning.
+/// A key that a signature is accepted from with a warning: Ed25519, P-256,
+/// secp256k1, or RSA or DSA under 3072 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WeakKey {
     Ed25519,
@@ -31,11 +31,11 @@ impl WeakKey {
         (bits < Self::STRONG_BITS).then_some(Self::Rsa(bits))
     }
 
+    /// A weak DSA key, if `bits` is under [`Self::STRONG_BITS`].
     #[cfg_attr(
         not(any(feature = "openpgp-signing", test)),
         expect(dead_code, reason = "only OpenPGP has DSA keys")
     )]
-    /// A weak DSA key, if `bits` is under [`Self::STRONG_BITS`].
     pub(super) fn dsa(bits: usize) -> Option<Self> {
         (bits < Self::STRONG_BITS).then_some(Self::Dsa(bits))
     }
