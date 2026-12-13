@@ -671,8 +671,9 @@ pub struct Args {
     /// revocations found there: a revoked key is refused, but one revoked as
     /// superseded or retired only for signatures made after that. This tells
     /// those servers which keys are used, and costs, per key, two requests
-    /// for each of up to four email addresses plus one, with a 10 s timeout
-    /// for each of the two places. A key that isn't found is warned about.
+    /// for each of up to four email addresses plus one to keys.openpgp.org,
+    /// with a 10-second timeout for each of the two places. A key that isn't
+    /// found is warned about.
     /// Needs the `openpgp-signing` feature, which is on by default.
     #[clap(
         help_heading = "Options",

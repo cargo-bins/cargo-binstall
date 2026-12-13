@@ -839,6 +839,8 @@ async fn published_lookup() {
 
     let revoked = &f.revoked;
     let unrevoked = armored(&revoked.secret.to_public_key());
+    let verifier = OpenPgpVerifier::with_lookup(&unrevoked, &revoked.sig, async |_| Vec::new());
+    assert!(verifier.await.is_ok());
     let verifier = OpenPgpVerifier::with_lookup(&unrevoked, &revoked.sig, async |_| {
         parse_certs(&revoked.key).unwrap()
     });

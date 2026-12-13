@@ -67,14 +67,15 @@ impl OpenPgpVerifier {
 
     /// [`Self::new`], with the revocations of the keys that could have made
     /// `signature` where their owners publish them, see [`published`].
-    pub fn with_published_revocations(
+    pub async fn with_published_revocations(
         client: &Client,
         pubkey: &str,
         signature: &[u8],
-    ) -> impl Future<Output = Result<Self, FetchError>> {
+    ) -> Result<Self, FetchError> {
         Self::with_lookup(pubkey, signature, async |signers| {
             published::published_keys(client, signers).await
         })
+        .await
     }
 
     /// [`Self::with_revocations`], with the keys `lookup` finds for the
