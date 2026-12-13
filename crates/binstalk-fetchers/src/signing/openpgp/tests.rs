@@ -124,7 +124,7 @@ fn self_signature(
     key: &impl SigningKey,
     typ: SignatureType,
     later: u32,
-    days: Option<u64>,
+    days: Option<u32>,
 ) -> SignatureConfig {
     let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
     let made = Timestamp::from_secs(Timestamp::now().as_secs() + later);
@@ -135,22 +135,20 @@ fn self_signature(
 /// The hashed subpackets GnuPG writes in a signature made at `made` by the
 /// key `issuer`, and with `days`, that the key expires that many days after
 /// it was made. Kept out of the functions generic over the key.
-fn subpackets(made: Timestamp, issuer: Fingerprint, days: Option<u64>) -> Vec<Subpacket> {
+fn subpackets(made: Timestamp, issuer: Fingerprint, days: Option<u32>) -> Vec<Subpacket> {
     [
         SubpacketData::SignatureCreationTime(made),
         SubpacketData::IssuerFingerprint(issuer),
     ]
     .into_iter()
     .chain(days.map(|days| {
-        SubpacketData::KeyExpirationTime(Duration::from_secs(days * DAY).try_into().unwrap())
+        SubpacketData::KeyExpirationTime((DAY * days).try_into().unwrap())
     }))
     .map(|data| Subpacket::regular(data).unwrap())
     .collect()
 }
 
-/// Seconds in a day: std's `Duration::from_days` is unstable, and
-/// `from_hours` is newer than the crate's `rust-version`.
-const DAY: u64 = 24 * 60 * 60;
+const DAY: Duration = Duration::from_hours(24);
 
 /// A key, its certificate and a signature of [`MESSAGE`] by its signing
 /// subkey if it has one, else by its primary key.
@@ -264,7 +262,7 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
 
     // A key with direct-key self-signatures saying it expires after each of
     // `days`, newest last, and a signing subkey if `subkey`.
-    let expiring = |name, days: &[u64], subkey: bool| {
+    let expiring = |name, days: &[u32], subkey: bool| {
         let subkey = subkey.then_some(KeyType::Ed25519Legacy);
         let secret = generate(name, V4, KeyType::Ed25519Legacy, subkey);
         let mut cert = secret.to_public_key();
@@ -381,12 +379,12 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         c.hashed_subpackets
             .push(Subpacket::regular(notation).unwrap());
     });
-    // Expires a day after it was made, or never (0), as GnuPG writes it.
-    let expiring = |secs: u64| {
+    // Expires a day after it was made, or never (zero), as GnuPG writes it.
+    let expiring = |expires: Duration| {
         ed25519_sig(|c| {
             c.hashed_subpackets.push(
                 Subpacket::critical(SubpacketData::SignatureExpirationTime(
-                    Duration::from_secs(secs).try_into().unwrap(),
+                    expires.try_into().unwrap(),
                 ))
                 .unwrap(),
             )
@@ -430,8 +428,8 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         (&f.two_certs, f.rsa3072.sig.clone()),
         // A notation that isn't critical is ignored.
         (&f.ed25519.key, notation),
-        (&f.ed25519.key, expiring(86400)),
-        (&f.ed25519.key, expiring(0)),
+        (&f.ed25519.key, expiring(DAY)),
+        (&f.ed25519.key, expiring(Duration::ZERO)),
     ]
     .into_iter()
     .map(|(key, sig)| (key.as_str(), sig))
@@ -582,14 +580,13 @@ fn rejected_signatures() {
 #[test]
 fn expiry() {
     let f = &*FIXTURES;
-    let hour = Duration::from_secs(3600);
-    let day = Duration::from_secs(DAY);
+    let hour = Duration::from_hours(1);
     let accepted = |f: &Fixture, sig: &[u8], uploaded| {
         verify_uploaded(&f.key, sig, MESSAGE, uploaded).unwrap()
     };
 
     // Made two hours ago, expired an hour after.
-    let made = Timestamp::from_secs(Timestamp::now().as_secs() - 2 * 3600);
+    let made = Timestamp::from_secs(Timestamp::now().as_secs() - 2 * hour.as_secs() as u32);
     let sig = ed25519_sig(|c| {
         c.hashed_subpackets[0] =
             Subpacket::regular(SubpacketData::SignatureCreationTime(made)).unwrap();
@@ -615,21 +612,21 @@ fn expiry() {
         // Signed while the key was alive: old releases keep installing.
         assert!(accepted(f, &f.sig, None));
         assert!(accepted(f, &f.sig, Some(born + hour)));
-        assert!(!accepted(f, &f.sig, Some(born + 2 * day)));
+        assert!(!accepted(f, &f.sig, Some(born + 2 * DAY)));
         // Signed after the key had expired.
         let late = sign_at(
             &f.secret,
-            Timestamp::from_secs(created().as_secs() + 2 * DAY as u32),
+            Timestamp::from_secs(created().as_secs() + 2 * DAY.as_secs() as u32),
         );
         assert!(!accepted(f, &late, None));
         assert!(!accepted(f, &late, Some(born + hour)));
     }
     // Only the newest self-signature counts.
-    assert!(accepted(&f.extended, &f.extended.sig, Some(born + 2 * day)));
+    assert!(accepted(&f.extended, &f.extended.sig, Some(born + 2 * DAY)));
     assert!(!accepted(
         &f.extended,
         &f.extended.sig,
-        Some(born + 11 * day)
+        Some(born + 11 * DAY)
     ));
     // These keys don't expire.
     let now = Some(SystemTime::now());
