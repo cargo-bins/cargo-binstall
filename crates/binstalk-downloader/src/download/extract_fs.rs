@@ -103,6 +103,13 @@ impl ExtractDir {
         }
         self.budget.take(added)
     }
+
+    /// A hard link to the `n`th file written, by its name `to`.
+    fn hard_link_entry(&mut self, n: u32, to: Box<Path>) -> ExtractedFilesEntry {
+        // Counted before `add`, which may replace the same file at `name`.
+        *self.names.entry(n).or_insert(1) += 1;
+        ExtractedFilesEntry::HardLink { n, to }
+    }
 }
 
 /// The name of an archive entry, relative to the extraction root: normalized,
@@ -210,18 +217,10 @@ impl ExtractFs for ExtractDir {
         // symlinks, which would make each hard link cost a lookup the archive
         // can make slow.
         let entry = match self.extracted_files.entry(target.as_path()) {
-            Some(entry @ (ExtractedFilesEntry::File(_) | ExtractedFilesEntry::HardLink { .. })) => {
-                let n = entry.stored().unwrap();
-                // A link to a link links to the same name, so that each
-                // links to the first name of the file.
-                let to = match entry {
-                    ExtractedFilesEntry::HardLink { to, .. } => to.clone(),
-                    _ => target.as_path().into(),
-                };
-                // Counted before `add`, which may replace the same file at `name`.
-                *self.names.entry(n).or_insert(1) += 1;
-                ExtractedFilesEntry::HardLink { n, to }
-            }
+            // A link to a link links to the same name, so that each links
+            // to the first name of the file.
+            Some(&ExtractedFilesEntry::File(n)) => self.hard_link_entry(n, target.as_path().into()),
+            Some(ExtractedFilesEntry::HardLink { n, to }) => self.hard_link_entry(*n, to.clone()),
             Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
             _ => {
                 warn!(

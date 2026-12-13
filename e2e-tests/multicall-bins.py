@@ -59,7 +59,9 @@ with HttpsServer(serve_dir) as server:
         for path in [multi, ls, cp, cat]:
             with open(path, "rb") as f:
                 assert f.read() == data, f"{path} {args}"
-        # A symlink, or else a hard link, on Windows too.
+        # A symlink, or else a hard link, on Windows too. `cp` would be the
+        # same file as `multi` anyway with both on one file system, so the
+        # unit tests check that it is linked to the installed `multi`.
         assert os.path.samefile(ls, multi), f"ls is not multi {args}"
         assert os.path.samefile(cp, multi), f"cp is not multi {args}"
         assert not os.path.samefile(cat, multi), f"cat is multi {args}"

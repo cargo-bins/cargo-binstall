@@ -1075,6 +1075,8 @@ mod tests {
             fs::create_dir(&pkg).unwrap();
             fs::create_dir(&install).unwrap();
             fs::write(pkg.join("multi"), b"bin").unwrap();
+            // What links are installed from if not from the bin they link to.
+            fs::write(pkg.join("decoy"), b"decoy").unwrap();
 
             let data = Data {
                 name: "mycrate",
@@ -1086,13 +1088,14 @@ mod tests {
                 target_related_info: &NoValues,
             };
             let tt = Template::parse("{ bin }").unwrap();
-            let bin = |name| {
+            let bin = |name: &str| {
+                let source = pkg.join(if name == "multi" { "multi" } else { "decoy" });
                 BinFile::new(
                     &data,
                     name,
                     &tt,
                     &mut |_| false,
-                    &mut |_| Some(pkg.join("multi")),
+                    &mut |_| Some(source.clone()),
                     true,
                     &[],
                 )
@@ -1143,8 +1146,10 @@ mod tests {
                 }
             }
 
-            // Nothing is replaced without clobbering.
+            // Nothing is replaced without clobbering, a link neither.
+            fs::remove_file(install.join("multi")).unwrap();
             fs::remove_file(install.join("cat")).unwrap();
+            fs::write(install.join("cat"), b"cat").unwrap();
             let mut multi = bin("multi");
             multi.add_link(LinkKind::HardLink, bin("cat"));
             let res = multi.install_bin_noclobber();
@@ -1152,7 +1157,8 @@ mod tests {
                 matches!(&res, Err(Error::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists),
                 "{res:?}"
             );
-            assert!(!install.join("cat").exists());
+            assert_eq!(fs::read(install.join("multi")).unwrap(), b"bin");
+            assert_eq!(fs::read(install.join("cat")).unwrap(), b"cat");
         }
     }
 }

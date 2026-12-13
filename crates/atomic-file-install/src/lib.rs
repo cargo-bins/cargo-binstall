@@ -136,8 +136,8 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Like [`atomic_install`], but `src` is left where it is: `dst` is a hard
-/// link to it, made next to it and then moved to `dst`, or a reflink or copy
-/// if hard links aren't supported there.
+/// link to it, made next to `dst` and then moved there, or a reflink or copy
+/// if hard links aren't supported there, such as across file systems.
 ///
 /// A symlink as `src` is followed, so `dst` is the file it leads to.
 ///
@@ -146,10 +146,10 @@ pub fn atomic_hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
     // A hard link to a symlink would be the symlink itself, which may be
     // relative to where `src` is.
     let src = &fs::canonicalize(src)?;
-    let parent = parent(src)?;
-    // Removed when dropped, if `atomic_install` copied it rather than
-    // moved it.
-    let link = NamedTempFile::new_in(parent)?.into_temp_path();
+    // Next to `dst`, so that it is moved there by a rename, and nothing is
+    // written next to `src`, which may not be writable. Removed when dropped
+    // if it is not moved.
+    let link = NamedTempFile::new_in(parent(dst)?)?.into_temp_path();
     fs::remove_file(&link)?;
 
     debug!("Hard linking '{}' to '{}'", src.display(), link.display());
