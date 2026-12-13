@@ -160,6 +160,11 @@ impl ExtractedFiles {
         })
     }
 
+    /// The entry `name` itself, without following symlinks.
+    pub(super) fn entry(&self, name: &Path) -> Option<&ExtractedFilesEntry> {
+        self.entries.get(name.as_os_str())
+    }
+
     /// Where the file `path` is stored on disk, following symlinks.
     pub fn get_file(&self, path: &Path) -> Option<PathBuf> {
         match self.get_entry(path)?.1 {
