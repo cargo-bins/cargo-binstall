@@ -6,7 +6,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     thread,
     time::Duration,
 };
@@ -24,18 +24,24 @@ fn sleep() {
     }
 }
 
-/// Killed when dropped, even if the test fails.
-struct Running(Child);
+/// Killed when dropped, even if the test fails. Its stdout is kept open, as
+/// it fails on a write to a closed pipe.
+struct Running {
+    child: Child,
+    _stdout: BufReader<ChildStdout>,
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 /// Run a copy of this test binary as `exe`.
 fn run(exe: &Path) -> Running {
+    // Not through a hard link to another file.
+    let _ = fs::remove_file(exe);
     fs::copy(env::current_exe().unwrap(), exe).unwrap();
     let mut child = Command::new(exe)
         .args(["sleep", "--exact", "--ignored"])
@@ -45,24 +51,33 @@ fn run(exe: &Path) -> Running {
         .spawn()
         .unwrap();
     // The test harness prints a line before it runs `sleep`, so it has
-    // started, and no longer has `exe` open while it is loaded.
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    // Its image is mapped once it is created, so it can't be written to.
+    // started, and the loader no longer has `exe` open.
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut String::new()).unwrap();
+    // Its image is mapped, so it can't be written to.
     assert!(
         fs::OpenOptions::new().write(true).open(exe).is_err(),
         "{} is not running",
         exe.display()
     );
-    Running(child)
+    Running {
+        child,
+        _stdout: stdout,
+    }
 }
 
+/// The names in `dir`, with what an exe was moved aside to as `.{exe}.old`.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            match name.strip_suffix(".old") {
+                // `.{exe}.{random}.old`
+                Some(name) => format!("{}.old", name.rsplit_once('.').unwrap().0),
+                None => name,
+            }
+        })
         .collect();
     names.sort();
     names
@@ -75,44 +90,51 @@ fn installing_over_running_exes() {
         .with_max_level(tracing::Level::DEBUG)
         .with_test_writer()
         .try_init();
-    // Rounds, as an exe that just started may still be opened by the
-    // loader.
-    for round in 0..3 {
-        eprintln!("round {round}");
-        let tmp = tempfile::tempdir().unwrap();
-        let (pkg, dir) = (tmp.path().join("pkg"), tmp.path().join("bin"));
-        fs::create_dir(&pkg).unwrap();
-        fs::create_dir(&dir).unwrap();
-        let (bin, alias) = (dir.join("bin.exe"), dir.join("alias.exe"));
-        let running = [run(&bin), run(&alias)];
+    let tmp = tempfile::tempdir().unwrap();
+    let (pkg, dir) = (tmp.path().join("pkg"), tmp.path().join("bin"));
+    fs::create_dir(&pkg).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let (bin, alias) = (dir.join("bin.exe"), dir.join("alias.exe"));
+    let write = |name: &str| {
+        let path = pkg.join(name);
+        fs::write(&path, name).unwrap();
+        path
+    };
 
-        let new = pkg.join("new");
-        fs::write(&new, b"new").unwrap();
-        atomic_hard_link_file(&new, &bin).unwrap();
-        assert_eq!(fs::read(&bin).unwrap(), b"new");
-        // A symlink, or a hard link or copy without the privilege for one.
-        atomic_symlink_file(&bin, &alias).unwrap();
-        assert_eq!(fs::read(&alias).unwrap(), b"new");
-        // Not running, so replaced by a plain rename.
-        let newer = pkg.join("newer");
-        fs::write(&newer, b"newer").unwrap();
-        atomic_install(&newer, &bin).unwrap();
-        assert_eq!(fs::read(&bin).unwrap(), b"newer");
-        // Still running, so they couldn't be removed.
-        let names_running = names(&dir);
-        assert_eq!(names_running.len(), 4, "{names_running:?}");
-        assert!(
-            names_running
-                .iter()
-                .all(|name| name.ends_with(".exe") || name.ends_with(".old")),
-            "{names_running:?}"
-        );
+    let running = [run(&bin), run(&alias)];
+    // Nothing is moved for any other error.
+    atomic_install(&pkg.join("missing"), &bin).unwrap_err();
+    assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
 
-        // What was moved aside is removed by the next install of each.
-        drop(running);
-        atomic_install(&new, &bin).unwrap();
-        atomic_symlink_file(&bin, &alias).unwrap();
-        assert_eq!(fs::read(&alias).unwrap(), b"new");
-        assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
-    }
+    atomic_hard_link_file(&write("1"), &bin).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"1");
+    // A symlink, or a hard link or copy without the privilege for one.
+    atomic_symlink_file(&bin, &alias).unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"1");
+    // Still running, so they couldn't be removed.
+    assert_eq!(
+        names(&dir),
+        [".alias.exe.old", ".bin.exe.old", "alias.exe", "bin.exe"]
+    );
+
+    // Replaced while running again, which removes what was moved aside
+    // before, now that it has stopped.
+    drop(running);
+    let running = [run(&bin), run(&alias)];
+    atomic_hard_link_file(&write("2"), &bin).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"2");
+    // As an alias is without the privilege for symlinks.
+    atomic_hard_link_file(&bin, &alias).unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"2");
+    assert_eq!(
+        names(&dir),
+        [".alias.exe.old", ".bin.exe.old", "alias.exe", "bin.exe"]
+    );
+
+    drop(running);
+    atomic_install(&write("3"), &bin).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"3");
+    atomic_symlink_file(&bin, &alias).unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"3");
+    assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
 }

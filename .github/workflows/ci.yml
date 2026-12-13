@@ -625,12 +625,12 @@ jobs:
       - detect-targets-alpine-test
       - detect-targets-ubuntu-arm-test
       - detect-targets-windows-arm-test
-      - atomic-file-install-windows-test
       - detect-targets-ubuntu-x86_64-test
       - detect-targets-more-glibc-test
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
       - detect-targets-android-check
+      - atomic-file-install-windows-test
       - artifactory-mirror
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest

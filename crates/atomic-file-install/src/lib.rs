@@ -99,6 +99,11 @@ pub fn atomic_hard_link_file_noclobber(src: &Path, dst: &Path) -> io::Result<()>
 
 /// Atomically install a file, this atomically replace `dst` if it exists.
 ///
+/// On Windows, a running `dst` can't be replaced atomically: it is moved
+/// aside to `.{name}.{random}.old` in its dir first, so `dst` is missing for
+/// a moment, and the old file is left there while it runs, to be removed by
+/// the next install of the same name.
+///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
     debug!(
@@ -111,20 +116,18 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
         warn!("Attempting at atomic rename failed: {err}, fallback to other methods.");
 
         #[cfg(windows)]
-        if !win::is_cross_device(&err) {
-            match win::rename_replacing(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    warn!("Replacing failed: {err}, fallback to using tempfile plus rename")
-                }
-            }
+        let replaced = win::rename_replacing(src, dst, err)
+            .inspect_err(|err| debug!("Replacing failed: {err}"))
+            .is_ok();
+        #[cfg(not(windows))]
+        let replaced = false;
+
+        if !replaced {
+            // src and dst is not on the same filesystem/mountpoint.
+            // Fallback to creating NamedTempFile on the parent dir of
+            // dst.
+            persist(copy_to_tempfile(src, dst)?.into_temp_path(), dst)?;
         }
-
-        // src and dst is not on the same filesystem/mountpoint.
-        // Fallback to creating NamedTempFile on the parent dir of
-        // dst.
-
-        persist(copy_to_tempfile(src, dst)?.into_temp_path(), dst)?;
     } else {
         debug!("Attempting at atomically succeeded.");
     }
@@ -139,7 +142,8 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
 /// link to it, made next to `dst` and then moved there, or a reflink or copy
 /// if hard links aren't supported there, such as across file systems.
 ///
-/// A symlink as `src` is followed, so `dst` is the file it leads to.
+/// A symlink as `src` is followed, so `dst` is the file it leads to. A
+/// running `dst` is replaced as with [`atomic_install`].
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
@@ -186,7 +190,8 @@ pub fn atomic_symlink_file_noclobber(dest: &Path, link: &Path) -> io::Result<()>
 ///
 /// If no symlink can be made, such as on Windows editions where they are
 /// disabled, `link` is a hard link to what `dest` leads to, or else a copy
-/// of it, as with [`atomic_hard_link_file`].
+/// of it, as with [`atomic_hard_link_file`]. A running `link` is replaced
+/// as with [`atomic_install`].
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
@@ -205,7 +210,12 @@ pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
     );
 
     match symlink_file_inner(dest, &temp_path) {
-        Ok(()) => persist(temp_path, link),
+        Ok(()) => {
+            persist(temp_path, link)?;
+            #[cfg(windows)]
+            win::remove_moved_aside(link);
+            Ok(())
+        }
         Err(err) => {
             debug!("Creating symlink failed: {err}, fallback to hard link or copy");
             // `atomic_hard_link_file` keeps `dest`, which `atomic_install`
@@ -224,7 +234,7 @@ fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
 fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
     debug!("Persisting '{}' to '{}'", temp_path.display(), to.display());
     match temp_path.persist(to) {
-        Ok(()) => {}
+        Ok(()) => Ok(()),
         #[cfg(windows)]
         Err(tempfile::PathPersistError {
             error,
@@ -236,16 +246,11 @@ fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
                 to.display(),
             );
             // `temp_path` is removed when dropped if this fails.
-            win::rename_replacing(&temp_path, to)?;
+            win::rename_replacing(&temp_path, to, error)
         }
         #[cfg(not(windows))]
-        Err(err) => return Err(err.into()),
+        Err(err) => Err(err.into()),
     }
-
-    #[cfg(windows)]
-    win::remove_moved_aside(to);
-
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -253,32 +258,39 @@ mod win {
     use std::{ffi::OsString, fs, io, path::Path};
 
     use tracing::{debug, warn};
-    use windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE;
 
     use super::parent;
 
-    /// Whether `err` is from moving a file to another volume.
-    pub(super) fn is_cross_device(err: &io::Error) -> bool {
-        err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32)
-    }
-
-    /// Replace `dst` with `src`, which is on the same volume, after a rename
-    /// failed, such as because `dst` is running, which keeps it from being
-    /// deleted or overwritten, but not from being renamed.
+    /// Replace `dst` with `src`, which is on the same volume, after
+    /// `fs::rename(src, dst)` failed with `err`.
     ///
-    /// So `dst` is moved aside first, to a name in the same dir that doesn't
-    /// run from `PATH`, and removed once `src` is in its place, or the next
-    /// time a file is installed as `dst`, if it is still running.
+    /// A running `dst` can't be deleted or overwritten, which is
+    /// `PermissionDenied`, but can be renamed. So `dst` is moved aside first,
+    /// to a name in the same dir that doesn't run from `PATH`, and removed
+    /// once `src` is in its place, or by [`remove_moved_aside`] the next time
+    /// a file is installed as `dst`, if it is still running.
     ///
     /// `ReplaceFileW` does the same, but leaves `dst` behind as
     /// `{name}~RF{random}.TMP`, which nothing removes.
-    pub(super) fn rename_replacing(src: &Path, dst: &Path) -> io::Result<()> {
+    ///
+    /// `err` is returned for any other error, and for a dir `dst`.
+    pub(super) fn rename_replacing(src: &Path, dst: &Path, err: io::Error) -> io::Result<()> {
+        if err.kind() != io::ErrorKind::PermissionDenied
+            || fs::symlink_metadata(dst).is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(err);
+        }
+        debug!("'{}' may be running, so it is moved aside", dst.display());
+
+        // Kept when dropped: it is the old `dst` until `src` is in its place.
         let aside = tempfile::Builder::new()
             .prefix(&moved_aside_prefix(dst)?)
+            .rand_bytes(RANDOM_LEN)
             .suffix(MOVED_ASIDE_SUFFIX)
+            .disable_cleanup(true)
             .make_in(parent(dst)?, |aside| fs::rename(dst, aside))?
-            .into_temp_path()
-            .keep()?;
+            .path()
+            .to_owned();
         debug!("Moved '{}' aside to '{}'", dst.display(), aside.display());
 
         if let Err(err) = fs::rename(src, dst) {
@@ -302,10 +314,12 @@ mod win {
         Ok(())
     }
 
+    const RANDOM_LEN: usize = 6;
     const MOVED_ASIDE_SUFFIX: &str = ".old";
 
     /// The start of the names `dst` is moved aside to: a dot, its file name
-    /// and a dot, followed by random characters and [`MOVED_ASIDE_SUFFIX`].
+    /// and a dot, followed by [`RANDOM_LEN`] random alphanumerics and
+    /// [`MOVED_ASIDE_SUFFIX`].
     fn moved_aside_prefix(dst: &Path) -> io::Result<OsString> {
         let name = dst.file_name().ok_or_else(|| {
             io::Error::new(
@@ -325,18 +339,19 @@ mod win {
         let (Ok(dir), Ok(prefix)) = (parent(dst), moved_aside_prefix(dst)) else {
             return;
         };
-        let Some(prefix) = prefix.to_str() else {
-            return;
-        };
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if name.starts_with(prefix) && name.ends_with(MOVED_ASIDE_SUFFIX) {
+            let is_moved_aside = (name.as_encoded_bytes())
+                .strip_prefix(prefix.as_encoded_bytes())
+                .and_then(|rest| rest.strip_suffix(MOVED_ASIDE_SUFFIX.as_bytes()))
+                .is_some_and(|random| {
+                    random.len() == RANDOM_LEN && random.iter().all(u8::is_ascii_alphanumeric)
+                });
+            if is_moved_aside {
+                let name = name.display();
                 match fs::remove_file(entry.path()) {
                     Ok(()) => debug!("Removed '{name}', which was moved aside before"),
                     Err(err) => debug!("Failed to remove '{name}', which may still run: {err}"),
