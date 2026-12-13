@@ -83,14 +83,16 @@ fn armored(cert: &SignedPublicKey) -> String {
 /// A signature over `data` by `key`, with the subpackets GnuPG writes,
 /// changed by `edit`.
 fn sign_with(
-    key: &impl SigningKey,
+    key: &dyn SigningKey,
     data: &[u8],
     edit: impl FnOnce(&mut SignatureConfig),
 ) -> Vec<u8> {
-    let mut config = SignatureConfig::from_key(rng(""), key, SignatureType::Binary).unwrap();
+    // rPGP implements its key traits for `Box<&dyn SigningKey>`.
+    let key = Box::new(key);
+    let mut config = SignatureConfig::from_key(rng(""), &key, SignatureType::Binary).unwrap();
     config.hashed_subpackets = subpackets(Timestamp::now(), key.fingerprint(), None);
     edit(&mut config);
-    let signature = config.sign(key, &Password::empty(), data).unwrap();
+    let signature = config.sign(&key, &Password::empty(), data).unwrap();
     DetachedSignature::new(signature).to_bytes().unwrap()
 }
 
@@ -101,15 +103,17 @@ fn sign_at(secret: &SignedSecretKey, at: Timestamp) -> Vec<u8> {
         c.hashed_subpackets[0] =
             Subpacket::regular(SubpacketData::SignatureCreationTime(at)).unwrap();
     };
-    match secret.secret_subkeys.first() {
-        Some(subkey) => sign_with(&subkey.key, MESSAGE, at),
-        None => sign_with(&secret.primary_key, MESSAGE, at),
-    }
+    let key = secret
+        .secret_subkeys
+        .first()
+        .map(|subkey| &subkey.key as &dyn SigningKey)
+        .unwrap_or(&secret.primary_key);
+    sign_with(key, MESSAGE, at)
 }
 
 /// A revocation signature of type `typ` by `key`.
-fn revocation(key: &impl SigningKey, typ: SignatureType) -> SignatureConfig {
-    let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
+fn revocation(key: &dyn SigningKey, typ: SignatureType) -> SignatureConfig {
+    let mut config = SignatureConfig::from_key(rng(""), &Box::new(key), typ).unwrap();
     config.hashed_subpackets =
         vec![Subpacket::regular(SubpacketData::SignatureCreationTime(created())).unwrap()];
     config
@@ -121,12 +125,12 @@ fn revocation(key: &impl SigningKey, typ: SignatureType) -> SignatureConfig {
 /// rPGP dates the self-signatures of the keys it makes now, so with `later`
 /// at 1 or more this one is newer than those.
 fn self_signature(
-    key: &impl SigningKey,
+    key: &dyn SigningKey,
     typ: SignatureType,
     later: u32,
     days: Option<u32>,
 ) -> SignatureConfig {
-    let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
+    let mut config = SignatureConfig::from_key(rng(""), &Box::new(key), typ).unwrap();
     let made = Timestamp::from_secs(Timestamp::now().as_secs() + later);
     config.hashed_subpackets = subpackets(made, key.fingerprint(), days);
     config
@@ -134,16 +138,14 @@ fn self_signature(
 
 /// The hashed subpackets GnuPG writes in a signature made at `made` by the
 /// key `issuer`, and with `days`, that the key expires that many days after
-/// it was made. Kept out of the functions generic over the key.
+/// it was made.
 fn subpackets(made: Timestamp, issuer: Fingerprint, days: Option<u32>) -> Vec<Subpacket> {
     [
         SubpacketData::SignatureCreationTime(made),
         SubpacketData::IssuerFingerprint(issuer),
     ]
     .into_iter()
-    .chain(days.map(|days| {
-        SubpacketData::KeyExpirationTime((DAY * days).try_into().unwrap())
-    }))
+    .chain(days.map(|days| SubpacketData::KeyExpirationTime((DAY * days).try_into().unwrap())))
     .map(|data| Subpacket::regular(data).unwrap())
     .collect()
 }
