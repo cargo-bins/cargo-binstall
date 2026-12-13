@@ -549,12 +549,12 @@ pub struct Args {
     /// Select the DNS resolver used for all network requests.
     ///
     /// `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself
-    /// and falls back to public DNS. It validates answers with DNSSEC and refuses those that fail,
-    /// unless the nameservers serve no DNSSEC records at all, then it resolves without validation.
-    /// `system` uses the operating system's resolver (`getaddrinfo`)
-    /// instead, which helps on hosts where hickory-dns cannot resolve names, for example behind
-    /// some VPNs or in containers that rely on NSS. The value can also be set with the
-    /// `BINSTALL_DNS` environment variable.
+    /// and falls back to public DNS. It validates answers with DNSSEC, and resolves a name that
+    /// fails validation again without it, with a warning; if the nameservers serve no DNSSEC
+    /// records at all, it skips validation. `system` uses the operating system's resolver
+    /// (`getaddrinfo`) instead, which helps on hosts where hickory-dns cannot resolve names, for
+    /// example behind some VPNs or in containers that rely on NSS. The value can also be set with
+    /// the `BINSTALL_DNS` environment variable.
     ///
     /// `hickory` is only available when cargo-binstall was built with the `trust-dns` feature
     /// (enabled by default); without it `system` is the only resolver.

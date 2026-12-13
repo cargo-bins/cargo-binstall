@@ -35,9 +35,13 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Debug, Default, Clone)]
 pub struct TrustDnsResolver(Arc<OnceCell<Resolvers>>);
 
-/// DNSSEC-validating resolver that downgrades to no validation when the nameservers
-/// do not serve DNSSEC records at all (e.g. WSL's DNS proxy, some home routers), like
-/// systemd-resolved's `DNSSEC=allow-downgrade`.
+/// Lax DNSSEC: every lookup is validated first, and one that fails validation is resolved
+/// again without it, so names that cannot be validated (intranet names, broken zones,
+/// timeouts while fetching the chain) keep working, with a warning.
+///
+/// Nameservers that serve no DNSSEC records at all (WSL's DNS proxy, some routers) fail
+/// every validation; once a probe finds that, lookups skip validation for the rest of the
+/// run, like systemd-resolved's `DNSSEC=allow-downgrade`.
 #[derive(Debug)]
 struct Resolvers {
     validating: TokioAsyncResolver,
@@ -71,23 +75,16 @@ impl Resolvers {
     }
 
     async fn lookup_ip(&self, name: &str) -> Result<LookupIp, NetError> {
-        if self.serves_dnssec.get() == Some(&false) {
-            return self.plain.lookup_ip(name).await;
+        if self.serves_dnssec.get() != Some(&false) {
+            let res = self.validating.lookup_ip(name).await;
+            if !matches!(res, Err(NetError::Dns(DnsError::DnssecBogus))) {
+                return res;
+            }
+            if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await {
+                warn!("DNSSEC validation failed for {name}, resolving it without validation");
+            }
         }
-
-        let res = self.validating.lookup_ip(name).await;
-        if !matches!(res, Err(NetError::Dns(DnsError::DnssecBogus))) {
-            return res;
-        }
-
-        if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await {
-            // The nameservers serve signed records, so this answer is proven bogus:
-            // a forged or broken record, refuse it.
-            warn!("DNSSEC validation failed for {name}, refusing the answer");
-            res
-        } else {
-            self.plain.lookup_ip(name).await
-        }
+        self.plain.lookup_ip(name).await
     }
 
     /// The root zone is signed, so validating its NS RRset succeeds iff the nameservers
@@ -537,7 +534,10 @@ mod dnssec_tests {
     use std::{
         collections::HashMap,
         net::{IpAddr, Ipv4Addr},
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
 
@@ -545,11 +545,11 @@ mod dnssec_tests {
         config::{NameServerConfig, ResolverConfig, ResolverOpts},
         proto::{
             dnssec::{
-                DnssecSigner, SigningKey, TrustAnchors,
+                DnssecSigner, Proof, SigningKey, TrustAnchors,
                 crypto::Ed25519SigningKey,
                 rdata::{DNSKEY, DNSSECRData, RRSIG},
             },
-            op::Message,
+            op::{Message, ResponseCode},
             rr::{DNSClass, Name, RData, Record, RecordSet, RecordType, rdata},
         },
     };
@@ -559,32 +559,36 @@ mod dnssec_tests {
 
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
-    /// Serve `zone` over UDP on 127.0.0.1, answering NOERROR with no records for anything
-    /// else, like a resolver that passes no DNSSEC records through.
-    async fn serve(zone: Zone) -> NameServerConfig {
+    /// Serves `zone` over UDP on 127.0.0.1: SERVFAIL for `servfail.`, NOERROR with no
+    /// records for anything else not in `zone`. Counts the queries it gets.
+    async fn resolvers(zone: Zone, trust_anchor: TrustAnchors) -> (Resolvers, Arc<AtomicUsize>) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = socket.local_addr().unwrap().port();
+        let mut name_server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
+        name_server.connections[0].port = socket.local_addr().unwrap().port();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counter = queries.clone();
         tokio::spawn(async move {
             let mut buf = [0; 4096];
             loop {
                 let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                counter.fetch_add(1, Ordering::Relaxed);
                 let mut msg = Message::from_vec(&buf[..len]).unwrap().into_response();
                 msg.metadata.recursion_available = true;
                 let query = &msg.queries[0];
+                if *query.name() == name("servfail.") {
+                    msg.metadata.response_code = ResponseCode::ServFail;
+                }
                 let key = (query.name().clone(), query.query_type());
                 msg.answers = zone.get(&key).cloned().unwrap_or_default();
                 socket.send_to(&msg.to_vec().unwrap(), peer).await.unwrap();
             }
         });
 
-        let mut name_server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
-        name_server.connections[0].port = port;
-        name_server
-    }
-
-    fn resolvers(name_server: NameServerConfig, trust_anchor: TrustAnchors) -> Resolvers {
         let config = ResolverConfig::from_parts(None, vec![], vec![name_server]);
-        Resolvers::new(config, ResolverOpts::default(), Arc::new(trust_anchor)).unwrap()
+        let mut opts = ResolverOpts::default();
+        opts.cache_size = 0;
+        let resolvers = Resolvers::new(config, opts, Arc::new(trust_anchor)).unwrap();
+        (resolvers, queries)
     }
 
     fn name(s: &str) -> Name {
@@ -598,29 +602,51 @@ mod dnssec_tests {
         ]
     }
 
-    async fn lookup(resolvers: &Resolvers, host: &str) -> Result<Vec<IpAddr>, String> {
-        resolvers
+    fn root_ns() -> Record {
+        Record::from_rdata(Name::root(), 300, RData::NS(rdata::NS(name("ns."))))
+    }
+
+    /// Resolves `host`, returning its IPv4 addresses and whether they were proven secure.
+    async fn lookup(resolvers: &Resolvers, host: &str) -> Result<(Vec<IpAddr>, bool), String> {
+        let lookup = resolvers
             .lookup_ip(host)
             .await
-            .map(|lookup| lookup.iter().collect())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        let secure = lookup
+            .as_lookup()
+            .answers()
+            .iter()
+            .all(|record| record.proof == Proof::Secure);
+        let ips = lookup.iter().filter(IpAddr::is_ipv4).collect();
+        Ok((ips, secure))
     }
 
     #[tokio::test]
     async fn downgrades_without_dnssec_records() {
         let mut zone = Zone::new();
-        for record in host_records("host.", Ipv4Addr::new(192, 0, 2, 1)) {
+        // Like WSL: records are served, signatures are not.
+        let records = [root_ns()]
+            .into_iter()
+            .chain(host_records("host.", Ipv4Addr::new(192, 0, 2, 1)))
+            .chain(host_records("other.", Ipv4Addr::new(192, 0, 2, 2)));
+        for record in records {
             zone.insert((record.name.clone(), record.record_type()), vec![record]);
         }
-        let resolvers = resolvers(serve(zone).await, TrustAnchors::default());
+        let (resolvers, queries) = resolvers(zone, TrustAnchors::default()).await;
 
         let ips = lookup(&resolvers, "host.").await.unwrap();
-        assert!(ips.contains(&Ipv4Addr::new(192, 0, 2, 1).into()), "{ips:?}");
+        assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 1).into()], false));
         assert_eq!(resolvers.serves_dnssec.get(), Some(&false));
+
+        // Later lookups skip validation: one A and one AAAA query.
+        let before = queries.load(Ordering::Relaxed);
+        let ips = lookup(&resolvers, "other.").await.unwrap();
+        assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 2).into()], false));
+        assert_eq!(queries.load(Ordering::Relaxed) - before, 2);
     }
 
     /// A root zone signed with a test key: `good.` is signed, `bad.` carries a signature
-    /// over a different address, `unsigned.` has no signature.
+    /// over a different address, `unsigned.` (like an intranet name) has no signature.
     fn signed_zone() -> (Zone, TrustAnchors) {
         let key =
             Ed25519SigningKey::from_pkcs8(&Ed25519SigningKey::generate_pkcs8().unwrap()).unwrap();
@@ -652,15 +678,13 @@ mod dnssec_tests {
             zone.insert((served.name.clone(), served.record_type()), answers);
         };
 
-        let signed = |record: Record| (record.clone(), Some(record));
-        let root_ns = Record::from_rdata(Name::root(), 300, RData::NS(rdata::NS(name("ns."))));
         let root_dnskey = Record::from_rdata(
             Name::root(),
             300,
             RData::DNSSEC(DNSSECRData::DNSKEY(dnskey)),
         );
-        for (served, sig) in [signed(root_ns), signed(root_dnskey)] {
-            add(served, sig);
+        for record in [root_ns(), root_dnskey] {
+            add(record.clone(), Some(record));
         }
         for record in host_records("good.", Ipv4Addr::new(192, 0, 2, 1)) {
             add(record.clone(), Some(record));
@@ -682,17 +706,22 @@ mod dnssec_tests {
     #[tokio::test]
     async fn validates_with_dnssec_records() {
         let (zone, trust_anchor) = signed_zone();
-        let resolvers = resolvers(serve(zone).await, trust_anchor);
+        let (resolvers, _) = resolvers(zone, trust_anchor).await;
 
         let ips = lookup(&resolvers, "good.").await.unwrap();
-        assert!(ips.contains(&Ipv4Addr::new(192, 0, 2, 1).into()), "{ips:?}");
-        // No failed validation, so no probe.
+        assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 1).into()], true));
+        // A non-DNSSEC error is returned as is, without a probe.
+        lookup(&resolvers, "servfail.").await.unwrap_err();
         assert_eq!(resolvers.serves_dnssec.get(), None);
 
-        for host in ["bad.", "unsigned."] {
-            let err = lookup(&resolvers, host).await.unwrap_err();
-            assert!(err.contains("DNSSEC validation failed"), "{host}: {err}");
+        // Lax: answers failing validation are resolved again without it.
+        for (host, ip) in [("bad.", [192, 0, 2, 2]), ("unsigned.", [192, 0, 2, 3])] {
+            let ips = lookup(&resolvers, host).await.unwrap();
+            assert_eq!(ips, (vec![Ipv4Addr::from(ip).into()], false), "{host}");
         }
         assert_eq!(resolvers.serves_dnssec.get(), Some(&true));
+
+        let ips = lookup(&resolvers, "good.").await.unwrap();
+        assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 1).into()], true));
     }
 }
