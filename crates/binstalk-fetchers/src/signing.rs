@@ -1,8 +1,8 @@
 use std::time::SystemTime;
 
-use binstalk_downloader::download::{DataVerifier, Download, ExtractDir, ExtractedFiles};
+use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
-use binstalk_types::cargo_toml_binstall::{PkgFmt, PkgSigning, SigningAlgorithm};
+use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use tracing::trace;
@@ -11,31 +11,31 @@ use crate::FetchError;
 
 #[cfg(feature = "github-attestations")]
 mod github_attestations;
-#[cfg(any(feature = "sigstore-signing", feature = "ssh-signing"))]
-mod hashing;
-#[cfg(feature = "openpgp-signing")]
-mod openpgp;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore_common;
-#[cfg(feature = "ssh-signing")]
-mod ssh;
-#[cfg(any(feature = "ssh-signing", feature = "openpgp-signing"))]
-mod weak_key;
 
 #[cfg(feature = "github-attestations")]
+use github_attestations::GithubAttestationsDataVerifier;
+#[cfg(feature = "github-attestations")]
 pub use github_attestations::GithubAttestationsVerifier;
-#[cfg(any(feature = "sigstore-signing", feature = "ssh-signing"))]
-use hashing::Hashing;
-#[cfg(feature = "openpgp-signing")]
-use openpgp::{OpenPgpDataVerifier, OpenPgpVerifier};
+#[cfg(feature = "sigstore-signing")]
+use sigstore::SigstoreDataVerifier;
 #[cfg(feature = "sigstore-signing")]
 pub use sigstore::SigstoreVerifier;
-#[cfg(feature = "sigstore-signing")]
-use sigstore_common::sha256;
 #[cfg(feature = "ssh-signing")]
-use ssh::SshVerifier;
+mod ssh;
+#[cfg(feature = "ssh-signing")]
+use ssh::{SshDataVerifier, SshVerifier};
+#[cfg(feature = "openpgp-signing")]
+mod openpgp;
+#[cfg(feature = "openpgp-signing")]
+use openpgp::{OpenPgpDataVerifier, OpenPgpVerifier};
+#[cfg(any(feature = "sigstore-signing", feature = "ssh-signing"))]
+mod hashing;
+#[cfg(any(feature = "ssh-signing", feature = "openpgp-signing"))]
+mod weak_key;
 
 pub enum SignatureVerifier {
     Noop,
@@ -141,30 +141,9 @@ impl SignatureVerifier {
         }
     }
 
-    /// Download the package and extract it to `dir`, checking it against
-    /// the signature as it arrives. Returns what verified it, unless it is
-    /// [`SignatureVerifier::Noop`]. The files are only trusted on `Ok`: on
-    /// `Err`, a kept `dir` may still hold the rejected package.
-    pub async fn extract_verified(
-        &self,
-        download: Download<'_>,
-        fmt: PkgFmt,
-        dir: ExtractDir,
-    ) -> Result<(ExtractedFiles, Option<Verified>), FetchError> {
-        let mut data_verifier = self.data_verifier();
-        let files = download
-            .with_data_verifier(&mut data_verifier)
-            .and_extract(fmt, dir)
-            .await?
-            .into_extracted_files();
-        trace!("validating signature (if any)");
-        let verified = data_verifier.finish().await?;
-        Ok((files, verified))
-    }
-
     /// Hashes the package as it downloads, to check it against the
     /// signature with [`SignatureDataVerifier::finish`] once it is done.
-    fn data_verifier(&self) -> SignatureDataVerifier<'_> {
+    pub fn data_verifier(&self) -> SignatureDataVerifier<'_> {
         match self {
             Self::Noop => SignatureDataVerifier::Noop,
             Self::Minisign(v) => SignatureDataVerifier::Minisign(Box::new(v.data_verifier())),
@@ -181,8 +160,8 @@ impl SignatureVerifier {
         }
     }
 
-    /// The signature's trusted comment. It is only authenticated once
-    /// [`SignatureVerifier::extract_verified`] has verified the package.
+    /// The signature's trusted comment. It is only authenticated once the
+    /// data verifier has validated the data.
     #[cfg(feature = "quickinstall")]
     pub fn trusted_comment(&self) -> Option<&str> {
         match self {
@@ -280,16 +259,16 @@ pub struct Verified {
 
 /// Hashes a package as it downloads, as the signature of
 /// [`SignatureVerifier::data_verifier`] needs.
-enum SignatureDataVerifier<'a> {
+pub enum SignatureDataVerifier<'a> {
     Noop,
     /// Boxed as its hasher's state is the largest by far.
     Minisign(Box<MinisignDataVerifier<'a>>),
     #[cfg(feature = "github-attestations")]
-    GithubAttestations(Hashing<'a, GithubAttestationsVerifier>),
+    GithubAttestations(GithubAttestationsDataVerifier<'a>),
     #[cfg(feature = "sigstore-signing")]
-    Sigstore(Hashing<'a, SigstoreVerifier>),
+    Sigstore(SigstoreDataVerifier<'a>),
     #[cfg(feature = "ssh-signing")]
-    Ssh(Hashing<'a, SshVerifier>),
+    Ssh(SshDataVerifier<'a>),
     #[cfg(feature = "openpgp-signing")]
     OpenPgp(OpenPgpDataVerifier<'a>),
 }
@@ -297,25 +276,16 @@ enum SignatureDataVerifier<'a> {
 impl SignatureDataVerifier<'_> {
     /// Check the downloaded package against the signature, returning what
     /// verified it, if anything, or why it doesn't verify.
-    async fn finish(self) -> Result<Option<Verified>, FetchError> {
+    pub async fn finish(self) -> Result<Option<Verified>, FetchError> {
         match self {
             Self::Noop => Ok(None),
             Self::Minisign(v) => v.finish().map(Some),
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => {
-                let (verifier, digest) = v.finish();
-                verifier.verify(&sha256(digest)).await.map(Some)
-            }
+            Self::GithubAttestations(v) => v.finish().await.map(Some),
             #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(v) => {
-                let (verifier, digest) = v.finish();
-                verifier.verify(&sha256(digest)).map(Some)
-            }
+            Self::Sigstore(v) => v.finish().map(Some),
             #[cfg(feature = "ssh-signing")]
-            Self::Ssh(v) => {
-                let (verifier, digest) = v.finish();
-                verifier.verify(digest.as_ref()).map(Some)
-            }
+            Self::Ssh(v) => v.finish().map(Some),
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(v) => v.finish().map(Some),
         }

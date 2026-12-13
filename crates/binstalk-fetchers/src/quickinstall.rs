@@ -287,19 +287,20 @@ impl QuickInstallFound {
         let fetcher = &self.fetcher;
 
         debug!(url=%fetcher.package_url, dst=%dst.display(), "Downloading package");
-        let download = response
+        let mut data_verifier = self.verifier.data_verifier();
+        let files = response
             .map(Download::from)
-            .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()));
-        let (files, verified) = self
-            .verifier
-            .extract_verified(
-                download,
+            .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
+            .with_data_verifier(&mut data_verifier)
+            .and_extract(
                 self.pkg_fmt(),
                 ExtractDir::new(dst, fetcher.client.unpack_limit())
                     .keep(fetcher.data.context.keep_extracted),
             )
-            .await?;
-        if let Some(Verified { info, .. }) = verified {
+            .await?
+            .into_extracted_files();
+        trace!("validating signature (if any)");
+        if let Some(Verified { info, .. }) = data_verifier.finish().await? {
             info!(
                 "Verified signature for package '{}': {info}",
                 fetcher.package

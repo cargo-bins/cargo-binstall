@@ -19,7 +19,7 @@ use sigstore_verify::{
 use super::{
     Verified,
     hashing::Hashing,
-    sigstore_common::{SLSA_PROVENANCE, trusted_root, verify_bundle},
+    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
 use crate::FetchError;
 
@@ -75,17 +75,34 @@ impl SigstoreVerifier {
         Ok(bundle)
     }
 
-    pub(super) fn data_verifier(&self) -> Hashing<'_, Self> {
+    pub fn data_verifier(&self) -> SigstoreDataVerifier<'_> {
         Hashing::new(self, &digest::SHA256)
     }
 
-    pub(super) fn verify(&self, digest: &Sha256Hash) -> Result<Verified, FetchError> {
+    pub fn info(&self) -> String {
+        format!("Sigstore signature by {} ({})", self.identity, self.issuer)
+    }
+
+    fn verify(&self, digest: &Sha256Hash) -> Result<(), FetchError> {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
-        verify_bundle(&self.bundle, digest, policy, self.root).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Sigstore bundle does not verify: {err}"))
-        })?;
+        verify_bundle(&self.bundle, digest, policy, self.root)
+            .map(|_| ())
+            .map_err(|err| {
+                FetchError::invalid_signature(format_args!(
+                    "Sigstore bundle does not verify: {err}"
+                ))
+            })
+    }
+}
+
+pub type SigstoreDataVerifier<'a> = Hashing<'a, SigstoreVerifier>;
+
+impl SigstoreDataVerifier<'_> {
+    pub fn finish(self) -> Result<Verified, FetchError> {
+        let (verifier, digest) = self.digest();
+        verifier.verify(&sha256(digest))?;
         Ok(Verified {
-            info: format!("Sigstore signature by {} ({})", self.identity, self.issuer),
+            info: verifier.info(),
             // Keyless: the signer picks no key to warn about.
             weak_key: None,
         })
@@ -97,10 +114,7 @@ mod tests {
     use binstalk_downloader::download::DataVerifier;
     use bytes::Bytes;
 
-    use super::{
-        super::sigstore_common::{instance, sha256},
-        *,
-    };
+    use super::{super::sigstore_common::instance, *};
 
     /// `cosign sign-blob --bundle` of `cosign-v3-blob.txt`, from
     /// sigstore-rust's test data.
@@ -142,8 +156,7 @@ mod tests {
         let (a, b) = data.split_at(data.len() / 2);
         data_verifier.update(&Bytes::copy_from_slice(a));
         data_verifier.update(&Bytes::copy_from_slice(b));
-        let (verifier, digest) = data_verifier.finish();
-        verifier.verify(&sha256(digest)).is_ok()
+        data_verifier.finish().is_ok()
     }
 
     #[test]

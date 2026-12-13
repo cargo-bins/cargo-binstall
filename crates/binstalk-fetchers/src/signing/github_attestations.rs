@@ -28,7 +28,7 @@ use tracing::{debug, error};
 use super::{
     Verified,
     hashing::Hashing,
-    sigstore_common::{SLSA_PROVENANCE, trusted_root, verify_bundle},
+    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
 use crate::{FetchError, gh_api_rate_limit_wait};
 
@@ -55,12 +55,13 @@ impl GithubAttestationsVerifier {
         }
     }
 
-    pub(super) fn data_verifier(&self) -> Hashing<'_, Self> {
+    pub fn data_verifier(&self) -> GithubAttestationsDataVerifier<'_> {
         Hashing::new(self, &digest::SHA256)
     }
 
-    /// Look up the attestations of the data with `digest` and verify them.
-    pub(super) async fn verify(&self, digest: &Sha256Hash) -> Result<Verified, FetchError> {
+    /// Verify the attestations of the data with `digest`, returning what
+    /// attested it.
+    async fn verify(&self, digest: &Sha256Hash) -> Result<String, FetchError> {
         let gh_api_client = &self.gh_api_client;
         // The fetcher's own client: GhApiClient is built from it.
         let client = gh_api_client.remote_client();
@@ -105,13 +106,7 @@ impl GithubAttestationsVerifier {
                 self.attested_by(&bundle, digest, root)
             };
             match attested_by.await {
-                Ok(info) => {
-                    return Ok(Verified {
-                        info,
-                        // Keyless: the signer picks no key to warn about.
-                        weak_key: None,
-                    });
-                }
+                Ok(attested_by) => return Ok(attested_by),
                 Err(reason) => {
                     debug!("Rejected a GitHub attestation of the package: {reason}");
                     reasons.push(reason);
@@ -214,6 +209,21 @@ impl GithubAttestationsVerifier {
             identity.unwrap_or("an unknown identity"),
             issuer.unwrap_or("an unknown issuer"),
         ))
+    }
+}
+
+pub type GithubAttestationsDataVerifier<'a> = Hashing<'a, GithubAttestationsVerifier>;
+
+impl GithubAttestationsDataVerifier<'_> {
+    /// Look up the attestations of the data and verify them.
+    pub async fn finish(self) -> Result<Verified, FetchError> {
+        let (verifier, digest) = self.digest();
+        let attested_by = verifier.verify(&sha256(digest)).await?;
+        Ok(Verified {
+            info: attested_by,
+            // Keyless: the signer picks no key to warn about.
+            weak_key: None,
+        })
     }
 }
 

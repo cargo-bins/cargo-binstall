@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 /// Hashes a package as it downloads, for `verifier` to check its digest
 /// once it is done.
-pub(super) struct Hashing<'a, V> {
+pub struct Hashing<'a, V> {
     verifier: &'a V,
     context: Context,
 }
@@ -21,7 +21,7 @@ impl<'a, V> Hashing<'a, V> {
     }
 
     /// The verifier, and the digest of the package.
-    pub(super) fn finish(self) -> (&'a V, Digest) {
+    pub(super) fn digest(self) -> (&'a V, Digest) {
         (self.verifier, self.context.finish())
     }
 }
