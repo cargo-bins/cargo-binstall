@@ -9,8 +9,7 @@
 //! [Sigstore]: https://www.sigstore.dev/
 
 use aws_lc_rs::digest;
-use binstalk_downloader::{download::DataVerifier, remote};
-use bytes::Bytes;
+use binstalk_downloader::remote;
 use sigstore_verify::{
     VerificationPolicy,
     trust_root::TrustedRoot,
@@ -19,6 +18,7 @@ use sigstore_verify::{
 
 use super::{
     Verified,
+    hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
 use crate::FetchError;
@@ -76,10 +76,7 @@ impl SigstoreVerifier {
     }
 
     pub fn data_verifier(&self) -> SigstoreDataVerifier<'_> {
-        SigstoreDataVerifier {
-            verifier: self,
-            context: digest::Context::new(&digest::SHA256),
-        }
+        Hashing::new(self, &digest::SHA256)
     }
 
     pub fn info(&self) -> String {
@@ -98,22 +95,14 @@ impl SigstoreVerifier {
     }
 }
 
-pub struct SigstoreDataVerifier<'a> {
-    verifier: &'a SigstoreVerifier,
-    context: digest::Context,
-}
-
-impl DataVerifier for SigstoreDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        self.context.update(data);
-    }
-}
+pub type SigstoreDataVerifier<'a> = Hashing<'a, SigstoreVerifier>;
 
 impl SigstoreDataVerifier<'_> {
     pub fn finish(self) -> Result<Verified, FetchError> {
-        self.verifier.verify(&sha256(self.context))?;
+        let (verifier, digest) = self.into_parts();
+        verifier.verify(&sha256(digest))?;
         Ok(Verified {
-            info: self.verifier.info(),
+            info: verifier.info(),
             // Keyless: the signer picks no key to warn about.
             weak_key: None,
         })
@@ -122,6 +111,9 @@ impl SigstoreDataVerifier<'_> {
 
 #[cfg(test)]
 mod tests {
+    use binstalk_downloader::download::DataVerifier;
+    use bytes::Bytes;
+
     use super::{super::sigstore_common::instance, *};
 
     /// `cosign sign-blob --bundle` of `cosign-v3-blob.txt`, from

@@ -3,17 +3,15 @@
 //!
 //! [sshsig]: https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig
 
-use binstalk_downloader::download::DataVerifier;
-use bytes::Bytes;
+use aws_lc_rs::digest;
 use signature::Verifier;
 use ssh_key::{
     EcdsaCurve, HashAlg, PublicKey, Signature, SshSig,
     public::{KeyData, RsaPublicKey},
-    sha2::{Sha256, Sha512, digest::DynDigest},
 };
 use tracing::trace;
 
-use super::Verified;
+use super::{Verified, hashing::Hashing, weak_key::WeakKey};
 use crate::FetchError;
 
 /// The namespace binstall accepts. `ssh-keygen` documents `file` as the
@@ -102,21 +100,22 @@ impl SshVerifier {
     }
 
     pub fn data_verifier(&self) -> SshDataVerifier<'_> {
-        let hasher: Box<dyn DynDigest + Send> = match self.hash_alg {
-            HashAlg::Sha256 => Box::new(Sha256::default()),
+        let algorithm = match self.hash_alg {
+            HashAlg::Sha256 => &digest::SHA256,
             // `new` only accepts SHA-256 and SHA-512.
-            _ => Box::new(Sha512::default()),
+            _ => &digest::SHA512,
         };
-        SshDataVerifier {
-            verifier: self,
-            hasher,
-        }
+        Hashing::new(self, algorithm)
     }
 
     /// What is weak about the key, if anything, and what to use instead.
     pub fn weak_key(&self) -> Option<String> {
-        weak_key(self.key.key_data())
-            .map(|weak| format!("{weak} key; a P-384, P-521 or post-quantum key is recommended"))
+        weak_key(self.key.key_data()).map(|weak| {
+            weak.warning(
+                self.key.fingerprint(HashAlg::Sha256),
+                "a P-384, P-521 or post-quantum",
+            )
+        })
     }
 
     pub fn info(&self) -> String {
@@ -183,35 +182,23 @@ fn rsa_bits(rsa: &RsaPublicKey) -> usize {
     }
 }
 
-/// What `key` is, if it is an Ed25519, P-256 or under 3072-bit RSA key: such
-/// keys are accepted with a warning.
-fn weak_key(key: &KeyData) -> Option<String> {
+/// What is weak about `key`, if anything: such keys are accepted with a
+/// warning.
+fn weak_key(key: &KeyData) -> Option<WeakKey> {
     match key {
-        KeyData::Ed25519(_) => Some("an Ed25519".into()),
-        KeyData::Ecdsa(ecdsa) => (ecdsa.curve() == EcdsaCurve::NistP256).then(|| "a P-256".into()),
-        KeyData::Rsa(rsa) => {
-            let bits = rsa_bits(rsa);
-            (bits < 3072).then(|| format!("a {bits}-bit RSA"))
-        }
+        KeyData::Ed25519(_) => Some(WeakKey::Ed25519),
+        KeyData::Ecdsa(ecdsa) => (ecdsa.curve() == EcdsaCurve::NistP256).then_some(WeakKey::P256),
+        KeyData::Rsa(rsa) => WeakKey::rsa(rsa_bits(rsa)),
         _ => None,
     }
 }
 
-pub struct SshDataVerifier<'a> {
-    verifier: &'a SshVerifier,
-    hasher: Box<dyn DynDigest + Send>,
-}
-
-impl DataVerifier for SshDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        self.hasher.update(data);
-    }
-}
+pub type SshDataVerifier<'a> = Hashing<'a, SshVerifier>;
 
 impl SshDataVerifier<'_> {
     pub fn finish(self) -> Result<Verified, FetchError> {
-        let verifier = self.verifier;
-        verifier.verify(&self.hasher.finalize())?;
+        let (verifier, digest) = self.into_parts();
+        verifier.verify(digest.as_ref())?;
         Ok(Verified {
             info: verifier.info(),
             weak_key: verifier.weak_key(),
@@ -228,6 +215,8 @@ mod tests {
         sync::LazyLock,
     };
 
+    use binstalk_downloader::download::DataVerifier;
+    use bytes::Bytes;
     use ssh_key::{
         Algorithm, LineEnding,
         encoding::{Decode, Decoder, Encode},
@@ -491,9 +480,9 @@ mod tests {
             let key = PublicKey::from_openssh(fixture(name).0.trim()).unwrap();
             weak_key(key.key_data())
         };
-        assert_eq!(weak("ed25519").as_deref(), Some("an Ed25519"));
-        assert_eq!(weak("ecdsa256").as_deref(), Some("a P-256"));
-        assert_eq!(weak("rsa1024").as_deref(), Some("a 1024-bit RSA"));
+        assert_eq!(weak("ed25519"), Some(WeakKey::Ed25519));
+        assert_eq!(weak("ecdsa256"), Some(WeakKey::P256));
+        assert_eq!(weak("rsa1024"), Some(WeakKey::Rsa(1024)));
         for name in ["ecdsa384", "ecdsa521", "rsa"] {
             assert_eq!(weak(name), None, "{name}");
         }

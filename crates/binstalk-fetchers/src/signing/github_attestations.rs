@@ -15,9 +15,7 @@
 //! [`actions/attest`]: https://github.com/actions/attest
 
 use aws_lc_rs::digest;
-use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiError, GhRelease};
-use bytes::Bytes;
 use serde_json::Value;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
@@ -29,6 +27,7 @@ use tracing::{debug, error, warn};
 
 use super::{
     Verified,
+    hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
 use crate::{FetchError, gh_api_rate_limit_wait};
@@ -66,10 +65,7 @@ impl GithubAttestationsVerifier {
     }
 
     pub fn data_verifier(&self) -> GithubAttestationsDataVerifier<'_> {
-        GithubAttestationsDataVerifier {
-            verifier: self,
-            context: digest::Context::new(&digest::SHA256),
-        }
+        Hashing::new(self, &digest::SHA256)
     }
 
     /// Verify the attestations of the data with `digest`, returning what
@@ -242,22 +238,14 @@ impl GithubAttestationsVerifier {
     }
 }
 
-pub struct GithubAttestationsDataVerifier<'a> {
-    verifier: &'a GithubAttestationsVerifier,
-    context: digest::Context,
-}
-
-impl DataVerifier for GithubAttestationsDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        self.context.update(data);
-    }
-}
+pub type GithubAttestationsDataVerifier<'a> = Hashing<'a, GithubAttestationsVerifier>;
 
 impl GithubAttestationsDataVerifier<'_> {
     /// Look up the attestations of the data and verify them.
     /// `None` if none is required and the package has none.
     pub async fn finish(self) -> Result<Option<Verified>, FetchError> {
-        let attested_by = self.verifier.verify(&sha256(self.context)).await?;
+        let (verifier, digest) = self.into_parts();
+        let attested_by = verifier.verify(&sha256(digest)).await?;
         Ok(attested_by.map(|info| Verified {
             info,
             // Keyless: the signer picks no key to warn about.

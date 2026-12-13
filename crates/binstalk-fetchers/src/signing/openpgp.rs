@@ -28,7 +28,7 @@ use pgp::{
 use rsa::traits::PublicKeyParts;
 use tracing::{debug, trace, warn};
 
-use super::Verified;
+use super::{Verified, weak_key::WeakKey};
 use crate::FetchError;
 
 type Hasher = Box<dyn digest::DynDigest + Send>;
@@ -148,9 +148,9 @@ fn verified(cert: &SignedPublicKey, key: &dyn Key) -> Verified {
         None => format!("OpenPGP key {fingerprint:X}"),
     };
     let weak_key = weak_key(key).map(|weak| {
-        format!(
-            "{weak} key {:X}; a P-384, P-521, Ed448 or post-quantum key is recommended",
-            key.fingerprint()
+        weak.warning(
+            format_args!("{:X}", key.fingerprint()),
+            "a P-384, P-521, Ed448 or post-quantum",
         )
     });
     Verified { info, weak_key }
@@ -325,21 +325,15 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     }
 }
 
-/// What `key` is, if it is an Ed25519, P-256, secp256k1 or under 3072-bit RSA
-/// or DSA key: such keys are accepted with a warning.
-fn weak_key(key: &dyn Key) -> Option<String> {
+/// What is weak about `key`, if anything: such keys are accepted with a
+/// warning.
+fn weak_key(key: &dyn Key) -> Option<WeakKey> {
     match key.public_params() {
-        PublicParams::RSA(params) => {
-            let bits = params.key.n().bits();
-            (bits < 3072).then(|| format!("a {bits}-bit RSA"))
-        }
-        PublicParams::DSA(params) => {
-            let bits = params.key.components().p().bits();
-            (bits < 3072).then(|| format!("a {bits}-bit DSA"))
-        }
-        PublicParams::ECDSA(EcdsaPublicParams::P256 { .. }) => Some("a P-256".into()),
-        PublicParams::ECDSA(EcdsaPublicParams::Secp256k1 { .. }) => Some("a secp256k1".into()),
-        PublicParams::EdDSALegacy(_) | PublicParams::Ed25519(_) => Some("an Ed25519".into()),
+        PublicParams::RSA(params) => WeakKey::rsa(params.key.n().bits()),
+        PublicParams::DSA(params) => WeakKey::dsa(params.key.components().p().bits()),
+        PublicParams::ECDSA(EcdsaPublicParams::P256 { .. }) => Some(WeakKey::P256),
+        PublicParams::ECDSA(EcdsaPublicParams::Secp256k1 { .. }) => Some(WeakKey::Secp256k1),
+        PublicParams::EdDSALegacy(_) | PublicParams::Ed25519(_) => Some(WeakKey::Ed25519),
         _ => None,
     }
 }
