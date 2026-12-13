@@ -62,6 +62,7 @@ impl GithubAttestationsVerifier {
     /// Look up the attestations of the data with `digest` and verify them.
     pub(super) async fn verify(&self, digest: &Sha256Hash) -> Result<Verified, FetchError> {
         let gh_api_client = &self.gh_api_client;
+        // The fetcher's own client: GhApiClient is built from it.
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
