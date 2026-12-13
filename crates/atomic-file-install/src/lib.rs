@@ -102,9 +102,10 @@ pub fn atomic_hard_link_file_noclobber(src: &Path, dst: &Path) -> io::Result<()>
 ///
 /// On Windows, a running `dst` can't be replaced atomically: it is moved
 /// aside to `.{name}.{random}.old` first, so `dst` is missing for a moment.
-/// That is in the temp dir, or in the dir of `dst` if the temp dir is on
-/// another volume. The old file is left there while it runs, to be removed
-/// by the next install that replaces it, or by Windows' temp file cleanup.
+/// That is in the temp dir, or in the dir of `dst` if it can't be moved
+/// there, such as to another volume. The old file is left there while it
+/// runs, to be removed by the next install that replaces a file of the same
+/// name, and maybe by Windows' temp file cleanup.
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
@@ -280,8 +281,9 @@ mod win {
     /// the next time a file replaces `dst`, if it is still running.
     ///
     /// As self-replace does, it is moved to the temp dir, which Windows'
-    /// temp file cleanup empties too, or else, on another volume, to a name
-    /// in the same dir that doesn't run from `PATH`.
+    /// temp file cleanup may empty too, or else, if it can't be moved there,
+    /// such as to another volume, to a name in the same dir that doesn't run
+    /// from `PATH`.
     ///
     /// `ReplaceFileW` does the same, but leaves `dst` behind as
     /// `{name}~RF{random}.TMP`, which nothing removes.
@@ -299,11 +301,12 @@ mod win {
 
         let prefix = moved_aside_prefix(dst)?;
         let mut builder = tempfile::Builder::new();
-        // Kept when dropped: it is the old `dst` until `src` is in its place.
         builder
             .prefix(&prefix)
             .rand_bytes(RANDOM_LEN)
             .suffix(MOVED_ASIDE_SUFFIX)
+            // Kept when dropped: it is the old `dst` until `src` is in its
+            // place.
             .disable_cleanup(true);
         let move_aside = |aside: &Path| fs::rename(dst, aside);
         let aside = match builder.make_in(env::temp_dir(), move_aside) {
@@ -362,21 +365,22 @@ mod win {
         let (Ok(dir), Ok(prefix)) = (parent(dst), moved_aside_prefix(dst)) else {
             return;
         };
-        let dirs = [env::temp_dir().as_path(), dir].map(fs::read_dir);
-        for entry in dirs.into_iter().flatten().flatten().flatten() {
-            let name = entry.file_name();
-            let is_moved_aside = name
-                .as_encoded_bytes()
-                .strip_prefix(prefix.as_encoded_bytes())
-                .and_then(|rest| rest.strip_suffix(MOVED_ASIDE_SUFFIX.as_bytes()))
-                .is_some_and(|random| {
-                    random.len() == RANDOM_LEN && random.iter().all(u8::is_ascii_alphanumeric)
-                });
-            if is_moved_aside {
-                let name = name.display();
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => debug!("Removed '{name}', which was moved aside before"),
-                    Err(err) => debug!("Failed to remove '{name}', which may still run: {err}"),
+        for entries in [env::temp_dir().as_path(), dir].map(fs::read_dir) {
+            for entry in entries.into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let is_moved_aside = name
+                    .as_encoded_bytes()
+                    .strip_prefix(prefix.as_encoded_bytes())
+                    .and_then(|rest| rest.strip_suffix(MOVED_ASIDE_SUFFIX.as_bytes()))
+                    .is_some_and(|random| {
+                        random.len() == RANDOM_LEN && random.iter().all(u8::is_ascii_alphanumeric)
+                    });
+                if is_moved_aside {
+                    let name = name.display();
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => debug!("Removed '{name}', which was moved aside before"),
+                        Err(err) => debug!("Failed to remove '{name}', which may still run: {err}"),
+                    }
                 }
             }
         }

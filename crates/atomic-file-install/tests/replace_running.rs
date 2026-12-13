@@ -95,9 +95,10 @@ fn installing_over_running_exes() {
     fs::create_dir(&pkg).unwrap();
     fs::create_dir(&dir).unwrap();
     // The temp dir that running exes are moved aside to, which is missing
-    // at first, as one on another volume can't be moved to.
+    // at first, as one that can't be moved to, such as on another volume.
     let temp = tmp.path().join("temp");
-    // SAFETY: the only other test, `sleep`, only runs in the copies.
+    // SAFETY: on Windows, std and Win32 serialize environment access, and
+    // this file only builds there; nothing else in this process reads `TMP`.
     unsafe { env::set_var("TMP", &temp) };
     assert_eq!(env::temp_dir(), temp);
     let (bin, alias) = (dir.join("bin.exe"), dir.join("alias.exe"));
