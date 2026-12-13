@@ -11,7 +11,7 @@ use crate::FetchError;
 mod github_attestations;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore;
-#[cfg(any(feature = "github-attestations", feature = "sigstore-signing"))]
+#[cfg(feature = "sigstore-signing")]
 mod sigstore_common;
 
 #[cfg(feature = "github-attestations")]

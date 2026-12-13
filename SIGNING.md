@@ -239,7 +239,7 @@ Without `--only-signed`, attestations are not looked up for such crates, to save
 Attestations are found by the package's digest, so they are looked up after the package is downloaded and extracted.
 A crate whose releases have no attestations is therefore downloaded before `--only-signed` rejects it and Binstall moves on to the next source.
 
-Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
+Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
 A build without it treats `algorithm = "github-attestations"` as an unsupported algorithm.
 
 ## Just-in-time signing

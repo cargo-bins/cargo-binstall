@@ -71,24 +71,20 @@ default = ["github-attestations", "openpgp-signing", "sigstore-signing", "ssh-si
 
 quickinstall = []
 
-# Sigstore bundle verification and its TUF-updated trusted roots, shared by
-# `github-attestations` and `sigstore-signing`: enabling it alone verifies
-# nothing.
-sigstore = [
-    "dep:aws-lc-rs",
-    "dep:directories",
-    "dep:serde_json",
-    "dep:sigstore-verify",
-]
-
-# Verify GitHub artifact attestations of GitHub release assets.
-github-attestations = ["sigstore"]
+# Verify GitHub artifact attestations of GitHub release assets. They are
+# Sigstore bundles, so this verifies Sigstore signatures too.
+github-attestations = ["sigstore-signing"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
 openpgp-signing = ["dep:pgp", "dep:digest", "dep:rsa"]
 
 # Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
-sigstore-signing = ["sigstore"]
+sigstore-signing = [
+    "dep:aws-lc-rs",
+    "dep:directories",
+    "dep:serde_json",
+    "dep:sigstore-verify",
+]
 
 # Verify SSH signatures (sshsig) of packages.
 ssh-signing = ["dep:signature", "dep:ssh-key"]
