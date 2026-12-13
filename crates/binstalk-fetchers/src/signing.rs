@@ -199,7 +199,9 @@ impl MinisignVerifier {
         // Refuse a signature by another key, or one that can't be streamed,
         // before the package is downloaded.
         pubkey.verify_stream(&signature).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Failed to setup stream verifier: {err}"))
+            FetchError::invalid_signature(format_args!(
+                "Signature does not match the package's public key: {err}"
+            ))
         })?;
 
         Ok(Self { pubkey, signature })
