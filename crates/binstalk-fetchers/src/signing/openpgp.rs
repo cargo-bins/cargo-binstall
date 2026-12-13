@@ -43,7 +43,8 @@ type Hasher = Box<dyn digest::DynDigest + Send>;
 const MAX_SIGNATURES: usize = 16;
 
 pub struct OpenPgpVerifier {
-    /// The certificates in the package's `pubkey` that aren't revoked.
+    /// The certificates in the package's `pubkey` that aren't revoked for
+    /// every signature.
     certs: Vec<SignedPublicKey>,
     signatures: Vec<Signature>,
     /// When the crate version was published, see [`Self::set_pubtime`].
@@ -66,23 +67,35 @@ impl OpenPgpVerifier {
 
     /// [`Self::new`], with the revocations of the keys that could have made
     /// `signature` where their owners publish them, see [`published`].
-    pub async fn with_published_revocations(
+    pub fn with_published_revocations(
         client: &Client,
         pubkey: &str,
         signature: &[u8],
+    ) -> impl Future<Output = Result<Self, FetchError>> {
+        Self::with_lookup(pubkey, signature, async |signers| {
+            published::published_keys(client, signers).await
+        })
+    }
+
+    /// [`Self::with_revocations`], with the keys `lookup` finds for the
+    /// certificates that could have made `signature`.
+    async fn with_lookup(
+        pubkey: &str,
+        signature: &[u8],
+        lookup: impl AsyncFnOnce(&[&SignedPublicKey]) -> Vec<SignedPublicKey>,
     ) -> Result<Self, FetchError> {
         let signers = signers(pubkey, signature);
         let signers: Vec<_> = signers.iter().collect();
-        let published = published::published_keys(client, &signers).await;
-        Self::with_revocations(pubkey, signature, &published)
+        let published_keys = lookup(&signers).await;
+        Self::with_revocations(pubkey, signature, &published_keys)
     }
 
-    /// The revocations in `published`, the keys as their owners publish
+    /// The revocations in `published_keys`, the keys as their owners publish
     /// them, apply to the keys in `pubkey` too, if made by them.
     fn with_revocations(
         pubkey: &str,
         signature: &[u8],
-        published: &[SignedPublicKey],
+        published_keys: &[SignedPublicKey],
     ) -> Result<Self, FetchError> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
         let mut certs = parse_certs(pubkey).map_err(|err| {
@@ -99,7 +112,7 @@ impl OpenPgpVerifier {
             }
             !revoked
         });
-        add_revocations(&mut certs, published);
+        add_revocations(&mut certs, published_keys);
         certs.retain(|cert| {
             let revoked = is_revoked(cert);
             if revoked {

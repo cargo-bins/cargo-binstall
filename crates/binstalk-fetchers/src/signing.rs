@@ -46,6 +46,7 @@ pub enum SignatureVerifier {
 impl SignatureVerifier {
     /// [`Self::new`], but OpenPGP keys are also looked up where their owners
     /// publish them, and the revocations found there apply.
+    #[cfg_attr(not(feature = "openpgp-signing"), expect(unused_variables))]
     pub async fn with_published_revocations(
         config: &PkgSigning,
         signature: &[u8],
@@ -59,10 +60,7 @@ impl SignatureVerifier {
                     .map(Box::new)
                     .map(Self::OpenPgp)
             }
-            _ => {
-                let _ = client;
-                Self::new(config, signature)
-            }
+            _ => Self::new(config, signature),
         }
     }
 

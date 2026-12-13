@@ -824,6 +824,27 @@ fn published_revocations() {
     }
 }
 
+/// The keys that could have made the signature are looked up, and the
+/// revocations found apply.
+#[tokio::test]
+async fn published_lookup() {
+    let f = &*FIXTURES;
+    let rsa = parse_certs(&f.rsa3072.key).unwrap()[0].fingerprint();
+    let verifier = OpenPgpVerifier::with_lookup(&f.two_certs, &f.rsa3072.sig, async |signers| {
+        let signers: Vec<_> = signers.iter().map(|cert| cert.fingerprint()).collect();
+        assert_eq!(signers, [rsa]);
+        Vec::new()
+    });
+    assert!(verifier.await.is_ok());
+
+    let revoked = &f.revoked;
+    let unrevoked = armored(&revoked.secret.to_public_key());
+    let verifier = OpenPgpVerifier::with_lookup(&unrevoked, &revoked.sig, async |_| {
+        parse_certs(&revoked.key).unwrap()
+    });
+    assert!(verifier.await.is_err());
+}
+
 /// Only the keys that could have made the signature are looked up.
 #[test]
 fn signers_of_signature() {
@@ -997,7 +1018,7 @@ fn revocation_combinations() {
             &unrevoked,
             &f.revoked_subkey.sig,
             &[&armored(&cert)]
-        ),);
+        ));
     }
 
     // Superseded, then compromised: the hard one wins.
@@ -1025,7 +1046,7 @@ fn revocation_combinations() {
         cert.details.revocation_signatures.push(s);
         let pubkey = armored(&cert);
         let sub = &secret.secret_subkeys[0].key;
-        assert!(accepted(&pubkey, &sign_with(sub, MESSAGE, at(0)), &[]),);
-        assert!(verifier(&pubkey, &sign_with(sub, MESSAGE, at(60)), &[]).is_err(),);
+        assert!(accepted(&pubkey, &sign_with(sub, MESSAGE, at(0)), &[]));
+        assert!(verifier(&pubkey, &sign_with(sub, MESSAGE, at(60)), &[]).is_err());
     }
 }
