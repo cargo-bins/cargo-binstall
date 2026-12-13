@@ -5,6 +5,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
+    num::NonZeroU32,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -68,17 +69,16 @@ pub trait ExtractFs {
 #[derive(Debug)]
 pub struct ExtractDir {
     root: PathBuf,
-    root_created: bool,
     keep: bool,
     files_written: u32,
-    pub(super) max_files: u32,
+    pub(super) max_files: NonZeroU32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
 }
 
 impl ExtractDir {
     /// How many files are written at most, far more than packages have.
-    pub const MAX_FILES: u32 = 10_000;
+    pub const MAX_FILES: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
     /// Extract to `root`, which is created when the first file is written,
     /// up to `limit`, such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
@@ -86,7 +86,6 @@ impl ExtractDir {
     pub fn new(root: &Path, limit: UnpackLimit) -> Self {
         Self {
             root: root.to_owned(),
-            root_created: false,
             keep: false,
             files_written: 0,
             max_files: Self::MAX_FILES,
@@ -194,16 +193,15 @@ impl ExtractFs for ExtractDir {
     }
 
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
-        if self.files_written == self.max_files {
+        if self.files_written == self.max_files.get() {
             return Err(io::Error::other(super::DownloadError::TooManyFiles {
-                limit: self.max_files,
+                limit: self.max_files.get(),
             }));
         }
-        self.files_written += 1;
-        if !self.root_created {
+        if self.files_written == 0 {
             fs::create_dir_all(&self.root)?;
-            self.root_created = true;
         }
+        self.files_written += 1;
         // A plain file, which `tempfile` would mark temporary on Windows,
         // for the bin installed as a hard link to it.
         let file = tempfile::Builder::new()
@@ -231,11 +229,8 @@ impl ExtractFs for ExtractDir {
         // symlinks, which would make each hard link cost a lookup the archive
         // can make slow.
         let entry = match self.extracted_files.entry(target.as_path()) {
-            Some(ExtractedFilesEntry::File(file) | ExtractedFilesEntry::HardLink { file, .. }) => {
-                ExtractedFilesEntry::HardLink {
-                    file: file.clone(),
-                    to: target.as_path().into(),
-                }
+            Some(ExtractedFilesEntry::File(file) | ExtractedFilesEntry::HardLink(file)) => {
+                ExtractedFilesEntry::HardLink(file.clone())
             }
             Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
             _ => {
@@ -324,7 +319,9 @@ mod tests {
     use binstalk_types::TempDir;
 
     use super::*;
-    use crate::download::{ExtractedFile, UnpackLimit};
+    use binstalk_types::{LinkKind, PackageFiles};
+
+    use crate::download::UnpackLimit;
 
     fn name(path: &str) -> EntryName {
         EntryName::new(Path::new(path)).unwrap()
@@ -415,7 +412,7 @@ mod tests {
     fn too_many_files_is_a_bomb() {
         let tmp = TempDir::new().unwrap();
         let mut dir = ExtractDir {
-            max_files: 3,
+            max_files: NonZeroU32::new(3).unwrap(),
             ..extract_dir(tmp.path())
         };
         for n in 0..3 {
@@ -443,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_links_name_what_they_link_to() {
+    fn hard_links_are_links_to_the_same_file() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
         dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
@@ -451,16 +448,12 @@ mod tests {
         dir.hard_link(&name("h"), &name("g")).unwrap();
 
         let files = dir.into_extracted_files();
-        assert!(matches!(
-            files.get_file(Path::new("f")),
-            Some(ExtractedFile::RegularFile(_))
-        ));
-        for (path, to) in [("g", "f"), ("h", "g")] {
-            assert_eq!(
-                files.get_file(Path::new(path)),
-                Some(ExtractedFile::HardLink(Path::new(to))),
-                "{path}"
-            );
+        let f = files.package_file(Path::new("f")).unwrap();
+        assert_eq!(f.link_kind, None);
+        for path in ["g", "h"] {
+            let link = files.package_file(Path::new(path)).unwrap();
+            assert_eq!(link.link_kind, Some(LinkKind::HardLink), "{path}");
+            assert!(Arc::ptr_eq(&link.source, &f.source), "{path}");
         }
     }
 

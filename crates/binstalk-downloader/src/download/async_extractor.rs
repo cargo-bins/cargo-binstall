@@ -347,7 +347,7 @@ mod tests {
 
         let tmp = binstalk_types::TempDir::new().unwrap();
         let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::DEFAULT);
-        dir.max_files = 2;
+        dir.max_files = std::num::NonZeroU32::new(2).unwrap();
         let err = extract_tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
             .await
             .unwrap_err();

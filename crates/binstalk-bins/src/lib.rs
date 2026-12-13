@@ -132,7 +132,10 @@ pub fn link_bins(mut bin_files: Vec<BinFile>) -> Vec<BinFile> {
 
     let mut roots: Vec<BinFile> = Vec::with_capacity(bin_files.len());
     for bin in bin_files {
-        match (roots.iter_mut()).find(|root| Arc::ptr_eq(&root.source, &bin.source)) {
+        match roots
+            .iter_mut()
+            .find(|root| Arc::ptr_eq(&root.source, &bin.source))
+        {
             Some(root) => root.add_link(bin),
             None => roots.push(bin),
         }

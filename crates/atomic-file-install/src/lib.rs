@@ -26,7 +26,7 @@ fn parent(p: &Path) -> io::Result<&Path> {
 /// A new file at a random name in `dir`, made by `make`, which fails with
 /// `AlreadyExists` if the name is taken, to try another. Removed when
 /// dropped.
-fn temp_path_in(dir: &Path, make: impl FnMut(&Path) -> io::Result<()>) -> io::Result<TempPath> {
+fn temp_path_in(dir: &Path, make: &mut dyn FnMut(&Path) -> io::Result<()>) -> io::Result<TempPath> {
     tempfile::Builder::new()
         .make_in(dir, make)
         .map(NamedTempFile::into_temp_path)
@@ -57,7 +57,7 @@ fn copy_file(src: &Path, to: &Path) -> io::Result<()> {
 
 /// A copy of `src` next to `dst`.
 fn copy_to_tempfile(src: &Path, dst: &Path) -> io::Result<TempPath> {
-    temp_path_in(parent(dst)?, |path| copy_file(src, path))
+    temp_path_in(parent(dst)?, &mut |path| copy_file(src, path))
 }
 
 /// Install a file, this fails if the `dst` already exists.
@@ -156,7 +156,7 @@ pub fn atomic_hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
     // Next to `dst`, so that it is moved there by a rename, and nothing is
     // written next to `src`, which may not be writable. Removed when dropped
     // if it is not moved.
-    let link = temp_path_in(parent(dst)?, |link| {
+    let link = temp_path_in(parent(dst)?, &mut |link| {
         debug!("Hard linking '{}' to '{}'", src.display(), link.display());
         match fs::hard_link(src, link) {
             Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
@@ -200,7 +200,7 @@ pub fn atomic_symlink_file_noclobber(dest: &Path, link: &Path) -> io::Result<()>
 pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
     // Next to `link`, so that it is moved there by a rename. Removed when
     // dropped if it is not moved.
-    let symlink = temp_path_in(parent(link)?, |temp_path| {
+    let symlink = temp_path_in(parent(link)?, &mut |temp_path| {
         debug!(
             "Creating symlink '{}' to file '{}'",
             temp_path.display(),

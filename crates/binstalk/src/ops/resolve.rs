@@ -1,6 +1,7 @@
 use std::{borrow::Cow, collections::BTreeSet, io, iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
+    PackageFiles,
     cargo_toml_binstall::{BinaryMeta, Strategy},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
@@ -378,7 +379,7 @@ fn collect_bin_files(
             let sole_root_dir = extracted_files
                 .get_dir(Path::new("."))
                 .and_then(|names| names.exactly_one().ok())
-                .filter(|name| extracted_files.get_dir(Path::new(name)).is_some())
+                .filter(|name| extracted_files.has_dir(Path::new(name)))
                 .and_then(|name| name.to_str());
             bins::infer_bin_dir_template(&bin_data, extracted_files, sole_root_dir)
         });
