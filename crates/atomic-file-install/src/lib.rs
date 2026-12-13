@@ -30,7 +30,12 @@ fn temp_path_in(dir: &Path, make: impl FnMut(&Path) -> io::Result<()>) -> io::Re
     tempfile::Builder::new()
         .make_in(dir, make)
         .map(NamedTempFile::into_temp_path)
-        .map_err(|err| io::Error::new(err.kind(), format!("{err} in '{}'", dir.display())))
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("{err}, while making a temp file in '{}'", dir.display()),
+            )
+        })
 }
 
 /// Reflink or copy `src` to `to`, with its permissions. `to` is removed if
@@ -127,8 +132,7 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
         }
 
         // src and dst is not on the same filesystem/mountpoint.
-        // Fallback to creating NamedTempFile on the parent dir of
-        // dst.
+        // Fallback to a copy in the parent dir of dst.
 
         persist(copy_to_tempfile(src, dst)?, dst)?;
     } else {
@@ -288,6 +292,10 @@ mod tests {
     use super::*;
 
     /// As across file systems, where a hard link can't be made.
+    ///
+    /// `fs::copy` and reflink-copy already copy the mode on unix, so this
+    /// guards against a change of `copy_file` rather than testing its
+    /// `set_permissions`, which is for platforms or copies that don't.
     #[test]
     fn copies_keep_the_permissions() {
         let tmp = tempfile::tempdir().unwrap();
