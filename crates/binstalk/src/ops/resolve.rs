@@ -463,9 +463,13 @@ But since it requires features {features}, this bin is ignored."
 
 /// `bin_files`, with the bins of the same file in the package, such as a
 /// multicall binary under several names, added with
-/// [`bins::BinFile::add_link`] to the first one that isn't a link in the
-/// package, or else to the first one, so that they are installed as links
-/// to it: a symlink if the bin is one in the package, or else a hard link.
+/// [`bins::BinFile::add_link`] to one of them, so that they are installed as
+/// links to it.
+///
+/// That one is the first that is a file in the package, or else a hard link,
+/// or else a symlink, so that symlinks in the package stay symlinks. The
+/// others are symlinks to it if they are symlinks in the package, or else
+/// hard links.
 fn link_bin_files(
     bin_files: Vec<bins::BinFile>,
     extracted_files: &ExtractedFiles,
@@ -480,11 +484,18 @@ fn link_bin_files(
             (kind, bin)
         })
         .collect();
-    bin_files.sort_by_key(|(kind, _)| kind.is_some());
+    bin_files.sort_by_key(|(kind, _)| match kind {
+        None => 0,
+        Some(bins::LinkKind::HardLink) => 1,
+        Some(bins::LinkKind::Symlink) => 2,
+    });
 
     let mut roots: Vec<bins::BinFile> = Vec::with_capacity(bin_files.len());
     for (kind, bin) in bin_files {
         match roots.iter_mut().find(|root| root.source() == bin.source()) {
+            // No kind only if both are files in the package, which are the
+            // same file only if one was linked to before it was replaced, as
+            // in a tar appended to.
             Some(root) => root.add_link(kind.unwrap_or(bins::LinkKind::HardLink), bin),
             None => roots.push(bin),
         }
@@ -896,7 +907,7 @@ mod link_tests {
                 linked(&bins, bin_dir),
                 [
                     "cat[]",
-                    "multi[Symlink ls[], Symlink rm[], HardLink cp[], Symlink other[]]"
+                    "multi[HardLink cp[], Symlink ls[], Symlink rm[], Symlink other[]]"
                 ],
                 "{bin_dir}"
             );
@@ -904,10 +915,10 @@ mod link_tests {
     }
 
     #[test]
-    fn bins_of_one_file_are_added_to_the_first_if_all_are_links() {
+    fn bins_of_one_file_are_added_to_a_hard_link_before_a_symlink() {
         assert_eq!(
             linked(&["ls", "rm", "cp", "cat", "other"], "pkg-1.0/{ bin }"),
-            ["cat[]", "ls[Symlink rm[], HardLink cp[], Symlink other[]]"]
+            ["cat[]", "cp[Symlink ls[], Symlink rm[], Symlink other[]]"]
         );
     }
 }

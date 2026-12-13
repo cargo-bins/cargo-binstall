@@ -223,8 +223,8 @@ pub struct BinFile {
     ///
     /// They are created whether or not `link` is.
     pub aliases: Vec<PathBuf>,
-    /// The bins that are links to this one in the package, installed with it
-    /// as the same kind of link to it.
+    /// The bins of the same file in the package, installed with this one as
+    /// links of their kind to it.
     links: Vec<(LinkKind, BinFile)>,
 }
 
@@ -392,7 +392,7 @@ impl BinFile {
         self.links.push((kind, bin));
     }
 
-    /// The bins that are links to this one, from [`BinFile::add_link`].
+    /// The bins installed as links to this one, from [`BinFile::add_link`].
     pub fn links(&self) -> &[(LinkKind, BinFile)] {
         &self.links
     }
