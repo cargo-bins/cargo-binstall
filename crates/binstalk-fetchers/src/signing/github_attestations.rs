@@ -15,9 +15,7 @@
 //! [`actions/attest`]: https://github.com/actions/attest
 
 use aws_lc_rs::digest;
-use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiError, GhRelease};
-use bytes::Bytes;
 use serde_json::Value;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
@@ -29,7 +27,8 @@ use tracing::{debug, error};
 
 use super::{
     Verified,
-    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
+    hashing::Hashing,
+    sigstore_common::{SLSA_PROVENANCE, trusted_root, verify_bundle},
 };
 use crate::{FetchError, gh_api_rate_limit_wait};
 
@@ -56,16 +55,12 @@ impl GithubAttestationsVerifier {
         }
     }
 
-    pub fn data_verifier(&self) -> GithubAttestationsDataVerifier<'_> {
-        GithubAttestationsDataVerifier {
-            verifier: self,
-            context: digest::Context::new(&digest::SHA256),
-        }
+    pub(super) fn data_verifier(&self) -> Hashing<'_, Self> {
+        Hashing::new(self, &digest::SHA256)
     }
 
-    /// Verify the attestations of the data with `digest`, returning what
-    /// attested it.
-    async fn verify(&self, digest: &Sha256Hash) -> Result<String, FetchError> {
+    /// Look up the attestations of the data with `digest` and verify them.
+    pub(super) async fn verify(&self, digest: &Sha256Hash) -> Result<Verified, FetchError> {
         let gh_api_client = &self.gh_api_client;
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
@@ -109,7 +104,13 @@ impl GithubAttestationsVerifier {
                 self.attested_by(&bundle, digest, root)
             };
             match attested_by.await {
-                Ok(attested_by) => return Ok(attested_by),
+                Ok(info) => {
+                    return Ok(Verified {
+                        info,
+                        // Keyless: the signer picks no key to warn about.
+                        weak_key: None,
+                    });
+                }
                 Err(reason) => {
                     debug!("Rejected a GitHub attestation of the package: {reason}");
                     reasons.push(reason);
@@ -212,29 +213,6 @@ impl GithubAttestationsVerifier {
             identity.unwrap_or("an unknown identity"),
             issuer.unwrap_or("an unknown issuer"),
         ))
-    }
-}
-
-pub struct GithubAttestationsDataVerifier<'a> {
-    verifier: &'a GithubAttestationsVerifier,
-    context: digest::Context,
-}
-
-impl DataVerifier for GithubAttestationsDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        self.context.update(data);
-    }
-}
-
-impl GithubAttestationsDataVerifier<'_> {
-    /// Look up the attestations of the data and verify them.
-    pub async fn finish(self) -> Result<Verified, FetchError> {
-        let attested_by = self.verifier.verify(&sha256(self.context)).await?;
-        Ok(Verified {
-            info: attested_by,
-            // Keyless: the signer picks no key to warn about.
-            weak_key: None,
-        })
     }
 }
 

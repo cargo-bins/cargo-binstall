@@ -11,27 +11,31 @@ use crate::FetchError;
 
 #[cfg(feature = "github-attestations")]
 mod github_attestations;
+#[cfg(any(feature = "sigstore-signing", feature = "ssh-signing"))]
+mod hashing;
+#[cfg(feature = "openpgp-signing")]
+mod openpgp;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore_common;
-
-#[cfg(feature = "github-attestations")]
-use github_attestations::GithubAttestationsDataVerifier;
-#[cfg(feature = "github-attestations")]
-pub use github_attestations::GithubAttestationsVerifier;
-#[cfg(feature = "sigstore-signing")]
-use sigstore::SigstoreDataVerifier;
-#[cfg(feature = "sigstore-signing")]
-pub use sigstore::SigstoreVerifier;
 #[cfg(feature = "ssh-signing")]
 mod ssh;
-#[cfg(feature = "ssh-signing")]
-use ssh::{SshDataVerifier, SshVerifier};
-#[cfg(feature = "openpgp-signing")]
-mod openpgp;
+#[cfg(any(feature = "ssh-signing", feature = "openpgp-signing"))]
+mod weak_key;
+
+#[cfg(feature = "github-attestations")]
+pub use github_attestations::GithubAttestationsVerifier;
+#[cfg(any(feature = "sigstore-signing", feature = "ssh-signing"))]
+use hashing::Hashing;
 #[cfg(feature = "openpgp-signing")]
 use openpgp::{OpenPgpDataVerifier, OpenPgpVerifier};
+#[cfg(feature = "sigstore-signing")]
+pub use sigstore::SigstoreVerifier;
+#[cfg(feature = "sigstore-signing")]
+use sigstore_common::sha256;
+#[cfg(feature = "ssh-signing")]
+use ssh::SshVerifier;
 
 pub enum SignatureVerifier {
     Noop,
@@ -281,11 +285,11 @@ enum SignatureDataVerifier<'a> {
     /// Boxed as its hasher's state is the largest by far.
     Minisign(Box<MinisignDataVerifier<'a>>),
     #[cfg(feature = "github-attestations")]
-    GithubAttestations(GithubAttestationsDataVerifier<'a>),
+    GithubAttestations(Hashing<'a, GithubAttestationsVerifier>),
     #[cfg(feature = "sigstore-signing")]
-    Sigstore(SigstoreDataVerifier<'a>),
+    Sigstore(Hashing<'a, SigstoreVerifier>),
     #[cfg(feature = "ssh-signing")]
-    Ssh(SshDataVerifier<'a>),
+    Ssh(Hashing<'a, SshVerifier>),
     #[cfg(feature = "openpgp-signing")]
     OpenPgp(OpenPgpDataVerifier<'a>),
 }
@@ -298,11 +302,20 @@ impl SignatureDataVerifier<'_> {
             Self::Noop => Ok(None),
             Self::Minisign(v) => v.finish().map(Some),
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.finish().await.map(Some),
+            Self::GithubAttestations(v) => {
+                let (verifier, digest) = v.finish();
+                verifier.verify(&sha256(digest)).await.map(Some)
+            }
             #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(v) => v.finish().map(Some),
+            Self::Sigstore(v) => {
+                let (verifier, digest) = v.finish();
+                verifier.verify(&sha256(digest)).map(Some)
+            }
             #[cfg(feature = "ssh-signing")]
-            Self::Ssh(v) => v.finish().map(Some),
+            Self::Ssh(v) => {
+                let (verifier, digest) = v.finish();
+                verifier.verify(digest.as_ref()).map(Some)
+            }
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(v) => v.finish().map(Some),
         }
