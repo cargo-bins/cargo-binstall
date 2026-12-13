@@ -763,6 +763,18 @@ fn malformed() {
     assert!(OpenPgpVerifier::new(key, &sig[..sig.len() - 1]).is_err());
     assert!(OpenPgpVerifier::new("", sig).is_err());
     assert!(OpenPgpVerifier::new(&key.replace("PUBLIC KEY", "PRIVATE KEY"), sig).is_err());
+    // rPGP also reads a key from an ARMORED FILE block (`gpg --enarmor`).
+    assert!(OpenPgpVerifier::new(&key.replace("PUBLIC KEY BLOCK", "ARMORED FILE"), sig).is_ok());
+    // An armored signature must be a SIGNATURE block.
+    let armored = DetachedSignature::from_bytes(&**sig)
+        .unwrap()
+        .to_armored_string(ArmorOptions::default())
+        .unwrap();
+    assert!(OpenPgpVerifier::new(key, armored.as_bytes()).is_ok());
+    let message = armored.replace("PGP SIGNATURE", "PGP MESSAGE");
+    assert!(OpenPgpVerifier::new(key, message.as_bytes()).is_err());
+    let file = armored.replace("PGP SIGNATURE", "PGP ARMORED FILE");
+    assert!(OpenPgpVerifier::new(key, file.as_bytes()).is_err());
     // A minisign signature.
     assert!(OpenPgpVerifier::new(key, b"untrusted comment: x\nRUQ=\n").is_err());
 }
