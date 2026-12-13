@@ -88,8 +88,8 @@ install "$1" "$root/v1.15.0/Cargo.toml"
 exit_code="$?"
 set -e
 
-if [ "$exit_code" = 0 ]; then
-    echo "Expected a misspelled github-attestations to fail"
+if [ "$exit_code" != 94 ]; then
+    echo "Expected a misspelled github-attestations to fail with exit code 94, got $exit_code"
     exit 1
 fi
 grep -F "setting is misspelled or from a newer Binstall" "$log"

@@ -184,8 +184,8 @@ impl super::Fetcher for GhCrateMeta {
 
     async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>, FetchError> {
         let meta = &self.target_data.meta;
-        // Signed with an algorithm from a newer Binstall: refuse before any
-        // request.
+        // Signed with an algorithm, or asking for GitHub attestations in a
+        // way, from a newer Binstall: refuse before any request.
         if self.signature_policy == SignaturePolicy::Require
             && meta
                 .signing

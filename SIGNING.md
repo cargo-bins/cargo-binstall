@@ -208,8 +208,10 @@ github-attestations = true
 
 Binstall then accepts the package only if both its signature and one of its attestations verify, so a forged package needs both the signing key and control of the repository's releases or GitHub Actions.
 It does not help if the crate's metadata on crates.io is compromised, since that holds both the key and the setting.
-With `algorithm = "github-attestations"`, the setting changes nothing.
+With `algorithm = "github-attestations"`, `true` and `"if-present"` change nothing.
 Binstall older than 1.31 ignores `github-attestations` and checks only the signature.
+Any other value makes Binstall refuse the crate's own package, unless `--skip-signatures` is used, and move on to the next source, so that a typo doesn't go unnoticed.
+Put values from newer Binstall versions in a `cfg(binstall_version_at_least)` override.
 
 With `github-attestations = "if-present"`, the attestations are checked only if the package has any: if it has none, or they can't be looked up, only the signature is checked.
 If it has some, one of them must verify, so the package is refused if it only has attestations Binstall doesn't accept, such as SBOMs, or ones its built-in trusted roots are too old for.
@@ -218,8 +220,6 @@ It only catches a package swapped for another one whose attestations don't match
 A package from another release that also has provenance from the repository's workflows still passes, as it would with `true`.
 Use `true` to require them.
 It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 5 s, the attestations are skipped.
-Any other value refuses the package, so that a misspelling isn't silently ignored, but it doesn't break parsing, so newer values can go in a `cfg(binstall_version_at_least)` override.
-
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.
 

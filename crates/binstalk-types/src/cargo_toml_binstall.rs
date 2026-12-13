@@ -344,7 +344,8 @@ pub enum GithubAttestations {
     Required,
     /// Any other string: a value from a newer Binstall, or a typo. Parsed so
     /// that a newer value in a `cfg(binstall_version_at_least)` override
-    /// doesn't fail the whole manifest.
+    /// doesn't fail the whole manifest; the package is refused if it is in
+    /// effect.
     Unknown,
 }
 
