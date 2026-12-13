@@ -217,10 +217,9 @@ impl ExtractFs for ExtractDir {
         // symlinks, which would make each hard link cost a lookup the archive
         // can make slow.
         let entry = match self.extracted_files.entry(target.as_path()) {
-            // A link to a link links to the same name, so that each links
-            // to the first name of the file.
-            Some(&ExtractedFilesEntry::File(n)) => self.hard_link_entry(n, target.as_path().into()),
-            Some(ExtractedFilesEntry::HardLink { n, to }) => self.hard_link_entry(*n, to.clone()),
+            Some(&(ExtractedFilesEntry::File(n) | ExtractedFilesEntry::HardLink { n, .. })) => {
+                self.hard_link_entry(n, target.as_path().into())
+            }
             Some(ExtractedFilesEntry::Symlink(to)) => ExtractedFilesEntry::Symlink(to.clone()),
             _ => {
                 warn!(
@@ -414,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_links_lead_to_the_first_name_of_the_file() {
+    fn hard_links_name_what_they_link_to() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
         dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
@@ -426,10 +425,10 @@ mod tests {
             files.get_file(Path::new("f")),
             Some(ExtractedFile::RegularFile(_))
         ));
-        for path in ["g", "h"] {
+        for (path, to) in [("g", "f"), ("h", "g")] {
             assert_eq!(
                 files.get_file(Path::new(path)),
-                Some(ExtractedFile::HardLink(Path::new("f"))),
+                Some(ExtractedFile::HardLink(Path::new(to))),
                 "{path}"
             );
         }

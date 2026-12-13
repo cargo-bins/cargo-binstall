@@ -19,7 +19,7 @@ pub(super) enum ExtractedFilesEntry {
     /// A file, stored on disk as the `n`th file written.
     File(u32),
     /// Another name of the `n`th file written, made by a hard link to the
-    /// entry `to`, the name it had before if that was a hard link too.
+    /// entry `to`.
     HardLink { n: u32, to: Box<Path> },
     /// A symlink to the entry at this path.
     Symlink(Box<Path>),
@@ -43,12 +43,9 @@ pub enum ExtractedFile<'a> {
     RegularFile(PathBuf),
     /// A symlink to this path in the package, which may lead anywhere.
     Symlink(&'a Path),
-    /// Another name of the regular file at this path in the package, made
-    /// by a hard link to it, or to another name of it.
-    ///
-    /// Only while that first name of the file is still there: names linked
-    /// to it after it was replaced, as in a tar appended to, are each a
-    /// [`ExtractedFile::RegularFile`] instead.
+    /// Another name of a regular file, made by a hard link to the entry at
+    /// this path in the package, which may have been replaced since, as in a
+    /// tar appended to.
     HardLink(&'a Path),
 }
 
@@ -212,12 +209,7 @@ impl ExtractedFiles {
         Some(match self.entries.get(path.as_os_str())? {
             ExtractedFilesEntry::Dir => return None,
             ExtractedFilesEntry::File(n) => ExtractedFile::RegularFile(self.stored_at(*n)),
-            // Unless that name has been replaced since, so that it can't lead
-            // back here.
-            ExtractedFilesEntry::HardLink { n, to } => match self.entries.get(to.as_os_str()) {
-                Some(ExtractedFilesEntry::File(m)) if m == n => ExtractedFile::HardLink(to),
-                _ => ExtractedFile::RegularFile(self.stored_at(*n)),
-            },
+            ExtractedFilesEntry::HardLink { to, .. } => ExtractedFile::HardLink(to),
             ExtractedFilesEntry::Symlink(to) => ExtractedFile::Symlink(to),
         })
     }
@@ -349,36 +341,22 @@ mod tests {
     }
 
     #[test]
-    fn hard_links_are_found_while_the_name_they_link_to_is_there() {
-        let mut files = files(&[("f", None), ("g", None)]);
-        let link = |to: &str| ExtractedFilesEntry::HardLink {
+    fn hard_links_keep_their_file() {
+        let mut files = files(&[("f", None)]);
+        let link = ExtractedFilesEntry::HardLink {
             n: 0,
-            to: Path::new(to).into(),
+            to: Path::new("f").into(),
         };
-        add(&mut files, "h", link("f")).unwrap();
-        add(&mut files, "i", link("f")).unwrap();
-
-        for path in ["h", "i"] {
-            assert_eq!(
-                files.get_file(Path::new(path)),
-                Some(ExtractedFile::HardLink(Path::new("f"))),
-                "{path}"
-            );
-            assert_eq!(stored_file(&files, path).as_deref(), Some("0"), "{path}");
-        }
-
-        // `f` is another file now, so `h` is a file of its own.
+        add(&mut files, "h", link).unwrap();
+        // `f` is another file now, but `h` is still the one it was.
         add(&mut files, "f", ExtractedFilesEntry::File(1)).unwrap();
+
         assert_eq!(
             files.get_file(Path::new("h")),
-            Some(ExtractedFile::RegularFile(PathBuf::from("0")))
+            Some(ExtractedFile::HardLink(Path::new("f")))
         );
-        // Nor does a link to itself lead anywhere else.
-        add(&mut files, "g", link("g")).unwrap();
-        assert_eq!(
-            files.get_file(Path::new("g")),
-            Some(ExtractedFile::RegularFile(PathBuf::from("0")))
-        );
+        assert_eq!(stored_file(&files, "h").as_deref(), Some("0"));
+        assert_eq!(stored_file(&files, "f").as_deref(), Some("1"));
     }
 
     #[test]

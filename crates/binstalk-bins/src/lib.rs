@@ -114,6 +114,25 @@ pub fn check_aliases_unique(bin_files: &[BinFile]) -> Result<(), Error> {
         })
 }
 
+/// `bin_files`, with the bins of the same file in the package, such as a
+/// multicall binary under several names, added with [`BinFile::add_link`] to
+/// one of them, so that they are installed as links to it.
+///
+/// That one is the first that is a file in the package, or else a hard link,
+/// or else a symlink, so that symlinks in the package stay symlinks.
+pub fn link_bins(mut bin_files: Vec<BinFile>) -> Vec<BinFile> {
+    bin_files.sort_by_key(BinFile::link_kind);
+
+    let mut roots: Vec<BinFile> = Vec::with_capacity(bin_files.len());
+    for bin in bin_files {
+        match roots.iter_mut().find(|root| root.source == bin.source) {
+            Some(root) => root.add_link(bin),
+            None => roots.push(bin),
+        }
+    }
+    roots
+}
+
 /// Path of the file `name` with `binary_ext` appended, in `install_path`.
 ///
 /// The extension is appended rather than set with [`PathBuf::set_extension`],
@@ -202,12 +221,23 @@ pub fn infer_bin_dir_template(
         .unwrap_or(default_bin_dir_template)
 }
 
-/// How a bin is a link to another one in the package, as in
-/// [`BinFile::add_link`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// How a bin is a link to another file in the package.
+///
+/// Ordered by how much it is a file of its own, as [`link_bins`] picks the
+/// bin to link others to by it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LinkKind {
-    Symlink,
     HardLink,
+    Symlink,
+}
+
+/// A file in the extracted package, as [`BinFile::new`] looks it up.
+#[derive(Clone, Debug)]
+pub struct PackageFile {
+    /// Where it is on disk, as a plain file, following symlinks.
+    pub source: PathBuf,
+    /// How it is a link in the package, if it is one.
+    pub link_kind: Option<LinkKind>,
 }
 
 pub struct BinFile {
@@ -223,9 +253,11 @@ pub struct BinFile {
     ///
     /// They are created whether or not `link` is.
     pub aliases: Vec<PathBuf>,
+    /// How the binary is a link in the package, if it is one.
+    link_kind: Option<LinkKind>,
     /// The bins of the same file in the package, installed with this one as
-    /// links of their kind to it.
-    links: Vec<(LinkKind, BinFile)>,
+    /// links to it, of their [`BinFile::link_kind`], or hard links.
+    links: Vec<BinFile>,
 }
 
 impl BinFile {
@@ -234,16 +266,15 @@ impl BinFile {
     /// * `has_dir` - returns true if the path is a dir in the extracted
     ///   archive. If the rendered `tt` is one, the binary is looked up in
     ///   it as `{ bin }{ binary-ext }`.
-    /// * `get_file` - returns where the file at the path in the extracted
-    ///   archive is on disk, as a plain file, which the binary is installed
-    ///   from, or `None` if there is no such file, which makes this return
-    ///   [`Error::BinFileNotFound`].
+    /// * `get_file` - returns the file at the path in the extracted archive,
+    ///   which the binary is installed from, or `None` if there is no such
+    ///   file, which makes this return [`Error::BinFileNotFound`].
     pub fn new(
         data: &Data<'_>,
         base_name: &str,
         tt: &Template<'_>,
         has_dir: &mut dyn FnMut(&Path) -> bool,
-        get_file: &mut dyn FnMut(&Path) -> Option<PathBuf>,
+        get_file: &mut dyn FnMut(&Path) -> Option<PackageFile>,
         no_symlinks: bool,
         aliases: &[CompactString],
     ) -> Result<Self, Error> {
@@ -320,14 +351,17 @@ impl BinFile {
             .map(|alias| install_file_path(data.install_path, alias, binary_ext))
             .collect();
 
+        let PackageFile { source, link_kind } = get_file(&archive_source_path)
+            .ok_or_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
+
         Ok(Self {
             base_name: format_compact!("{base_name}{binary_ext}"),
-            source: get_file(&archive_source_path)
-                .ok_or_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?,
+            source,
             archive_source_path,
             dest,
             link,
             aliases,
+            link_kind,
             links: Vec::new(),
         })
     }
@@ -382,26 +416,32 @@ impl BinFile {
         Ok(source)
     }
 
-    /// Make `bin` a link to this bin, as it is in the package, so that the
-    /// binary is stored once when installed under several names, such as a
-    /// multicall one, even if the package is on another file system.
+    /// How the binary is a link in the package, if it is one.
+    pub fn link_kind(&self) -> Option<LinkKind> {
+        self.link_kind
+    }
+
+    /// Install `bin`, a bin of the same file in the package, with this one,
+    /// as a link to it, so that the binary is stored once when installed
+    /// under several names, such as a multicall one, even if the package is
+    /// on another file system.
     ///
-    /// It is installed with this bin, as a `kind` link to it, falling back to
-    /// a hard link, then a copy, when that can't be made.
-    pub fn add_link(&mut self, kind: LinkKind, bin: BinFile) {
-        self.links.push((kind, bin));
+    /// The link is a symlink if `bin` is one in the package, or else a hard
+    /// link, falling back to a hard link, then a copy, when that can't be
+    /// made. The links of `bin` become links to this one too.
+    pub fn add_link(&mut self, mut bin: BinFile) {
+        self.links.append(&mut bin.links);
+        self.links.push(bin);
     }
 
     /// The bins installed as links to this one, from [`BinFile::add_link`].
-    pub fn links(&self) -> &[(LinkKind, BinFile)] {
+    pub fn links(&self) -> &[BinFile] {
         &self.links
     }
 
-    /// This bin, then the bins that are links to it, and the bins that are
-    /// links to those, and so on.
-    pub fn iter(&self) -> Box<dyn Iterator<Item = &BinFile> + '_> {
-        let links = self.links.iter().flat_map(|(_, bin)| bin.iter());
-        Box::new(iter::once(self).chain(links))
+    /// This bin, then the bins installed as links to it.
+    pub fn iter(&self) -> impl Iterator<Item = &BinFile> {
+        iter::once(self).chain(&self.links)
     }
 
     /// Install the binary, then the bins that are links to it.
@@ -449,8 +489,8 @@ impl BinFile {
         hard_link: LinkFp,
         extra_msg: &str,
     ) -> Result<(), Error> {
-        for (kind, bin) in &self.links {
-            match kind {
+        for bin in &self.links {
+            match bin.link_kind.unwrap_or(LinkKind::HardLink) {
                 LinkKind::Symlink => {
                     let to = self.link_dest();
                     debug!(
@@ -469,7 +509,6 @@ impl BinFile {
                     hard_link(&self.dest, &bin.dest)?;
                 }
             }
-            bin.install_links(symlink, hard_link, extra_msg)?;
         }
 
         Ok(())
@@ -588,6 +627,14 @@ impl fmt::Display for OptionalLazyFormat<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file of its own at `source`.
+    fn package_file(source: PathBuf) -> PackageFile {
+        PackageFile {
+            source,
+            link_kind: None,
+        }
+    }
 
     #[test]
     fn infer_bin_dir() {
@@ -712,7 +759,11 @@ mod tests {
                 &tt,
                 &mut |_| false,
                 // Next to the install dir, as `aliases_are_relative_symlinks` has it.
-                &mut |_| Some(install_path.with_file_name("pkg").join("mycrate")),
+                &mut |_| {
+                    Some(package_file(
+                        install_path.with_file_name("pkg").join("mycrate"),
+                    ))
+                },
                 no_symlinks,
                 &aliases,
             )
@@ -768,7 +819,7 @@ mod tests {
                     "mycrate",
                     &tt,
                     &mut |_| false,
-                    &mut |p| Some(p.to_owned()),
+                    &mut |p| Some(package_file(p.to_owned())),
                     true,
                     &[],
                 )
@@ -844,7 +895,7 @@ mod tests {
                     name,
                     &tt,
                     &mut |_| false,
-                    &mut |p| Some(p.to_owned()),
+                    &mut |p| Some(package_file(p.to_owned())),
                     no_symlinks,
                     &aliases,
                 )
@@ -960,7 +1011,7 @@ mod tests {
                 "mybin",
                 &tt,
                 &mut has_dir,
-                &mut |p| Some(p.to_owned()),
+                &mut |p| Some(package_file(p.to_owned())),
                 true,
                 &[],
             )
@@ -1059,8 +1110,65 @@ mod tests {
             }
         }
 
-        /// Bins that are links to another one in the package are installed
-        /// as the same kind of link to it, clobbering or not, rather than as
+        fn data(install: &Path) -> Data<'_> {
+            Data {
+                name: "mycrate",
+                target: "x86_64-unknown-linux-gnu",
+                version: "1.2.3",
+                repo: None,
+                meta: PkgMeta::default(),
+                install_path: install,
+                target_related_info: &NoValues,
+            }
+        }
+
+        /// A bin `name` installed from `source`, which is a `kind` link in the
+        /// package.
+        fn bin(install: &Path, name: &str, source: &Path, kind: Option<LinkKind>) -> BinFile {
+            BinFile::new(
+                &data(install),
+                name,
+                &Template::parse("{ bin }").unwrap(),
+                &mut |_| false,
+                &mut |_| {
+                    Some(PackageFile {
+                        source: source.to_owned(),
+                        link_kind: kind,
+                    })
+                },
+                true,
+                &[],
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn bins_of_one_file_are_linked_to_the_one_most_a_file() {
+            let names = |bins: &[BinFile]| {
+                (bins.iter())
+                    .map(|bin| bin.iter().map(|bin| &*bin.base_name).join(" "))
+                    .collect::<Vec<_>>()
+            };
+            let (a, b) = (Path::new("a"), Path::new("b"));
+            let bins = link_bins(vec![
+                bin(a, "ls", a, Some(LinkKind::Symlink)),
+                bin(a, "cp", a, Some(LinkKind::HardLink)),
+                bin(a, "multi", a, None),
+                bin(a, "cat", b, None),
+                bin(a, "rm", b, Some(LinkKind::Symlink)),
+            ]);
+            assert_eq!(names(&bins), ["multi cp ls", "cat rm"]);
+
+            // Without a file, a hard link is linked to before a symlink.
+            let bins = link_bins(vec![
+                bin(a, "ls", a, Some(LinkKind::Symlink)),
+                bin(a, "cp", a, Some(LinkKind::HardLink)),
+            ]);
+            assert_eq!(names(&bins), ["cp ls"]);
+        }
+
+        /// Bins of the same file in the package are installed as links to
+        /// one of them, of their kind, clobbering or not, rather than as
         /// other copies of the package's file.
         #[test]
         fn links_are_installed_as_links() {
@@ -1074,28 +1182,9 @@ mod tests {
             // What links are installed from if not from the bin they link to.
             fs::write(pkg.join("decoy"), b"decoy").unwrap();
 
-            let data = Data {
-                name: "mycrate",
-                target: "x86_64-unknown-linux-gnu",
-                version: "1.2.3",
-                repo: None,
-                meta: PkgMeta::default(),
-                install_path: &install,
-                target_related_info: &NoValues,
-            };
-            let tt = Template::parse("{ bin }").unwrap();
-            let bin = |name: &str| {
+            let bin = |name: &str, kind| {
                 let source = pkg.join(if name == "multi" { "multi" } else { "decoy" });
-                BinFile::new(
-                    &data,
-                    name,
-                    &tt,
-                    &mut |_| false,
-                    &mut |_| Some(source.clone()),
-                    true,
-                    &[],
-                )
-                .unwrap()
+                bin(&install, name, &source, kind)
             };
             let ino = |path: &Path| fs::metadata(path).unwrap().ino();
 
@@ -1109,16 +1198,16 @@ mod tests {
                 for name in ["multi", "ls", "cat", "rm", "cp"] {
                     let _ = fs::remove_file(install.join(name));
                 }
-                // `cp` is a symlink to `rm`, a symlink to `multi`.
-                let mut rm = bin("rm");
-                rm.add_link(LinkKind::Symlink, bin("cp"));
-                let mut multi = bin("multi");
-                multi.add_link(LinkKind::HardLink, bin("ls"));
-                multi.add_link(LinkKind::HardLink, bin("cat"));
-                multi.add_link(LinkKind::Symlink, rm);
+                let mut rm = bin("rm", Some(LinkKind::Symlink));
+                // Becomes a link to `multi`, too.
+                rm.add_link(bin("cp", Some(LinkKind::Symlink)));
+                let mut multi = bin("multi", None);
+                multi.add_link(bin("ls", Some(LinkKind::HardLink)));
+                multi.add_link(bin("cat", None));
+                multi.add_link(rm);
                 assert_eq!(
                     multi.iter().map(|bin| &*bin.base_name).collect::<Vec<_>>(),
-                    ["multi", "ls", "cat", "rm", "cp"]
+                    ["multi", "ls", "cat", "cp", "rm"]
                 );
 
                 install_bin(&multi).unwrap();
@@ -1133,10 +1222,10 @@ mod tests {
                         "{name} {i}"
                     );
                 }
-                for (name, to) in [("rm", "multi"), ("cp", "rm")] {
+                for name in ["rm", "cp"] {
                     assert_eq!(
                         fs::read_link(install.join(name)).unwrap(),
-                        Path::new(to),
+                        Path::new("multi"),
                         "{name} {i}"
                     );
                 }
@@ -1146,8 +1235,8 @@ mod tests {
             fs::remove_file(install.join("multi")).unwrap();
             fs::remove_file(install.join("cat")).unwrap();
             fs::write(install.join("cat"), b"cat").unwrap();
-            let mut multi = bin("multi");
-            multi.add_link(LinkKind::HardLink, bin("cat"));
+            let mut multi = bin("multi", None);
+            multi.add_link(bin("cat", None));
             let res = multi.install_bin_noclobber();
             assert!(
                 matches!(&res, Err(Error::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists),
