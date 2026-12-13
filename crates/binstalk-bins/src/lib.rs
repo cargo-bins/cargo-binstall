@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fmt, io, iter,
+    fmt, io, iter, mem,
     path::{self, Component, Path, PathBuf},
 };
 
@@ -224,7 +224,7 @@ pub fn infer_bin_dir_template(
 /// How a bin is a link to another file in the package.
 ///
 /// Ordered by how much it is a file of its own, as [`link_bins`] picks the
-/// bin to link others to by it.
+/// bin to link others to by it, so keep the variants in that order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LinkKind {
     HardLink,
@@ -427,11 +427,13 @@ impl BinFile {
     /// on another file system.
     ///
     /// The link is a symlink if `bin` is one in the package, or else a hard
-    /// link, falling back to a hard link, then a copy, when that can't be
-    /// made. The links of `bin` become links to this one too.
+    /// link. A symlink falls back to a hard link, and a hard link to a copy,
+    /// when it can't be made. The links of `bin` become links to this one
+    /// too, after it.
     pub fn add_link(&mut self, mut bin: BinFile) {
-        self.links.append(&mut bin.links);
+        let links = mem::take(&mut bin.links);
         self.links.push(bin);
+        self.links.extend(links);
     }
 
     /// The bins installed as links to this one, from [`BinFile::add_link`].
@@ -490,6 +492,9 @@ impl BinFile {
         extra_msg: &str,
     ) -> Result<(), Error> {
         for bin in &self.links {
+            // A bin that is a file in the package is linked to another one
+            // only when both are the same entry, such as `a/tool` and
+            // `b/tool` with `b` a symlink to `a`, so a hard link fits.
             match bin.link_kind.unwrap_or(LinkKind::HardLink) {
                 LinkKind::Symlink => {
                     let to = self.link_dest();
@@ -1098,8 +1103,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    mod install {
+    mod links {
         use super::*;
         use binstalk_types::cargo_toml_binstall::PkgMeta;
 
@@ -1124,7 +1128,12 @@ mod tests {
 
         /// A bin `name` installed from `source`, which is a `kind` link in the
         /// package.
-        fn bin(install: &Path, name: &str, source: &Path, kind: Option<LinkKind>) -> BinFile {
+        fn package_bin(
+            install: &Path,
+            name: &str,
+            source: &Path,
+            kind: Option<LinkKind>,
+        ) -> BinFile {
             BinFile::new(
                 &data(install),
                 name,
@@ -1143,7 +1152,7 @@ mod tests {
         }
 
         #[test]
-        fn bins_of_one_file_are_linked_to_the_one_most_a_file() {
+        fn link_bins_links_to_the_one_most_a_file() {
             let names = |bins: &[BinFile]| {
                 (bins.iter())
                     .map(|bin| bin.iter().map(|bin| &*bin.base_name).join(" "))
@@ -1151,18 +1160,18 @@ mod tests {
             };
             let (a, b) = (Path::new("a"), Path::new("b"));
             let bins = link_bins(vec![
-                bin(a, "ls", a, Some(LinkKind::Symlink)),
-                bin(a, "cp", a, Some(LinkKind::HardLink)),
-                bin(a, "multi", a, None),
-                bin(a, "cat", b, None),
-                bin(a, "rm", b, Some(LinkKind::Symlink)),
+                package_bin(a, "ls", a, Some(LinkKind::Symlink)),
+                package_bin(a, "cp", a, Some(LinkKind::HardLink)),
+                package_bin(a, "multi", a, None),
+                package_bin(a, "cat", b, None),
+                package_bin(a, "rm", b, Some(LinkKind::Symlink)),
             ]);
             assert_eq!(names(&bins), ["multi cp ls", "cat rm"]);
 
             // Without a file, a hard link is linked to before a symlink.
             let bins = link_bins(vec![
-                bin(a, "ls", a, Some(LinkKind::Symlink)),
-                bin(a, "cp", a, Some(LinkKind::HardLink)),
+                package_bin(a, "ls", a, Some(LinkKind::Symlink)),
+                package_bin(a, "cp", a, Some(LinkKind::HardLink)),
             ]);
             assert_eq!(names(&bins), ["cp ls"]);
         }
@@ -1171,6 +1180,7 @@ mod tests {
         /// one of them, of their kind, clobbering or not, rather than as
         /// other copies of the package's file.
         #[test]
+        #[cfg(unix)]
         fn links_are_installed_as_links() {
             use std::{fs, os::unix::fs::MetadataExt};
 
@@ -1184,7 +1194,7 @@ mod tests {
 
             let bin = |name: &str, kind| {
                 let source = pkg.join(if name == "multi" { "multi" } else { "decoy" });
-                bin(&install, name, &source, kind)
+                package_bin(&install, name, &source, kind)
             };
             let ino = |path: &Path| fs::metadata(path).unwrap().ino();
 
@@ -1207,7 +1217,7 @@ mod tests {
                 multi.add_link(rm);
                 assert_eq!(
                     multi.iter().map(|bin| &*bin.base_name).collect::<Vec<_>>(),
-                    ["multi", "ls", "cat", "cp", "rm"]
+                    ["multi", "ls", "cat", "rm", "cp"]
                 );
 
                 install_bin(&multi).unwrap();
