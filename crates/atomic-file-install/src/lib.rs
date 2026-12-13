@@ -153,17 +153,19 @@ pub fn atomic_hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
         .make_in(parent(dst)?, |link| {
             debug!("Hard linking '{}' to '{}'", src.display(), link.display());
             match fs::hard_link(src, link) {
-                // Another name is tried.
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
-                Err(err) => {
+                Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
                     debug!("Hard linking failed: {err}, fallback to reflink or copy");
                     reflink_or_copy(src, link)
                         .and_then(|_| fs::set_permissions(link, src.metadata()?.permissions()))
-                        .inspect_err(|_| {
-                            let _ = fs::remove_file(link);
+                        .inspect_err(|err| {
+                            // Unless it is another's, which `make_in` then
+                            // tries another name for, as for `hard_link`.
+                            if err.kind() != io::ErrorKind::AlreadyExists {
+                                let _ = fs::remove_file(link);
+                            }
                         })
                 }
-                Ok(()) => Ok(()),
+                res => res,
             }
         })?
         .into_temp_path();
@@ -201,7 +203,7 @@ pub fn atomic_symlink_file_noclobber(dest: &Path, link: &Path) -> io::Result<()>
 pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
     // Next to `link`, so that it is moved there by a rename. Removed when
     // dropped if it is not moved.
-    let temp_path = tempfile::Builder::new().make_in(parent(link)?, |temp_path| {
+    let symlink = tempfile::Builder::new().make_in(parent(link)?, |temp_path| {
         debug!(
             "Creating symlink '{}' to file '{}'",
             temp_path.display(),
@@ -210,7 +212,7 @@ pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
         symlink_file_inner(dest, temp_path)
     });
 
-    match temp_path {
+    match symlink {
         Ok(temp_path) => persist(temp_path.into_temp_path(), link),
         Err(err) => {
             debug!("Creating symlink failed: {err}, fallback to hard link or copy");
