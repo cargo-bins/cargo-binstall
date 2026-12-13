@@ -1,0 +1,90 @@
+//! Installing over an exe that is running, which Windows doesn't let be
+//! deleted or overwritten, but does let be renamed.
+#![cfg(windows)]
+
+use std::{
+    env, fs,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+use atomic_file_install::{atomic_hard_link_file, atomic_install, atomic_symlink_file};
+
+const SLEEP: &str = "ATOMIC_FILE_INSTALL_TEST_SLEEP";
+
+/// Run from copies of this test binary, so that they keep running.
+#[test]
+#[ignore = "only run by installing_over_running_exes"]
+fn sleep() {
+    if env::var_os(SLEEP).is_some() {
+        thread::sleep(Duration::from_secs(60));
+    }
+}
+
+/// Killed when dropped, even if the test fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Run a copy of this test binary as `exe`.
+fn run(exe: &Path) -> Running {
+    fs::copy(env::current_exe().unwrap(), exe).unwrap();
+    let child = Command::new(exe)
+        .args(["sleep", "--exact", "--ignored"])
+        .env(SLEEP, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Its image is mapped once it is created, so it can't be written to.
+    assert!(
+        fs::OpenOptions::new().write(true).open(exe).is_err(),
+        "{} is not running",
+        exe.display()
+    );
+    Running(child)
+}
+
+fn moved_aside(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".old"))
+        .collect()
+}
+
+#[test]
+fn installing_over_running_exes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (pkg, dir) = (tmp.path().join("pkg"), tmp.path().join("bin"));
+    fs::create_dir(&pkg).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let (bin, alias) = (dir.join("bin.exe"), dir.join("alias.exe"));
+    let running = [run(&bin), run(&alias)];
+
+    let new = pkg.join("new");
+    fs::write(&new, b"new").unwrap();
+    atomic_hard_link_file(&new, &bin).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"new");
+    // A symlink, or a hard link or copy without the privilege for one.
+    atomic_symlink_file(&bin, &alias).unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"new");
+    // Still running, so they couldn't be removed.
+    assert_eq!(moved_aside(&dir).len(), 2, "{:?}", moved_aside(&dir));
+
+    drop(running);
+    let newer = pkg.join("newer");
+    fs::write(&newer, b"newer").unwrap();
+    atomic_install(&newer, &bin).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"newer");
+    atomic_symlink_file(&bin, &alias).unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"newer");
+    assert_eq!(moved_aside(&dir), Vec::<String>::new());
+}
