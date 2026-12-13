@@ -3,8 +3,10 @@
 //!
 //! The public keys come from the crate's own `Cargo.toml`, so every key and
 //! subkey in it is trusted as is, unless it carries a revocation signature:
-//! binding signatures and key expiry are not checked. Only binary-document
-//! signatures over SHA-256 or stronger are accepted.
+//! binding signatures are not checked. Key expiry is checked against when the
+//! package was uploaded, if its server says, as is signature expiry (else
+//! against now). Only binary-document signatures over SHA-256 or stronger are
+//! accepted.
 //!
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
 
@@ -19,7 +21,7 @@ use itertools::Itertools;
 use pgp::{
     composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
     packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
-    types::{EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, VerifyingKey},
+    types::{EcdsaPublicParams, KeyDetails, KeyVersion, PublicParams, Timestamp, VerifyingKey},
 };
 use rsa::traits::PublicKeyParts;
 use tracing::{error, trace, warn};
@@ -74,13 +76,12 @@ impl OpenPgpVerifier {
             FetchError::InvalidSignature
         })?;
 
-        let now = SystemTime::now();
         let mut rejected = Vec::new();
         // Only keep the signatures one of the keys could have made, so that
         // nothing is hashed for the others.
         let signatures: Vec<_> = signatures
             .into_iter()
-            .filter(|signature| match check_signature(signature, now) {
+            .filter(|signature| match check_signature(signature) {
                 Ok(()) => certs
                     .iter()
                     .flat_map(signing_keys)
@@ -110,6 +111,7 @@ impl OpenPgpVerifier {
     pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
         Box::new(OpenPgpDataVerifier {
             verifier: self,
+            uploaded: None,
             hashers: self
                 .signatures
                 .iter()
@@ -149,8 +151,10 @@ impl OpenPgpVerifier {
 }
 
 /// Reject signatures that aren't binary-document ones over SHA-256 or
-/// stronger, that have no creation time, or that have expired.
-fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String> {
+/// stronger, or that have no creation time. Expiry is checked by
+/// [`OpenPgpDataVerifier::validate`], once it knows when the package was
+/// uploaded.
+fn check_signature(signature: &Signature) -> Result<(), String> {
     let config = signature.config().ok_or("unsupported signature version")?;
     if config.typ != SignatureType::Binary {
         return Err(format!(
@@ -192,17 +196,72 @@ fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String>
         return Err(format!("salt length {} is invalid", salt.len()));
     }
     // RFC 9580 requires it, and expiry is relative to it.
-    let created = signature
+    signature
         .created()
         .ok_or("signature has no creation time")?;
-    if let Some(expires_after) = signature.signature_expiration_time()
-        // Zero means it never expires.
-        && expires_after.as_secs() != 0
-        && SystemTime::from(created) + Duration::from(expires_after) < now
-    {
-        return Err("signature has expired".into());
-    }
     Ok(())
+}
+
+/// Whether something made at `created`, which expires `expires_after` later
+/// (never if absent or zero), had expired at `at`.
+fn expired(
+    created: Timestamp,
+    expires_after: Option<pgp::types::Duration>,
+    at: SystemTime,
+) -> bool {
+    expires_after.is_some_and(|expires_after| {
+        expires_after.as_secs() != 0
+            && SystemTime::from(created) + Duration::from(expires_after) < at
+    })
+}
+
+fn signature_expired(signature: &Signature, at: SystemTime) -> bool {
+    signature
+        .created()
+        .is_some_and(|created| expired(created, signature.signature_expiration_time(), at))
+}
+
+/// Whether the key made at `created` had expired at `at`, as the newest of
+/// its self-signatures `signatures` says. They are not checked, as `pubkey`
+/// is trusted.
+fn key_expired<'a>(
+    created: Timestamp,
+    signatures: impl Iterator<Item = &'a Signature>,
+    at: SystemTime,
+) -> bool {
+    let newest = signatures
+        .filter_map(|signature| Some((signature.created()?, signature)))
+        .max_by_key(|(created, _)| *created);
+    newest.is_some_and(|(_, signature)| expired(created, signature.key_expiration_time(), at))
+}
+
+/// Whether `key`, the primary key of `cert` or one of its subkeys, had
+/// expired at `at`: subkeys expire with their primary key.
+fn signing_key_expired(cert: &SignedPublicKey, key: &dyn Key, at: SystemTime) -> bool {
+    let fingerprint = cert.fingerprint();
+    let key_id = cert.legacy_key_id();
+    let self_signatures = cert
+        .details
+        .direct_signatures
+        .iter()
+        .chain(cert.details.users.iter().flat_map(|user| &user.signatures))
+        .filter(|signature| {
+            signature.issuer_fingerprint().contains(&&fingerprint)
+                || signature.issuer_key_id().contains(&&key_id)
+        });
+    if key_expired(cert.created_at(), self_signatures, at) {
+        return true;
+    }
+    cert.public_subkeys
+        .iter()
+        .find(|subkey| subkey.key.fingerprint() == key.fingerprint())
+        .is_some_and(|subkey| {
+            let bindings = subkey
+                .signatures
+                .iter()
+                .filter(|signature| signature.typ() == Some(SignatureType::SubkeyBinding));
+            key_expired(subkey.key.created_at(), bindings, at)
+        })
 }
 
 /// The primary key and the subkeys that aren't revoked.
@@ -310,12 +369,18 @@ fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
 /// [`finish_hash`]), and only then is the signature checked against the key.
 struct OpenPgpDataVerifier<'a> {
     verifier: &'a OpenPgpVerifier,
+    /// When the package was uploaded, if its server says.
+    uploaded: Option<SystemTime>,
     /// One per signature, taken by `validate`. `DataVerifier` must be `Sync`
     /// and the hashers aren't, hence the mutexes, which are never contended.
     hashers: Vec<Mutex<Hasher>>,
 }
 
 impl DataVerifier for OpenPgpDataVerifier<'_> {
+    fn last_modified(&mut self, time: SystemTime) {
+        self.uploaded = Some(time);
+    }
+
     fn update(&mut self, data: &Bytes) {
         for hasher in &mut self.hashers {
             hasher.get_mut().unwrap().update(data);
@@ -329,6 +394,9 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             signatures,
             verified,
         } = self.verifier;
+        // Old releases stay installable once their signature or key expires.
+        let at = self.uploaded.unwrap_or_else(SystemTime::now);
+        let mut rejected = Vec::new();
         for (signature, hasher) in signatures.iter().zip(hashers) {
             let (Some(config), Some(bytes)) = (signature.config(), signature.signature()) else {
                 continue;
@@ -342,17 +410,43 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
                         may_be_made_by(signature, *k)
                             && k.verify(config.hash_alg, &hash, bytes).is_ok()
                     })
-                    .map(|k| (i, k))
+                    .map(|k| (i, cert, k))
             });
-            if let Some((cert, key)) = signed_by {
-                let weak_key =
-                    weak_key(key).map(|weak| format!("{weak} key {:X}", key.fingerprint()));
-                let _ = verified.set(Verified { cert, weak_key });
-                return true;
+            let Some((i, cert, key)) = signed_by else {
+                continue;
+            };
+            let when = if self.uploaded.is_some() {
+                "when the package was uploaded"
+            } else {
+                "now"
+            };
+            if signature_expired(signature, at) {
+                rejected.push(format!(
+                    "signature by {:X} had expired {when}",
+                    key.fingerprint()
+                ));
+                continue;
             }
+            // Without the upload time, key expiry would break old releases.
+            if let Some(uploaded) = self.uploaded
+                && signing_key_expired(cert, key, uploaded)
+            {
+                rejected.push(format!("key {:X} had expired {when}", key.fingerprint()));
+                continue;
+            }
+            let weak_key = weak_key(key).map(|weak| format!("{weak} key {:X}", key.fingerprint()));
+            let _ = verified.set(Verified { cert: i, weak_key });
+            return true;
         }
 
-        error!("OpenPGP signature does not match the package");
+        if rejected.is_empty() {
+            error!("OpenPGP signature does not match the package");
+        } else {
+            error!(
+                "OpenPGP signature is not accepted: {}",
+                rejected.iter().format("; ")
+            );
+        }
         false
     }
 }

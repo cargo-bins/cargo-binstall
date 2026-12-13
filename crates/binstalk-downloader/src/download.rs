@@ -2,6 +2,7 @@ use std::{
     fmt, io,
     path::Path,
     pin::{Pin, pin},
+    time::SystemTime,
 };
 
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
@@ -81,6 +82,11 @@ impl From<DownloadError> for io::Error {
 }
 
 pub trait DataVerifier: Send + Sync {
+    /// When the data was last modified, i.e. uploaded, as its server says in
+    /// the `Last-Modified` header of its response. Called before
+    /// [`DataVerifier::update`], and not at all if the response doesn't say.
+    fn last_modified(&mut self, _time: SystemTime) {}
+
     /// Digest input data.
     ///
     /// This method can be called repeatedly for use with streaming messages,
@@ -119,12 +125,17 @@ impl DownloadContent {
     /// [`Response`] came from a request that isn't ours to repeat, since its
     /// headers and its authorisation are not recorded here, so its body is read
     /// as-is.
+    ///
+    /// `on_response` is called with the response first.
     async fn into_byte_stream(
         self,
         resume: bool,
+        on_response: impl FnOnce(&Response),
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, RemoteError>> + Send + Sync>>, DownloadError>
     {
-        Ok(match self.into_response().await? {
+        let response = self.into_response().await?;
+        on_response(&response.1);
+        Ok(match response {
             (Some((client, url)), response) if resume => {
                 Box::pin(resumable_stream(client, url, response))
             }
@@ -309,7 +320,17 @@ impl<'a> Download<'a> {
         let mut data_verifier = self.data_verifier;
         Ok(self
             .content
-            .into_byte_stream(self.resume)
+            .into_byte_stream(self.resume, |response| {
+                if let Some(data_verifier) = &mut data_verifier
+                    && let Some(time) = response
+                        .headers()
+                        .get(reqwest::header::LAST_MODIFIED)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| httpdate::parse_http_date(value).ok())
+                {
+                    data_verifier.last_modified(time);
+                }
+            })
             .await?
             .map(move |res| {
                 let bytes = res?;
@@ -461,6 +482,60 @@ mod test {
             let (extract_dir, name) = bin_dir_and_name(Path::new(path), budget());
             assert_eq!(extract_dir.root(), Path::new(dir), "{path}");
             assert_eq!(name, Path::new(path).file_name().unwrap(), "{path}");
+        }
+    }
+
+    /// The data verifier learns when the data was uploaded, before the data.
+    #[tokio::test]
+    async fn last_modified_reaches_the_data_verifier() {
+        #[derive(Default)]
+        struct Recorder {
+            last_modified: Option<std::time::SystemTime>,
+            seen_data_first: bool,
+        }
+
+        impl DataVerifier for Recorder {
+            fn last_modified(&mut self, time: std::time::SystemTime) {
+                self.last_modified = Some(time);
+            }
+            fn update(&mut self, _: &Bytes) {
+                self.seen_data_first |= self.last_modified.is_none();
+            }
+            fn validate(&mut self) -> bool {
+                true
+            }
+        }
+
+        let client = crate::remote::Client::new(
+            "cargo-binstall-test",
+            None,
+            true,
+            Default::default(),
+            NonZeroU16::new(10).unwrap(),
+            1.try_into().unwrap(),
+            [],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (header, expected) in [
+            (
+                "Last-Modified: Sat, 21 Nov 2026 15:42:00 GMT\r\n",
+                Some(httpdate::parse_http_date("Sat, 21 Nov 2026 15:42:00 GMT").unwrap()),
+            ),
+            ("", None),
+        ] {
+            let server = crate::test_server::TestServer::bind().await;
+            let url = server.url("/bin");
+            server.serve([format!(
+                "HTTP/1.1 200 OK\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nbody"
+            )]);
+            let mut recorder = Recorder::default();
+            Download::new_with_data_verifier(client.clone(), url, &mut recorder)
+                .and_extract(PkgFmt::Bin, dir.path().join("bin"))
+                .await
+                .unwrap();
+            assert_eq!(recorder.last_modified, expected);
+            assert!(!recorder.seen_data_first || expected.is_none());
         }
     }
 
