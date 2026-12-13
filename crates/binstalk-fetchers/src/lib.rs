@@ -95,6 +95,11 @@ pub enum FetchError {
     #[error("Package is signed with an algorithm from a newer Binstall, please upgrade Binstall")]
     UnknownSigningAlgorithm,
 
+    #[error(
+        "Package's `github-attestations` setting is misspelled or from a newer Binstall, please upgrade Binstall"
+    )]
+    UnknownGithubAttestations,
+
     #[error("No signature present")]
     MissingSignature,
 
@@ -270,6 +275,8 @@ pub struct Data {
     pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
     /// See [`Data::with_bins`].
     bins: Vec<BinInfo>,
+    /// See [`Data::with_pubtime`].
+    pubtime: Option<CompactString>,
 }
 
 /// A binary to install, see [`Data::with_bins`].
@@ -297,7 +304,16 @@ impl Data {
             repo_info: Arc::default(),
             pkg_url_hint: None,
             bins: Vec::new(),
+            pubtime: None,
         }
+    }
+
+    /// When the crate version was published, as `pubtime` in the registry
+    /// index (RFC 3339). OpenPGP checks the expiry of signatures and keys
+    /// then when the package's server doesn't say when it was uploaded.
+    pub fn with_pubtime(mut self, pubtime: Option<CompactString>) -> Self {
+        self.pubtime = pubtime;
+        self
     }
 
     /// The binaries to install.

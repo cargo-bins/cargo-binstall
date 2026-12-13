@@ -38,6 +38,9 @@ pub enum SignatureVerifier {
     Ssh(Box<SshVerifier>),
     #[cfg(feature = "openpgp-signing")]
     OpenPgp(Box<OpenPgpVerifier>),
+    /// Both must verify, e.g. a signature and the GitHub attestations of the
+    /// package.
+    And(Box<[Self; 2]>),
 }
 
 impl SignatureVerifier {
@@ -70,21 +73,30 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the GitHub attestations of the package at `url`, if it
-    /// is a GitHub release asset of a repository private or not.
+    /// is a GitHub release asset of a repository private or not. Unless
+    /// `required`, they are only checked if it has any.
     #[cfg(feature = "github-attestations")]
-    pub fn github_attestations(url: &url::Url, is_repo_private: bool) -> Option<Self> {
+    pub fn github_attestations(
+        url: &url::Url,
+        is_repo_private: bool,
+        required: bool,
+    ) -> Option<Self> {
         use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
 
         let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
         Some(Self::GithubAttestations(Box::new(
-            GithubAttestationsVerifier::new(artifact.release, is_repo_private),
+            GithubAttestationsVerifier::new(artifact.release, is_repo_private, required),
         )))
     }
 
     /// GitHub attestations cannot be verified without the
     /// `github-attestations` feature.
     #[cfg(not(feature = "github-attestations"))]
-    pub fn github_attestations(_url: &url::Url, _is_repo_private: bool) -> Option<Self> {
+    pub fn github_attestations(
+        _url: &url::Url,
+        _is_repo_private: bool,
+        _required: bool,
+    ) -> Option<Self> {
         None
     }
 
@@ -103,10 +115,31 @@ impl SignatureVerifier {
             .map(Self::Sigstore)
     }
 
+    /// A verifier that requires both `self` and `other` to verify.
+    pub fn and(self, other: Self) -> Self {
+        Self::And(Box::new([self, other]))
+    }
+
     /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
     /// the package at `url`.
     pub fn has_github_attestations(url: &url::Url) -> bool {
-        Self::github_attestations(url, false).is_some()
+        cfg!(feature = "github-attestations")
+            && binstalk_git_repo_api::gh_api_client::GhReleaseArtifact::try_extract_from_url(url)
+                .is_some()
+    }
+
+    /// When the crate version was published, `pubtime` in the registry
+    /// index: OpenPGP checks expiry then when the package's server doesn't
+    /// say when it was uploaded.
+    pub fn with_pubtime(self, pubtime: Option<&str>) -> Self {
+        match (self, pubtime) {
+            #[cfg(feature = "openpgp-signing")]
+            (Self::OpenPgp(mut verifier), Some(pubtime)) => {
+                verifier.set_pubtime(pubtime);
+                Self::OpenPgp(verifier)
+            }
+            (verifier, _) => verifier,
+        }
     }
 
     pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
@@ -121,6 +154,10 @@ impl SignatureVerifier {
             Self::Ssh(v) => Ok(v.data_verifier()),
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(v) => Ok(v.data_verifier()),
+            Self::And(v) => Ok(Box::new(AndDataVerifier(
+                v[0].data_verifier()?,
+                v[1].data_verifier()?,
+            ))),
         }
     }
 
@@ -136,15 +173,12 @@ impl SignatureVerifier {
             Self::GithubAttestations(_) => None,
             #[cfg(feature = "sigstore-signing")]
             Self::Sigstore(v) => Some(v.info()),
+            Self::And(v) => join(v.iter().filter_map(Self::info).collect()),
         }
     }
 
     /// Finish verifying the data once its data verifier has validated it,
     /// returning what to report about the signature.
-    #[cfg_attr(
-        not(feature = "github-attestations"),
-        expect(unused_variables, reason = "only attestations are looked up")
-    )]
     pub async fn verify(
         &self,
         gh_api_client: &GhApiClient,
@@ -152,7 +186,14 @@ impl SignatureVerifier {
     ) -> Result<Option<String>, FetchError> {
         match self {
             #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(v) => v.verify(gh_api_client, client).await.map(Some),
+            Self::GithubAttestations(v) => v.verify(gh_api_client, client).await,
+            Self::And(v) => {
+                let mut infos = Vec::new();
+                for verifier in v.iter() {
+                    infos.extend(Box::pin(verifier.verify(gh_api_client, client)).await?);
+                }
+                Ok(join(infos))
+            }
             verifier => Ok(verifier.info()),
         }
     }
@@ -173,6 +214,7 @@ impl SignatureVerifier {
             Self::GithubAttestations(_) => None,
             #[cfg(feature = "sigstore-signing")]
             Self::Sigstore(_) => None,
+            Self::And(v) => v.iter().find_map(Self::weak_key),
         }
     }
 
@@ -191,7 +233,27 @@ impl SignatureVerifier {
             Self::Sigstore(_) => None,
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(_) => None,
+            Self::And(v) => v.iter().find_map(Self::trusted_comment),
         }
+    }
+}
+
+/// What to report about several verifiers, if anything.
+fn join(infos: Vec<String>) -> Option<String> {
+    (!infos.is_empty()).then(|| infos.join(", "))
+}
+
+/// Feeds the data to both data verifiers, which must both validate it.
+struct AndDataVerifier<'a>(Box<dyn DataVerifier + 'a>, Box<dyn DataVerifier + 'a>);
+
+impl DataVerifier for AndDataVerifier<'_> {
+    fn update(&mut self, data: &Bytes) {
+        self.0.update(data);
+        self.1.update(data);
+    }
+
+    fn validate(&mut self) -> bool {
+        self.0.validate() && self.1.validate()
     }
 }
 
@@ -245,6 +307,29 @@ impl DataVerifier for MinisignDataVerifier<'_> {
             false
         } else {
             true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Valid(bool);
+
+    impl DataVerifier for Valid {
+        fn update(&mut self, _: &Bytes) {}
+        fn validate(&mut self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn and_needs_both() {
+        for (a, b) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut verifier = AndDataVerifier(Box::new(Valid(a)), Box::new(Valid(b)));
+            verifier.update(&Bytes::new());
+            assert_eq!(verifier.validate(), a && b);
         }
     }
 }

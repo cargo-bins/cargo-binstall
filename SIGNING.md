@@ -150,11 +150,14 @@ Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall
 (Minisign's Ed25519 keys get no such warning, since Minisign has no stronger classical key.)
 Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical subpackets other than the creation time, expiry and issuer (such as `--sig-notation '!...'` or `--sig-policy-url '!...'`), are not supported.
 `pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
-Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binstall doesn't check their self-signatures, key flags, or whether they have expired.
+Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binstall doesn't check their self-signatures or key flags.
 To stop trusting a key or subkey, remove it from `pubkey`.
 Revoking it in GnuPG only changes your keyring, but a fresh `gpg --armor --export` carries the revocation, and Binstall skips revoked keys and subkeys, so pasting that in works too.
 Versions already published keep their old `pubkey`, and still trust the key.
-Signatures that have expired (`gpg --default-sig-expire`) are rejected.
+A key or subkey that had expired (as its newest self-signature says) when the signature was made, or when the package was uploaded if that is later, is not accepted, nor is a signature that had expired when the package was uploaded (`gpg --default-sig-expire`), so old releases keep installing after their key expires.
+The upload time is the `Last-Modified` date the package's server sends, such as GitHub's for release assets. Without it, the crate version's publish time in the registry index is used instead, but only for signatures made before it; failing that, signature expiry is checked against the current time.
+A mirror should keep the original `Last-Modified` (as `wget` and `rsync -t` do), or packages signed by a key that expired since may be refused through it.
+On a server that isn't GitHub, signature expiry is only as trustworthy as that server's `Last-Modified`: one that sends an old date makes an expired signature pass.
 
 OpenPGP verification is part of the `openpgp-signing` cargo feature of cargo-binstall, which is on by default.
 A build without it treats `algorithm = "openpgp"` as an unsupported algorithm.
@@ -243,8 +246,31 @@ Without `--only-signed`, attestations are not looked up for such crates, to save
 Attestations are found by the package's digest, so they are looked up after the package is downloaded and extracted.
 A crate whose releases have no attestations is therefore downloaded before `--only-signed` rejects it and Binstall moves on to the next source.
 
+A crate signed with another algorithm can require its GitHub attestations too, with `github-attestations = true`:
+
+```toml
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "RWT..."
+github-attestations = true
+```
+
+Binstall then accepts the package only if both its signature and one of its attestations verify, so a forged package needs both the signing key and control of the repository's releases or GitHub Actions.
+It does not help if the crate's metadata on crates.io is compromised, since that holds both the key and the setting.
+With `algorithm = "github-attestations"`, `true` and `"if-present"` change nothing.
+Binstall older than 1.31 ignores `github-attestations` and checks only the signature.
+Any other value makes Binstall refuse the crate's own package, unless `--skip-signatures` is used, and move on to the next source, so that a typo doesn't go unnoticed.
+Put values from newer Binstall versions in a `cfg(binstall_version_at_least)` override.
+
+With `github-attestations = "if-present"`, the attestations are checked only if the package has any: if it has none, or they can't be looked up, only the signature is checked.
+If it has some, one of them must verify, so the package is refused if it only has attestations Binstall doesn't accept, such as SBOMs, or ones its built-in trusted roots are too old for.
+This does not protect against a forged package: attestations are looked up by the package's digest, so a forged one has none.
+It only catches a package swapped for another one whose attestations don't match this release, such as one from another immutable release that has only GitHub's release attestation.
+A package from another release that also has provenance from the repository's workflows still passes, as it would with `true`.
+Use `true` to require them.
+It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 5 s, the attestations are skipped.
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
-A build without it treats `algorithm = "github-attestations"` as an unsupported algorithm.
+A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.
 
 ## Just-in-time signing
 
