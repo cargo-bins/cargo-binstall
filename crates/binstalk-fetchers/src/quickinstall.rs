@@ -299,7 +299,8 @@ impl QuickInstallFound {
             .with_data_verifier(data_verifier.as_mut())
             .and_extract(
                 self.pkg_fmt(),
-                ExtractDir::new(dst, fetcher.client.unpack_limit()),
+                ExtractDir::new(dst, fetcher.client.unpack_limit())
+                    .keep(fetcher.data.context.keep_extracted),
             )
             .await?
             .into_extracted_files();

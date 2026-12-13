@@ -28,6 +28,13 @@ shutil.copy("signing/signing-test.tar.sshsig", os.path.join(serve_dir, "ssh.tar.
 with open(os.path.join(serve_dir, "ssh-tampered.tar"), "wb") as f:
     f.write(package + b"tampered")
 shutil.copy("signing/signing-test.tar.sshsig", os.path.join(serve_dir, "ssh-tampered.tar.sig"))
+# The same package signed with `gpg --detach-sign` by the key in
+# signing/openpgp.asc.
+shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "openpgp.tar"))
+shutil.copy("signing/signing-test.tar.gpgsig", os.path.join(serve_dir, "openpgp.tar.sig"))
+with open(os.path.join(serve_dir, "openpgp-tampered.tar"), "wb") as f:
+    f.write(package + b"tampered")
+shutil.copy("signing/signing-test.tar.gpgsig", os.path.join(serve_dir, "openpgp-tampered.tar.sig"))
 
 with HttpsServer(serve_dir) as server:
 
@@ -84,6 +91,15 @@ with HttpsServer(serve_dir) as server:
     expect_failure("SSH signature does not match the package", "ssh-tampered.tar")
     # A minisign signature is not an SSH signature.
     expect_failure("Signature file is not a valid SSH signature", "signing-test.tar")
+
+    manifest = "manifests/signing-openpgp-Cargo.toml"
+    result = install("openpgp.tar", capture=True)
+    assert "Verified signature for package 'signing-test': OpenPGP key" in result.stdout
+    assert "Package 'signing-test' is signed with an Ed25519 key " in result.stdout
+    install("openpgp.tar", "--only-signed")
+    expect_failure("OpenPGP signature does not match the package", "openpgp-tampered.tar")
+    # A minisign signature is not an OpenPGP signature.
+    expect_failure("Signature file is invalid", "signing-test.tar")
 
 # A manifest with an Ed25519 key for old versions and, behind
 # cfg(binstall_version_at_least), an SLH-DSA key whose signature is in

@@ -1,6 +1,7 @@
 use std::{borrow::Cow, collections::BTreeSet, io, iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
+    PackageFiles,
     cargo_toml_binstall::{BinaryMeta, Strategy},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
@@ -317,6 +318,7 @@ async fn download_extract_and_verify(
 
     bins::check_aliases_unique(&bin_files)?;
 
+    // Bins that are links to these are of the same file, so need no check.
     for bin_file in &bin_files {
         if let Err(reason) = desired_targets.check_binary(bin_file.source()).await {
             return Err(BinstallError::IncompatibleBinary {
@@ -377,13 +379,9 @@ fn collect_bin_files(
             let sole_root_dir = extracted_files
                 .get_dir(Path::new("."))
                 .and_then(|names| names.exactly_one().ok())
-                .filter(|name| extracted_files.get_dir(Path::new(name)).is_some())
+                .filter(|name| extracted_files.has_dir(Path::new(name)))
                 .and_then(|name| name.to_str());
-            bins::infer_bin_dir_template(
-                &bin_data,
-                &mut |p| extracted_files.get_dir(p).is_some(),
-                sole_root_dir,
-            )
+            bins::infer_bin_dir_template(&bin_data, extracted_files, sole_root_dir)
         });
 
     let template = Template::parse(&bin_dir)?;
@@ -411,8 +409,7 @@ fn collect_bin_files(
             &bin_data,
             bin.name.as_str(),
             &template,
-            &mut |p| extracted_files.get_dir(p).is_some(),
-            &mut |p| extracted_files.get_file(p),
+            extracted_files,
             no_symlinks,
             aliases,
         );
@@ -454,7 +451,7 @@ But since it requires features {features}, this bin is ignored."
         }
     }
 
-    Ok(bin_files)
+    Ok(bins::link_bins(bin_files))
 }
 
 struct PackageInfo {
@@ -776,6 +773,112 @@ mod path_source_tests {
         assert_eq!(
             path_source_url(Path::new("Cargo.toml")).unwrap(),
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::helpers::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
+
+    struct NoValues;
+    impl leon::Values for NoValues {
+        fn get_value(&self, _key: &str) -> Option<Cow<'_, str>> {
+            None
+        }
+    }
+
+    /// The bins `bins` of a package with symlinks and a hard link to a
+    /// multicall binary, at `bin-dir`, linked, as the names of each bin and
+    /// its links. With `replace_multi`, the multicall binary is replaced by
+    /// a later entry, as in a tar appended to.
+    fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
+        let tmp = binstalk_types::TempDir::new().unwrap();
+        let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
+        let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
+        for file in ["multi", "cat"] {
+            dir.write_file(&name(&format!("pkg-1.0/{file}")), &mut &b"bin"[..])
+                .unwrap();
+        }
+        for (link, to) in [
+            ("pkg", "pkg-1.0"),
+            ("pkg-1.0/ls", "pkg-1.0/multi"),
+            ("pkg-1.0/rm", "pkg-1.0/ls"),
+            ("pkg-1.0/hidden", "pkg-1.0/multi"),
+            ("pkg-1.0/other", "pkg-1.0/hidden"),
+        ] {
+            dir.symlink(&name(link), &name(to)).unwrap();
+        }
+        dir.hard_link(&name("pkg-1.0/cp"), &name("pkg-1.0/multi"))
+            .unwrap();
+        if replace_multi {
+            dir.write_file(&name("pkg-1.0/multi"), &mut &b"new"[..])
+                .unwrap();
+        }
+        let files = dir.into_extracted_files();
+
+        let data = bins::Data {
+            name: "multicall",
+            target: "x86_64-unknown-linux-gnu",
+            version: "1.0.0",
+            repo: None,
+            meta: PkgMeta::default(),
+            install_path: &tmp.path().join("bin"),
+            target_related_info: &NoValues,
+        };
+        let tt = Template::parse(bin_dir).unwrap();
+        let bin_files = bins
+            .iter()
+            .map(|bin| bins::BinFile::new(&data, bin, &tt, &files, true, &[]).unwrap());
+
+        fn tree(bin: &bins::BinFile) -> String {
+            let links = (bin.links().iter()).map(|link| {
+                let kind = link.link_kind().unwrap_or(bins::LinkKind::HardLink);
+                format!("{kind:?} {}", link.base_name)
+            });
+            format!("{}[{}]", bin.base_name, links.format(", "))
+        }
+        bins::link_bins(bin_files.collect())
+            .iter()
+            .map(tree)
+            .collect()
+    }
+
+    #[test]
+    fn bins_of_one_file_are_added_to_the_one_that_is_not_a_link() {
+        let bins = ["ls", "rm", "cp", "cat", "other", "multi"];
+        // Also through a symlink to the dir they are in, and with a bin-dir
+        // that is the dir or that symlink.
+        for bin_dir in ["pkg-1.0/{ bin }", "pkg/{ bin }", "pkg-1.0", "pkg"] {
+            assert_eq!(
+                linked(&bins, bin_dir, false),
+                [
+                    "cat[]",
+                    "multi[HardLink cp, Symlink ls, Symlink rm, Symlink other]"
+                ],
+                "{bin_dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn bins_of_one_file_are_added_to_a_hard_link_before_a_symlink() {
+        assert_eq!(
+            linked(
+                &["ls", "rm", "cp", "cat", "other"],
+                "pkg-1.0/{ bin }",
+                false
+            ),
+            ["cat[]", "cp[Symlink ls, Symlink rm, Symlink other]"]
+        );
+    }
+
+    #[test]
+    fn a_hard_link_to_a_replaced_file_is_a_file_of_its_own() {
+        assert_eq!(
+            linked(&["ls", "cp", "multi"], "pkg-1.0/{ bin }", true),
+            ["multi[Symlink ls]", "cp[]"]
         );
     }
 }

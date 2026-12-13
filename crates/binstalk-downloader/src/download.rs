@@ -56,6 +56,13 @@ pub enum DownloadError {
     )]
     UnpackLimitExceeded { limit: u64 },
 
+    /// The archive has more files than an [`ExtractDir`] extracts, each of
+    /// which is held open, which is most likely a bomb.
+    #[error(
+        "Archive has more than {limit} files, refusing to extract further (possible decompression bomb)"
+    )]
+    TooManyFiles { limit: u32 },
+
     /// A generic I/O error.
     ///
     /// - Code: `binstall::io`
@@ -366,8 +373,8 @@ impl Download<'_> {
     /// A single binary ([`PkgFmt::is_single_file`]) is extracted as the file
     /// [`PkgFmt::SINGLE_FILE_NAME`].
     ///
-    /// NOTE that this will only extract directories, regular files and
-    /// symlinks.
+    /// NOTE that this will only extract directories, regular files, symlinks
+    /// and (from tar) hard links.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F, DownloadError>
     where
