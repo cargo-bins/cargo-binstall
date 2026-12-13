@@ -735,7 +735,7 @@ impl GhCrateMetaFound {
                 .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone())),
         };
         let (files, verified) = verifier
-            .extract(
+            .extract_verified(
                 download,
                 resolved.pkg_fmt,
                 ExtractDir::new(dst, fetcher.client.unpack_limit())

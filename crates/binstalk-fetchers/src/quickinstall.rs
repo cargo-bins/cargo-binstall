@@ -292,7 +292,7 @@ impl QuickInstallFound {
             .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()));
         let (files, verified) = self
             .verifier
-            .extract(
+            .extract_verified(
                 download,
                 self.pkg_fmt(),
                 ExtractDir::new(dst, fetcher.client.unpack_limit())

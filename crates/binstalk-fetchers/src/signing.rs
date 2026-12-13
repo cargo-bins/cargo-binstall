@@ -119,14 +119,15 @@ impl SignatureVerifier {
 
     /// Download the package and extract it to `dir`, checking it against
     /// the signature as it arrives. Returns what verified it, unless it is
-    /// [`SignatureVerifier::Noop`].
-    pub async fn extract(
+    /// [`SignatureVerifier::Noop`]. The files are only trusted on `Ok`: on
+    /// `Err`, a kept `dir` may still hold the rejected package.
+    pub async fn extract_verified(
         &self,
         download: Download<'_>,
         fmt: PkgFmt,
         dir: ExtractDir,
     ) -> Result<(ExtractedFiles, Option<Verified>), FetchError> {
-        let mut data_verifier = self.data_verifier()?;
+        let mut data_verifier = self.data_verifier();
         let files = download
             .with_data_verifier(&mut data_verifier)
             .and_extract(fmt, dir)
@@ -139,10 +140,10 @@ impl SignatureVerifier {
 
     /// Hashes the package as it downloads, to check it against the
     /// signature with [`SignatureDataVerifier::finish`] once it is done.
-    fn data_verifier(&self) -> Result<SignatureDataVerifier<'_>, FetchError> {
-        Ok(match self {
+    fn data_verifier(&self) -> SignatureDataVerifier<'_> {
+        match self {
             Self::Noop => SignatureDataVerifier::Noop,
-            Self::Minisign(v) => SignatureDataVerifier::Minisign(Box::new(v.data_verifier()?)),
+            Self::Minisign(v) => SignatureDataVerifier::Minisign(Box::new(v.data_verifier())),
             #[cfg(feature = "github-attestations")]
             Self::GithubAttestations(v) => {
                 SignatureDataVerifier::GithubAttestations(v.data_verifier())
@@ -153,11 +154,11 @@ impl SignatureVerifier {
             Self::Ssh(v) => SignatureDataVerifier::Ssh(v.data_verifier()),
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(v) => SignatureDataVerifier::OpenPgp(v.data_verifier()),
-        })
+        }
     }
 
     /// The signature's trusted comment. It is only authenticated once
-    /// [`SignatureVerifier::extract`] has verified the package.
+    /// [`SignatureVerifier::extract_verified`] has verified the package.
     #[cfg(feature = "quickinstall")]
     pub fn trusted_comment(&self) -> Option<&str> {
         match self {
@@ -195,17 +196,23 @@ impl MinisignVerifier {
             FetchError::invalid_signature(format_args!("Signature file is invalid: {err}"))
         })?;
 
+        // Refuse a signature by another key, or one that can't be streamed,
+        // before the package is downloaded.
+        pubkey.verify_stream(&signature).map_err(|err| {
+            FetchError::invalid_signature(format_args!("Failed to setup stream verifier: {err}"))
+        })?;
+
         Ok(Self { pubkey, signature })
     }
 
-    fn data_verifier(&self) -> Result<MinisignDataVerifier<'_>, FetchError> {
-        let stream = self.pubkey.verify_stream(&self.signature).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Failed to setup stream verifier: {err}"))
-        })?;
-        Ok(MinisignDataVerifier {
-            stream,
+    fn data_verifier(&self) -> MinisignDataVerifier<'_> {
+        MinisignDataVerifier {
+            stream: self
+                .pubkey
+                .verify_stream(&self.signature)
+                .expect("checked in new()"),
             trusted_comment: self.signature.trusted_comment(),
-        })
+        }
     }
 }
 
