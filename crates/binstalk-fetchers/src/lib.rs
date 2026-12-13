@@ -270,6 +270,8 @@ pub struct Data {
     pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
     /// See [`Data::with_bins`].
     bins: Vec<BinInfo>,
+    /// See [`Data::with_newest_pubkeys`].
+    newest_pubkeys: Vec<String>,
 }
 
 /// A binary to install, see [`Data::with_bins`].
@@ -297,7 +299,16 @@ impl Data {
             repo_info: Arc::default(),
             pkg_url_hint: None,
             bins: Vec::new(),
+            newest_pubkeys: Vec::new(),
         }
+    }
+
+    /// The OpenPGP `pubkey`s of the newest version of the crate, if it is
+    /// not the one being installed: the revocations in them apply to this
+    /// version's keys too. Nothing else in them is trusted.
+    pub fn with_newest_pubkeys(mut self, pubkeys: Vec<String>) -> Self {
+        self.newest_pubkeys = pubkeys;
+        self
     }
 
     /// The binaries to install.

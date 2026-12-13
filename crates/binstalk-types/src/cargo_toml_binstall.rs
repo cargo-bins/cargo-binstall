@@ -244,6 +244,11 @@ pub struct BinaryMeta {
 pub struct PkgOverrides(IndexMap<Platform, PkgOverride>);
 
 impl PkgOverrides {
+    /// All the overrides, for any target.
+    pub fn all(&self) -> impl Iterator<Item = &PkgOverride> {
+        self.0.values()
+    }
+
     /// Returns all matching overrides for a target, in order of precedence:
     /// exact name matches first, followed by `cfg(...)` matches
     /// in declaration order.

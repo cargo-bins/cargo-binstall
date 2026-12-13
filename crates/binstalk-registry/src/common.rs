@@ -137,6 +137,12 @@ impl MatchedCrate {
         self.matched_version.pubtime.as_deref()
     }
 
+    /// The highest version of the crate that is not yanked or a pre-release,
+    /// which may not be the matched one.
+    pub fn newest_version(&self) -> Option<&str> {
+        self.matched_version.newest.as_deref()
+    }
+
     /// Download the crate and read its manifest, inferring all its bins.
     pub async fn fetch_manifest(self) -> Result<Manifest<Meta>, RegistryError> {
         parse_manifest(
@@ -241,6 +247,9 @@ pub(super) struct MatchedVersion {
     pub(super) cksum: String,
     /// Publish time (RFC 3339), if the registry index records it
     pub(super) pubtime: Option<CompactString>,
+    /// The highest version of the crate that is not yanked or a pre-release,
+    /// whatever was asked for.
+    pub(super) newest: Option<CompactString>,
 }
 
 impl MatchedVersion {
@@ -256,6 +265,7 @@ impl MatchedVersion {
         let mut ret = Option::<(Self, Version)>::None;
         // Highest matching version skipped for being too new
         let mut too_new = Option::<(Self, Version)>::None;
+        let mut newest = Option::<(CompactString, Version)>::None;
 
         for res in it {
             let entry = res.map_err(RegistryError::from)?;
@@ -279,6 +289,10 @@ impl MatchedVersion {
                 continue;
             };
 
+            if ver.pre.is_empty() && newest.as_ref().is_none_or(|(_, max_ver)| ver > *max_ver) {
+                newest = Some((num.clone(), ver.clone()));
+            }
+
             // Filter by version match
             if !version_req.matches(&ver) {
                 continue;
@@ -291,6 +305,7 @@ impl MatchedVersion {
                 version: num,
                 cksum: entry.cksum,
                 pubtime: entry.pubtime,
+                newest: None,
             };
 
             let slot = if is_too_new { &mut too_new } else { &mut ret };
@@ -300,7 +315,8 @@ impl MatchedVersion {
         }
 
         match (ret, too_new) {
-            (Some((matched, ver)), too_new) => {
+            (Some((mut matched, ver)), too_new) => {
+                matched.newest = newest.map(|(newest, _)| newest);
                 if let Some((too_new, _)) = too_new.filter(|(_, too_new_ver)| *too_new_ver > ver) {
                     info!(
                         "Skipping version {} published at {}, it is newer than min-publish-age",
@@ -349,6 +365,31 @@ mod test {
         );
         // Older registries may not record a publish time.
         assert_eq!(find("=0.2.0").pubtime, None);
+    }
+
+    #[test]
+    fn test_matched_version_newest() {
+        let index =
+            br#"{"name":"foo","vers":"1.0.0","deps":[],"cksum":"00","features":{},"yanked":false}
+{"name":"foo","vers":"1.2.0","deps":[],"cksum":"11","features":{},"yanked":false}
+{"name":"foo","vers":"1.3.0","deps":[],"cksum":"22","features":{},"yanked":true}
+{"name":"foo","vers":"2.0.0-rc.1","deps":[],"cksum":"33","features":{},"yanked":false}
+{"name":"foo","vers":"1.1.0","deps":[],"cksum":"44","features":{},"yanked":false}
+"#;
+        let find = |req| {
+            MatchedVersion::find(
+                &mut JsonDeserializer::from_slice(index).into_iter(),
+                "foo",
+                &VersionReq::parse(req).unwrap(),
+                None,
+            )
+            .unwrap()
+        };
+
+        // Whatever was asked for, not yanked or a pre-release.
+        for req in ["=1.0.0", "*", "=2.0.0-rc.1"] {
+            assert_eq!(find(req).newest.as_deref(), Some("1.2.0"), "{req}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::BTreeSet, io, iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
-    cargo_toml_binstall::{BinaryMeta, Strategy},
+    cargo_toml_binstall::{BinaryMeta, SigningAlgorithm, Strategy},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
 use compact_str::{CompactString, ToCompactString};
@@ -131,7 +131,8 @@ async fn resolve_inner(
         package_info.version_str.clone(),
         package_info.repo.clone(),
     )
-    .with_bins(bin_infos);
+    .with_bins(bin_infos)
+    .with_newest_pubkeys(package_info.newest_pubkeys.clone());
     let data = Arc::new(match pkg_url_hint {
         Some((target, hint)) => data.with_pkg_url_hint(target, hint),
         None => data,
@@ -501,6 +502,9 @@ struct PackageInfo {
     pubtime: Option<CompactString>,
     repo: Option<String>,
     overrides: PkgOverrides,
+    /// The OpenPGP `pubkey`s of the newest version, if it is not this one,
+    /// see [`Data::with_newest_pubkeys`].
+    newest_pubkeys: Vec<String>,
 }
 
 struct Bin {
@@ -519,8 +523,9 @@ impl PackageInfo {
     ) -> Result<Option<Self>, BinstallError> {
         use CargoTomlFetchOverride::*;
 
-        // Fetch crate via crates.io, git, or use a local manifest path
-        let (manifest, source, pubtime) = match opts.cargo_toml_fetch_override.as_ref() {
+        // Fetch crate via crates.io, git, or use a local manifest path, and
+        // find the newest version if it isn't this one.
+        let (manifest, source, pubtime, newest) = match opts.cargo_toml_fetch_override.as_ref() {
             Some(Path(manifest_path)) => (
                 spawn_blocking({
                     let manifest_path = manifest_path.clone();
@@ -533,6 +538,7 @@ impl PackageInfo {
                     source_type: SourceType::Path,
                     url: MaybeOwned::Owned(path_source_url(manifest_path)?),
                 },
+                None,
                 None,
             ),
             #[cfg(feature = "git")]
@@ -575,11 +581,16 @@ impl PackageInfo {
                         git_source_url(git_url, reference.as_borrowed(), commit_hash)?,
                     ),
                     None,
+                    None,
                 )
             }
             None => {
-                let matched =
-                    Box::pin(opts.registry.find_crate_matched(client, &name, version_req)).await?;
+                let matched = Box::pin(opts.registry.find_crate_matched(
+                    client.clone(),
+                    &name,
+                    version_req,
+                ))
+                .await?;
 
                 // The registry index already says which version would be
                 // installed, so don't download the crate just to find out
@@ -595,9 +606,13 @@ impl PackageInfo {
                 }
 
                 let pubtime = matched.pubtime().map(CompactString::from);
+                let newest = matched
+                    .newest_version()
+                    .filter(|newest| *newest != matched.version())
+                    .map(CompactString::from);
                 let manifest = Box::pin(matched.fetch_manifest()).await?;
 
-                (manifest, opts.registry.crate_source()?, pubtime)
+                (manifest, opts.registry.crate_source()?, pubtime, newest)
             }
         };
 
@@ -667,6 +682,12 @@ impl PackageInfo {
         if binaries.is_empty() {
             Err(BinstallError::UnspecifiedBinaries)
         } else {
+            let newest_pubkeys = match newest {
+                Some(newest) if openpgp_pubkeys(&meta).next().is_some() => {
+                    newest_openpgp_pubkeys(opts, &name, &newest, client).await
+                }
+                _ => Vec::new(),
+            };
             Ok(Some(Self {
                 overrides: mem::take(&mut meta.overrides),
                 meta,
@@ -677,7 +698,48 @@ impl PackageInfo {
                 version: new_version,
                 pubtime,
                 repo: package.repository().map(ToString::to_string),
+                newest_pubkeys,
             }))
+        }
+    }
+}
+
+/// The OpenPGP public keys of `meta`, for any target.
+fn openpgp_pubkeys(meta: &PkgMeta) -> impl Iterator<Item = &str> {
+    meta.signing
+        .iter()
+        .chain(meta.overrides.all().filter_map(|o| o.signing.as_ref()))
+        .filter(|signing| signing.algorithm == SigningAlgorithm::OpenPgp)
+        .map(|signing| &*signing.pubkey)
+}
+
+/// The OpenPGP public keys of version `newest` of crate `name`, for their
+/// revocations. Without them, only the keys of the version being installed
+/// can be revoked, so a failure is only warned about.
+async fn newest_openpgp_pubkeys(
+    opts: &Options,
+    name: &str,
+    newest: &str,
+    client: Client,
+) -> Vec<String> {
+    // It was parsed from the registry index.
+    let Ok(req) = VersionReq::parse(&format!("={newest}")) else {
+        return Vec::new();
+    };
+    match Box::pin(opts.registry.fetch_crate_matched(client, name, &req)).await {
+        Ok((manifest, _)) => {
+            let meta = manifest
+                .package
+                .and_then(|package| package.metadata)
+                .and_then(|metadata| metadata.binstall)
+                .unwrap_or_default();
+            openpgp_pubkeys(&meta).map(String::from).collect()
+        }
+        Err(err) => {
+            warn!(
+                "Failed to read {name} v{newest} for revoked OpenPGP keys, only this version's revocations apply: {err}"
+            );
+            Vec::new()
         }
     }
 }

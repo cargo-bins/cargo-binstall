@@ -2,7 +2,8 @@
 //! with [rPGP](https://github.com/rpgp/rpgp).
 //!
 //! The public keys come from the crate's own `Cargo.toml`, so every key and
-//! subkey in it is trusted as is, unless it carries a revocation signature:
+//! subkey in it is trusted as is, unless it carries a revocation signature,
+//! there or in the newest version's `Cargo.toml`:
 //! binding signatures and key expiry are not checked. Only binary-document
 //! signatures over SHA-256 or stronger are accepted.
 //!
@@ -48,12 +49,24 @@ struct Verified {
 }
 
 impl OpenPgpVerifier {
-    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
+    /// `newest_pubkeys` are the newest version's `pubkey`s, whose
+    /// revocations apply to the keys in `pubkey` too.
+    pub fn new(
+        pubkey: &str,
+        signature: &[u8],
+        newest_pubkeys: &[String],
+    ) -> Result<Self, FetchError> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
         let mut certs = parse_certs(pubkey).map_err(|err| {
             error!("Package public key is invalid: {err}");
             FetchError::InvalidSignature
         })?;
+        for newest in newest_pubkeys {
+            match parse_certs(newest) {
+                Ok(newest) => add_revocations(&mut certs, &newest),
+                Err(err) => warn!("The newest version's public key is invalid, ignoring it: {err}"),
+            }
+        }
         // `pubkey` is trusted, so a revocation in it is enough. Revoked
         // subkeys are skipped by `signing_keys`.
         certs.retain(|cert| {
@@ -203,6 +216,31 @@ fn check_signature(signature: &Signature, now: SystemTime) -> Result<(), String>
         return Err("signature has expired".into());
     }
     Ok(())
+}
+
+/// Copy the revocations of the keys and subkeys in `newest`, e.g. the newest
+/// version's `pubkey`, onto the same keys and subkeys in `certs`. Like
+/// `pubkey`, it is trusted, and only revocations are taken from it.
+fn add_revocations(certs: &mut [SignedPublicKey], newest: &[SignedPublicKey]) {
+    for cert in certs {
+        let fingerprint = cert.fingerprint();
+        for same in newest.iter().filter(|n| n.fingerprint() == fingerprint) {
+            let revocations = &same.details.revocation_signatures;
+            cert.details
+                .revocation_signatures
+                .extend(revocations.iter().cloned());
+        }
+        for subkey in &mut cert.public_subkeys {
+            let fingerprint = subkey.key.fingerprint();
+            let revocations = newest
+                .iter()
+                .flat_map(|n| &n.public_subkeys)
+                .filter(|n| n.key.fingerprint() == fingerprint)
+                .flat_map(|n| &n.signatures)
+                .filter(|s| s.typ() == Some(SignatureType::SubkeyRevocation));
+            subkey.signatures.extend(revocations.cloned());
+        }
+    }
 }
 
 /// The primary key and the subkeys that aren't revoked.

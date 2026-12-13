@@ -229,7 +229,7 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
 });
 
 fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
-    let verifier = OpenPgpVerifier::new(key, signature)?;
+    let verifier = OpenPgpVerifier::new(key, signature, &[])?;
     let mut data_verifier = verifier.data_verifier();
     // Feed in two chunks to exercise the streaming path.
     let (a, b) = message.split_at(message.len() / 2);
@@ -330,7 +330,7 @@ fn tampered_message() {
 #[test]
 fn info() {
     let f = &*FIXTURES;
-    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig, &[]).unwrap();
     let info = verifier.info();
     // The primary key's fingerprint, not the signing subkey's.
     let fingerprint = format!("{:X}", verifier.certs[0].fingerprint());
@@ -340,11 +340,11 @@ fn info() {
         format!("OpenPGP key {fingerprint} (binstall-test-subkey <subkey@example.com>)")
     );
 
-    let verifier = OpenPgpVerifier::new(&f.v6.key, &f.v6.sig).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.v6.key, &f.v6.sig, &[]).unwrap();
     assert_eq!(format!("{:X}", verifier.certs[0].fingerprint()).len(), 64);
 
     // The certificate that verified the package.
-    let verifier = OpenPgpVerifier::new(&f.two_certs, &f.rsa3072.sig).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.two_certs, &f.rsa3072.sig, &[]).unwrap();
     let mut data_verifier = verifier.data_verifier();
     data_verifier.update(&Bytes::from_static(MESSAGE));
     assert!(data_verifier.validate());
@@ -386,7 +386,7 @@ fn weak_keys() {
 #[test]
 fn weak_key_warning() {
     let f = &*FIXTURES;
-    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig, &[]).unwrap();
     assert_eq!(verifier.weak_key(), None);
     let mut data_verifier = verifier.data_verifier();
     data_verifier.update(&Bytes::from_static(MESSAGE));
@@ -399,7 +399,7 @@ fn weak_key_warning() {
         format!("an Ed25519 key {subkey:X}; a P-384, P-521 or Ed448 key is recommended")
     );
 
-    let verifier = OpenPgpVerifier::new(&f.rsa3072.key, &f.rsa3072.sig).unwrap();
+    let verifier = OpenPgpVerifier::new(&f.rsa3072.key, &f.rsa3072.sig, &[]).unwrap();
     let mut data_verifier = verifier.data_verifier();
     data_verifier.update(&Bytes::from_static(MESSAGE));
     assert!(data_verifier.validate());
@@ -410,19 +410,19 @@ fn weak_key_warning() {
 #[test]
 fn wrong_key() {
     let f = &*FIXTURES;
-    assert!(OpenPgpVerifier::new(&f.ed25519.key, &f.rsa3072.sig).is_err());
-    assert!(OpenPgpVerifier::new(&f.nistp256.key, &f.ed25519.sig).is_err());
-    assert!(OpenPgpVerifier::new(&f.ed25519.key, &f.subkey.sig).is_err());
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &f.rsa3072.sig, &[]).is_err());
+    assert!(OpenPgpVerifier::new(&f.nistp256.key, &f.ed25519.sig, &[]).is_err());
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &f.subkey.sig, &[]).is_err());
 }
 
 #[test]
 fn rejected_signatures() {
     let f = &*FIXTURES;
-    let rejected = |sig: Vec<u8>| OpenPgpVerifier::new(&f.ed25519.key, &sig).is_err();
+    let rejected = |sig: Vec<u8>| OpenPgpVerifier::new(&f.ed25519.key, &sig, &[]).is_err();
     assert!(!rejected(ed25519_sig(|_| {})));
     // SHA-1 (which rPGP only makes with RSA) and text mode.
     let sha1 = f.rsa3072.sign_with(|c| c.hash_alg = HashAlgorithm::Sha1);
-    assert!(OpenPgpVerifier::new(&f.rsa3072.key, &sha1).is_err());
+    assert!(OpenPgpVerifier::new(&f.rsa3072.key, &sha1, &[]).is_err());
     assert!(rejected(ed25519_sig(|c| c.typ = SignatureType::Text)));
     // No creation time.
     assert!(rejected(ed25519_sig(|c| {
@@ -455,23 +455,38 @@ fn rejected_signatures() {
         })));
     }
     // RSA and DSA under 2048 bits.
-    assert!(OpenPgpVerifier::new(&f.rsa1024.key, &f.rsa1024.sig).is_err());
-    assert!(OpenPgpVerifier::new(&f.dsa1024.key, &f.dsa1024.sig).is_err());
+    assert!(OpenPgpVerifier::new(&f.rsa1024.key, &f.rsa1024.sig, &[]).is_err());
+    assert!(OpenPgpVerifier::new(&f.dsa1024.key, &f.dsa1024.sig, &[]).is_err());
     // Revoked keys and subkeys.
-    assert!(OpenPgpVerifier::new(&f.revoked.key, &f.revoked.sig).is_err());
-    assert!(OpenPgpVerifier::new(&f.revoked_subkey.key, &f.revoked_subkey.sig).is_err());
+    assert!(OpenPgpVerifier::new(&f.revoked.key, &f.revoked.sig, &[]).is_err());
+    assert!(OpenPgpVerifier::new(&f.revoked_subkey.key, &f.revoked_subkey.sig, &[]).is_err());
+}
+
+/// The revocations in the newest version's `pubkey` apply too.
+#[test]
+fn newest_version_revocations() {
+    let f = &*FIXTURES;
+    for f in [&f.revoked, &f.revoked_subkey] {
+        let unrevoked = armored(&f.secret.to_public_key());
+        assert!(verify(&unrevoked, &f.sig, MESSAGE).unwrap());
+        assert!(OpenPgpVerifier::new(&unrevoked, &f.sig, std::slice::from_ref(&f.key)).is_err());
+    }
+    // Other keys, and invalid ones, change nothing.
+    let unrevoked = armored(&f.revoked.secret.to_public_key());
+    let newest = [f.ed25519.key.clone(), "junk".into()];
+    assert!(OpenPgpVerifier::new(&unrevoked, &f.revoked.sig, &newest).is_ok());
 }
 
 #[test]
 fn malformed() {
     let f = &*FIXTURES;
     let (key, sig) = (&f.ed25519.key, &f.ed25519.sig);
-    assert!(OpenPgpVerifier::new(key, b"").is_err());
-    assert!(OpenPgpVerifier::new(key, &sig[..sig.len() - 1]).is_err());
-    assert!(OpenPgpVerifier::new("", sig).is_err());
-    assert!(OpenPgpVerifier::new(&key.replace("PUBLIC KEY", "PRIVATE KEY"), sig).is_err());
+    assert!(OpenPgpVerifier::new(key, b"", &[]).is_err());
+    assert!(OpenPgpVerifier::new(key, &sig[..sig.len() - 1], &[]).is_err());
+    assert!(OpenPgpVerifier::new("", sig, &[]).is_err());
+    assert!(OpenPgpVerifier::new(&key.replace("PUBLIC KEY", "PRIVATE KEY"), sig, &[]).is_err());
     // A minisign signature.
-    assert!(OpenPgpVerifier::new(key, b"untrusted comment: x\nRUQ=\n").is_err());
+    assert!(OpenPgpVerifier::new(key, b"untrusted comment: x\nRUQ=\n", &[]).is_err());
 }
 
 #[test]
@@ -480,19 +495,19 @@ fn one_armored_block() {
     let sig = &f.ed25519.sig;
     // rPGP would only read the first block.
     let two = format!("{}{}", f.ed25519.key, f.rsa3072.key);
-    assert!(OpenPgpVerifier::new(&two, sig).is_err());
+    assert!(OpenPgpVerifier::new(&two, sig, &[]).is_err());
     // As when GnuPG's revocation certificate is appended to the key.
     let revocation = format!(
         "{}\n-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: This is a revocation certificate\n\n-----END PGP PUBLIC KEY BLOCK-----\n",
         f.ed25519.key
     );
-    assert!(OpenPgpVerifier::new(&revocation, sig).is_err());
+    assert!(OpenPgpVerifier::new(&revocation, sig, &[]).is_err());
     // rPGP would only read the first signature.
     let armored = DetachedSignature::from_bytes(&**sig)
         .unwrap()
         .to_armored_bytes(ArmorOptions::default())
         .unwrap();
-    assert!(OpenPgpVerifier::new(&f.ed25519.key, &armored.repeat(2)).is_err());
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &armored.repeat(2), &[]).is_err());
 }
 
 #[test]
@@ -505,7 +520,7 @@ fn signature_limit() {
         signatures
     };
     assert!(verify(&f.ed25519.key, &signatures(MAX_SIGNATURES - 1), MESSAGE).unwrap());
-    assert!(OpenPgpVerifier::new(&f.ed25519.key, &signatures(MAX_SIGNATURES)).is_err());
+    assert!(OpenPgpVerifier::new(&f.ed25519.key, &signatures(MAX_SIGNATURES), &[]).is_err());
 }
 
 /// A key made and a signature made by GnuPG, if it is installed.

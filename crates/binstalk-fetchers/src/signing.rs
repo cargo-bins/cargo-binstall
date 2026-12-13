@@ -41,15 +41,24 @@ pub enum SignatureVerifier {
 }
 
 impl SignatureVerifier {
-    pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self, FetchError> {
+    /// `newest_pubkeys` are the newest version's OpenPGP `pubkey`s, whose
+    /// revocations apply too, see [`crate::Data::with_newest_pubkeys`].
+    #[cfg_attr(not(feature = "openpgp-signing"), allow(unused_variables))]
+    pub fn new(
+        config: &PkgSigning,
+        signature: &[u8],
+        newest_pubkeys: &[String],
+    ) -> Result<Self, FetchError> {
         match config.algorithm {
             SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)
                 .map(Box::new)
                 .map(Self::Minisign),
             #[cfg(feature = "openpgp-signing")]
-            SigningAlgorithm::OpenPgp => OpenPgpVerifier::new(&config.pubkey, signature)
-                .map(Box::new)
-                .map(Self::OpenPgp),
+            SigningAlgorithm::OpenPgp => {
+                OpenPgpVerifier::new(&config.pubkey, signature, newest_pubkeys)
+                    .map(Box::new)
+                    .map(Self::OpenPgp)
+            }
             #[cfg(not(feature = "openpgp-signing"))]
             SigningAlgorithm::OpenPgp => {
                 error!("Built without the `openpgp-signing` feature");
