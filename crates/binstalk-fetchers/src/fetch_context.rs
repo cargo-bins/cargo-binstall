@@ -292,10 +292,12 @@ mod test {
 
             // Not cached: the next crate tries again.
             let err = context
-                .extract_once(id, &dst, async |_| Err(FetchError::InvalidSignature))
+                .extract_once(id, &dst, async |_| {
+                    Err(FetchError::invalid_signature("test"))
+                })
                 .await
                 .unwrap_err();
-            assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
+            assert!(matches!(err, FetchError::InvalidSignature(_)), "{err:?}");
         });
         // Waits for the removals on the blocking pool.
         drop(rt);

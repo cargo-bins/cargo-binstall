@@ -19,7 +19,7 @@ use crate::{
 /// Write the download as the single file `name` in `fs`.
 pub async fn extract_bin<S, F>(stream: S, fs: F, name: EntryName) -> Result<F, DownloadError>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
+    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     debug!("Writing to `{}`", name.as_path().display());
@@ -39,7 +39,7 @@ pub async fn extract_compressed_bin<S, F>(
     fmt: CompressionFmt,
 ) -> Result<F, DownloadError>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
+    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     debug!("Decompressing {fmt} stream");
@@ -53,7 +53,7 @@ where
         ($decoder:ident) => {{
             let mut decoder = bufread::$decoder::new(reader);
             decoder.multiple_members(true);
-            Box::pin(decoder) as Pin<Box<dyn tokio::io::AsyncRead + Send + Sync + '_>>
+            Box::pin(decoder) as Pin<Box<dyn tokio::io::AsyncRead + Send + '_>>
         }};
     }
 
@@ -74,7 +74,7 @@ where
 
 pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F, DownloadError>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Unpin + Send + Sync,
+    S: Stream<Item = Result<Bytes, DownloadError>> + Unpin + Send,
     F: ExtractFs + Send + 'static,
 {
     debug!("Downloading from zip archive to tempfile");
@@ -97,7 +97,7 @@ pub async fn extract_tar_based_stream<S, F>(
     fmt: TarBasedFmt,
 ) -> Result<F, DownloadError>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
+    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     debug!("Extracting from {fmt} archive");
@@ -149,7 +149,7 @@ fn extract_with_blocking_fs<S, F>(
     f: impl FnOnce(StreamReadable, &mut F) -> io::Result<()> + Send + 'static,
 ) -> impl Future<Output = Result<F, DownloadError>>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Sync + Unpin,
+    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     extract_with_blocking_task(stream, move |rx| {

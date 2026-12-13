@@ -573,8 +573,9 @@ fn sigstore_signer<'a>(
     config: &'a PkgSigning,
 ) -> Result<(String, &'a str), FetchError> {
     let (Some(identity), Some(issuer)) = (&config.identity, &config.issuer) else {
-        error!("Sigstore signing requires both `identity` and `issuer`");
-        return Err(FetchError::InvalidSignature);
+        return Err(FetchError::invalid_signature(
+            "Sigstore signing requires both `identity` and `issuer`",
+        ));
     };
     let identity = Template::parse(identity)?.render(&context(fetcher, resolved))?;
     Ok((identity, issuer))
@@ -603,21 +604,29 @@ async fn download_signature<'a>(
 }
 
 /// The verifier of the GitHub attestations a signing section requires.
-fn github_attestations(resolved: &Resolved) -> Result<SignatureVerifier, FetchError> {
+fn github_attestations(
+    resolved: &Resolved,
+    gh_api_client: &GhApiClient,
+) -> Result<SignatureVerifier, FetchError> {
     if !cfg!(feature = "github-attestations") {
         error!("Built without the `github-attestations` feature");
         return Err(FetchError::UnsupportedSigningAlgorithm(
             SigningAlgorithm::GithubAttestations,
         ));
     }
-    SignatureVerifier::github_attestations(&resolved.url, resolved.is_repo_private, true)
-        .ok_or_else(|| {
-            error!(
-                url=%resolved.url,
-                "Only GitHub release assets can have GitHub attestations"
-            );
-            FetchError::MissingSignature
-        })
+    SignatureVerifier::github_attestations(
+        &resolved.url,
+        resolved.is_repo_private,
+        gh_api_client,
+        true,
+    )
+    .ok_or_else(|| {
+        error!(
+            url=%resolved.url,
+            "Only GitHub release assets can have GitHub attestations"
+        );
+        FetchError::MissingSignature
+    })
 }
 
 /// The package [`GhCrateMeta`] found.
@@ -683,6 +692,7 @@ impl GhCrateMetaFound {
                 let verifier = SignatureVerifier::github_attestations(
                     &self.resolved.url,
                     self.resolved.is_repo_private,
+                    &self.fetcher.gh_api_client,
                     false,
                 );
                 if verifier.is_none() {
@@ -699,9 +709,9 @@ impl GhCrateMetaFound {
                 verifier
             }
             // `find` refuses `Unknown`.
-            GithubAttestations::Required | GithubAttestations::Unknown => {
-                Some(github_attestations(&self.resolved)?)
-            }
+            GithubAttestations::Required | GithubAttestations::Unknown => Some(
+                github_attestations(&self.resolved, &self.fetcher.gh_api_client)?,
+            ),
         };
         let Self { fetcher, resolved } = self;
         trace!(?resolved, "preparing to fetch");
@@ -716,6 +726,7 @@ impl GhCrateMetaFound {
                 match SignatureVerifier::github_attestations(
                     &resolved.url,
                     resolved.is_repo_private,
+                    &fetcher.gh_api_client,
                     true,
                 ) {
                     Some(verifier) => verifier,
@@ -733,7 +744,7 @@ impl GhCrateMetaFound {
                 SignatureVerifier::Noop
             }
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                github_attestations(resolved)?
+                github_attestations(resolved, &fetcher.gh_api_client)?
             }
             #[cfg(not(feature = "sigstore-signing"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
@@ -777,19 +788,19 @@ impl GhCrateMetaFound {
             fmt=?resolved.pkg_fmt,
             "Downloading package",
         );
-        let mut data_verifier = verifier.data_verifier()?;
+        let mut data_verifier = verifier.data_verifier();
         let files = match resolved.gh_release_artifact_url.as_ref() {
             Some(artifact_url) if resolved.is_repo_private => fetcher
                 .gh_api_client
                 .download_artifact(artifact_url.clone())
                 .await?
-                .with_data_verifier(data_verifier.as_mut()),
+                .with_data_verifier(&mut data_verifier),
             _ => resolved
                 .response
                 .take()
                 .map(Download::from)
                 .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
-                .with_data_verifier(data_verifier.as_mut()),
+                .with_data_verifier(&mut data_verifier),
         }
         .and_extract(
             resolved.pkg_fmt,
@@ -799,15 +810,10 @@ impl GhCrateMetaFound {
         .await?
         .into_extracted_files();
         trace!("validating signature (if any)");
-        if !data_verifier.validate() {
-            return Err(FetchError::InvalidSignature);
-        }
-        drop(data_verifier);
+        let verified = data_verifier.finish().await?;
 
-        if let Some(info) = verifier
-            .verify(&fetcher.gh_api_client, &fetcher.client)
-            .await?
-        {
+        let (info, weak_key) = verified.map(|v| (v.info, v.weak_key)).unzip();
+        if let Some(info) = info {
             match &resolved.bin {
                 Some(bin) => info!(
                     "Verified signature for package of '{}' bin '{bin}': {info}",
@@ -819,7 +825,7 @@ impl GhCrateMetaFound {
                 ),
             }
         }
-        if let Some(weak) = verifier.weak_key() {
+        if let Some(weak) = weak_key.flatten() {
             match &resolved.bin {
                 Some(bin) => warn!(
                     "Package of '{}' bin '{bin}' is signed with {weak}",

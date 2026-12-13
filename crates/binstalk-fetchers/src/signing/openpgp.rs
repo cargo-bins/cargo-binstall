@@ -13,7 +13,6 @@
 
 use std::{
     fmt,
-    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -30,8 +29,9 @@ use pgp::{
         VerifyingKey,
     },
 };
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, trace, warn};
 
+use super::Verified;
 use crate::FetchError;
 
 type Hasher = Box<dyn digest::DynDigest + Send>;
@@ -46,23 +46,13 @@ pub struct OpenPgpVerifier {
     signatures: Vec<Signature>,
     /// When the crate version was published, see [`Self::set_pubtime`].
     published: Option<SystemTime>,
-    verified: OnceLock<Verified>,
-}
-
-/// What verified the package.
-struct Verified {
-    /// Index in `certs` of the certificate.
-    cert: usize,
-    /// What is weak about the (sub)key, see [`weak_key`].
-    weak_key: Option<String>,
 }
 
 impl OpenPgpVerifier {
     pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
         let mut certs = parse_certs(pubkey).map_err(|err| {
-            error!("Package public key is invalid: {err}");
-            FetchError::InvalidSignature
+            FetchError::invalid_signature(format_args!("Package public key is invalid: {err}"))
         })?;
         // `pubkey` is trusted, so a revocation in it is enough. Revoked
         // subkeys are skipped by `signing_keys`.
@@ -74,14 +64,14 @@ impl OpenPgpVerifier {
             !revoked
         });
         if certs.is_empty() {
-            error!("All of the package's public keys are revoked");
-            return Err(FetchError::InvalidSignature);
+            return Err(FetchError::invalid_signature(
+                "All of the package's public keys are revoked",
+            ));
         }
 
         trace!(?signature, "parsing OpenPGP signature");
         let signatures = parse_signatures(signature).map_err(|err| {
-            error!("Signature file is invalid: {err}");
-            FetchError::InvalidSignature
+            FetchError::invalid_signature(format_args!("Signature file is invalid: {err}"))
         })?;
 
         let mut rejected = Vec::new();
@@ -101,19 +91,17 @@ impl OpenPgpVerifier {
             })
             .collect();
         if signatures.is_empty() {
-            error!(
+            return Err(FetchError::invalid_signature(format_args!(
                 "No usable signature by the package's public keys{}{}",
                 if rejected.is_empty() { "" } else { ": " },
-                rejected.iter().format("; "),
-            );
-            return Err(FetchError::InvalidSignature);
+                rejected.iter().format("; ")
+            )));
         }
 
         Ok(Self {
             certs,
             signatures,
             published: None,
-            verified: OnceLock::new(),
         })
     }
 
@@ -130,8 +118,8 @@ impl OpenPgpVerifier {
             .and_then(|pubtime| SystemTime::try_from(pubtime).ok());
     }
 
-    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
-        Box::new(OpenPgpDataVerifier {
+    pub fn data_verifier(&self) -> OpenPgpDataVerifier<'_> {
+        OpenPgpDataVerifier {
             verifier: self,
             uploaded: None,
             hashers: self
@@ -144,37 +132,36 @@ impl OpenPgpVerifier {
                     if let SignatureVersionSpecific::V6 { salt } = &config.version_specific {
                         hasher.update(salt);
                     }
-                    Mutex::new(hasher)
+                    hasher
                 })
                 .collect(),
-        })
-    }
-
-    /// What is weak about the key that verified the package, if anything,
-    /// and what to use instead.
-    pub fn weak_key(&self) -> Option<String> {
-        let weak = self.verified.get()?.weak_key.as_ref()?;
-        Some(format!(
-            "{weak}; a P-384, P-521, Ed448 or post-quantum key is recommended"
-        ))
-    }
-
-    pub fn info(&self) -> String {
-        let cert = &self.certs[self.verified.get().map_or(0, |v| v.cert)];
-        let fingerprint = cert.fingerprint();
-        match cert.details.users.first() {
-            Some(user) => format!(
-                "OpenPGP key {fingerprint:X} ({})",
-                String::from_utf8_lossy(user.id.id())
-            ),
-            None => format!("OpenPGP key {fingerprint:X}"),
         }
     }
 }
 
+/// What to report about the certificate `cert` that verified a package with
+/// `key`, its primary key or one of its subkeys.
+fn verified(cert: &SignedPublicKey, key: &dyn Key) -> Verified {
+    let fingerprint = cert.fingerprint();
+    let info = match cert.details.users.first() {
+        Some(user) => format!(
+            "OpenPGP key {fingerprint:X} ({})",
+            String::from_utf8_lossy(user.id.id())
+        ),
+        None => format!("OpenPGP key {fingerprint:X}"),
+    };
+    let weak_key = weak_key(key).map(|weak| {
+        format!(
+            "{weak} key {:X}; a P-384, P-521, Ed448 or post-quantum key is recommended",
+            key.fingerprint()
+        )
+    });
+    Verified { info, weak_key }
+}
+
 /// Reject signatures that aren't binary-document ones over SHA-256 or
 /// stronger, or that have no creation time. Expiry is checked by
-/// [`OpenPgpDataVerifier::validate`], once it knows when the package was
+/// [`OpenPgpDataVerifier::finish`], once it knows when the package was
 /// uploaded.
 fn check_signature(signature: &Signature) -> Result<(), String> {
     let config = signature.config().ok_or("unsupported signature version")?;
@@ -417,13 +404,12 @@ fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
 /// signature file with several signatures needs several hashers. After the
 /// data, each hasher also takes the signature's own fields (see
 /// [`finish_hash`]), and only then is the signature checked against the key.
-struct OpenPgpDataVerifier<'a> {
+pub struct OpenPgpDataVerifier<'a> {
     verifier: &'a OpenPgpVerifier,
     /// When the package was uploaded, if its server says.
     uploaded: Option<SystemTime>,
-    /// One per signature, taken by `validate`. `DataVerifier` must be `Sync`
-    /// and the hashers aren't, hence the mutexes, which are never contended.
-    hashers: Vec<Mutex<Hasher>>,
+    /// One per signature.
+    hashers: Vec<Hasher>,
 }
 
 impl DataVerifier for OpenPgpDataVerifier<'_> {
@@ -433,17 +419,17 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
 
     fn update(&mut self, data: &Bytes) {
         for hasher in &mut self.hashers {
-            hasher.get_mut().unwrap().update(data);
+            hasher.update(data);
         }
     }
+}
 
-    fn validate(&mut self) -> bool {
-        let hashers = std::mem::take(&mut self.hashers);
+impl OpenPgpDataVerifier<'_> {
+    pub fn finish(self) -> Result<Verified, FetchError> {
         let OpenPgpVerifier {
             certs,
             signatures,
             published,
-            verified,
         } = self.verifier;
         // Old releases stay installable once their signature or key expires:
         // expiry is checked when the package was uploaded, else when its
@@ -459,22 +445,22 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
         };
         let now = SystemTime::now();
         let mut rejected = Vec::new();
-        for (signature, hasher) in signatures.iter().zip(hashers) {
+        for (signature, hasher) in signatures.iter().zip(self.hashers) {
             let (Some(config), Some(bytes)) = (signature.config(), signature.signature()) else {
                 continue;
             };
-            let Some(hash) = finish_hash(signature, hasher.into_inner().unwrap()) else {
+            let Some(hash) = finish_hash(signature, hasher) else {
                 continue;
             };
-            let signed_by = certs.iter().enumerate().find_map(|(i, cert)| {
+            let signed_by = certs.iter().find_map(|cert| {
                 signing_keys(cert)
                     .find(|k| {
                         may_be_made_by(signature, *k)
                             && k.verify(config.hash_alg, &hash, bytes).is_ok()
                     })
-                    .map(|k| (i, cert, k))
+                    .map(|k| (cert, k))
             });
-            let Some((i, cert, key)) = signed_by else {
+            let Some((cert, key)) = signed_by else {
                 continue;
             };
             let fingerprint = key.fingerprint();
@@ -504,20 +490,17 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
                 rejected.push(expired);
                 continue;
             }
-            let weak_key = weak_key(key).map(|weak| format!("{weak} key {fingerprint:X}"));
-            let _ = verified.set(Verified { cert: i, weak_key });
-            return true;
+            return Ok(verified(cert, key));
         }
 
-        if rejected.is_empty() {
-            error!("OpenPGP signature does not match the package");
+        Err(if rejected.is_empty() {
+            FetchError::invalid_signature("OpenPGP signature does not match the package")
         } else {
-            error!(
+            FetchError::invalid_signature(format_args!(
                 "OpenPGP signature is not accepted: {}",
                 rejected.iter().format("; ")
-            );
-        }
-        false
+            ))
+        })
     }
 }
 
