@@ -69,7 +69,7 @@ pub struct ExtractedFiles {
 
 impl ExtractedFiles {
     /// Symlinks followed in one lookup at most, as Linux does.
-    pub const MAX_SYMLINKS: usize = 40;
+    const MAX_SYMLINKS: usize = 40;
 
     pub(super) fn new(dir: &Path) -> Self {
         Self {
@@ -213,7 +213,7 @@ impl ExtractedFiles {
     /// `path` with the symlinks in the dirs it is in followed, but not
     /// itself, as [`ExtractedFiles::get_file`] looks it up, or `None` if a
     /// dir it is in isn't there.
-    pub fn entry_path(&self, path: &Path) -> Option<PathBuf> {
+    fn entry_path(&self, path: &Path) -> Option<PathBuf> {
         let path = normalize(path)?;
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return None;

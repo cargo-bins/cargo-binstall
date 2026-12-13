@@ -399,13 +399,9 @@ impl BinFile {
 
     /// This bin, then the bins that are links to it, and the bins that are
     /// links to those, and so on.
-    pub fn iter(&self) -> impl Iterator<Item = &BinFile> {
-        let mut todo = vec![self];
-        iter::from_fn(move || {
-            let bin = todo.pop()?;
-            todo.extend(bin.links.iter().rev().map(|(_, bin)| bin));
-            Some(bin)
-        })
+    pub fn iter(&self) -> Box<dyn Iterator<Item = &BinFile> + '_> {
+        let links = self.links.iter().flat_map(|(_, bin)| bin.iter());
+        Box::new(iter::once(self).chain(links))
     }
 
     /// Install the binary, then the bins that are links to it.

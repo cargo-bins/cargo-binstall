@@ -1,11 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeSet, HashMap},
-    io, iter, mem,
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::BTreeSet, io, iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy},
@@ -468,103 +461,35 @@ But since it requires features {features}, this bin is ignored."
     Ok(link_bin_files(bin_files, extracted_files))
 }
 
-/// `bin_files`, with each one that is a link to another one in the package
-/// added to that one with [`bins::BinFile::add_link`] instead.
-///
-/// Bins that lead to the same file, which is not a bin itself, such as
-/// links to a multicall binary that is not installed, are added to the
-/// first of them, as hard links if they are not links themselves.
+/// `bin_files`, with the bins of the same file in the package, such as a
+/// multicall binary under several names, added with
+/// [`bins::BinFile::add_link`] to the first one that isn't a link in the
+/// package, or else to the first one, so that they are installed as links
+/// to it: a symlink if the bin is one in the package, or else a hard link.
 fn link_bin_files(
     bin_files: Vec<bins::BinFile>,
     extracted_files: &ExtractedFiles,
 ) -> Vec<bins::BinFile> {
-    let mut links = vec![Vec::new(); bin_files.len()];
-    let mut is_link = vec![false; bin_files.len()];
-    // By the path that `get_file` finds them at, as the links lead there.
-    let bin_at: HashMap<PathBuf, usize> = (bin_files.iter())
-        .enumerate()
-        .filter_map(|(i, bin)| Some((extracted_files.entry_path(&bin.archive_source_path)?, i)))
+    let mut bin_files: Vec<_> = (bin_files.into_iter())
+        .map(|bin| {
+            let kind = match extracted_files.get_file(&bin.archive_source_path) {
+                Some(ExtractedFile::Symlink(_)) => Some(bins::LinkKind::Symlink),
+                Some(ExtractedFile::HardLink(_)) => Some(bins::LinkKind::HardLink),
+                _ => None,
+            };
+            (kind, bin)
+        })
         .collect();
-    let mut first_bin_of = HashMap::new();
-    for (i, bin) in bin_files.iter().enumerate() {
-        let Some((kind, to)) = link_target(extracted_files, &bin.archive_source_path, |path| {
-            bin_at.get(&*extracted_files.entry_path(path)?).copied()
-        }) else {
-            continue;
-        };
-        let to = match to {
-            LinkTarget::Bin(to) => to,
-            LinkTarget::Stored(stored) => {
-                let first = *first_bin_of.entry(stored).or_insert(i);
-                if first == i {
-                    continue;
-                }
-                first
-            }
-        };
-        links[to].push((kind, i));
-        is_link[i] = true;
-    }
-    drop(bin_at);
+    bin_files.sort_by_key(|(kind, _)| kind.is_some());
 
-    fn take(
-        i: usize,
-        bin_files: &mut [Option<bins::BinFile>],
-        links: &[Vec<(bins::LinkKind, usize)>],
-    ) -> Option<bins::BinFile> {
-        let mut bin = bin_files[i].take()?;
-        for &(kind, link) in &links[i] {
-            if let Some(link) = take(link, bin_files, links) {
-                bin.add_link(kind, link);
-            }
+    let mut roots: Vec<bins::BinFile> = Vec::with_capacity(bin_files.len());
+    for (kind, bin) in bin_files {
+        match roots.iter_mut().find(|root| root.source() == bin.source()) {
+            Some(root) => root.add_link(kind.unwrap_or(bins::LinkKind::HardLink), bin),
+            None => roots.push(bin),
         }
-        Some(bin)
     }
-
-    let mut bin_files: Vec<_> = bin_files.into_iter().map(Some).collect();
-    // Links lead to a file, so they can't make a loop, but any bin not taken
-    // with the others is kept anyway.
-    (0..bin_files.len())
-        .filter(|&i| !is_link[i])
-        .chain(0..bin_files.len())
-        .filter_map(|i| take(i, &mut bin_files, &links))
-        .collect()
-}
-
-/// Where a link in the package leads, as [`link_target`] finds it.
-enum LinkTarget {
-    /// The bin with this index.
-    Bin(usize),
-    /// The file stored here, with no bin on the way to it.
-    Stored(PathBuf),
-}
-
-/// Where `path` in the package leads, following links, at most as many as
-/// [`ExtractedFiles::MAX_SYMLINKS`]: the first bin on the way, by `bin_at`,
-/// or else the file it is stored as, and how `path` itself is a link, a hard
-/// link if it is the file itself.
-fn link_target<'a>(
-    extracted_files: &'a ExtractedFiles,
-    mut path: &'a Path,
-    bin_at: impl Fn(&Path) -> Option<usize>,
-) -> Option<(bins::LinkKind, LinkTarget)> {
-    let mut kind = None;
-    for _ in 0..=ExtractedFiles::MAX_SYMLINKS {
-        let (link_kind, to) = match extracted_files.get_file(path)? {
-            ExtractedFile::RegularFile(stored) => {
-                let kind = kind.unwrap_or(bins::LinkKind::HardLink);
-                return Some((kind, LinkTarget::Stored(stored)));
-            }
-            ExtractedFile::Symlink(to) => (bins::LinkKind::Symlink, to),
-            ExtractedFile::HardLink(to) => (bins::LinkKind::HardLink, to),
-        };
-        let link_kind = *kind.get_or_insert(link_kind);
-        if let Some(bin) = bin_at(to) {
-            return Some((link_kind, LinkTarget::Bin(bin)));
-        }
-        path = to;
-    }
-    None
+    roots
 }
 
 struct PackageInfo {
@@ -963,7 +888,7 @@ mod link_tests {
     }
 
     #[test]
-    fn bins_that_are_links_are_added_to_the_bin_they_link_to() {
+    fn bins_of_one_file_are_added_to_the_one_that_is_not_a_link() {
         let bins = ["ls", "rm", "cp", "cat", "other", "multi"];
         // Also through a symlink to the dir they are in.
         for bin_dir in ["pkg-1.0/{ bin }", "pkg/{ bin }"] {
@@ -971,7 +896,7 @@ mod link_tests {
                 linked(&bins, bin_dir),
                 [
                     "cat[]",
-                    "multi[Symlink ls[Symlink rm[]], HardLink cp[], Symlink other[]]"
+                    "multi[Symlink ls[], Symlink rm[], HardLink cp[], Symlink other[]]"
                 ],
                 "{bin_dir}"
             );
@@ -979,10 +904,10 @@ mod link_tests {
     }
 
     #[test]
-    fn bins_of_a_file_that_is_not_a_bin_are_added_to_the_first() {
+    fn bins_of_one_file_are_added_to_the_first_if_all_are_links() {
         assert_eq!(
             linked(&["ls", "rm", "cp", "cat", "other"], "pkg-1.0/{ bin }"),
-            ["ls[Symlink rm[], HardLink cp[], Symlink other[]]", "cat[]"]
+            ["cat[]", "ls[Symlink rm[], HardLink cp[], Symlink other[]]"]
         );
     }
 }
