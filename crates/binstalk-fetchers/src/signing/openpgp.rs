@@ -67,15 +67,14 @@ impl OpenPgpVerifier {
 
     /// [`Self::new`], with the revocations of the keys that could have made
     /// `signature` where their owners publish them, see [`published`].
-    pub async fn with_published_revocations(
+    pub fn with_published_revocations(
         client: &Client,
         pubkey: &str,
         signature: &[u8],
-    ) -> Result<Self, FetchError> {
+    ) -> impl Future<Output = Result<Self, FetchError>> {
         Self::with_lookup(pubkey, signature, async |signers| {
             published::published_keys(client, signers).await
         })
-        .await
     }
 
     /// [`Self::with_revocations`], with the keys `lookup` finds for the
@@ -106,15 +105,12 @@ impl OpenPgpVerifier {
         // `pubkey` is trusted, so a revocation in it is enough. Revoked
         // subkeys, and keys revoked as superseded or retired, are skipped by
         // `signing_keys`.
-        certs.retain(|cert| {
-            let revoked = is_revoked(cert);
-            if revoked {
+        certs.retain_mut(|cert| {
+            if is_revoked(cert) {
                 warn!("Package public key {:X} is revoked", cert.fingerprint());
+                return false;
             }
-            !revoked
-        });
-        add_revocations(&mut certs, published_keys);
-        certs.retain(|cert| {
+            add_revocations(cert, published_keys);
             let revoked = is_revoked(cert);
             if revoked {
                 warn!(
@@ -365,34 +361,33 @@ fn signing_key_expired(cert: &SignedPublicKey, key: &dyn Key, at: SystemTime) ->
         })
 }
 
-/// Copy the revocations of the keys and subkeys in `other`, the keys as their
-/// owners publish them, onto the same keys and subkeys in `certs`, if they
-/// are made by the key in `certs`. Nothing else is taken from `other`.
-fn add_revocations(certs: &mut [SignedPublicKey], other: &[SignedPublicKey]) {
-    for cert in certs {
-        let fingerprint = cert.fingerprint();
-        let same = other.iter().filter(|o| o.fingerprint() == fingerprint);
-        let revocations: Vec<_> = same
-            .flat_map(|o| &o.details.revocation_signatures)
-            .filter(|s| s.verify_key(&cert.primary_key).is_ok())
-            .cloned()
-            .collect();
-        cert.details.revocation_signatures.extend(revocations);
+/// Copy the revocations of the key and subkeys in `other`, the keys as their
+/// owners publish them, onto the same key and subkeys in `cert`, if they are
+/// made by the key in `cert`. Nothing else is taken from `other`.
+fn add_revocations(cert: &mut SignedPublicKey, other: &[SignedPublicKey]) {
+    let fingerprint = cert.fingerprint();
+    let primary_key = &cert.primary_key;
+    let revocations = other
+        .iter()
+        .filter(|o| o.fingerprint() == fingerprint)
+        .flat_map(|o| &o.details.revocation_signatures)
+        .filter(|s| s.verify_key(primary_key).is_ok());
+    cert.details
+        .revocation_signatures
+        .extend(revocations.cloned());
 
-        for subkey in &mut cert.public_subkeys {
-            let fingerprint = subkey.key.fingerprint();
-            let revocations = other
-                .iter()
-                .flat_map(|o| &o.public_subkeys)
-                .filter(|o| o.key.fingerprint() == fingerprint)
-                .flat_map(|o| &o.signatures)
-                .filter(|s| {
-                    s.typ() == Some(SignatureType::SubkeyRevocation)
-                        && s.verify_subkey_binding(&cert.primary_key, &subkey.key)
-                            .is_ok()
-                });
-            subkey.signatures.extend(revocations.cloned());
-        }
+    for subkey in &mut cert.public_subkeys {
+        let fingerprint = subkey.key.fingerprint();
+        let revocations = other
+            .iter()
+            .flat_map(|o| &o.public_subkeys)
+            .filter(|o| o.key.fingerprint() == fingerprint)
+            .flat_map(|o| &o.signatures)
+            .filter(|s| {
+                s.typ() == Some(SignatureType::SubkeyRevocation)
+                    && s.verify_subkey_binding(primary_key, &subkey.key).is_ok()
+            });
+        subkey.signatures.extend(revocations.cloned());
     }
 }
 
