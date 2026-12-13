@@ -23,7 +23,6 @@ use hickory_resolver::{
     },
 };
 
-use futures_util::future::join;
 #[cfg(any(windows, target_vendor = "apple"))]
 use hickory_resolver::system_conf;
 use once_cell::sync::OnceCell;
@@ -63,6 +62,9 @@ struct Resolvers {
 /// e.g. behind a middlebox that drops queries with the DNSSEC OK bit.
 const VALIDATION_DEADLINE: Duration = Duration::from_secs(2);
 
+/// How long the validating resolver caches proven absent records.
+const NEGATIVE_MIN_TTL: Duration = Duration::from_secs(60);
+
 impl Resolvers {
     fn new(
         config: ResolverConfig,
@@ -77,11 +79,17 @@ impl Resolvers {
             builder
         };
 
+        // Setting a trust anchor turns validation on.
+        let mut validating = builder(config.clone()).with_trust_anchor(trust_anchor);
+        // hickory doesn't trust the TTL of a validated negative answer, so with no floor it
+        // caches none, and every lookup of a single-stack name asks for the other family twice.
+        validating
+            .options_mut()
+            .negative_min_ttl
+            .get_or_insert(NEGATIVE_MIN_TTL);
+
         Ok(Self {
-            // Setting a trust anchor turns validation on.
-            validating: builder(config.clone())
-                .with_trust_anchor(trust_anchor)
-                .build()?,
+            validating: validating.build()?,
             plain: builder(config).build()?,
             serves_dnssec: Default::default(),
             unvalidated_names: Default::default(),
@@ -106,45 +114,57 @@ impl Resolvers {
         Ok(self.plain.lookup_ip(name).await?.iter().collect())
     }
 
-    /// Looks up both address families, validated, or returns `None` when `name` has to be
-    /// resolved without validation. Separate lookups, since hickory's `lookup_ip` silently
-    /// drops a family that fails.
+    /// Looks up `name`, validated, or returns `None` when it has to be resolved without
+    /// validation.
     async fn validated_lookup_ip(&self, name: &str) -> Option<Result<Vec<IpAddr>, NetError>> {
-        let lookups = join(
-            self.validating.lookup(name, RecordType::AAAA),
-            self.validating.lookup(name, RecordType::A),
-        )
-        .await;
+        let ips: Vec<IpAddr> = match self.validating.lookup_ip(name).await {
+            Ok(lookup) => lookup.iter().collect(),
+            Err(err) if err.is_no_records_found() => return Some(Err(err)),
+            Err(err) => return self.validation_failed(name, err).await,
+        };
 
-        let mut ips = Vec::new();
-        let mut no_records = None;
-        for res in <[_; 2]>::from(lookups) {
-            match res {
-                Ok(lookup) => ips.extend(lookup.answers().iter().filter_map(|r| r.data.ip_addr())),
-                Err(err) if err.is_no_records_found() => no_records = Some(err),
-                Err(NetError::Dns(DnsError::DnssecBogus)) => {
-                    if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await {
-                        warn!(
-                            "DNSSEC validation failed for {name}, resolving it without \
-                            validation (`--dns system` skips validation)"
-                        );
-                    }
-                    return None;
-                }
-                Err(err) => {
-                    debug!("Resolving {name} again without DNSSEC validation: {err}");
-                    if matches!(err, NetError::Timeout) {
-                        // Like a middlebox dropping queries with the DNSSEC OK bit.
-                        let _ = self.serves_dnssec.set(false);
-                    }
-                    return None;
-                }
+        // hickory's `lookup_ip` silently drops an address family that fails, so ask for a
+        // missing one again to tell a proven absence from a failure.
+        let missing = if !ips.iter().any(IpAddr::is_ipv6) {
+            RecordType::AAAA
+        } else if !ips.iter().any(IpAddr::is_ipv4) {
+            RecordType::A
+        } else {
+            return Some(Ok(ips));
+        };
+        match self.validating.lookup(name, missing).await {
+            Err(err) if err.is_no_records_found() => Some(Ok(ips)),
+            Ok(_) => {
+                debug!("{missing} records of {name} appeared, resolving it without validation");
+                None
+            }
+            Err(err) => self.validation_failed(name, err).await,
+        }
+    }
+
+    /// Always returns `None`, typed for `validated_lookup_ip`.
+    async fn validation_failed(
+        &self,
+        name: &str,
+        err: NetError,
+    ) -> Option<Result<Vec<IpAddr>, NetError>> {
+        if matches!(err, NetError::Dns(DnsError::DnssecBogus)) {
+            if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await
+                && self.unvalidated_names.lock().unwrap().insert(name.into())
+            {
+                warn!(
+                    "DNSSEC validation failed for {name}, resolving it without validation \
+                    (`--dns system` skips validation)"
+                );
+            }
+        } else {
+            debug!("Resolving {name} again without DNSSEC validation: {err}");
+            if matches!(err, NetError::Timeout) {
+                // Like a middlebox dropping queries with the DNSSEC OK bit.
+                let _ = self.serves_dnssec.set(false);
             }
         }
-        Some(match no_records {
-            Some(err) if ips.is_empty() => Err(err),
-            _ => Ok(ips),
-        })
+        None
     }
 
     /// The root zone is signed, so validating its NS RRset succeeds iff the nameservers
@@ -596,12 +616,13 @@ mod dnssec_tests {
     };
 
     use hickory_resolver::{
+        Hosts,
         config::{NameServerConfig, ResolverConfig, ResolverOpts},
         proto::{
             dnssec::{
                 DnssecSigner, SigningKey, TrustAnchors,
                 crypto::Ed25519SigningKey,
-                rdata::{DNSKEY, DNSSECRData, RRSIG},
+                rdata::{DNSKEY, DNSSECRData, NSEC, RRSIG},
             },
             op::{Message, ResponseCode},
             rr::{DNSClass, Name, RData, Record, RecordSet, RecordType, rdata},
@@ -613,14 +634,15 @@ mod dnssec_tests {
 
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
-    /// Serves `zone` over UDP on 127.0.0.1: SERVFAIL for `servfail.`, NOERROR with no
-    /// records for anything else not in `zone`. Queries with the DNSSEC OK bit get no answer
+    /// Serves `zone` over UDP on 127.0.0.1, NSEC records in the authority section: SERVFAIL
+    /// for `servfail.`, NOERROR with no records for anything else not in `zone`. Queries with the DNSSEC OK bit get no answer
     /// for `slow.`, or for any name with `drop_dnssec_ok`. Counts the queries it gets.
     async fn resolvers(
         zone: Zone,
         trust_anchor: TrustAnchors,
         drop_dnssec_ok: bool,
         opts: ResolverOpts,
+        search: Vec<Name>,
     ) -> (Resolvers, Arc<AtomicUsize>) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut name_server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
@@ -643,12 +665,20 @@ mod dnssec_tests {
                     msg.metadata.response_code = ResponseCode::ServFail;
                 }
                 let key = (query.name().clone(), query.query_type());
-                msg.answers = zone.get(&key).cloned().unwrap_or_default();
+                let records = zone.get(&key).cloned().unwrap_or_default();
+                if records
+                    .first()
+                    .is_some_and(|r| r.record_type() == RecordType::NSEC)
+                {
+                    msg.authorities = records;
+                } else {
+                    msg.answers = records;
+                }
                 socket.send_to(&msg.to_vec().unwrap(), peer).await.unwrap();
             }
         });
 
-        let config = ResolverConfig::from_parts(None, vec![], vec![name_server]);
+        let config = ResolverConfig::from_parts(None, search, vec![name_server]);
         let resolvers = Resolvers::new(config, opts, Arc::new(trust_anchor)).unwrap();
         (resolvers, queries)
     }
@@ -685,17 +715,15 @@ mod dnssec_tests {
     }
 
     async fn lookup(resolvers: &Resolvers, host: &str) -> Result<Vec<IpAddr>, String> {
-        let mut ips = resolvers
+        resolvers
             .lookup_ip(host)
             .await
-            .map_err(|err| err.to_string())?;
-        ips.sort();
-        Ok(ips)
+            .map_err(|err| err.to_string())
     }
 
-    /// Both addresses of `host_records(_, last)`, sorted.
+    /// Both addresses of `host_records(_, last)`, IPv6 first like hickory's `Ipv6AndIpv4`.
     fn ips(last: u8) -> Vec<IpAddr> {
-        vec![ip(last).into(), ip(last).to_ipv6_mapped().into()]
+        vec![ip(last).to_ipv6_mapped().into(), ip(last).into()]
     }
 
     /// Like WSL: records are served, signatures are not.
@@ -723,8 +751,14 @@ mod dnssec_tests {
 
     #[tokio::test]
     async fn downgrades_without_dnssec_records() {
-        let (resolvers, queries) =
-            resolvers(unsigned_zone(), TrustAnchors::default(), false, uncached()).await;
+        let (resolvers, queries) = resolvers(
+            unsigned_zone(),
+            TrustAnchors::default(),
+            false,
+            uncached(),
+            vec![],
+        )
+        .await;
         assert_downgraded(&resolvers, &queries).await;
     }
 
@@ -734,7 +768,7 @@ mod dnssec_tests {
         opts.timeout = Duration::from_millis(100);
         opts.attempts = 1;
         let (resolvers, queries) =
-            resolvers(unsigned_zone(), TrustAnchors::default(), true, opts).await;
+            resolvers(unsigned_zone(), TrustAnchors::default(), true, opts, vec![]).await;
         assert_downgraded(&resolvers, &queries).await;
     }
 
@@ -743,7 +777,7 @@ mod dnssec_tests {
         let mut opts = uncached();
         opts.timeout = Duration::from_secs(10);
         let (resolvers, queries) =
-            resolvers(unsigned_zone(), TrustAnchors::default(), true, opts).await;
+            resolvers(unsigned_zone(), TrustAnchors::default(), true, opts, vec![]).await;
         let start = Instant::now();
         assert_downgraded(&resolvers, &queries).await;
         let elapsed = start.elapsed();
@@ -753,7 +787,8 @@ mod dnssec_tests {
 
     /// A root zone signed with a test key: `good.` is signed, `bad.` carries signatures over
     /// other addresses, `unsigned.` (like an intranet name) and `slow.` have no signatures,
-    /// `mixed.` has a signed A and an unsigned AAAA.
+    /// `mixed.` has a signed A and an unsigned AAAA, `v4only.` has a signed A and a proven
+    /// absent AAAA, `mirror.` and `mirror.corp.` are proven to have no addresses.
     fn signed_zone() -> (Zone, TrustAnchors) {
         let key =
             Ed25519SigningKey::from_pkcs8(&Ed25519SigningKey::generate_pkcs8().unwrap()).unwrap();
@@ -770,47 +805,69 @@ mod dnssec_tests {
         let inception = time::OffsetDateTime::now_utc() - Duration::from_secs(60);
 
         let mut zone = Zone::new();
-        let mut add = |served: Record, signed: Option<Record>| {
-            let mut answers = vec![served.clone()];
+        // Serves `served` for `query_type`, with a signature over `signed`.
+        let mut add = |query_type: RecordType, served: Record, signed: Option<Record>| {
+            let mut records = vec![served.clone()];
             if let Some(signed) = signed {
                 let mut rrset = RecordSet::new(signed.name.clone(), signed.record_type(), 0);
                 rrset.insert(signed, 0);
                 let rrsig = RRSIG::from_rrset(&rrset, DNSClass::IN, inception, &signer).unwrap();
-                answers.push(Record::from_rdata(
+                records.push(Record::from_rdata(
                     served.name.clone(),
                     300,
                     RData::DNSSEC(DNSSECRData::RRSIG(rrsig)),
                 ));
             }
-            zone.insert((served.name.clone(), served.record_type()), answers);
+            zone.insert((served.name.clone(), query_type), records);
         };
-
         let root_dnskey = Record::from_rdata(
             Name::root(),
             300,
             RData::DNSSEC(DNSSECRData::DNSKEY(dnskey)),
         );
-        let signed = [root_ns(), root_dnskey]
+        let [v4only, _] = host_records("v4only.", 6);
+        let signed = [root_ns(), root_dnskey, v4only]
             .into_iter()
             .chain(host_records("good.", 1));
         for record in signed {
-            add(record.clone(), Some(record));
+            add(record.record_type(), record.clone(), Some(record));
         }
         for (served, forged) in host_records("bad.", 2)
             .into_iter()
             .zip(host_records("bad.", 66))
         {
-            add(served, Some(forged));
+            add(served.record_type(), served, Some(forged));
         }
         for record in host_records("unsigned.", 3)
             .into_iter()
             .chain(host_records("slow.", 4))
         {
-            add(record, None);
+            add(record.record_type(), record, None);
         }
         let [a, aaaa] = host_records("mixed.", 5);
-        add(a.clone(), Some(a));
-        add(aaaa, None);
+        add(RecordType::A, a.clone(), Some(a));
+        add(RecordType::AAAA, aaaa, None);
+
+        // NSEC records proving that their owner has only the listed types.
+        let absent = [
+            ("v4only.", &[RecordType::A][..], &[RecordType::AAAA][..]),
+            ("mirror.", &[], &[RecordType::A, RecordType::AAAA]),
+            ("mirror.corp.", &[], &[RecordType::A, RecordType::AAAA]),
+        ];
+        for (host, types, absent) in absent {
+            let types = types
+                .iter()
+                .copied()
+                .chain([RecordType::RRSIG, RecordType::NSEC]);
+            let nsec = Record::from_rdata(
+                name(host),
+                300,
+                RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(name(host), types))),
+            );
+            for query_type in absent {
+                add(*query_type, nsec.clone(), Some(nsec.clone()));
+            }
+        }
 
         (zone, trust_anchor)
     }
@@ -821,7 +878,7 @@ mod dnssec_tests {
         let mut opts = uncached();
         opts.timeout = Duration::from_millis(100);
         opts.attempts = 1;
-        let (resolvers, queries) = resolvers(zone, trust_anchor, false, opts).await;
+        let (resolvers, queries) = resolvers(zone, trust_anchor, false, opts, vec![]).await;
         let queries_of = async |host| {
             let before = queries.load(Ordering::Relaxed);
             let ips = lookup(&resolvers, host).await;
@@ -845,5 +902,43 @@ mod dnssec_tests {
         assert_eq!(lookup(&resolvers, "slow.").await.unwrap(), ips(4));
         assert_eq!(queries_of("slow.").await, (Ok(ips(4)), 2));
         assert_eq!(resolvers.serves_dnssec.get(), Some(&true));
+    }
+
+    #[tokio::test]
+    async fn validates_single_stack_names() {
+        let (zone, trust_anchor) = signed_zone();
+        let (resolvers, queries) =
+            resolvers(zone, trust_anchor, false, ResolverOpts::default(), vec![]).await;
+
+        let v4: Vec<IpAddr> = vec![ip(6).into()];
+        assert_eq!(lookup(&resolvers, "v4only.").await.unwrap(), v4);
+        assert_eq!(resolvers.serves_dnssec.get(), None);
+
+        // The proven absent AAAA is cached too.
+        let before = queries.load(Ordering::Relaxed);
+        assert_eq!(lookup(&resolvers, "v4only.").await.unwrap(), v4);
+        assert_eq!(queries.load(Ordering::Relaxed), before);
+    }
+
+    #[tokio::test]
+    async fn validated_lookups_read_hosts_for_every_search_name() {
+        let (zone, trust_anchor) = signed_zone();
+        let (mut resolvers, _) =
+            resolvers(zone, trust_anchor, false, uncached(), vec![name("corp.")]).await;
+        let mut hosts = Hosts::default();
+        hosts
+            .read_hosts_conf("192.0.2.9 mirror\n".as_bytes())
+            .unwrap();
+        let hosts = Arc::new(hosts);
+        resolvers.validating.set_hosts(hosts.clone());
+        resolvers.plain.set_hosts(hosts);
+
+        // `mirror.corp.` is tried first, then `mirror.` comes from the hosts file.
+        let ips: Vec<IpAddr> = vec![ip(9).into()];
+        assert_eq!(lookup(&resolvers, "mirror").await.unwrap(), ips);
+        // A proven absence is final.
+        lookup(&resolvers, "mirror.corp.").await.unwrap_err();
+        assert_eq!(resolvers.serves_dnssec.get(), None);
+        assert!(resolvers.unvalidated_names.lock().unwrap().is_empty());
     }
 }
