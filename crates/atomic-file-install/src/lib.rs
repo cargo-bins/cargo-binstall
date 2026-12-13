@@ -162,12 +162,6 @@ pub fn atomic_hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
     atomic_install(&link, dst)
 }
 
-/// Renamed to [`atomic_hard_link_file`].
-#[deprecated(note = "renamed to `atomic_hard_link_file`")]
-pub fn atomic_install_keep_src(src: &Path, dst: &Path) -> io::Result<()> {
-    atomic_hard_link_file(src, dst)
-}
-
 /// Create a symlink at `link` to `dest`, this fails if the `link`
 /// already exists.
 ///
