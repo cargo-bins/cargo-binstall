@@ -87,6 +87,15 @@ jobs:
 
     - run: cp minisign.pub minisign2.pub artifact
 
+    # Attest before publishing to crates.io too: the published Cargo.toml
+    # makes Binstall 1.31 and newer require this provenance (see
+    # ephemeral-crate.sh).
+    - name: Generate artifact attestation
+      if: fromJSON(inputs.info).is-release == 'true'
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-path: artifact/*
+
     - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       id: auth
       
@@ -112,12 +121,6 @@ jobs:
       # dry-run, which builds the packaged crate, and the package jobs above
       # just built it again for every target; skip a third build here.
       run: cargo publish -p "$crate" --allow-dirty --no-default-features --no-verify
-
-    - name: Generate artifact attestation
-      if: fromJSON(inputs.info).is-release == 'true'
-      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-      with:
-        subject-path: artifact/*
 
     - if: fromJSON(inputs.info).is-release == 'true'
       name: Create draft release and upload artifacts
