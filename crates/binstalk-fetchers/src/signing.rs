@@ -22,6 +22,10 @@ pub use sigstore::SigstoreVerifier;
 mod ssh;
 #[cfg(feature = "ssh-signing")]
 use ssh::SshVerifier;
+#[cfg(feature = "openpgp-signing")]
+mod openpgp;
+#[cfg(feature = "openpgp-signing")]
+use openpgp::OpenPgpVerifier;
 
 pub enum SignatureVerifier {
     Noop,
@@ -32,6 +36,8 @@ pub enum SignatureVerifier {
     Sigstore(Box<SigstoreVerifier>),
     #[cfg(feature = "ssh-signing")]
     Ssh(Box<SshVerifier>),
+    #[cfg(feature = "openpgp-signing")]
+    OpenPgp(Box<OpenPgpVerifier>),
 }
 
 impl SignatureVerifier {
@@ -40,6 +46,15 @@ impl SignatureVerifier {
             SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)
                 .map(Box::new)
                 .map(Self::Minisign),
+            #[cfg(feature = "openpgp-signing")]
+            SigningAlgorithm::OpenPgp => OpenPgpVerifier::new(&config.pubkey, signature)
+                .map(Box::new)
+                .map(Self::OpenPgp),
+            #[cfg(not(feature = "openpgp-signing"))]
+            SigningAlgorithm::OpenPgp => {
+                error!("Built without the `openpgp-signing` feature");
+                Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm))
+            }
             #[cfg(feature = "ssh-signing")]
             SigningAlgorithm::Ssh => SshVerifier::new(&config.pubkey, signature)
                 .map(Box::new)
@@ -98,6 +113,8 @@ impl SignatureVerifier {
             Self::Sigstore(v) => Ok(v.data_verifier()),
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(v) => Ok(v.data_verifier()),
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(v) => Ok(v.data_verifier()),
         }
     }
 
@@ -105,6 +122,8 @@ impl SignatureVerifier {
         match self {
             Self::Noop => None,
             Self::Minisign(v) => Some(v.signature.trusted_comment().into()),
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(v) => Some(v.info()),
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(v) => Some(v.info()),
             #[cfg(feature = "github-attestations")]
@@ -129,11 +148,14 @@ impl SignatureVerifier {
     }
 
     /// What is weak about the key that made the signature, if anything, and
-    /// what to use instead: such keys are accepted with a warning.
+    /// what to use instead: such keys are accepted with a warning. Only known
+    /// once the data verifier has validated the data.
     pub fn weak_key(&self) -> Option<String> {
         match self {
             // Minisign offers no stronger classical key than Ed25519.
             Self::Noop | Self::Minisign(_) => None,
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(v) => v.weak_key(),
             #[cfg(feature = "ssh-signing")]
             Self::Ssh(v) => v.weak_key(),
             // Keyless: the signer picks no key to warn about.
@@ -151,6 +173,8 @@ impl SignatureVerifier {
         match self {
             Self::Noop => None,
             Self::Minisign(v) => Some(v.signature.trusted_comment()),
+            #[cfg(feature = "openpgp-signing")]
+            Self::OpenPgp(_) => None,
             #[cfg(feature = "github-attestations")]
             Self::GithubAttestations(_) => None,
             #[cfg(feature = "sigstore-signing")]
