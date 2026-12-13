@@ -65,9 +65,7 @@ tokio = { version = "1.52.3", features = [
 astral-tokio-tar = "0.7.0"
 tokio-util = { version = "0.7.18", features = ["io"] }
 tracing = "0.1.43"
-hickory-resolver = { version = "0.26.1", optional = true, features = [
-    "dnssec-aws-lc-rs",
-] }
+hickory-resolver = { version = "0.26.1", optional = true }
 once_cell = { version = "1.18.0", optional = true }
 url = "2.5.8"
 zeroize = "1.9.1"
