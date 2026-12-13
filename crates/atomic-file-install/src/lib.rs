@@ -111,11 +111,14 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
         warn!("Attempting at atomic rename failed: {err}, fallback to other methods.");
 
         #[cfg(windows)]
-        if !win::is_cross_device(&err) {
-            match win::rename_replacing(src, dst) {
-                Ok(()) => return Ok(()),
+        {
+            match win::replace_file(src, dst) {
+                Ok(()) => {
+                    debug!("ReplaceFileW succeeded.");
+                    return Ok(());
+                }
                 Err(err) => {
-                    warn!("Replacing failed: {err}, fallback to using tempfile plus rename")
+                    warn!("ReplaceFileW failed: {err}, fallback to using tempfile plus rename")
                 }
             }
         }
@@ -128,9 +131,6 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
     } else {
         debug!("Attempting at atomically succeeded.");
     }
-
-    #[cfg(windows)]
-    win::remove_moved_aside(dst);
 
     Ok(())
 }
@@ -224,135 +224,31 @@ fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
 fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
     debug!("Persisting '{}' to '{}'", temp_path.display(), to.display());
     match temp_path.persist(to) {
-        Ok(()) => {}
+        Ok(()) => Ok(()),
         #[cfg(windows)]
         Err(tempfile::PathPersistError {
             error,
             path: temp_path,
         }) => {
             warn!(
-                "Failed to persist '{}' to '{}': {error}, fallback to other methods",
+                "Failed to persist symlink '{}' to '{}': {error}, fallback to ReplaceFileW",
                 temp_path.display(),
                 to.display(),
             );
-            // `temp_path` is removed when dropped if this fails.
-            win::rename_replacing(&temp_path, to)?;
+            win::replace_file(&temp_path, to)
         }
         #[cfg(not(windows))]
-        Err(err) => return Err(err.into()),
+        Err(err) => Err(err.into()),
     }
-
-    #[cfg(windows)]
-    win::remove_moved_aside(to);
-
-    Ok(())
 }
 
 #[cfg(windows)]
 mod win {
-    use std::{ffi::OsString, fs, io, os::windows::ffi::OsStrExt, path::Path, ptr};
+    use std::{io, os::windows::ffi::OsStrExt, path::Path, ptr};
 
-    use tracing::{debug, warn};
-    use windows_sys::Win32::{
-        Foundation::ERROR_NOT_SAME_DEVICE, Storage::FileSystem::ReplaceFileW,
-    };
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 
-    use super::parent;
-
-    /// Whether `err` is from moving a file to another volume.
-    pub(super) fn is_cross_device(err: &io::Error) -> bool {
-        err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32)
-    }
-
-    /// Replace `dst` with `src`, which is on the same volume, after a rename
-    /// failed, such as because `dst` is running, which keeps it from being
-    /// deleted or overwritten, but not from being renamed.
-    ///
-    /// So `dst` is moved aside first, to a name in the same dir that doesn't
-    /// run from `PATH`, and removed once `src` is in its place, or the next
-    /// time a file is installed as `dst`, if it is still running.
-    pub(super) fn rename_replacing(src: &Path, dst: &Path) -> io::Result<()> {
-        match replace_file(src, dst) {
-            Ok(()) => {
-                debug!("ReplaceFileW succeeded.");
-                return Ok(());
-            }
-            Err(err) => debug!("ReplaceFileW failed: {err}, fallback to moving dst aside"),
-        }
-
-        let aside = tempfile::Builder::new()
-            .prefix(&moved_aside_prefix(dst)?)
-            .suffix(MOVED_ASIDE_SUFFIX)
-            .make_in(parent(dst)?, |aside| fs::rename(dst, aside))?
-            .into_temp_path()
-            .keep()?;
-        debug!("Moved '{}' aside to '{}'", dst.display(), aside.display());
-
-        if let Err(err) = fs::rename(src, dst) {
-            // So that `dst` is not left missing.
-            if let Err(err) = fs::rename(&aside, dst) {
-                warn!(
-                    "Failed to move '{}' back to '{}': {err}",
-                    aside.display(),
-                    dst.display()
-                );
-            }
-            return Err(err);
-        }
-
-        if let Err(err) = fs::remove_file(&aside) {
-            debug!(
-                "Failed to remove '{}', so it is removed next time: {err}",
-                aside.display()
-            );
-        }
-        Ok(())
-    }
-
-    const MOVED_ASIDE_SUFFIX: &str = ".old";
-
-    /// The start of the names `dst` is moved aside to: a dot, its file name
-    /// and a dot, followed by random characters and [`MOVED_ASIDE_SUFFIX`].
-    fn moved_aside_prefix(dst: &Path) -> io::Result<OsString> {
-        let name = dst.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("`{}` does not have a file name", dst.display()),
-            )
-        })?;
-        let mut prefix = OsString::from(".");
-        prefix.push(name);
-        prefix.push(".");
-        Ok(prefix)
-    }
-
-    /// Remove what `dst` was moved aside to by [`rename_replacing`] before,
-    /// unless it is still running.
-    pub(super) fn remove_moved_aside(dst: &Path) {
-        let (Ok(dir), Ok(prefix)) = (parent(dst), moved_aside_prefix(dst)) else {
-            return;
-        };
-        let Some(prefix) = prefix.to_str() else {
-            return;
-        };
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if name.starts_with(prefix) && name.ends_with(MOVED_ASIDE_SUFFIX) {
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => debug!("Removed '{name}', which was moved aside before"),
-                    Err(err) => debug!("Failed to remove '{name}', which may still run: {err}"),
-                }
-            }
-        }
-    }
-
-    fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    pub(super) fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
         let mut src: Vec<_> = src.as_os_str().encode_wide().collect();
         let mut dst: Vec<_> = dst.as_os_str().encode_wide().collect();
 
