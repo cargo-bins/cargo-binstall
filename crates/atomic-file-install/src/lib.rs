@@ -111,9 +111,10 @@ pub fn atomic_hard_link_file_noclobber(src: &Path, dst: &Path) -> io::Result<()>
 /// On Windows, a running `dst` can't be replaced atomically: it is moved
 /// aside to `.{name}.old` first, so `dst` is missing for a moment.
 /// That is in the temp dir, or in the dir of `dst` if it can't be moved
-/// there, such as to another volume. The old file is left there while it
-/// runs, to be removed by the next install that replaces a file of the same
-/// name, and maybe by Windows' temp file cleanup.
+/// there, such as to another volume, or if the one there still runs. The
+/// old file is left there while it runs, to be removed by the next install
+/// that replaces a file of the same name, and maybe by Windows' temp file
+/// cleanup. If the old files in both places still run too, this fails.
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
@@ -239,28 +240,28 @@ fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
     link.parent().unwrap_or(Path::new("")).join(dest)
 }
 
-fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
+fn persist(mut temp_path: TempPath, to: &Path) -> io::Result<()> {
     debug!("Persisting '{}' to '{}'", temp_path.display(), to.display());
-    match temp_path.persist(to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(tempfile::PathPersistError {
-            error,
-            path: temp_path,
-        }) => {
-            debug!("Persisting failed: {error}");
-            // `temp_path` is removed when dropped if this fails.
-            win::rename_replacing(&temp_path, to, error).inspect_err(|err| {
-                warn!(
-                    "Failed to persist '{}' to '{}': {err}",
-                    temp_path.display(),
-                    to.display(),
-                )
-            })
-        }
-        #[cfg(not(windows))]
-        Err(err) => Err(err.into()),
+    // Not `TempPath::persist`, which marks the file temporary again on
+    // Windows if it fails, and `rename_replacing` would then move it in so.
+    let res = fs::rename(&temp_path, to);
+    #[cfg(windows)]
+    let res = res.or_else(|err| {
+        debug!("Persisting failed: {err}");
+        win::rename_replacing(&temp_path, to, err)
+    });
+    if let Err(err) = res {
+        warn!(
+            "Failed to persist '{}' to '{}': {err}",
+            temp_path.display(),
+            to.display(),
+        );
+        // `temp_path` is removed when dropped.
+        return Err(err);
     }
+    // It is `to` now.
+    temp_path.disable_cleanup(true);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -282,17 +283,16 @@ mod win {
     ///
     /// A running `dst` can't be deleted or overwritten, which is
     /// `PermissionDenied`, but can be renamed. So `dst` is moved aside first,
-    /// to [`moved_aside`], and removed once `src` is in its place, or by
-    /// [`remove_moved_aside`] the next time a file replaces `dst`, if it is
-    /// still running.
+    /// to [`moved_aside`], for the caller to remove with
+    /// [`remove_moved_aside`] once `src` is in its place, or the next time a
+    /// file replaces `dst`, if it is still running.
     ///
     /// `ReplaceFileW` does the same, but leaves `dst` behind as
     /// `{name}~RF{random}.TMP`, which nothing removes.
     ///
     /// `err` is returned for any other error, and for a dir `dst`, or a
-    /// symlink or junction to one, which can't be removed as a file. If `src`
-    /// is on another volume than `dst`, moving it in fails, and `dst` is moved
-    /// back.
+    /// symlink or junction to one, which can't be removed as a file. If moving
+    /// `src` in fails, `dst` is moved back.
     pub(super) fn rename_replacing(src: &Path, dst: &Path, err: io::Error) -> io::Result<()> {
         if err.kind() != io::ErrorKind::PermissionDenied
             || fs::symlink_metadata(dst)
@@ -305,37 +305,34 @@ mod win {
         // A rename doesn't move a file to another volume, so a temp dir on
         // another volume than `dst` fails, as does one whose old file is
         // still running, and the dir of `dst` is tried next.
-        let mut asides = moved_aside(dst)?.into_iter();
-        let aside = loop {
-            let Some(aside) = asides.next() else {
-                return Err(err);
-            };
-            match fs::rename(dst, &aside) {
-                Ok(()) => break aside,
-                Err(err) => debug!("Moving aside to '{}' failed: {err}", aside.display()),
-            }
+        let [temp, beside] = moved_aside(dst)?;
+        let Some(aside) = [&temp, &beside].into_iter().find(|aside| {
+            fs::rename(dst, aside)
+                .inspect_err(|err| debug!("Moving aside to '{}' failed: {err}", aside.display()))
+                .is_ok()
+        }) else {
+            return Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "'{}' may be running, and can't be moved aside to '{}' or '{}', which may still run too: {err}",
+                    dst.display(),
+                    temp.display(),
+                    beside.display()
+                ),
+            ));
         };
         debug!("Moved '{}' aside to '{}'", dst.display(), aside.display());
 
-        if let Err(err) = fs::rename(src, dst) {
+        fs::rename(src, dst).inspect_err(|_| {
             // So that `dst` is not left missing.
-            if let Err(err) = fs::rename(&aside, dst) {
+            if let Err(err) = fs::rename(aside, dst) {
                 error!(
-                    "Failed to move '{}' back to '{}': {err}",
-                    aside.display(),
-                    dst.display()
+                    "'{}' is missing: failed to move it back from '{}': {err}",
+                    dst.display(),
+                    aside.display()
                 );
             }
-            return Err(err);
-        }
-
-        if let Err(err) = fs::remove_file(&aside) {
-            debug!(
-                "Failed to remove '{}', so it is removed next time: {err}",
-                aside.display()
-            );
-        }
-        Ok(())
+        })
     }
 
     /// Where `dst` is moved aside to, in this order: `.{name}.old` in the

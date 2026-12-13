@@ -5,6 +5,7 @@
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read},
+    os::windows::fs::MetadataExt,
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
@@ -12,6 +13,7 @@ use std::{
 use atomic_file_install::{atomic_hard_link_file, atomic_install, atomic_symlink_file};
 
 const RUN: &str = "ATOMIC_FILE_INSTALL_TEST_RUN";
+const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
 
 /// Run from copies of this test binary, so that they keep running until
 /// their stdin is closed.
@@ -113,6 +115,16 @@ fn installing_over_running_exes() {
     // A symlink, or a hard link or copy without the privilege for one.
     atomic_symlink_file(&bin, &alias).unwrap();
     assert_eq!(fs::read(&alias).unwrap(), b"1");
+    // Not marked temporary, as a failed `TempPath::persist` does.
+    for path in [&bin, &alias] {
+        let attributes = fs::symlink_metadata(path).unwrap().file_attributes();
+        assert_eq!(
+            attributes & FILE_ATTRIBUTE_TEMPORARY,
+            0,
+            "{}",
+            path.display()
+        );
+    }
     // Still running, so they couldn't be removed, and in the same dir, as
     // the temp dir is missing.
     assert_eq!(
@@ -140,11 +152,29 @@ fn installing_over_running_exes() {
     assert_eq!(fs::read(&bin).unwrap(), b"3");
     assert_eq!(names(&dir), [".bin.exe.old", "alias.exe", "bin.exe"]);
 
+    // Both places to move it aside to still run, so it can't be replaced.
+    let running_bin2 = run(&bin);
+    let err = atomic_install(&write("x"), &bin).unwrap_err();
+    assert!(err.to_string().contains(".bin.exe.old"), "{err}");
+    assert_eq!(
+        fs::read(&bin).unwrap(),
+        fs::read(env::current_exe().unwrap()).unwrap()
+    );
+    assert!(pkg.join("x").exists());
+    assert_eq!(names(&dir), [".bin.exe.old", "alias.exe", "bin.exe"]);
+
+    // Once they stop, it is moved over the old one in the temp dir.
     drop((running, running_bin));
     atomic_install(&write("4"), &bin).unwrap();
     assert_eq!(fs::read(&bin).unwrap(), b"4");
+    assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
+    assert_eq!(names(&temp), [".alias.exe.old", ".bin.exe.old"]);
+
+    drop(running_bin2);
+    atomic_install(&write("5"), &bin).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"5");
     atomic_symlink_file(&bin, &alias).unwrap();
-    assert_eq!(fs::read(&alias).unwrap(), b"4");
+    assert_eq!(fs::read(&alias).unwrap(), b"5");
     assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
     assert_eq!(names(&temp), Vec::<String>::new());
 }
