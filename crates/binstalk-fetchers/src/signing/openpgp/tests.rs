@@ -11,7 +11,7 @@ use pgp::{
     crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm},
     packet::{Notation, SignatureConfig, Subpacket, SubpacketData},
     ser::Serialize,
-    types::{KeyVersion, Password, SigningKey, Tag, Timestamp},
+    types::{Fingerprint, KeyVersion, Password, SigningKey, Tag, Timestamp},
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -88,10 +88,7 @@ fn sign_with(
     edit: impl FnOnce(&mut SignatureConfig),
 ) -> Vec<u8> {
     let mut config = SignatureConfig::from_key(rng(""), key, SignatureType::Binary).unwrap();
-    config.hashed_subpackets = vec![
-        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
-        Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint())).unwrap(),
-    ];
+    config.hashed_subpackets = subpackets(Timestamp::now(), key.fingerprint(), None);
     edit(&mut config);
     let signature = config.sign(key, &Password::empty(), data).unwrap();
     DetachedSignature::new(signature).to_bytes().unwrap()
@@ -131,17 +128,24 @@ fn self_signature(
 ) -> SignatureConfig {
     let mut config = SignatureConfig::from_key(rng(""), key, typ).unwrap();
     let made = Timestamp::from_secs(Timestamp::now().as_secs() + later);
-    config.hashed_subpackets = [
+    config.hashed_subpackets = subpackets(made, key.fingerprint(), days);
+    config
+}
+
+/// The hashed subpackets GnuPG writes in a signature made at `made` by the
+/// key `issuer`, and with `days`, that the key expires that many days after
+/// it was made. Kept out of the functions generic over the key.
+fn subpackets(made: Timestamp, issuer: Fingerprint, days: Option<u64>) -> Vec<Subpacket> {
+    [
         SubpacketData::SignatureCreationTime(made),
-        SubpacketData::IssuerFingerprint(key.fingerprint()),
+        SubpacketData::IssuerFingerprint(issuer),
     ]
     .into_iter()
     .chain(days.map(|days| {
         SubpacketData::KeyExpirationTime(Duration::from_secs(days * DAY).try_into().unwrap())
     }))
     .map(|data| Subpacket::regular(data).unwrap())
-    .collect();
-    config
+    .collect()
 }
 
 /// Seconds in a day: std's `Duration::from_days` is unstable, and
