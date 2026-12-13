@@ -4,13 +4,12 @@ use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
-use minisign_verify::{PublicKey, Signature, StreamVerifier};
-use tracing::trace;
 
 use crate::FetchError;
 
 #[cfg(feature = "github-attestations")]
 mod github_attestations;
+mod minisign;
 #[cfg(feature = "sigstore-signing")]
 mod sigstore;
 #[cfg(feature = "sigstore-signing")]
@@ -20,6 +19,7 @@ mod sigstore_common;
 use github_attestations::GithubAttestationsDataVerifier;
 #[cfg(feature = "github-attestations")]
 pub use github_attestations::GithubAttestationsVerifier;
+pub use minisign::{MinisignDataVerifier, MinisignVerifier};
 #[cfg(feature = "sigstore-signing")]
 use sigstore::SigstoreDataVerifier;
 #[cfg(feature = "sigstore-signing")]
@@ -181,7 +181,7 @@ impl SignatureVerifier {
     pub fn trusted_comment(&self) -> Option<&str> {
         match self {
             Self::Noop => None,
-            Self::Minisign(v) => Some(v.signature.trusted_comment()),
+            Self::Minisign(v) => Some(v.trusted_comment()),
             #[cfg(feature = "openpgp-signing")]
             Self::OpenPgp(_) => None,
             #[cfg(feature = "github-attestations")]
@@ -192,74 +192,6 @@ impl SignatureVerifier {
             Self::Ssh(_) => None,
             Self::And(v) => v.iter().find_map(Self::trusted_comment),
         }
-    }
-}
-
-pub struct MinisignVerifier {
-    pubkey: PublicKey,
-    signature: Signature,
-}
-
-impl MinisignVerifier {
-    pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self, FetchError> {
-        trace!(key=?config.pubkey, "parsing public key");
-        let pubkey = PublicKey::from_base64(&config.pubkey).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Package public key is invalid: {err}"))
-        })?;
-
-        trace!(?signature, "parsing signature");
-        let signature = Signature::decode(std::str::from_utf8(signature).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Signature file is not UTF-8! {err}"))
-        })?)
-        .map_err(|err| {
-            FetchError::invalid_signature(format_args!("Signature file is invalid: {err}"))
-        })?;
-
-        // Refuse a signature by another key, or one that can't be streamed,
-        // before the package is downloaded.
-        pubkey.verify_stream(&signature).map_err(|err| {
-            FetchError::invalid_signature(format_args!(
-                "Signature does not match the package's public key: {err}"
-            ))
-        })?;
-
-        Ok(Self { pubkey, signature })
-    }
-
-    fn data_verifier(&self) -> MinisignDataVerifier<'_> {
-        MinisignDataVerifier {
-            stream: self
-                .pubkey
-                .verify_stream(&self.signature)
-                .expect("checked in new()"),
-            trusted_comment: self.signature.trusted_comment(),
-        }
-    }
-}
-
-pub struct MinisignDataVerifier<'a> {
-    stream: StreamVerifier<'a>,
-    trusted_comment: &'a str,
-}
-
-impl DataVerifier for MinisignDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        self.stream.update(data);
-    }
-}
-
-impl MinisignDataVerifier<'_> {
-    fn finish(mut self) -> Result<Verified, FetchError> {
-        self.stream.finalize().map_err(|err| {
-            FetchError::invalid_signature(format_args!(
-                "Minisign signature does not match the package: {err}"
-            ))
-        })?;
-        Ok(Verified {
-            info: self.trusted_comment.into(),
-            // Minisign offers no stronger classical key than Ed25519.
-            weak_key: None,
-        })
     }
 }
 
