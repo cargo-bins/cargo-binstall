@@ -693,12 +693,33 @@ fn expiry_when_published() {
     // Signed after it was published, so as if there were no time at all.
     assert!(!accepted(&f.ed25519, &sig, None, Some(made - hour)));
     // An invalid time is ignored.
-    assert!(!verify_when(&f.ed25519.key, &sig, MESSAGE, None, Some("yesterday")).unwrap());
+    let (key, sig) = (&f.ed25519.key, &f.ed25519.sig);
+    assert!(verify_when(key, sig, MESSAGE, None, Some("yesterday")).unwrap());
 
     let born = SystemTime::from(created());
     let f = &f.expiring;
     assert!(accepted(f, &f.sig, None, Some(born + hour)));
     assert!(!accepted(f, &f.sig, None, Some(born + 2 * DAY)));
+}
+
+/// [`SignatureVerifier::with_pubtime`] passes the publish time on.
+#[test]
+fn signature_verifier_pubtime() {
+    use crate::signing::SignatureVerifier;
+
+    let f = &*FIXTURES;
+    let published = |pubtime| {
+        let verifier = OpenPgpVerifier::new(&f.ed25519.key, &f.ed25519.sig).unwrap();
+        match SignatureVerifier::OpenPgp(Box::new(verifier)).with_pubtime(pubtime) {
+            SignatureVerifier::OpenPgp(verifier) => verifier.published,
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(
+        published(Some("2023-06-27T04:27:43Z")),
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_687_840_063))
+    );
+    assert_eq!(published(None), None);
 }
 
 #[test]

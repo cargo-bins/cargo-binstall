@@ -114,8 +114,9 @@ impl OpenPgpVerifier {
 
     /// When the crate version was published, `pubtime` in the registry
     /// index (RFC 3339): expiry is checked then if the package's server
-    /// doesn't say when the package was uploaded. It's earlier than the
-    /// upload, as packages are usually built and uploaded after publishing.
+    /// doesn't say when the package was uploaded. Only signatures made
+    /// before publishing are bounded by it, as with cargo-dist, which builds
+    /// and uploads packages before it publishes the crate.
     pub fn set_pubtime(&mut self, pubtime: &str) {
         self.published = pubtime
             .parse::<jiff::Timestamp>()
@@ -432,9 +433,11 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
         // crate version was published.
         let uploaded = self
             .uploaded
-            .map(|at| (at, "when the package was uploaded (Last-Modified"))
-            .or_else(|| published.map(|at| (at, "when the crate version was published (")))
-            .map(|(at, when)| (at, format!("{when}{})", httpdate::fmt_http_date(at))));
+            .map(|at| (at, "when the package was uploaded", "Last-Modified"))
+            .or_else(|| {
+                published.map(|at| (at, "when the crate version was published", "pubtime"))
+            });
+        let when = |at, when, source| format!("{when} ({source}: {})", httpdate::fmt_http_date(at));
         let now = SystemTime::now();
         let mut rejected = Vec::new();
         for (signature, hasher) in signatures.iter().zip(hashers) {
@@ -461,12 +464,13 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             let made = SystemTime::from(signature.created().expect("checked in new()"));
             // Only a signature made before the upload (or publish) time is
             // bounded by it: otherwise it's as if there were none.
-            let expired = match uploaded.as_ref().filter(|(at, _)| *at >= made) {
-                Some((at, when)) if signature_expired(signature, *at) => {
-                    Some(format!("signature by {fingerprint:X} had expired {when}"))
-                }
-                Some((at, when)) => signing_key_expired(cert, key, *at)
-                    .then(|| format!("key {fingerprint:X} had expired {when}")),
+            let expired = match uploaded.filter(|(at, ..)| *at >= made) {
+                Some((at, w, source)) if signature_expired(signature, at) => Some(format!(
+                    "signature by {fingerprint:X} had expired {}",
+                    when(at, w, source)
+                )),
+                Some((at, w, source)) => signing_key_expired(cert, key, at)
+                    .then(|| format!("key {fingerprint:X} had expired {}", when(at, w, source))),
                 None if signature_expired(signature, now) => {
                     Some(format!("signature by {fingerprint:X} has expired"))
                 }
