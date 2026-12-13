@@ -342,7 +342,9 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
 }
 
 /// Bit length of an RSA key's modulus, read from the MPI that starts the key's
-/// OpenPGP encoding: rPGP only exposes it through its own `rsa` version.
+/// OpenPGP encoding: rPGP only exposes it through its own `rsa` version. The
+/// encoding is rebuilt from the parsed modulus, so the bit count is exact,
+/// whatever the key file said.
 fn rsa_bits(params: &RsaPublicParams) -> u16 {
     match params.to_bytes().as_deref() {
         Ok([hi, lo, ..]) => u16::from_be_bytes([*hi, *lo]),
