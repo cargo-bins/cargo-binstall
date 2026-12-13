@@ -155,15 +155,24 @@ pub fn atomic_hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
     // Next to `dst`, so that it is moved there by a rename, and nothing is
     // written next to `src`, which may not be writable. Removed when dropped
     // if it is not moved.
-    let link = NamedTempFile::new_in(parent(dst)?)?.into_temp_path();
-    fs::remove_file(&link)?;
-
-    debug!("Hard linking '{}' to '{}'", src.display(), link.display());
-    if let Err(err) = fs::hard_link(src, &link) {
-        debug!("Hard linking failed: {err}, fallback to reflink or copy");
-        reflink_or_copy(src, &link)?;
-        fs::set_permissions(&link, src.metadata()?.permissions())?;
-    }
+    let link = tempfile::Builder::new()
+        .make_in(parent(dst)?, |link| {
+            debug!("Hard linking '{}' to '{}'", src.display(), link.display());
+            match fs::hard_link(src, link) {
+                // Another name is tried.
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+                Err(err) => {
+                    debug!("Hard linking failed: {err}, fallback to reflink or copy");
+                    reflink_or_copy(src, link)
+                        .and_then(|_| fs::set_permissions(link, src.metadata()?.permissions()))
+                        .inspect_err(|_| {
+                            let _ = fs::remove_file(link);
+                        })
+                }
+                Ok(()) => Ok(()),
+            }
+        })?
+        .into_temp_path();
 
     atomic_install(&link, dst)
 }
@@ -197,23 +206,20 @@ pub fn atomic_symlink_file_noclobber(dest: &Path, link: &Path) -> io::Result<()>
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_symlink_file(dest: &Path, link: &Path) -> io::Result<()> {
-    let parent = parent(link)?;
+    // Next to `link`, so that it is moved there by a rename. Removed when
+    // dropped if it is not moved.
+    let temp_path = tempfile::Builder::new().make_in(parent(link)?, |temp_path| {
+        debug!(
+            "Creating symlink '{}' to file '{}'",
+            temp_path.display(),
+            dest.display()
+        );
+        symlink_file_inner(dest, temp_path)
+    });
 
-    debug!("Creating tempPath at '{}'", parent.display());
-    let temp_path = NamedTempFile::new_in(parent)?.into_temp_path();
-    // Remove this file so that we can create a symlink
-    // with the name.
-    fs::remove_file(&temp_path)?;
-
-    debug!(
-        "Creating symlink '{}' to file '{}'",
-        temp_path.display(),
-        dest.display()
-    );
-
-    match symlink_file_inner(dest, &temp_path) {
-        Ok(()) => {
-            persist(temp_path, link)?;
+    match temp_path {
+        Ok(temp_path) => {
+            persist(temp_path.into_temp_path(), link)?;
             #[cfg(windows)]
             win::remove_moved_aside(link);
             Ok(())
