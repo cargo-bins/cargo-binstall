@@ -15,6 +15,7 @@ use std::{
 
 use binstalk_downloader::download::DataVerifier;
 use bytes::Bytes;
+use itertools::Itertools;
 use pgp::{
     composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
     packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
@@ -94,7 +95,7 @@ impl OpenPgpVerifier {
             error!(
                 "No usable signature by the package's public keys{}{}",
                 if rejected.is_empty() { "" } else { ": " },
-                rejected.join("; "),
+                rejected.iter().format("; "),
             );
             return Err(FetchError::InvalidSignature);
         }
