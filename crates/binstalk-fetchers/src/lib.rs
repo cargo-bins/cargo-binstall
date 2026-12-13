@@ -27,6 +27,7 @@ mod common;
 use common::*;
 
 mod signing;
+pub use signing::OpenPgpRevocations;
 use signing::*;
 
 mod futures_resolver;
@@ -270,8 +271,8 @@ pub struct Data {
     pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
     /// See [`Data::with_bins`].
     bins: Vec<BinInfo>,
-    /// See [`Data::with_newest_pubkeys`].
-    newest_pubkeys: Vec<String>,
+    /// See [`Data::with_openpgp_revocations`].
+    openpgp_revocations: OpenPgpRevocations,
 }
 
 /// A binary to install, see [`Data::with_bins`].
@@ -299,15 +300,15 @@ impl Data {
             repo_info: Arc::default(),
             pkg_url_hint: None,
             bins: Vec::new(),
-            newest_pubkeys: Vec::new(),
+            openpgp_revocations: OpenPgpRevocations::default(),
         }
     }
 
-    /// The OpenPGP `pubkey`s of the newest version of the crate, if it is
-    /// not the one being installed: the revocations in them apply to this
-    /// version's keys too. Nothing else in them is trusted.
-    pub fn with_newest_pubkeys(mut self, pubkeys: Vec<String>) -> Self {
-        self.newest_pubkeys = pubkeys;
+    /// Revocations from the OpenPGP `pubkey` of the newest version of the
+    /// crate, if it is not the one being installed: they apply to this
+    /// version's keys too. Nothing else in it is trusted.
+    pub fn with_openpgp_revocations(mut self, revocations: OpenPgpRevocations) -> Self {
+        self.openpgp_revocations = revocations;
         self
     }
 

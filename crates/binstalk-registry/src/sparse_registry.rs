@@ -150,19 +150,16 @@ impl SparseRegistry {
             cutoff,
         )
         .await?;
-        let dl_url = Url::parse(&render_dl_template(
-            &registry_config.dl,
-            crate_name,
-            &crate_prefix,
-            &matched_version,
-        )?)?;
-
-        Ok(MatchedCrate::new(
+        MatchedCrate::new(
             client,
             crate_name,
-            dl_url,
             matched_version,
+            |version| {
+                let url =
+                    render_dl_template(&registry_config.dl, crate_name, &crate_prefix, version)?;
+                Ok(Url::parse(&url)?)
+            },
             auth,
-        ))
+        )
     }
 }

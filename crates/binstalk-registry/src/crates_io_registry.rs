@@ -134,14 +134,17 @@ pub async fn fetch_crate_cratesio_api(
     debug!("Found information for crate version: '{version}'");
 
     // Download crate to temporary dir (crates.io or git?)
-    let mut crate_url = url;
-    crate_url
-        .path_segments_mut()
-        .unwrap()
-        .push(version)
-        .push("download");
+    let crate_url = |version: &MatchedVersion| {
+        let mut crate_url = url.clone();
+        crate_url
+            .path_segments_mut()
+            .unwrap()
+            .push(&version.version)
+            .push("download");
+        Ok(crate_url)
+    };
 
-    let matched = MatchedCrate::new(client, name, crate_url, matched_version, None);
+    let matched = MatchedCrate::new(client, name, matched_version, crate_url, None)?;
     let pubtime = matched.pubtime().map(CompactString::from);
 
     Ok((matched.fetch_manifest().await?, pubtime))

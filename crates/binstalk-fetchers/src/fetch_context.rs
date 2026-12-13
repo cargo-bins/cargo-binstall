@@ -174,6 +174,9 @@ pub(crate) struct PackageId {
     /// The algorithm and public key its signature is checked with, if it is.
     /// For Sigstore, the rendered identity and the issuer, on two lines.
     pub(crate) signing: Option<(SigningAlgorithm, Box<str>)>,
+    /// Where revocations of its OpenPGP keys came from, see
+    /// [`crate::Data::with_openpgp_revocations`].
+    pub(crate) revocations_from: Option<Box<str>>,
 }
 
 /// Which release tags exist, from the repository's git server.
@@ -270,6 +273,7 @@ mod test {
             url: Url::parse("https://example.com/pkg.tgz").unwrap(),
             pkg_fmt: PkgFmt::Tgz,
             signing: None,
+            revocations_from: None,
         };
         let dst = root.path().join("a");
 
@@ -315,6 +319,7 @@ mod test {
                     url: Url::parse("https://example.com/pkg.tgz").unwrap(),
                     pkg_fmt: PkgFmt::Tgz,
                     signing: None,
+                    revocations_from: None,
                 };
                 context
                     .extract_once(id, &dst, async |dir| {

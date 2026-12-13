@@ -507,6 +507,7 @@ impl GitRegistry {
     ) -> Result<MatchedCrate, RegistryError> {
         let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(name)?;
+        let prefix = crate_prefix.clone();
         let crate_name = name.to_compact_string();
         let version_req = version_req.clone();
         let this = self.clone();
@@ -515,7 +516,7 @@ impl GitRegistry {
         // Cancel git operation if the future is cancelled (dropped).
         let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
 
-        let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
+        let (matched_version, dl, auth_required) = spawn_blocking(move || {
             let GitIndex { dir, repo, config } = this.0.git_index.get_or_try_init(|| {
                 GitIndex::new(
                     this.0.url.clone(),
@@ -535,25 +536,22 @@ impl GitRegistry {
                 cutoff,
             )?;
 
-            let url = Url::parse(&render_dl_template(
-                &config.dl,
-                &crate_name,
-                &crate_prefix,
-                &matched_version,
-            )?)?;
-
-            Ok::<_, RegistryError>((matched_version, url, config.auth_required))
+            Ok::<_, RegistryError>((matched_version, config.dl.clone(), config.auth_required))
         })
         .await??;
+        let dl_url = |version: &MatchedVersion| {
+            let url = render_dl_template(&dl, name, &prefix, version)?;
+            Ok(Url::parse(&url)?)
+        };
 
         // Git operation done, disarm it
         cancel_on_drop.disarm();
 
         let auth = if auth_required {
             let Some(auth) = auth else {
-                return Err(RegistryError::AuthenticationRequired(Box::new(
-                    dl_url.clone(),
-                )));
+                return Err(RegistryError::AuthenticationRequired(Box::new(dl_url(
+                    &matched_version,
+                )?)));
             };
 
             Some(auth)
@@ -561,13 +559,7 @@ impl GitRegistry {
             None
         };
 
-        Ok(MatchedCrate::new(
-            client,
-            name,
-            dl_url,
-            matched_version,
-            auth,
-        ))
+        MatchedCrate::new(client, name, matched_version, dl_url, auth)
     }
 }
 

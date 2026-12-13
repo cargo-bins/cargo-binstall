@@ -2,6 +2,7 @@ use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::GhApiClient;
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use bytes::Bytes;
+use compact_str::CompactString;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use tracing::{error, trace};
 
@@ -40,14 +41,58 @@ pub enum SignatureVerifier {
     OpenPgp(Box<OpenPgpVerifier>),
 }
 
+/// Revocations of the package's OpenPGP keys from another `pubkey` than its
+/// own, that of the crate's newest version, see
+/// [`crate::Data::with_openpgp_revocations`].
+#[derive(Clone, Debug, Default)]
+pub struct OpenPgpRevocations {
+    /// Where they are from, such as `foo v1.3.0`.
+    source: CompactString,
+    #[cfg(feature = "openpgp-signing")]
+    certs: Vec<pgp::composed::SignedPublicKey>,
+}
+
+impl OpenPgpRevocations {
+    /// The revocations in `pubkeys`, from `source`. Invalid ones are warned
+    /// about and skipped, since they only reduce trust.
+    pub fn new<'a>(source: CompactString, pubkeys: impl IntoIterator<Item = &'a str>) -> Self {
+        #[cfg(feature = "openpgp-signing")]
+        let certs = pubkeys
+            .into_iter()
+            .filter_map(|pubkey| {
+                openpgp::parse_certs(pubkey)
+                    .inspect_err(|err| {
+                        tracing::warn!("The public key of {source} is invalid: {err}")
+                    })
+                    .ok()
+            })
+            .flatten()
+            .collect();
+        #[cfg(not(feature = "openpgp-signing"))]
+        let _ = pubkeys;
+        Self {
+            source,
+            #[cfg(feature = "openpgp-signing")]
+            certs,
+        }
+    }
+
+    /// Where they are from, if there are any.
+    pub(crate) fn source(&self) -> Option<&str> {
+        #[cfg(feature = "openpgp-signing")]
+        let any = !self.certs.is_empty();
+        #[cfg(not(feature = "openpgp-signing"))]
+        let any = false;
+        any.then_some(&*self.source)
+    }
+}
+
 impl SignatureVerifier {
-    /// `newest_pubkeys` are the newest version's OpenPGP `pubkey`s, whose
-    /// revocations apply too, see [`crate::Data::with_newest_pubkeys`].
-    #[cfg_attr(not(feature = "openpgp-signing"), allow(unused_variables))]
+    /// `revocations` apply to the keys of an OpenPGP `config` too.
     pub fn new(
         config: &PkgSigning,
         signature: &[u8],
-        newest_pubkeys: &[String],
+        revocations: &OpenPgpRevocations,
     ) -> Result<Self, FetchError> {
         match config.algorithm {
             SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)
@@ -55,12 +100,13 @@ impl SignatureVerifier {
                 .map(Self::Minisign),
             #[cfg(feature = "openpgp-signing")]
             SigningAlgorithm::OpenPgp => {
-                OpenPgpVerifier::new(&config.pubkey, signature, newest_pubkeys)
+                OpenPgpVerifier::with_revocations(&config.pubkey, signature, revocations)
                     .map(Box::new)
                     .map(Self::OpenPgp)
             }
             #[cfg(not(feature = "openpgp-signing"))]
             SigningAlgorithm::OpenPgp => {
+                let _ = revocations;
                 error!("Built without the `openpgp-signing` feature");
                 Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm))
             }

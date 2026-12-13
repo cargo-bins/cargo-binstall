@@ -106,24 +106,32 @@ pub struct MatchedCrate {
     name: CompactString,
     crate_url: Url,
     matched_version: MatchedVersion,
+    /// Where to download [`MatchedVersion::newest`] from.
+    newest_url: Option<Url>,
     auth: Option<RegistryAuth>,
 }
 
 impl MatchedCrate {
+    /// `crate_url` says where to download a version of the crate from.
     pub(super) fn new(
         client: Client,
         name: &str,
-        crate_url: Url,
         matched_version: MatchedVersion,
+        crate_url: impl Fn(&MatchedVersion) -> Result<Url, RegistryError>,
         auth: Option<&RegistryAuth>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RegistryError> {
+        Ok(Self {
             client,
             name: name.into(),
-            crate_url,
+            crate_url: crate_url(&matched_version)?,
+            newest_url: matched_version
+                .newest
+                .as_deref()
+                .map(&crate_url)
+                .transpose()?,
             matched_version,
             auth: auth.cloned(),
-        }
+        })
     }
 
     /// The matched version, as written in the registry index.
@@ -137,10 +145,11 @@ impl MatchedCrate {
         self.matched_version.pubtime.as_deref()
     }
 
-    /// The highest version of the crate that is not yanked or a pre-release,
-    /// which may not be the matched one.
+    /// The highest version of the crate that is not yanked, if it is higher
+    /// than the matched one. Neither the version asked for nor min-publish-age
+    /// apply to it.
     pub fn newest_version(&self) -> Option<&str> {
-        self.matched_version.newest.as_deref()
+        Some(&self.matched_version.newest.as_ref()?.version)
     }
 
     /// Download the crate and read its manifest, inferring all its bins.
@@ -153,6 +162,23 @@ impl MatchedCrate {
             self.auth.as_ref(),
         )
         .await
+    }
+
+    /// Download the [newest version](Self::newest_version), if any, and read
+    /// its manifest. It is only downloaded once the future is polled, so this
+    /// can be called before [`Self::fetch_manifest`] and the future only
+    /// polled if needed.
+    pub fn fetch_newest_manifest(
+        &self,
+    ) -> Option<impl Future<Output = Result<Manifest<Meta>, RegistryError>> + 'static> {
+        let newest = self.matched_version.newest.as_deref()?.clone();
+        let (client, name, url, auth) = (
+            self.client.clone(),
+            self.name.clone(),
+            self.newest_url.clone()?,
+            self.auth.clone(),
+        );
+        Some(async move { parse_manifest(client, &name, url, newest, auth.as_ref()).await })
     }
 }
 
@@ -240,16 +266,16 @@ pub(super) struct RegistryIndexEntry {
     pub(super) pubtime: Option<CompactString>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct MatchedVersion {
     pub(super) version: CompactString,
     /// sha256 checksum encoded in base16
     pub(super) cksum: String,
     /// Publish time (RFC 3339), if the registry index records it
     pub(super) pubtime: Option<CompactString>,
-    /// The highest version of the crate that is not yanked or a pre-release,
-    /// whatever was asked for.
-    pub(super) newest: Option<CompactString>,
+    /// The highest version of the crate that is not yanked, if it is higher
+    /// than this one, whatever was asked for and when it was published.
+    pub(super) newest: Option<Box<MatchedVersion>>,
 }
 
 impl MatchedVersion {
@@ -265,7 +291,7 @@ impl MatchedVersion {
         let mut ret = Option::<(Self, Version)>::None;
         // Highest matching version skipped for being too new
         let mut too_new = Option::<(Self, Version)>::None;
-        let mut newest = Option::<(CompactString, Version)>::None;
+        let mut newest = Option::<(Self, Version)>::None;
 
         for res in it {
             let entry = res.map_err(RegistryError::from)?;
@@ -289,8 +315,15 @@ impl MatchedVersion {
                 continue;
             };
 
-            if ver.pre.is_empty() && newest.as_ref().is_none_or(|(_, max_ver)| ver > *max_ver) {
-                newest = Some((num.clone(), ver.clone()));
+            let matched = Self {
+                version: num,
+                cksum: entry.cksum,
+                pubtime: entry.pubtime,
+                newest: None,
+            };
+
+            if newest.as_ref().is_none_or(|(_, max_ver)| ver > *max_ver) {
+                newest = Some((matched.clone(), ver.clone()));
             }
 
             // Filter by version match
@@ -299,14 +332,7 @@ impl MatchedVersion {
             }
 
             let is_too_new =
-                cutoff.is_some_and(|cutoff| is_too_new(entry.pubtime.as_deref(), cutoff));
-
-            let matched = Self {
-                version: num,
-                cksum: entry.cksum,
-                pubtime: entry.pubtime,
-                newest: None,
-            };
+                cutoff.is_some_and(|cutoff| is_too_new(matched.pubtime.as_deref(), cutoff));
 
             let slot = if is_too_new { &mut too_new } else { &mut ret };
             if slot.as_ref().is_none_or(|(_, max_ver)| ver > *max_ver) {
@@ -316,7 +342,9 @@ impl MatchedVersion {
 
         match (ret, too_new) {
             (Some((mut matched, ver)), too_new) => {
-                matched.newest = newest.map(|(newest, _)| newest);
+                matched.newest = newest
+                    .filter(|(_, newest_ver)| *newest_ver > ver)
+                    .map(|(newest, _)| Box::new(newest));
                 if let Some((too_new, _)) = too_new.filter(|(_, too_new_ver)| *too_new_ver > ver) {
                     info!(
                         "Skipping version {} published at {}, it is newer than min-publish-age",
@@ -369,27 +397,40 @@ mod test {
 
     #[test]
     fn test_matched_version_newest() {
-        let index =
-            br#"{"name":"foo","vers":"1.0.0","deps":[],"cksum":"00","features":{},"yanked":false}
-{"name":"foo","vers":"1.2.0","deps":[],"cksum":"11","features":{},"yanked":false}
-{"name":"foo","vers":"1.3.0","deps":[],"cksum":"22","features":{},"yanked":true}
-{"name":"foo","vers":"2.0.0-rc.1","deps":[],"cksum":"33","features":{},"yanked":false}
-{"name":"foo","vers":"1.1.0","deps":[],"cksum":"44","features":{},"yanked":false}
+        let index = br#"{"name":"foo","vers":"1.0.0","deps":[],"cksum":"00","features":{},"yanked":false,"pubtime":"2026-10-01T00:00:00Z"}
+{"name":"foo","vers":"1.2.0","deps":[],"cksum":"11","features":{},"yanked":false,"pubtime":"2026-10-20T00:00:00Z"}
+{"name":"foo","vers":"1.3.0","deps":[],"cksum":"22","features":{},"yanked":true,"pubtime":"2026-10-21T00:00:00Z"}
+{"name":"foo","vers":"1.1.0","deps":[],"cksum":"44","features":{},"yanked":false,"pubtime":"2026-10-10T00:00:00Z"}
 "#;
-        let find = |req| {
-            MatchedVersion::find(
+        let find = |index: &[u8], req, cutoff: Option<&str>| {
+            let matched = MatchedVersion::find(
                 &mut JsonDeserializer::from_slice(index).into_iter(),
                 "foo",
                 &VersionReq::parse(req).unwrap(),
-                None,
+                cutoff.map(|cutoff| cutoff.parse().unwrap()),
             )
-            .unwrap()
+            .unwrap();
+            matched
+                .newest
+                .map(|newest| (newest.version.to_string(), newest.cksum))
         };
+        let newest = Some(("1.2.0".to_string(), "11".to_string()));
 
-        // Whatever was asked for, not yanked or a pre-release.
-        for req in ["=1.0.0", "*", "=2.0.0-rc.1"] {
-            assert_eq!(find(req).newest.as_deref(), Some("1.2.0"), "{req}");
-        }
+        // Not yanked, whatever was asked for.
+        assert_eq!(find(index, "=1.0.0", None), newest);
+        // Only if newer than the matched version.
+        assert_eq!(find(index, "*", None), None);
+        // Even if too new for min-publish-age.
+        assert_eq!(find(index, "*", Some("2026-10-15T00:00:00Z")), newest);
+        // Pre-releases count too.
+        let mut with_rc = index.to_vec();
+        with_rc.extend_from_slice(
+            br#"{"name":"foo","vers":"2.0.0-rc.1","deps":[],"cksum":"33","features":{},"yanked":false}
+"#,
+        );
+        let rc = Some(("2.0.0-rc.1".to_string(), "33".to_string()));
+        assert_eq!(find(&with_rc, "*", None), rc);
+        assert_eq!(find(&with_rc, "=2.0.0-rc.1", None), None);
     }
 
     #[test]

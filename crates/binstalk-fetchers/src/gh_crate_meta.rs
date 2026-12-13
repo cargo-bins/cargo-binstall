@@ -625,24 +625,19 @@ impl GhCrateMetaFound {
                 let (identity, issuer) = sigstore_signer(fetcher, resolved, config)?;
                 Some((config.algorithm, format!("{identity}\n{issuer}").into()))
             }
-            // The newest version's revocations apply too.
-            (_, Some(config))
-                if config.algorithm == SigningAlgorithm::OpenPgp
-                    && !fetcher.data.newest_pubkeys.is_empty() =>
-            {
-                let pubkeys = std::iter::once(&*config.pubkey)
-                    .chain(fetcher.data.newest_pubkeys.iter().map(String::as_str));
-                Some((
-                    config.algorithm,
-                    pubkeys.collect::<Vec<_>>().join("\n").into(),
-                ))
-            }
             (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
+        // Other versions' revocations apply to OpenPGP keys.
+        let revocations_from = signing
+            .as_ref()
+            .filter(|(algorithm, _)| *algorithm == SigningAlgorithm::OpenPgp)
+            .and_then(|_| fetcher.data.openpgp_revocations.source())
+            .map(Into::into);
         Ok(PackageId {
             url: resolved.url.clone(),
             pkg_fmt: resolved.pkg_fmt,
             signing,
+            revocations_from,
         })
     }
 
@@ -717,7 +712,7 @@ impl GhCrateMetaFound {
                     leon_macros::template!("{ url }.sig"),
                 )
                 .await?;
-                SignatureVerifier::new(config, &signature, &fetcher.data.newest_pubkeys)?
+                SignatureVerifier::new(config, &signature, &fetcher.data.openpgp_revocations)?
             }
         };
 

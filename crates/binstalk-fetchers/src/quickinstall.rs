@@ -121,7 +121,8 @@ impl QuickInstall {
                             identity: None,
                             issuer: None,
                         };
-                        let verifier = SignatureVerifier::new(&config, &signature, &[])?;
+                        let verifier =
+                            SignatureVerifier::new(&config, &signature, &Default::default())?;
                         self.check_signed_file_name(&verifier)?;
                         Ok(verifier)
                     }
