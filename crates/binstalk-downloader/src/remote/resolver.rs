@@ -1,4 +1,9 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 #[cfg(windows)]
 use std::io;
@@ -23,6 +28,7 @@ use hickory_resolver::{
 use hickory_resolver::system_conf;
 use once_cell::sync::OnceCell;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::time::timeout;
 use tracing::{debug, instrument, warn};
 
 #[cfg(windows)]
@@ -35,20 +41,27 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Debug, Default, Clone)]
 pub struct TrustDnsResolver(Arc<OnceCell<Resolvers>>);
 
-/// Lax DNSSEC: every lookup is validated first, and one that fails validation is resolved
-/// again without it, so names that cannot be validated (intranet names, broken zones,
-/// timeouts while fetching the chain) keep working, with a warning.
+/// Lax DNSSEC: every lookup is validated first, and one that fails validation for any reason
+/// is resolved again without it, so names that cannot be validated (intranet names, broken
+/// zones, timeouts while fetching the chain) keep working. An answer proven bogus while the
+/// nameservers serve DNSSEC is warned about once per name.
 ///
 /// Nameservers that serve no DNSSEC records at all (WSL's DNS proxy, some routers) fail
-/// every validation; once a probe finds that, lookups skip validation for the rest of the
-/// run, like systemd-resolved's `DNSSEC=allow-downgrade`.
+/// every validation; once a probe finds that, or validation takes too long, lookups skip
+/// validation for the rest of the run, like systemd-resolved's `DNSSEC=allow-downgrade`.
 #[derive(Debug)]
 struct Resolvers {
     validating: TokioAsyncResolver,
     plain: TokioAsyncResolver,
-    /// Whether the nameservers serve DNSSEC records, probed on the first failed validation.
+    /// Whether the nameservers serve DNSSEC records, probed on the first bogus answer.
     serves_dnssec: tokio::sync::OnceCell<bool>,
+    /// Names whose answers were proven bogus, resolved without validation from then on.
+    bogus_names: Mutex<HashSet<Box<str>>>,
 }
+
+/// Validation plus the probe may take this long before validation is skipped for the run,
+/// e.g. behind a middlebox that drops queries with the DNSSEC OK bit.
+const VALIDATION_DEADLINE: Duration = Duration::from_secs(2);
 
 impl Resolvers {
     fn new(
@@ -71,20 +84,50 @@ impl Resolvers {
                 .build()?,
             plain: builder(config).build()?,
             serves_dnssec: Default::default(),
+            bogus_names: Default::default(),
         })
     }
 
     async fn lookup_ip(&self, name: &str) -> Result<LookupIp, NetError> {
-        if self.serves_dnssec.get() != Some(&false) {
-            let res = self.validating.lookup_ip(name).await;
-            if !matches!(res, Err(NetError::Dns(DnsError::DnssecBogus))) {
-                return res;
-            }
-            if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await {
-                warn!("DNSSEC validation failed for {name}, resolving it without validation");
+        if self.serves_dnssec.get() != Some(&false)
+            && !self.bogus_names.lock().unwrap().contains(name)
+        {
+            match timeout(VALIDATION_DEADLINE, self.validated_lookup_ip(name)).await {
+                Ok(Some(lookup)) => return Ok(lookup),
+                Ok(None) => (),
+                Err(_) => {
+                    debug!("DNSSEC validation timed out, resolving without DNSSEC validation");
+                    // Fails only if the probe is running or done, which then decides.
+                    let _ = self.serves_dnssec.set(false);
+                }
             }
         }
         self.plain.lookup_ip(name).await
+    }
+
+    /// Returns `None` when `name` has to be resolved again without validation.
+    async fn validated_lookup_ip(&self, name: &str) -> Option<LookupIp> {
+        match self.validating.lookup_ip(name).await {
+            Ok(lookup) => return Some(lookup),
+            Err(NetError::Dns(DnsError::DnssecBogus)) => {
+                if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await
+                    && self.bogus_names.lock().unwrap().insert(name.into())
+                {
+                    warn!(
+                        "DNSSEC validation failed for {name}, resolving it without validation \
+                        (`--dns system` skips validation)"
+                    );
+                }
+            }
+            Err(err) => {
+                debug!("Resolving {name} again without DNSSEC validation: {err}");
+                if matches!(err, NetError::Timeout) {
+                    // Like a middlebox dropping queries with the DNSSEC OK bit.
+                    let _ = self.serves_dnssec.set(false);
+                }
+            }
+        }
+        None
     }
 
     /// The root zone is signed, so validating its NS RRset succeeds iff the nameservers
@@ -560,8 +603,14 @@ mod dnssec_tests {
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
     /// Serves `zone` over UDP on 127.0.0.1: SERVFAIL for `servfail.`, NOERROR with no
-    /// records for anything else not in `zone`. Counts the queries it gets.
-    async fn resolvers(zone: Zone, trust_anchor: TrustAnchors) -> (Resolvers, Arc<AtomicUsize>) {
+    /// records for anything else not in `zone`. With `drop_dnssec_ok`, queries with the
+    /// DNSSEC OK bit get no answer. Counts the queries it gets.
+    async fn resolvers(
+        zone: Zone,
+        trust_anchor: TrustAnchors,
+        drop_dnssec_ok: bool,
+        opts: ResolverOpts,
+    ) -> (Resolvers, Arc<AtomicUsize>) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut name_server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
         name_server.connections[0].port = socket.local_addr().unwrap().port();
@@ -573,6 +622,9 @@ mod dnssec_tests {
                 let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
                 counter.fetch_add(1, Ordering::Relaxed);
                 let mut msg = Message::from_vec(&buf[..len]).unwrap().into_response();
+                if drop_dnssec_ok && msg.edns.as_ref().is_some_and(|edns| edns.flags().dnssec_ok) {
+                    continue;
+                }
                 msg.metadata.recursion_available = true;
                 let query = &msg.queries[0];
                 if *query.name() == name("servfail.") {
@@ -585,10 +637,15 @@ mod dnssec_tests {
         });
 
         let config = ResolverConfig::from_parts(None, vec![], vec![name_server]);
-        let mut opts = ResolverOpts::default();
-        opts.cache_size = 0;
         let resolvers = Resolvers::new(config, opts, Arc::new(trust_anchor)).unwrap();
         (resolvers, queries)
+    }
+
+    /// No cache, so that query counts show which resolver answered.
+    fn uncached() -> ResolverOpts {
+        let mut opts = ResolverOpts::default();
+        opts.cache_size = 0;
+        opts
     }
 
     fn name(s: &str) -> Name {
@@ -621,10 +678,9 @@ mod dnssec_tests {
         Ok((ips, secure))
     }
 
-    #[tokio::test]
-    async fn downgrades_without_dnssec_records() {
+    /// Like WSL: records are served, signatures are not.
+    fn unsigned_zone() -> Zone {
         let mut zone = Zone::new();
-        // Like WSL: records are served, signatures are not.
         let records = [root_ns()]
             .into_iter()
             .chain(host_records("host.", Ipv4Addr::new(192, 0, 2, 1)))
@@ -632,17 +688,45 @@ mod dnssec_tests {
         for record in records {
             zone.insert((record.name.clone(), record.record_type()), vec![record]);
         }
-        let (resolvers, queries) = resolvers(zone, TrustAnchors::default()).await;
+        zone
+    }
 
-        let ips = lookup(&resolvers, "host.").await.unwrap();
+    /// Resolves `host.` then `other.`, which must skip validation: one A and one AAAA query.
+    async fn assert_downgraded(resolvers: &Resolvers, queries: &AtomicUsize) {
+        let ips = lookup(resolvers, "host.").await.unwrap();
         assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 1).into()], false));
         assert_eq!(resolvers.serves_dnssec.get(), Some(&false));
 
-        // Later lookups skip validation: one A and one AAAA query.
         let before = queries.load(Ordering::Relaxed);
-        let ips = lookup(&resolvers, "other.").await.unwrap();
+        let ips = lookup(resolvers, "other.").await.unwrap();
         assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 2).into()], false));
         assert_eq!(queries.load(Ordering::Relaxed) - before, 2);
+    }
+
+    #[tokio::test]
+    async fn downgrades_without_dnssec_records() {
+        let (resolvers, queries) =
+            resolvers(unsigned_zone(), TrustAnchors::default(), false, uncached()).await;
+        assert_downgraded(&resolvers, &queries).await;
+    }
+
+    #[tokio::test]
+    async fn downgrades_when_dnssec_queries_time_out() {
+        let mut opts = uncached();
+        opts.timeout = Duration::from_millis(100);
+        opts.attempts = 1;
+        let (resolvers, queries) =
+            resolvers(unsigned_zone(), TrustAnchors::default(), true, opts).await;
+        assert_downgraded(&resolvers, &queries).await;
+    }
+
+    #[tokio::test]
+    async fn downgrades_after_validation_deadline() {
+        let mut opts = uncached();
+        opts.timeout = super::VALIDATION_DEADLINE * 2;
+        let (resolvers, queries) =
+            resolvers(unsigned_zone(), TrustAnchors::default(), true, opts).await;
+        assert_downgraded(&resolvers, &queries).await;
     }
 
     /// A root zone signed with a test key: `good.` is signed, `bad.` carries a signature
@@ -706,11 +790,11 @@ mod dnssec_tests {
     #[tokio::test]
     async fn validates_with_dnssec_records() {
         let (zone, trust_anchor) = signed_zone();
-        let (resolvers, _) = resolvers(zone, trust_anchor).await;
+        let (resolvers, queries) = resolvers(zone, trust_anchor, false, uncached()).await;
 
         let ips = lookup(&resolvers, "good.").await.unwrap();
         assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 1).into()], true));
-        // A non-DNSSEC error is returned as is, without a probe.
+        // Other errors are tried again without validation, with no probe.
         lookup(&resolvers, "servfail.").await.unwrap_err();
         assert_eq!(resolvers.serves_dnssec.get(), None);
 
@@ -720,6 +804,12 @@ mod dnssec_tests {
             assert_eq!(ips, (vec![Ipv4Addr::from(ip).into()], false), "{host}");
         }
         assert_eq!(resolvers.serves_dnssec.get(), Some(&true));
+
+        // A name proven bogus skips validation from then on: one A and one AAAA query.
+        let before = queries.load(Ordering::Relaxed);
+        let ips = lookup(&resolvers, "bad.").await.unwrap();
+        assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 2).into()], false));
+        assert_eq!(queries.load(Ordering::Relaxed) - before, 2);
 
         let ips = lookup(&resolvers, "good.").await.unwrap();
         assert_eq!(ips, (vec![Ipv4Addr::new(192, 0, 2, 1).into()], true));
