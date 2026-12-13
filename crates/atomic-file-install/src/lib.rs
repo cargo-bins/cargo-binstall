@@ -109,7 +109,7 @@ pub fn atomic_hard_link_file_noclobber(src: &Path, dst: &Path) -> io::Result<()>
 /// Atomically install a file, this atomically replace `dst` if it exists.
 ///
 /// On Windows, a running `dst` can't be replaced atomically: it is moved
-/// aside to `.{name}.{random}.old` first, so `dst` is missing for a moment.
+/// aside to `.{name}.old` first, so `dst` is missing for a moment.
 /// That is in the temp dir, or in the dir of `dst` if it can't be moved
 /// there, such as to another volume. The old file is left there while it
 /// runs, to be removed by the next install that replaces a file of the same
@@ -265,30 +265,34 @@ fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 mod win {
-    use std::{env, ffi::OsString, fs, io, os::windows::fs::FileTypeExt, path::Path};
+    use std::{
+        env,
+        ffi::OsString,
+        fs, io,
+        os::windows::fs::FileTypeExt,
+        path::{Path, PathBuf},
+    };
 
-    use tracing::{debug, warn};
+    use tracing::{debug, error};
 
     use super::parent;
 
-    /// Replace `dst` with `src`, which is on the same volume, after
-    /// `fs::rename(src, dst)` failed with `err`.
+    /// Replace `dst` with `src` after `fs::rename(src, dst)` failed with
+    /// `err`.
     ///
     /// A running `dst` can't be deleted or overwritten, which is
     /// `PermissionDenied`, but can be renamed. So `dst` is moved aside first,
-    /// and removed once `src` is in its place, or by [`remove_moved_aside`]
-    /// the next time a file replaces `dst`, if it is still running.
-    ///
-    /// As self-replace does, it is moved to the temp dir, which Windows'
-    /// temp file cleanup may empty too, or else, if it can't be moved there,
-    /// such as to another volume, to a name in the same dir that doesn't run
-    /// from `PATH`.
+    /// to [`moved_aside`], and removed once `src` is in its place, or by
+    /// [`remove_moved_aside`] the next time a file replaces `dst`, if it is
+    /// still running.
     ///
     /// `ReplaceFileW` does the same, but leaves `dst` behind as
     /// `{name}~RF{random}.TMP`, which nothing removes.
     ///
     /// `err` is returned for any other error, and for a dir `dst`, or a
-    /// symlink or junction to one, which can't be removed as a file.
+    /// symlink or junction to one, which can't be removed as a file. If `src`
+    /// is on another volume than `dst`, moving it in fails, and `dst` is moved
+    /// back.
     pub(super) fn rename_replacing(src: &Path, dst: &Path, err: io::Error) -> io::Result<()> {
         if err.kind() != io::ErrorKind::PermissionDenied
             || fs::symlink_metadata(dst)
@@ -298,30 +302,25 @@ mod win {
         }
         debug!("'{}' may be running, so it is moved aside", dst.display());
 
-        let prefix = moved_aside_prefix(dst)?;
-        let mut builder = tempfile::Builder::new();
-        builder
-            .prefix(&prefix)
-            .rand_bytes(RANDOM_LEN)
-            .suffix(MOVED_ASIDE_SUFFIX)
-            // Kept when dropped: it is the old `dst` until `src` is in its
-            // place.
-            .disable_cleanup(true);
-        let move_aside = |aside: &Path| fs::rename(dst, aside);
-        let aside = match builder.make_in(env::temp_dir(), move_aside) {
-            Ok(aside) => aside,
-            Err(err) => {
-                debug!("Moving aside to the temp dir failed: {err}, so to the dir of dst");
-                builder.make_in(parent(dst)?, move_aside)?
+        // A rename doesn't move a file to another volume, so a temp dir on
+        // another volume than `dst` fails, as does one whose old file is
+        // still running, and the dir of `dst` is tried next.
+        let mut asides = moved_aside(dst)?.into_iter();
+        let aside = loop {
+            let Some(aside) = asides.next() else {
+                return Err(err);
+            };
+            match fs::rename(dst, &aside) {
+                Ok(()) => break aside,
+                Err(err) => debug!("Moving aside to '{}' failed: {err}", aside.display()),
             }
         };
-        let aside = aside.path().to_owned();
         debug!("Moved '{}' aside to '{}'", dst.display(), aside.display());
 
         if let Err(err) = fs::rename(src, dst) {
             // So that `dst` is not left missing.
             if let Err(err) = fs::rename(&aside, dst) {
-                warn!(
+                error!(
                     "Failed to move '{}' back to '{}': {err}",
                     aside.display(),
                     dst.display()
@@ -339,48 +338,39 @@ mod win {
         Ok(())
     }
 
-    const RANDOM_LEN: usize = 6;
-    const MOVED_ASIDE_SUFFIX: &str = ".old";
-
-    /// The start of the names `dst` is moved aside to: a dot, its file name
-    /// and a dot, followed by [`RANDOM_LEN`] random alphanumerics and
-    /// [`MOVED_ASIDE_SUFFIX`].
-    fn moved_aside_prefix(dst: &Path) -> io::Result<OsString> {
+    /// Where `dst` is moved aside to, in this order: `.{name}.old` in the
+    /// temp dir, as self-replace does, which Windows' temp file cleanup may
+    /// empty too, and in the dir of `dst`, where it doesn't run from `PATH`.
+    ///
+    /// The names are fixed, so that the next install finds them without
+    /// listing the dirs. One is moved over, unless it is still running.
+    fn moved_aside(dst: &Path) -> io::Result<[PathBuf; 2]> {
         let name = dst.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("`{}` does not have a file name", dst.display()),
             )
         })?;
-        let mut prefix = OsString::from(".");
-        prefix.push(name);
-        prefix.push(".");
-        Ok(prefix)
+        let mut aside = OsString::from(".");
+        aside.push(name);
+        aside.push(".old");
+        Ok([env::temp_dir().join(&aside), parent(dst)?.join(aside)])
     }
 
     /// Remove what `dst` was moved aside to by [`rename_replacing`] before,
-    /// in the temp dir or the dir of `dst`, unless it is still running.
+    /// unless it is still running.
     pub(super) fn remove_moved_aside(dst: &Path) {
-        let (Ok(dir), Ok(prefix)) = (parent(dst), moved_aside_prefix(dst)) else {
-            return;
-        };
-        for entries in [env::temp_dir().as_path(), dir].map(fs::read_dir) {
-            for entry in entries.into_iter().flatten().flatten() {
-                let name = entry.file_name();
-                let is_moved_aside = name
-                    .as_encoded_bytes()
-                    .strip_prefix(prefix.as_encoded_bytes())
-                    .and_then(|rest| rest.strip_suffix(MOVED_ASIDE_SUFFIX.as_bytes()))
-                    .is_some_and(|random| {
-                        random.len() == RANDOM_LEN && random.iter().all(u8::is_ascii_alphanumeric)
-                    });
-                if is_moved_aside {
-                    let name = name.display();
-                    match fs::remove_file(entry.path()) {
-                        Ok(()) => debug!("Removed '{name}', which was moved aside before"),
-                        Err(err) => debug!("Failed to remove '{name}', which may still run: {err}"),
-                    }
-                }
+        for aside in moved_aside(dst).into_iter().flatten() {
+            match fs::remove_file(&aside) {
+                Ok(()) => debug!(
+                    "Removed '{}', which was moved aside before",
+                    aside.display()
+                ),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => debug!(
+                    "Failed to remove '{}', which may still run: {err}",
+                    aside.display()
+                ),
             }
         }
     }

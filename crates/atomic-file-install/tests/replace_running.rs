@@ -4,30 +4,30 @@
 
 use std::{
     env, fs,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::Path,
-    process::{Child, ChildStdout, Command, Stdio},
-    thread,
-    time::Duration,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
 use atomic_file_install::{atomic_hard_link_file, atomic_install, atomic_symlink_file};
 
-const SLEEP: &str = "ATOMIC_FILE_INSTALL_TEST_SLEEP";
+const RUN: &str = "ATOMIC_FILE_INSTALL_TEST_RUN";
 
-/// Run from copies of this test binary, so that they keep running.
+/// Run from copies of this test binary, so that they keep running until
+/// their stdin is closed.
 #[test]
 #[ignore = "only run by installing_over_running_exes"]
-fn sleep() {
-    if env::var_os(SLEEP).is_some() {
-        thread::sleep(Duration::from_secs(60));
+fn run_until_stdin_is_closed() {
+    if env::var_os(RUN).is_some() {
+        io::stdin().read_to_end(&mut Vec::new()).unwrap();
     }
 }
 
 /// Killed when dropped, even if the test fails. Its stdout is kept open, as
-/// it fails on a write to a closed pipe.
+/// it fails on a write to a closed pipe, and so is its stdin, until then.
 struct Running {
     child: Child,
+    _stdin: ChildStdin,
     _stdout: BufReader<ChildStdout>,
 }
 
@@ -44,13 +44,14 @@ fn run(exe: &Path) -> Running {
     let _ = fs::remove_file(exe);
     fs::copy(env::current_exe().unwrap(), exe).unwrap();
     let mut child = Command::new(exe)
-        .args(["sleep", "--exact", "--ignored"])
-        .env(SLEEP, "1")
+        .args(["run_until_stdin_is_closed", "--exact", "--ignored"])
+        .env(RUN, "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    // The test harness prints a line before it runs `sleep`, so it has
+    // The test harness prints a line before it runs the test, so it has
     // started, and the loader no longer has `exe` open.
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     stdout.read_line(&mut String::new()).unwrap();
@@ -61,23 +62,17 @@ fn run(exe: &Path) -> Running {
         exe.display()
     );
     Running {
+        _stdin: child.stdin.take().unwrap(),
         child,
         _stdout: stdout,
     }
 }
 
-/// The names in `dir`, with what an exe was moved aside to as `.{exe}.old`.
+/// The names in `dir`.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()
-        .map(|entry| {
-            let name = entry.unwrap().file_name().into_string().unwrap();
-            match name.strip_suffix(".old") {
-                // `.{exe}.{random}.old`
-                Some(name) => format!("{}.old", name.rsplit_once('.').unwrap().0),
-                None => name,
-            }
-        })
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
     names
@@ -138,11 +133,18 @@ fn installing_over_running_exes() {
     assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
     assert_eq!(names(&temp), [".alias.exe.old", ".bin.exe.old"]);
 
-    drop(running);
+    // Replaced while running again, while what was moved to the temp dir
+    // still runs too, so it is moved aside to the dir of `bin` instead.
+    let running_bin = run(&bin);
     atomic_install(&write("3"), &bin).unwrap();
     assert_eq!(fs::read(&bin).unwrap(), b"3");
+    assert_eq!(names(&dir), [".bin.exe.old", "alias.exe", "bin.exe"]);
+
+    drop((running, running_bin));
+    atomic_install(&write("4"), &bin).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"4");
     atomic_symlink_file(&bin, &alias).unwrap();
-    assert_eq!(fs::read(&alias).unwrap(), b"3");
+    assert_eq!(fs::read(&alias).unwrap(), b"4");
     assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
     assert_eq!(names(&temp), Vec::<String>::new());
 }
