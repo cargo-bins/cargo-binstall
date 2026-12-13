@@ -151,7 +151,8 @@ Ed25519, P-256, secp256k1 and RSA or DSA keys under 3072 bits work, but Binstall
 Text-mode (`--textmode`), cleartext and inline signatures, and signatures with critical subpackets other than the creation time, expiry and issuer (such as `--sig-notation '!...'` or `--sig-policy-url '!...'`), are not supported.
 `pubkey` must be a single armored block, which may hold several certificates (`gpg --armor --export A B`, not two exports concatenated), for example while rotating keys.
 Like a minisign or SSH key, the keys in `pubkey` are trusted as they are: Binstall doesn't check their self-signatures, key flags, or whether they have expired.
-It does skip a key or subkey that carries a revocation signature, so after revoking one, export the key again and publish the new `pubkey`.
+To stop trusting a key or subkey, remove it from `pubkey`.
+Revoking it in GnuPG only changes your keyring, but a fresh `gpg --armor --export` carries the revocation, and Binstall skips revoked keys and subkeys, so pasting that in works too.
 Versions already published keep their old `pubkey`, and still trust the key.
 Signatures that have expired (`gpg --default-sig-expire`) are rejected.
 
