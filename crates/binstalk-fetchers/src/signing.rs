@@ -103,6 +103,20 @@ impl SignatureVerifier {
         Self::github_attestations(url, false).is_some()
     }
 
+    /// When the crate version was published, `pubtime` in the registry
+    /// index: OpenPGP checks expiry then when the package's server doesn't
+    /// say when it was uploaded.
+    pub fn with_pubtime(self, pubtime: Option<&str>) -> Self {
+        match (self, pubtime) {
+            #[cfg(feature = "openpgp-signing")]
+            (Self::OpenPgp(mut verifier), Some(pubtime)) => {
+                verifier.set_pubtime(pubtime);
+                Self::OpenPgp(verifier)
+            }
+            (verifier, _) => verifier,
+        }
+    }
+
     pub fn data_verifier(&self) -> Result<Box<dyn DataVerifier + '_>, FetchError> {
         match self {
             Self::Noop => Ok(Box::new(())),

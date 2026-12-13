@@ -353,7 +353,21 @@ fn verify_uploaded(
     message: &[u8],
     uploaded: Option<SystemTime>,
 ) -> Result<bool, FetchError> {
-    let verifier = OpenPgpVerifier::new(key, signature)?;
+    verify_when(key, signature, message, uploaded, None)
+}
+
+/// [`verify_uploaded`], with the crate version published at `pubtime`.
+fn verify_when(
+    key: &str,
+    signature: &[u8],
+    message: &[u8],
+    uploaded: Option<SystemTime>,
+    pubtime: Option<&str>,
+) -> Result<bool, FetchError> {
+    let mut verifier = OpenPgpVerifier::new(key, signature)?;
+    if let Some(pubtime) = pubtime {
+        verifier.set_pubtime(pubtime);
+    }
     let mut data_verifier = verifier.data_verifier();
     if let Some(uploaded) = uploaded {
         data_verifier.last_modified(uploaded);
@@ -634,6 +648,57 @@ fn expiry() {
     let now = Some(SystemTime::now());
     assert!(accepted(&f.ed25519, &f.ed25519.sig, now));
     assert!(accepted(&f.subkey, &f.subkey.sig, now));
+}
+
+/// Without Last-Modified, expiry is checked when the crate version was
+/// published, if the signature was made before then.
+#[test]
+fn expiry_when_published() {
+    let f = &*FIXTURES;
+    let hour = Duration::from_hours(1);
+    let pubtime = |at: SystemTime| jiff::Timestamp::try_from(at).unwrap().to_string();
+    let accepted = |f: &Fixture, sig: &[u8], uploaded, published: Option<SystemTime>| {
+        verify_when(
+            &f.key,
+            sig,
+            MESSAGE,
+            uploaded,
+            published.map(pubtime).as_deref(),
+        )
+        .unwrap()
+    };
+
+    // Made two hours ago, expired an hour after.
+    let made = Timestamp::from_secs(Timestamp::now().as_secs() - 2 * hour.as_secs() as u32);
+    let sig = ed25519_sig(|c| {
+        c.hashed_subpackets[0] =
+            Subpacket::regular(SubpacketData::SignatureCreationTime(made)).unwrap();
+        c.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                hour.try_into().unwrap(),
+            ))
+            .unwrap(),
+        );
+    });
+    let made = SystemTime::from(made);
+    assert!(accepted(&f.ed25519, &sig, None, Some(made + hour / 2)));
+    assert!(!accepted(&f.ed25519, &sig, None, Some(made + 2 * hour)));
+    // Last-Modified comes first.
+    assert!(!accepted(
+        &f.ed25519,
+        &sig,
+        Some(made + 2 * hour),
+        Some(made + hour / 2)
+    ));
+    // Signed after it was published, so as if there were no time at all.
+    assert!(!accepted(&f.ed25519, &sig, None, Some(made - hour)));
+    // An invalid time is ignored.
+    assert!(!verify_when(&f.ed25519.key, &sig, MESSAGE, None, Some("yesterday")).unwrap());
+
+    let born = SystemTime::from(created());
+    let f = &f.expiring;
+    assert!(accepted(f, &f.sig, None, Some(born + hour)));
+    assert!(!accepted(f, &f.sig, None, Some(born + 2 * DAY)));
 }
 
 #[test]

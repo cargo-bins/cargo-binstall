@@ -24,6 +24,7 @@ compact_str = { version = "0.10.0" }
 digest = { version = "0.10.7", optional = true }
 either = "1.11.0"
 httpdate = { version = "1.0.2", optional = true }
+jiff = { version = "1.0.1", optional = true, default-features = false, features = ["std"] }
 itertools = "0.15.0"
 leon = "3.0.0"
 leon-macros = "1.0.1"
@@ -74,7 +75,7 @@ quickinstall = []
 github-attestations = ["dep:aws-lc-rs", "dep:serde_json", "dep:sigstore-verify"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
-openpgp-signing = ["dep:pgp", "dep:digest", "dep:httpdate", "dep:rsa"]
+openpgp-signing = ["dep:pgp", "dep:digest", "dep:httpdate", "dep:jiff", "dep:rsa"]
 
 # Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
 sigstore-signing = ["dep:aws-lc-rs", "dep:serde_json", "dep:sigstore-verify"]
