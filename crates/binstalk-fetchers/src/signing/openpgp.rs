@@ -437,7 +437,7 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             .or_else(|| {
                 published.map(|at| (at, "when the crate version was published", "pubtime"))
             });
-        let when = |at, when, source| format!("{when} ({source}: {})", httpdate::fmt_http_date(at));
+        let time = |at, what, source| format!("{what} ({source}: {})", httpdate::fmt_http_date(at));
         let now = SystemTime::now();
         let mut rejected = Vec::new();
         for (signature, hasher) in signatures.iter().zip(hashers) {
@@ -465,12 +465,12 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
             // Only a signature made before the upload (or publish) time is
             // bounded by it: otherwise it's as if there were none.
             let expired = match uploaded.filter(|(at, ..)| *at >= made) {
-                Some((at, w, source)) if signature_expired(signature, at) => Some(format!(
+                Some((at, what, source)) if signature_expired(signature, at) => Some(format!(
                     "signature by {fingerprint:X} had expired {}",
-                    when(at, w, source)
+                    time(at, what, source)
                 )),
-                Some((at, w, source)) => signing_key_expired(cert, key, at)
-                    .then(|| format!("key {fingerprint:X} had expired {}", when(at, w, source))),
+                Some((at, what, source)) => signing_key_expired(cert, key, at)
+                    .then(|| format!("key {fingerprint:X} had expired {}", time(at, what, source))),
                 None if signature_expired(signature, now) => {
                     Some(format!("signature by {fingerprint:X} has expired"))
                 }

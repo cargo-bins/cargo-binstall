@@ -715,6 +715,7 @@ fn signature_verifier_pubtime() {
         published(Some("2023-06-27T04:27:43Z")),
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_687_840_063))
     );
+    assert_eq!(published(Some("yesterday")), None);
     assert_eq!(published(None), None);
 }
 
