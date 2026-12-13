@@ -120,6 +120,10 @@ pub fn check_aliases_unique(bin_files: &[BinFile]) -> Result<(), Error> {
 /// multicall binary under several names, added with [`BinFile::add_link`] to
 /// one of them, so that they are installed as links to it.
 ///
+/// The same file is the same stored [`PackageFile::source`], by
+/// [`Arc::ptr_eq`], so a hard link to a file that a later entry replaced,
+/// as in a tar appended to, is a file of its own.
+///
 /// That one is the first that is a file in the package, or else a hard link,
 /// or else a symlink, so that symlinks in the package stay symlinks.
 pub fn link_bins(mut bin_files: Vec<BinFile>) -> Vec<BinFile> {

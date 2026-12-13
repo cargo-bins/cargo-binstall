@@ -463,13 +463,20 @@ But since it requires features {features}, this bin is ignored."
 
 /// The file `path` in the extracted package, for [`bins::BinFile::new`].
 fn package_file(extracted_files: &ExtractedFiles, path: &Path) -> Option<bins::PackageFile> {
+    let (source, link_kind) = match extracted_files.get_file(path)? {
+        ExtractedFile::RegularFile(file) => (file, None),
+        ExtractedFile::Symlink(_) => (
+            extracted_files.stored_file(path)?,
+            Some(bins::LinkKind::Symlink),
+        ),
+        ExtractedFile::HardLink(_) => (
+            extracted_files.stored_file(path)?,
+            Some(bins::LinkKind::HardLink),
+        ),
+    };
     Some(bins::PackageFile {
-        source: extracted_files.stored_file(path)?.clone(),
-        link_kind: match extracted_files.get_file(path)? {
-            ExtractedFile::RegularFile(_) => None,
-            ExtractedFile::Symlink(_) => Some(bins::LinkKind::Symlink),
-            ExtractedFile::HardLink(_) => Some(bins::LinkKind::HardLink),
-        },
+        source: source.clone(),
+        link_kind,
     })
 }
 
@@ -810,8 +817,9 @@ mod link_tests {
 
     /// The bins `bins` of a package with symlinks and a hard link to a
     /// multicall binary, at `bin-dir`, linked, as the names of each bin and
-    /// its links.
-    fn linked(bins: &[&str], bin_dir: &str) -> Vec<String> {
+    /// its links. With `replace_multi`, the multicall binary is replaced by
+    /// a later entry, as in a tar appended to.
+    fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
         let tmp = binstalk_types::TempDir::new().unwrap();
         let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
         let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
@@ -830,6 +838,10 @@ mod link_tests {
         }
         dir.hard_link(&name("pkg-1.0/cp"), &name("pkg-1.0/multi"))
             .unwrap();
+        if replace_multi {
+            dir.write_file(&name("pkg-1.0/multi"), &mut &b"new"[..])
+                .unwrap();
+        }
         let files = dir.into_extracted_files();
 
         let data = bins::Data {
@@ -874,7 +886,7 @@ mod link_tests {
         // Also through a symlink to the dir they are in.
         for bin_dir in ["pkg-1.0/{ bin }", "pkg/{ bin }"] {
             assert_eq!(
-                linked(&bins, bin_dir),
+                linked(&bins, bin_dir, false),
                 [
                     "cat[]",
                     "multi[HardLink cp, Symlink ls, Symlink rm, Symlink other]"
@@ -887,8 +899,20 @@ mod link_tests {
     #[test]
     fn bins_of_one_file_are_added_to_a_hard_link_before_a_symlink() {
         assert_eq!(
-            linked(&["ls", "rm", "cp", "cat", "other"], "pkg-1.0/{ bin }"),
+            linked(
+                &["ls", "rm", "cp", "cat", "other"],
+                "pkg-1.0/{ bin }",
+                false
+            ),
             ["cat[]", "cp[Symlink ls, Symlink rm, Symlink other]"]
+        );
+    }
+
+    #[test]
+    fn a_hard_link_to_a_replaced_file_is_a_file_of_its_own() {
+        assert_eq!(
+            linked(&["ls", "cp", "multi"], "pkg-1.0/{ bin }", true),
+            ["multi[Symlink ls]", "cp[]"]
         );
     }
 }
