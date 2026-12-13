@@ -1,6 +1,7 @@
 //! Atomically install a regular file or a symlink to destination,
 //! can be either noclobber (fail if destination already exists) or
-//! replacing it atomically if it exists.
+//! replacing it atomically if it exists, except for a running destination
+//! on Windows, as [`atomic_install`] says.
 
 use std::{fs, io, path::Path};
 
@@ -102,7 +103,7 @@ pub fn atomic_hard_link_file_noclobber(src: &Path, dst: &Path) -> io::Result<()>
 /// On Windows, a running `dst` can't be replaced atomically: it is moved
 /// aside to `.{name}.{random}.old` in its dir first, so `dst` is missing for
 /// a moment, and the old file is left there while it runs, to be removed by
-/// the next install of the same name.
+/// the next install that replaces it.
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
@@ -113,19 +114,19 @@ pub fn atomic_install(src: &Path, dst: &Path) -> io::Result<()> {
     );
 
     if let Err(err) = fs::rename(src, dst) {
-        warn!("Attempting at atomic rename failed: {err}, fallback to other methods.");
+        debug!("Attempting at atomic rename failed: {err}");
 
         #[cfg(windows)]
-        let replaced = win::rename_replacing(src, dst, err)
-            .inspect_err(|err| debug!("Replacing failed: {err}"))
-            .is_ok();
+        let err = win::rename_replacing(src, dst, err).err();
         #[cfg(not(windows))]
-        let replaced = false;
+        let err = Some(err);
 
-        if !replaced {
-            // src and dst is not on the same filesystem/mountpoint.
-            // Fallback to creating NamedTempFile on the parent dir of
-            // dst.
+        if let Some(err) = err {
+            // src and dst is not on the same filesystem/mountpoint, or the
+            // replace failed. Fallback to creating NamedTempFile on the
+            // parent dir of dst, which `persist` moves over a running dst
+            // the same way.
+            warn!("Atomic rename failed: {err}, fallback to using tempfile plus rename");
             persist(copy_to_tempfile(src, dst)?.into_temp_path(), dst)?;
         }
     } else {
@@ -240,13 +241,15 @@ fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
             error,
             path: temp_path,
         }) => {
-            warn!(
-                "Failed to persist '{}' to '{}': {error}, fallback to other methods",
-                temp_path.display(),
-                to.display(),
-            );
+            debug!("Persisting failed: {error}");
             // `temp_path` is removed when dropped if this fails.
-            win::rename_replacing(&temp_path, to, error)
+            win::rename_replacing(&temp_path, to, error).inspect_err(|err| {
+                warn!(
+                    "Failed to persist '{}' to '{}': {err}",
+                    temp_path.display(),
+                    to.display(),
+                )
+            })
         }
         #[cfg(not(windows))]
         Err(err) => Err(err.into()),
@@ -255,7 +258,7 @@ fn persist(temp_path: TempPath, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 mod win {
-    use std::{ffi::OsString, fs, io, path::Path};
+    use std::{ffi::OsString, fs, io, os::windows::fs::FileTypeExt, path::Path};
 
     use tracing::{debug, warn};
 
@@ -268,15 +271,17 @@ mod win {
     /// `PermissionDenied`, but can be renamed. So `dst` is moved aside first,
     /// to a name in the same dir that doesn't run from `PATH`, and removed
     /// once `src` is in its place, or by [`remove_moved_aside`] the next time
-    /// a file is installed as `dst`, if it is still running.
+    /// a file replaces `dst`, if it is still running.
     ///
     /// `ReplaceFileW` does the same, but leaves `dst` behind as
     /// `{name}~RF{random}.TMP`, which nothing removes.
     ///
-    /// `err` is returned for any other error, and for a dir `dst`.
+    /// `err` is returned for any other error, and for a dir `dst`, or a
+    /// symlink or junction to one, which can't be removed as a file.
     pub(super) fn rename_replacing(src: &Path, dst: &Path, err: io::Error) -> io::Result<()> {
         if err.kind() != io::ErrorKind::PermissionDenied
-            || fs::symlink_metadata(dst).is_ok_and(|metadata| metadata.is_dir())
+            || fs::symlink_metadata(dst)
+                .is_ok_and(|metadata| metadata.is_dir() || metadata.file_type().is_symlink_dir())
         {
             return Err(err);
         }
@@ -344,7 +349,8 @@ mod win {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let is_moved_aside = (name.as_encoded_bytes())
+            let is_moved_aside = name
+                .as_encoded_bytes()
                 .strip_prefix(prefix.as_encoded_bytes())
                 .and_then(|rest| rest.strip_suffix(MOVED_ASIDE_SUFFIX.as_bytes()))
                 .is_some_and(|random| {
