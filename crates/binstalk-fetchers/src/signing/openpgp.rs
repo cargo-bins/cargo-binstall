@@ -363,9 +363,19 @@ fn armored_blocks(data: &[u8]) -> usize {
         .count()
 }
 
-/// Dearmors `data` here rather than in rPGP, so that its packet parser is
-/// compiled once, for `&[u8]`, and not again for its armor reader.
-/// The block must be of a type that rPGP would read a `T` from.
+/// Dearmors `data`, which must be an armored block of a type that rPGP
+/// would read a `T` from, as rPGP's own [`from_armor_many_buf_with_options`]
+/// does.
+///
+/// rPGP's packet parser, [`PacketParser`], is generic over its reader. Given
+/// armored data, rPGP parses packets from `BufReader<Dearmor<R>>`; given
+/// binary data, from `R` itself. Reading armored keys and signatures with
+/// rPGP therefore compiles the whole parser (every packet type, key and
+/// signature) twice, which is about 134 KB of the release binary. Dearmoring
+/// here and always handing rPGP a `&[u8]` compiles it once.
+///
+/// [`from_armor_many_buf_with_options`]: https://github.com/rpgp/rpgp/blob/v0.21.1/src/composed/shared.rs#L82-L118
+/// [`PacketParser`]: https://github.com/rpgp/rpgp/blob/v0.21.1/src/composed/shared.rs#L123-L132
 fn dearmor<T: Deserializable>(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut dearmor = Dearmor::new(data);
     dearmor.read_header().map_err(|err| err.to_string())?;
