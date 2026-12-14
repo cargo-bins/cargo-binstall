@@ -8,7 +8,7 @@ use std::{
 use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
-    errors::{Exit, Exn, IteratorExt, Result, ResultExt, crate_errors, message},
+    errors::{Exit, Exn, FrameExt, IteratorExt, Result, ResultExt, crate_errors, message},
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
@@ -507,8 +507,9 @@ fn read_root_certs(
             Ok(optional_cert) => optional_cert,
             Err(err) => {
                 warn!(
-                    "Failed to load root certificate at {}: {err}",
-                    path.display()
+                    "Failed to load root certificate at {}: {}",
+                    path.display(),
+                    err.display_chain()
                 );
                 None
             }
