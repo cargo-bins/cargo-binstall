@@ -302,7 +302,8 @@ impl<'a> Reader<'a> {
         if int.first().is_some_and(|b| b & 0x80 != 0) {
             return None;
         }
-        Some(&int[int.iter().take_while(|&&b| b == 0).count()..]).filter(|int| !int.is_empty())
+        let int = &int[int.iter().take_while(|&&b| b == 0).count()..];
+        (!int.is_empty()).then_some(int)
     }
 
     fn finish(self) -> Option<()> {
@@ -652,7 +653,9 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(MESSAGE).unwrap();
+            // ssh-keygen exits without reading the message when it can't
+            // parse the signature.
+            let _ = child.stdin.take().unwrap().write_all(MESSAGE);
             child.wait().unwrap().success()
         };
         let ssh_key = |key: &PublicKey, sig: &[u8]| {
@@ -662,6 +665,7 @@ mod tests {
         for name in VALID {
             let (key, sig) = fixture(name);
             let public_key = PublicKey::from_openssh(key).unwrap();
+            assert!(openssh(sig) && ssh_key(&public_key, sig), "{name}");
             let blob = decode_pem(sig).unwrap();
             // Every third byte, to keep the number of ssh-keygen runs down.
             for i in (0..blob.len()).step_by(3).chain([blob.len()]) {
