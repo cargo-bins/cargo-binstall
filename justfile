@@ -61,8 +61,11 @@ nightly-buildstd := if build-std != "" {
 # Linux release builds leave out unwind tables (about -1.9 MB): with
 # `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
 # function through LTO, so std is built here too, on stable rustc with
-# `RUSTC_BOOTSTRAP=1` for `-Z build-std`. Set JUST_KEEP_UNWIND_TABLES to
-# build as before, e.g. if a new rustc breaks build-std.
+# `RUSTC_BOOTSTRAP=1` for `-Z build-std`. macOS release builds build std the
+# same way: Apple targets don't default to unwind tables, but the prebuilt std
+# is built to unwind, so this saves 0.3-0.4 MB there. Set
+# JUST_KEEP_UNWIND_TABLES to build as before, e.g. if a new rustc breaks
+# build-std.
 #
 # What it costs: after a panic, RUST_BACKTRACE shows no frames (the
 # stripped binaries show no names anyway); debuggers still unwind with the
@@ -72,7 +75,7 @@ nightly-buildstd := if build-std != "" {
 # (on armv7, crypto-bigint then uses 64-bit words).
 no-unwind-tables := if nightly-buildstd != "" { ""
     } else if keep-unwind-tables != "" { ""
-    } else if (cargo-profile / target-os) == "release/linux" { "true"
+    } else if (cargo-profile / target-os) =~ "^release/(linux|macos)$" { "true"
     } else { "" }
 
 # When std is built here, also:
