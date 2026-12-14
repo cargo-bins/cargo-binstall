@@ -5,12 +5,15 @@ use std::{
     collections::HashMap,
     env, fs, io, iter,
     path::{Path, PathBuf},
-    str::{self, Utf8Error},
+    str,
 };
 
-use binstalk_types::SecretString;
+use binstalk_types::{
+    SecretString,
+    errors::{Result, ResultExt},
+    message,
+};
 use compact_str::CompactString;
-use miette::Diagnostic;
 use thiserror::Error;
 use winnow::{
     ModalResult, Parser,
@@ -237,32 +240,17 @@ pub struct NetrcLogin {
 
 /// Why a netrc file is invalid. Only the line is given, since the token
 /// may be a secret.
-#[derive(Debug, Diagnostic, Error)]
+#[derive(Debug, Error)]
 #[error("{reason} on line {line}")]
 pub struct NetrcError {
     line: usize,
     reason: &'static str,
 }
 
-/// Why a netrc file could not be loaded.
-#[derive(Debug, Diagnostic, Error)]
-#[non_exhaustive]
-pub enum NetrcLoadError {
-    #[error("Failed to read {}: {source}", path.display())]
-    Io { path: PathBuf, source: io::Error },
-
-    /// Only where it is: the text may be a secret.
-    #[error("{} is not UTF-8: {source}", path.display())]
-    Utf8 { path: PathBuf, source: Utf8Error },
-
-    #[error("{} is invalid: {source}", path.display())]
-    Invalid { path: PathBuf, source: NetrcError },
-}
-
 impl Netrc {
     /// Reads and parses the netrc file where curl looks for it, empty if
     /// there is none.
-    pub fn load() -> Result<Self, NetrcLoadError> {
+    pub fn load() -> Result<Self> {
         Self::default_path().map_or_else(|| Ok(Self::default()), Self::load_from_path)
     }
 
@@ -283,7 +271,7 @@ impl Netrc {
     }
 
     /// Reads and parses the netrc file at `path`, empty if there is none.
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, NetrcLoadError> {
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         // It holds the passwords of other hosts too, so it is read as bytes
         // that are zeroed even if they are not UTF-8. Best effort: one of
@@ -291,21 +279,14 @@ impl Netrc {
         let netrc = match fs::read(path) {
             Ok(netrc) => Zeroizing::new(netrc),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                return Err(NetrcLoadError::Io {
-                    path: path.into(),
-                    source,
-                });
+            Err(err) => {
+                return Err(err).or_raise(|| message!("Failed to read {}", path.display()));
             }
         };
-        let netrc = str::from_utf8(&netrc).map_err(|source| NetrcLoadError::Utf8 {
-            path: path.into(),
-            source,
-        })?;
-        Self::parse(netrc).map_err(|source| NetrcLoadError::Invalid {
-            path: path.into(),
-            source,
-        })
+        // Only where it is: the text may be a secret.
+        let netrc =
+            str::from_utf8(&netrc).or_raise(|| message!("{} is not UTF-8", path.display()))?;
+        Self::parse(netrc).or_raise(|| message!("{} is invalid", path.display()))
     }
 
     /// As for curl, lines starting with `#` are comments, a value may be
@@ -364,6 +345,8 @@ impl Netrc {
 
 #[cfg(test)]
 mod test {
+    use binstalk_types::errors::FrameExt;
+
     use super::*;
 
     fn netrc_login(netrc: &str, host: &str) -> Option<(String, String)> {
@@ -542,7 +525,10 @@ mod test {
         assert!(Netrc::load_from_path(&path).unwrap().0.is_empty());
 
         fs::write(&path, "machine a login a password \"secret-p").unwrap();
-        let err = Netrc::load_from_path(&path).unwrap_err().to_string();
+        let err = Netrc::load_from_path(&path)
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert_eq!(
             err,
             format!(
@@ -553,7 +539,10 @@ mod test {
 
         // Only where it fails, not the bytes.
         fs::write(&path, b"machine a password \xff").unwrap();
-        let err = Netrc::load_from_path(&path).unwrap_err().to_string();
+        let err = Netrc::load_from_path(&path)
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert_eq!(
             err,
             format!(

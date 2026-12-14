@@ -1,69 +1,71 @@
 use std::{
+    error::Error as StdError,
+    iter,
     process::{ExitCode, Termination},
     time::Duration,
 };
 
 use binstalk::{
-    errors::BinstallError,
+    errors::{Error, Exit, Frame, Result, ResultExt, exit_code},
     helpers::{remote::HickoryDnsError, tasks::AutoAbortJoinHandle},
 };
-use miette::Result;
 use tokio::runtime::Runtime;
 use tracing::{error, info, warn};
 
-use crate::signal::cancel_on_user_sig_term;
+use crate::{report::Report, signal::cancel_on_user_sig_term};
 
 pub enum MainExit {
     Success(Option<Duration>),
-    Error(BinstallError),
-    Report(miette::Report),
+    Error(Error),
 }
 
 impl Termination for MainExit {
     fn report(self) -> ExitCode {
-        let (code, err) = match self {
+        match self {
             Self::Success(spent) => {
                 if let Some(spent) = spent {
                     info!("Done in {spent:?}");
                 }
-                return ExitCode::SUCCESS;
+                ExitCode::SUCCESS
             }
             Self::Error(err) => {
-                let code = err.exit_code();
-                let Some(report) = err.get_report() else {
+                let code = exit_code(&err);
+
+                if err.downcast_ref::<Exit>() == Some(&Exit::UserAbort) {
                     warn!("Installation cancelled");
                     return code;
-                };
-                (code, report)
+                }
+
+                let hickory_dns_failed = is_hickory_dns_error(err.frame());
+                error!("Fatal error:");
+                println!("{:?}", miette::Report::new(Report(err)));
+
+                if hickory_dns_failed {
+                    println!(
+                        "The built-in hickory-dns resolver could not resolve a hostname. If other programs \
+                        on this machine can, retry with `--dns system` (or `BINSTALL_DNS=system`) to use \
+                        the operating system's resolver instead."
+                    );
+                }
+
+                code
             }
-            Self::Report(err) => (ExitCode::from(16), err),
-        };
-
-        error!("Fatal error:");
-        println!("{err:?}");
-
-        if err
-            .chain()
-            .any(|err| err.downcast_ref::<HickoryDnsError>().is_some())
-        {
-            println!(
-                "The built-in hickory-dns resolver could not resolve a hostname. If other programs \
-                on this machine can, retry with `--dns system` (or `BINSTALL_DNS=system`) to use \
-                the operating system's resolver instead."
-            );
         }
-
-        code
     }
+}
+
+/// Whether hickory-dns failed anywhere in `frame`. It is in the `source()`
+/// chain of the HTTP error, which the tree keeps only as text.
+fn is_hickory_dns_error(frame: &Frame) -> bool {
+    let error: &(dyn StdError + 'static) = frame.error();
+    iter::successors(Some(error), |&err| err.source()).any(|err| err.is::<HickoryDnsError>())
+        || frame.children().iter().any(is_hickory_dns_error)
 }
 
 impl MainExit {
     pub fn new(res: Result<()>, done: Option<Duration>) -> Self {
-        res.map(|()| MainExit::Success(done)).unwrap_or_else(|err| {
-            err.downcast::<BinstallError>()
-                .map(MainExit::Error)
-                .unwrap_or_else(MainExit::Report)
-        })
+        res.map(|()| MainExit::Success(done))
+            .unwrap_or_else(MainExit::Error)
     }
 }
 
@@ -75,7 +77,7 @@ impl MainExit {
 pub fn run_tokio_main(
     f: impl FnOnce() -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
 ) -> Result<()> {
-    let rt = Runtime::new().map_err(BinstallError::from)?;
+    let rt = Runtime::new().or_raise_err(Exit::Io)?;
     let _guard = rt.enter();
 
     if let Some(handle) = f()? {

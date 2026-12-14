@@ -1,7 +1,11 @@
 use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use binstalk_types::{SecretString, SecretUrl, redact_url};
+use binstalk_types::{
+    SecretString, SecretUrl,
+    errors::{Exn, Result},
+    redact_url,
+};
 use futures_util::FutureExt;
 use percent_encoding::percent_decode_str;
 use reqwest::{
@@ -13,7 +17,7 @@ use tracing::debug;
 use url::{Position, Url};
 use zeroize::Zeroizing;
 
-use super::{Error, Response, StatusCode, request_builder::sensitive_header};
+use super::{MirrorUnauthorized, Response, StatusCode, request_builder::sensitive_header};
 
 /// Sends the requests for urls under one prefix to another prefix instead,
 /// e.g. `https://github.com/` to an Artifactory remote repository that
@@ -306,9 +310,9 @@ impl Mirrors {
         &'a self,
         request: &'a Request,
         send: impl FnOnce(ToSend<'a>) -> Fut,
-    ) -> impl Future<Output = Result<Response, Error>> + 'a
+    ) -> impl Future<Output = Result<Response>> + 'a
     where
-        Fut: Future<Output = Result<reqwest::Response, Error>> + 'a,
+        Fut: Future<Output = Result<reqwest::Response>> + 'a,
     {
         // The mirror, with the url `request` is sent to there.
         let mut mirrored = None;
@@ -342,12 +346,12 @@ impl Mirrors {
                     if response.status() == StatusCode::UNAUTHORIZED
                         && response.url().origin() == mirror.to.origin() =>
                 {
-                    return Err(Error::MirrorUnauthorized {
+                    return Err(Exn::from(MirrorUnauthorized {
                         // Where it was sent, rather than the url that
                         // answered, which the mirror may have redirected to.
                         url,
                         sent_credentials: mirror.has_credentials(),
-                    });
+                    }));
                 }
                 Some(_) => Some(request.url().clone()),
                 None => None,

@@ -21,7 +21,7 @@ use super::{
     hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
-use crate::FetchError;
+use binstalk_types::errors::Result;
 
 pub struct SigstoreVerifier {
     bundle: Bundle,
@@ -37,10 +37,10 @@ impl SigstoreVerifier {
         identity: String,
         issuer: String,
         client: &remote::Client,
-    ) -> Result<Self, FetchError> {
+    ) -> Result<Self> {
         let bundle = Self::parse(bundle)?;
         let root = trusted_root(&bundle, client).await.map_err(|err| {
-            FetchError::invalid_signature(format_args!(
+            crate::invalid_signature(format_args!(
                 "No trusted root for the Sigstore bundle: {err}"
             ))
         })?;
@@ -52,22 +52,22 @@ impl SigstoreVerifier {
         })
     }
 
-    fn parse(bundle: &[u8]) -> Result<Bundle, FetchError> {
+    fn parse(bundle: &[u8]) -> Result<Bundle> {
         let bundle: Bundle = serde_json::from_slice(bundle).map_err(|err| {
-            FetchError::invalid_signature(format_args!(
+            crate::invalid_signature(format_args!(
                 "Signature file is not a valid Sigstore bundle: {err}"
             ))
         })?;
         if let SignatureContent::DsseEnvelope(envelope) = &bundle.content {
             let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
                 .map_err(|err| {
-                    FetchError::invalid_signature(format_args!(
+                    crate::invalid_signature(format_args!(
                         "Sigstore bundle has a malformed in-toto statement: {err}"
                     ))
                 })?;
             let predicate_type = statement.predicate_type;
             if predicate_type != SLSA_PROVENANCE {
-                return Err(FetchError::invalid_signature(format_args!(
+                return Err(crate::invalid_signature(format_args!(
                     "Sigstore bundle is an attestation of {predicate_type:?}, not SLSA provenance ({SLSA_PROVENANCE})"
                 )));
             }
@@ -83,14 +83,12 @@ impl SigstoreVerifier {
         format!("Sigstore signature by {} ({})", self.identity, self.issuer)
     }
 
-    fn verify(&self, digest: &Sha256Hash) -> Result<(), FetchError> {
+    fn verify(&self, digest: &Sha256Hash) -> Result<()> {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
         verify_bundle(&self.bundle, digest, policy, self.root)
             .map(|_| ())
             .map_err(|err| {
-                FetchError::invalid_signature(format_args!(
-                    "Sigstore bundle does not verify: {err}"
-                ))
+                crate::invalid_signature(format_args!("Sigstore bundle does not verify: {err}"))
             })
     }
 }
@@ -98,7 +96,7 @@ impl SigstoreVerifier {
 pub type SigstoreDataVerifier<'a> = Hashing<'a, SigstoreVerifier>;
 
 impl SigstoreDataVerifier<'_> {
-    pub fn finish(self) -> Result<Verified, FetchError> {
+    pub fn finish(self) -> Result<Verified> {
         let (verifier, digest) = self.into_parts();
         verifier.verify(&sha256(digest))?;
         Ok(Verified {
@@ -135,11 +133,7 @@ mod tests {
     }
 
     /// A verifier with the trusted root embedded in Binstall.
-    fn verifier(
-        bundle: &[u8],
-        identity: &str,
-        issuer: &str,
-    ) -> Result<SigstoreVerifier, FetchError> {
+    fn verifier(bundle: &[u8], identity: &str, issuer: &str) -> Result<SigstoreVerifier> {
         let bundle = SigstoreVerifier::parse(bundle)?;
         let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
         Ok(SigstoreVerifier {

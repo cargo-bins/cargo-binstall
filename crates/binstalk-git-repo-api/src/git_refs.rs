@@ -12,6 +12,10 @@ use std::{
 };
 
 use binstalk_downloader::remote;
+use binstalk_types::{
+    errors::{OptionExt, Result},
+    message,
+};
 use compact_str::CompactString;
 use gix_packetline::{
     PacketLineRef,
@@ -21,10 +25,7 @@ use gix_packetline::{
 use tracing::debug;
 use url::Url;
 
-use crate::{
-    gh_api_client::{GhApiError, check_http_status_and_header},
-    percent_decode,
-};
+use crate::{gh_api_client::check_http_status_and_header, percent_decode};
 
 /// A release tag of a git repository.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -186,7 +187,7 @@ pub async fn list_tags(
     repo: &Url,
     tags: HashSet<CompactString>,
     credentials: Option<(&str, &str)>,
-) -> Result<RepoTags, GhApiError> {
+) -> Result<RepoTags> {
     let url = upload_pack_url(repo);
 
     debug!("Listing tags at: '{url}'");
@@ -202,8 +203,7 @@ pub async fn list_tags(
         .await?;
     let response = check_http_status_and_header(response)?.bytes().await?;
 
-    let existing = parse_ls_refs(&response)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an ls-refs response"))?;
+    let existing = parse_ls_refs(&response).ok_or_raise(|| message!("not an ls-refs response"))?;
 
     Ok(RepoTags {
         asked: tags,
@@ -214,6 +214,7 @@ pub async fn list_tags(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::gh_api_client::GhApiErrorExt;
 
     #[test]
     fn test_release_tag_of_asset() {
@@ -411,13 +412,13 @@ mod test {
             "https://bitbucket.org/atlassian/ttt-binstall-test",
         ] {
             let err = list_tags(repo, &["v1.0.0"]).await.unwrap_err();
-            assert!(matches!(err, GhApiError::Unauthorized), "{repo}: {err:?}");
+            assert!(err.is_unauthorized(), "{repo}: {err:?}");
         }
 
         // github.com asks for credentials, as for a private repository.
         let err = list_tags("https://github.com/cargo-bins/ttt", &["v1.0.0"])
             .await
             .unwrap_err();
-        assert!(matches!(err, GhApiError::Unauthorized), "{err:?}");
+        assert!(err.is_unauthorized(), "{err:?}");
     }
 }

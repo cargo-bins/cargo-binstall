@@ -12,7 +12,7 @@ use ssh_key::{
 use tracing::trace;
 
 use super::{Verified, hashing::Hashing, weak_key::WeakKey};
-use crate::FetchError;
+use binstalk_types::errors::Result;
 
 /// The namespace binstall accepts. `ssh-keygen` documents `file` as the
 /// namespace for signing files, and checking it stops a signature made for
@@ -26,10 +26,10 @@ pub struct SshVerifier {
 }
 
 impl SshVerifier {
-    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
+    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self> {
         trace!(key=?pubkey, "parsing ssh public key");
         let key = PublicKey::from_openssh(pubkey.trim()).map_err(|err| {
-            FetchError::invalid_signature(format_args!(
+            crate::invalid_signature(format_args!(
                 "Package public key is not a valid OpenSSH public key: {err}"
             ))
         })?;
@@ -37,25 +37,25 @@ impl SshVerifier {
         trace!(?signature, "parsing ssh signature");
         let pem = rewrap(signature);
         let signature = SshSig::from_pem(pem.as_deref().unwrap_or(signature)).map_err(|err| {
-            FetchError::invalid_signature(format_args!(
+            crate::invalid_signature(format_args!(
                 "Signature file is not a valid SSH signature: {err}"
             ))
         })?;
 
         if signature.public_key() != key.key_data() {
-            return Err(FetchError::invalid_signature(
+            return Err(crate::invalid_signature(
                 "Signature was made by a different SSH key than the package's public key",
             ));
         }
         if signature.namespace() != NAMESPACE {
-            return Err(FetchError::invalid_signature(format_args!(
+            return Err(crate::invalid_signature(format_args!(
                 "Signature has namespace {:?}, expected \"file\" (`ssh-keygen -Y sign -n file`)",
                 signature.namespace()
             )));
         }
 
         if !matches!(signature.hash_alg(), HashAlg::Sha256 | HashAlg::Sha512) {
-            return Err(FetchError::invalid_signature(format_args!(
+            return Err(crate::invalid_signature(format_args!(
                 "Signature uses unsupported hash algorithm {}",
                 signature.hash_alg()
             )));
@@ -68,7 +68,7 @@ impl SshVerifier {
                 let bits = rsa_bits(rsa);
                 // The `rsa` crate verifies keys of at most 8192 bits.
                 if !(2048..=8192).contains(&bits) {
-                    return Err(FetchError::invalid_signature(format_args!(
+                    return Err(crate::invalid_signature(format_args!(
                         "RSA key has {bits} bits, only 2048 to 8192 are supported"
                     )));
                 }
@@ -78,14 +78,14 @@ impl SshVerifier {
                     let mut padded = vec![0; len - data.len()];
                     padded.extend_from_slice(data);
                     sig = Signature::new(sig.algorithm(), padded).map_err(|err| {
-                        FetchError::invalid_signature(format_args!(
+                        crate::invalid_signature(format_args!(
                             "Signature file is not a valid SSH signature: {err}"
                         ))
                     })?;
                 }
             }
             _ => {
-                return Err(FetchError::invalid_signature(format_args!(
+                return Err(crate::invalid_signature(format_args!(
                     "Unsupported SSH key type {}",
                     key.algorithm()
                 )));
@@ -127,7 +127,7 @@ impl SshVerifier {
     }
 
     /// Verify the signature over the message whose hash is `message_hash`.
-    fn verify(&self, message_hash: &[u8]) -> Result<(), FetchError> {
+    fn verify(&self, message_hash: &[u8]) -> Result<()> {
         // What sshsig signs: the magic, then namespace, reserved (signed
         // empty whatever the signature holds, as OpenSSH does), hash
         // algorithm and message hash as SSH strings.
@@ -146,7 +146,7 @@ impl SshVerifier {
             .key_data()
             .verify(&signed, &self.signature)
             .map_err(|err| {
-                FetchError::invalid_signature(format_args!(
+                crate::invalid_signature(format_args!(
                     "SSH signature does not match the package: {err}"
                 ))
             })
@@ -196,7 +196,7 @@ fn weak_key(key: &KeyData) -> Option<WeakKey> {
 pub type SshDataVerifier<'a> = Hashing<'a, SshVerifier>;
 
 impl SshDataVerifier<'_> {
-    pub fn finish(self) -> Result<Verified, FetchError> {
+    pub fn finish(self) -> Result<Verified> {
         let (verifier, digest) = self.into_parts();
         verifier.verify(digest.as_ref())?;
         Ok(Verified {
@@ -298,7 +298,7 @@ mod tests {
         (key, sig.as_bytes())
     }
 
-    fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
+    fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool> {
         let verifier = SshVerifier::new(key, signature)?;
         let mut data_verifier = verifier.data_verifier();
         // Feed in two chunks to exercise the streaming path.

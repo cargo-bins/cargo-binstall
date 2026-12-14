@@ -11,12 +11,14 @@ use atomic_file_install::{
     atomic_hard_link_file, atomic_hard_link_file_noclobber, atomic_symlink_file,
     atomic_symlink_file_noclobber,
 };
-use binstalk_types::cargo_toml_binstall::{PkgFmt, PkgMeta};
 pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
+use binstalk_types::{
+    cargo_toml_binstall::{PkgFmt, PkgMeta},
+    errors::{Exn, OptionExt, Result, bail},
+};
 use compact_str::{CompactString, format_compact};
 use itertools::Itertools;
 use leon::Template;
-use miette::Diagnostic;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 use thiserror::Error as ThisError;
@@ -24,7 +26,10 @@ use tracing::debug;
 
 type LinkFp = fn(&Path, &Path) -> io::Result<()>;
 
-#[derive(Debug, ThisError, Diagnostic)]
+/// Kinds of errors raised by this crate, found in an error tree with
+/// [`FrameExt::find`](binstalk_types::errors::FrameExt::find).
+#[derive(Debug, ThisError)]
+#[non_exhaustive]
 pub enum Error {
     /// bin-dir configuration provided generates source path outside
     /// of the temporary dir.
@@ -54,13 +59,6 @@ pub enum Error {
     /// so installing it would replace that file.
     #[error("alias {0:?} clashes with a binary or another alias of the same name")]
     AliasClash(CompactString),
-
-    #[error(transparent)]
-    Io(#[from] io::Error),
-
-    #[error("Failed to render template: {0}")]
-    #[diagnostic(transparent)]
-    TemplateRender(#[from] leon::RenderError),
 }
 
 /// Return true if the path does not look outside of current dir
@@ -98,7 +96,7 @@ pub fn is_valid_bin_name(name: &str) -> bool {
 /// Return `Err` if an alias of any of `bin_files` has the same file name as
 /// a file installed for one of the binaries (`dest` or `link`), or as
 /// another alias.
-pub fn check_aliases_unique(bin_files: &[BinFile]) -> Result<(), Error> {
+pub fn check_aliases_unique(bin_files: &[BinFile]) -> Result<()> {
     let bin_files = || bin_files.iter().flat_map(BinFile::iter);
     let mut names: BTreeSet<&OsStr> = bin_files()
         .flat_map(|bin| iter::once(&bin.dest).chain(&bin.link))
@@ -112,7 +110,7 @@ pub fn check_aliases_unique(bin_files: &[BinFile]) -> Result<(), Error> {
             if names.insert(name) {
                 Ok(())
             } else {
-                Err(Error::AliasClash(name.to_string_lossy().into()))
+                Err(Exn::from(Error::AliasClash(name.to_string_lossy().into())))
             }
         })
 }
@@ -265,13 +263,13 @@ impl BinFile {
         files: &dyn PackageFiles,
         no_symlinks: bool,
         aliases: &[CompactString],
-    ) -> Result<Self, Error> {
+    ) -> Result<Self> {
         if !is_valid_bin_name(base_name) {
-            return Err(Error::InvalidBinName(base_name.into()));
+            bail!(Error::InvalidBinName(base_name.into()));
         }
         // An alias becomes a file name in the install dir, just like a bin name.
         if let Some(alias) = aliases.iter().find(|alias| !is_valid_bin_name(alias)) {
-            return Err(Error::InvalidBinName(alias.clone()));
+            bail!(Error::InvalidBinName(alias.clone()));
         }
 
         let binary_ext = if data.target.contains("windows") {
@@ -304,11 +302,11 @@ impl BinFile {
             let mut path_normalized = Path::new(&path).normalize();
 
             if path_normalized.components().next().is_none() {
-                return Err(Error::EmptySourceFilePath);
+                bail!(Error::EmptySourceFilePath);
             }
 
             if !is_valid_path(&path_normalized) {
-                return Err(Error::InvalidSourceFilePath(path_normalized.into()));
+                bail!(Error::InvalidSourceFilePath(path_normalized.into()));
             }
 
             // `bin-dir` may name the dir holding the binary instead of the
@@ -341,7 +339,7 @@ impl BinFile {
 
         let PackageFile { source, link_kind } = files
             .package_file(&archive_source_path)
-            .ok_or_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
+            .ok_or_raise(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
 
         Ok(Self {
             base_name: format_compact!("{base_name}{binary_ext}"),
@@ -396,7 +394,7 @@ impl BinFile {
         self.source.path()
     }
 
-    fn pre_install_bin(&self) -> Result<&Path, Error> {
+    fn pre_install_bin(&self) -> Result<&Path> {
         #[cfg(unix)]
         self.source
             .as_file()
@@ -439,7 +437,7 @@ impl BinFile {
     ///
     /// The source is left where it is, as it may be installed by other
     /// crates in the same package too.
-    pub fn install_bin(&self) -> Result<(), Error> {
+    pub fn install_bin(&self) -> Result<()> {
         let source = self.pre_install_bin()?;
 
         debug!(
@@ -455,7 +453,7 @@ impl BinFile {
     }
 
     /// Like [`BinFile::install_bin`], failing if anything installed exists.
-    pub fn install_bin_noclobber(&self) -> Result<(), Error> {
+    pub fn install_bin_noclobber(&self) -> Result<()> {
         let source = self.pre_install_bin()?;
 
         debug!(
@@ -474,12 +472,7 @@ impl BinFile {
         )
     }
 
-    fn install_links(
-        &self,
-        symlink: LinkFp,
-        hard_link: LinkFp,
-        extra_msg: &str,
-    ) -> Result<(), Error> {
+    fn install_links(&self, symlink: LinkFp, hard_link: LinkFp, extra_msg: &str) -> Result<()> {
         for bin in &self.links {
             // A bin that is a file in the package is linked to another one
             // only when both are the same entry, such as `a/tool` and
@@ -512,15 +505,15 @@ impl BinFile {
     /// bin and the bins that are links to it.
     ///
     /// A hard link to `dest`, or a copy, is made if creating a symlink fails.
-    pub fn install_link(&self) -> Result<(), Error> {
+    pub fn install_link(&self) -> Result<()> {
         self.install_link_with(atomic_symlink_file, "")
     }
 
-    pub fn install_link_noclobber(&self) -> Result<(), Error> {
+    pub fn install_link_noclobber(&self) -> Result<()> {
         self.install_link_with(atomic_symlink_file_noclobber, " only if dst not exists")
     }
 
-    fn install_link_with(&self, symlink: LinkFp, extra_msg: &str) -> Result<(), Error> {
+    fn install_link_with(&self, symlink: LinkFp, extra_msg: &str) -> Result<()> {
         for bin in self.iter() {
             let dest = bin.link_dest();
 
@@ -621,6 +614,13 @@ impl fmt::Display for OptionalLazyFormat<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use binstalk_types::errors::FrameExt;
+
+    /// The [`Error`] kind `res` failed with, if any.
+    fn kind<T>(res: &Result<T>) -> Option<&Error> {
+        res.as_ref().err()?.find()
+    }
 
     /// The file at `path`, which is kept, if there is one, else an empty
     /// temporary file.
@@ -767,7 +767,7 @@ mod tests {
             target: &str,
             no_symlinks: bool,
             aliases: &[&str],
-        ) -> Result<BinFile, Error> {
+        ) -> Result<BinFile> {
             let data = Data {
                 name: "mycrate",
                 target,
@@ -943,8 +943,8 @@ mod tests {
                 [new("a", &["x"]), new("b", &["x"])],
             ] {
                 assert!(matches!(
-                    check_aliases_unique(&bin_files),
-                    Err(Error::AliasClash(_))
+                    kind(&check_aliases_unique(&bin_files)),
+                    Some(Error::AliasClash(_))
                 ));
             }
         }
@@ -959,7 +959,7 @@ mod tests {
                     &["mcr", alias],
                 );
                 assert!(
-                    matches!(&res, Err(Error::InvalidBinName(name)) if name == alias),
+                    matches!(kind(&res), Some(Error::InvalidBinName(name)) if name == alias),
                     "{alias:?}: {:?}",
                     res.map(|bin| bin.aliases)
                 );
@@ -1064,7 +1064,7 @@ mod tests {
                 &[],
             );
             assert!(
-                matches!(&res, Err(Error::BinFileNotFound(path)) if **path == *Path::new("bin/mybin")),
+                matches!(kind(&res), Some(Error::BinFileNotFound(path)) if **path == *Path::new("bin/mybin")),
                 "{:?}",
                 res.map(|bin| bin.archive_source_path)
             );
@@ -1271,7 +1271,10 @@ mod tests {
             multi.add_link(bin("cat", None));
             let res = multi.install_bin_noclobber();
             assert!(
-                matches!(&res, Err(Error::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists),
+                res.as_ref()
+                    .err()
+                    .and_then(|err| err.find::<io::Error>())
+                    .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists),
                 "{res:?}"
             );
             assert_eq!(fs::read(install.join("multi")).unwrap(), b"bin");

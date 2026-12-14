@@ -35,7 +35,7 @@ use pgp::{
 use tracing::{debug, trace, warn};
 
 use super::{Verified, weak_key::WeakKey};
-use crate::FetchError;
+use binstalk_types::errors::Result;
 
 type Hasher = Box<dyn digest::DynDigest + Send>;
 
@@ -52,10 +52,10 @@ pub struct OpenPgpVerifier {
 }
 
 impl OpenPgpVerifier {
-    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
+    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
         let mut certs = parse_certs(pubkey).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Package public key is invalid: {err}"))
+            crate::invalid_signature(format_args!("Package public key is invalid: {err}"))
         })?;
         // `pubkey` is trusted, so a revocation in it is enough. Revoked
         // subkeys are skipped by `signing_keys`.
@@ -67,14 +67,14 @@ impl OpenPgpVerifier {
             !revoked
         });
         if certs.is_empty() {
-            return Err(FetchError::invalid_signature(
+            return Err(crate::invalid_signature(
                 "All of the package's public keys are revoked",
             ));
         }
 
         trace!(?signature, "parsing OpenPGP signature");
         let signatures = parse_signatures(signature).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Signature file is invalid: {err}"))
+            crate::invalid_signature(format_args!("Signature file is invalid: {err}"))
         })?;
 
         let mut rejected = Vec::new();
@@ -94,7 +94,7 @@ impl OpenPgpVerifier {
             })
             .collect();
         if signatures.is_empty() {
-            return Err(FetchError::invalid_signature(format_args!(
+            return Err(crate::invalid_signature(format_args!(
                 "No usable signature by the package's public keys{}{}",
                 if rejected.is_empty() { "" } else { ": " },
                 rejected.iter().format("; ")
@@ -456,7 +456,7 @@ impl DataVerifier for OpenPgpDataVerifier<'_> {
 }
 
 impl OpenPgpDataVerifier<'_> {
-    pub fn finish(self) -> Result<Verified, FetchError> {
+    pub fn finish(self) -> Result<Verified> {
         let OpenPgpVerifier {
             certs,
             signatures,
@@ -525,9 +525,9 @@ impl OpenPgpDataVerifier<'_> {
         }
 
         Err(if rejected.is_empty() {
-            FetchError::invalid_signature("OpenPGP signature does not match the package")
+            crate::invalid_signature("OpenPGP signature does not match the package")
         } else {
-            FetchError::invalid_signature(format_args!(
+            crate::invalid_signature(format_args!(
                 "OpenPGP signature is not accepted: {}",
                 rejected.iter().format("; ")
             ))

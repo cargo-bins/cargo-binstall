@@ -9,7 +9,7 @@ use tracing::{error, info, trace};
 use url::Url;
 
 use crate::{
-    Data, Extracted, FetchError, Fetched, Found, SignaturePolicy, SignatureVerifier,
+    Data, Extracted, Fetched, Found, InvalidSignature, SignaturePolicy, SignatureVerifier,
     SigningAlgorithm, TargetDataErased, Verified, common::*,
 };
 
@@ -26,15 +26,13 @@ fn is_universal_macos(target: &str) -> bool {
     ["universal-apple-darwin", "universal2-apple-darwin"].contains(&target)
 }
 
-async fn get_quickinstall_supported_targets(
-    client: &Client,
-) -> Result<&'static [CompactString], FetchError> {
+async fn get_quickinstall_supported_targets(client: &Client) -> Result<&'static [CompactString]> {
     static SUPPORTED_TARGETS: OnceCell<Box<[CompactString]>> = OnceCell::const_new();
 
     SUPPORTED_TARGETS
         .get_or_try_init(|| async {
             let bytes = client
-                .get(Url::parse(QUICKINSTALL_SUPPORTED_TARGETS_URL)?)
+                .get(parse_url(QUICKINSTALL_SUPPORTED_TARGETS_URL)?)
                 .send(true)
                 .await?
                 .bytes()
@@ -90,7 +88,7 @@ impl Status {
 }
 
 impl QuickInstall {
-    async fn is_supported(&self) -> Result<bool, FetchError> {
+    async fn is_supported(&self) -> Result<bool> {
         self.is_supported_v
             .get_or_try_init(|| async {
                 Ok(get_quickinstall_supported_targets(&self.client)
@@ -102,9 +100,7 @@ impl QuickInstall {
             .copied()
     }
 
-    fn download_signature(
-        self: Arc<Self>,
-    ) -> AutoAbortJoinHandle<Result<SignatureVerifier, FetchError>> {
+    fn download_signature(self: Arc<Self>) -> AutoAbortJoinHandle<Result<SignatureVerifier>> {
         AutoAbortJoinHandle::spawn(async move {
             if self.signature_policy == SignaturePolicy::Ignore {
                 Ok(SignatureVerifier::Noop)
@@ -130,10 +126,13 @@ impl QuickInstall {
                     }
                     Err(err) => {
                         if self.signature_policy == SignaturePolicy::Require {
-                            error!("Failed to download signature: {err}");
-                            Err(FetchError::MissingSignature)
+                            error!("Failed to download signature: {}", err.display_chain());
+                            Err(crate::missing_signature())
                         } else {
-                            debug!("Failed to download signature, skipping verification: {err}");
+                            debug!(
+                                "Failed to download signature, skipping verification: {}",
+                                err.display_chain()
+                            );
                             Ok(SignatureVerifier::Noop)
                         }
                     }
@@ -149,21 +148,21 @@ impl QuickInstall {
     ///
     /// The comment is only authenticated once the download is verified,
     /// which happens before the package is used.
-    fn check_signed_file_name(&self, verifier: &SignatureVerifier) -> Result<(), FetchError> {
+    fn check_signed_file_name(&self, verifier: &SignatureVerifier) -> Result<()> {
         let expected = format!("{}.tar.gz", self.package);
         let signed = verifier.trusted_comment().and_then(signed_file_name);
 
         if signed == Some(expected.as_str()) {
             Ok(())
         } else {
-            Err(FetchError::invalid_signature(format_args!(
+            Err(crate::invalid_signature(format_args!(
                 "Signature is for a different file: {}, expected {expected}",
                 signed.unwrap_or("<none>")
             )))
         }
     }
 
-    async fn find_package(self: Arc<Self>) -> Result<Option<Box<dyn Found>>, FetchError> {
+    async fn find_package(self: Arc<Self>) -> Result<Option<Box<dyn Found>>> {
         if !self.is_supported().await? {
             return Ok(None);
         }
@@ -246,14 +245,14 @@ impl super::Fetcher for QuickInstall {
         })
     }
 
-    async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>, FetchError> {
+    async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>> {
         let ret = self.clone().find_package().await;
 
         let status = match &ret {
             // Reported by `QuickInstallFound::fetch_and_extract`.
             Ok(Some(_)) => None,
             Ok(None) => Some(Status::NotFound),
-            Err(FetchError::InvalidSignature(_)) => Some(Status::InvalidSignature),
+            Err(err) if err.find::<InvalidSignature>().is_some() => Some(Status::InvalidSignature),
             Err(_) => Some(Status::Start),
         };
         if let Some(status) = status {
@@ -286,7 +285,7 @@ impl QuickInstallFound {
         &self,
         response: Option<GetResponse>,
         dst: &Path,
-    ) -> Result<ExtractedFiles, FetchError> {
+    ) -> Result<ExtractedFiles> {
         let fetcher = &self.fetcher;
 
         debug!(url=%fetcher.package_url, dst=%dst.display(), "Downloading package");
@@ -315,7 +314,7 @@ impl QuickInstallFound {
 
 #[async_trait::async_trait]
 impl Found for QuickInstallFound {
-    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError> {
+    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>> {
         let response = self.response.take();
         // Its URLs are per crate, so it is not kept in `FetchContext`.
         let ret = Extracted::extract_to(&self.fetcher.data.context, dst, async |dir| {
@@ -332,7 +331,7 @@ impl Found for QuickInstallFound {
 
         self.fetcher.clone().send_report(match &ret {
             Ok(_) => Status::InstalledFromTarball,
-            Err(FetchError::InvalidSignature(_)) => Status::InvalidSignature,
+            Err(err) if err.find::<InvalidSignature>().is_some() => Status::InvalidSignature,
             Err(_) => Status::AttemptingInstall,
         });
 
@@ -368,7 +367,7 @@ impl Found for QuickInstallFound {
 }
 
 impl QuickInstall {
-    async fn report(&self, status: Status) -> Result<(), FetchError> {
+    async fn report(&self, status: Status) -> Result<()> {
         if !self.is_supported().await? {
             debug!(
                 "Not sending quickinstall report for {} since Quickinstall does not support these targets.",

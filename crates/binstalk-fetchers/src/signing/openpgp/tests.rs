@@ -343,7 +343,7 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
     }
 });
 
-fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
+fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool> {
     verify_uploaded(key, signature, message, None)
 }
 
@@ -353,7 +353,7 @@ fn verify_uploaded(
     signature: &[u8],
     message: &[u8],
     uploaded: Option<SystemTime>,
-) -> Result<bool, FetchError> {
+) -> Result<bool> {
     verify_when(key, signature, message, uploaded, None)
 }
 
@@ -364,7 +364,7 @@ fn verify_when(
     message: &[u8],
     uploaded: Option<SystemTime>,
     pubtime: Option<&str>,
-) -> Result<bool, FetchError> {
+) -> Result<bool> {
     check(key, signature, message, uploaded, pubtime).map(|res| res.is_ok())
 }
 
@@ -377,7 +377,7 @@ fn check(
     message: &[u8],
     uploaded: Option<SystemTime>,
     pubtime: Option<&str>,
-) -> Result<Result<Verified, FetchError>, FetchError> {
+) -> Result<Result<Verified>> {
     let mut verifier = OpenPgpVerifier::new(key, signature)?;
     if let Some(pubtime) = pubtime {
         verifier.set_pubtime(pubtime);
