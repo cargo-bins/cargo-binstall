@@ -16,13 +16,16 @@ aws-lc-rs = { version = "1.19.0", optional = true, default-features = false, fea
     "aws-lc-sys",
     "prebuilt-nasm",
 ] }
+base64 = { version = "0.23.1", optional = true }
 binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", default-features = false }
 binstalk-git-repo-api = { version = "0.6.1", path = "../binstalk-git-repo-api" }
 binstalk-types = { version = "0.13.0", path = "../binstalk-types" }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
-digest = { version = "0.10.7", optional = true }
+# OpenPGP algorithms that aws-lc doesn't have: Ed448, DSA and SLH-DSA.
+cx448 = { version = "0.1.1", optional = true }
 directories = { version = "6.0.0", optional = true }
+dsa = { version = "0.6.3", optional = true }
 either = "1.11.0"
 httpdate = { version = "1.0.2", optional = true }
 jiff = { version = "1.0.1", optional = true, default-features = false, features = ["std"] }
@@ -31,7 +34,6 @@ leon = "3.0.0"
 leon-macros = "1.0.1"
 miette = "7.0.0"
 minisign-verify = "0.3.2"
-pgp = { version = "0.21.1", optional = true, default-features = false, features = ["pqc"] }
 serde_json = { version = "1.0.149", optional = true }
 # To read the TUF caches of cosign and `gh` like a TUF repository: bump
 # together with sigstore-verify.
@@ -43,6 +45,7 @@ sigstore-verify = { version = "0.18.0", default-features = false, features = [
     "tuf",
 ], optional = true }
 signature = { version = "3.0.0", optional = true, default-features = false }
+slh-dsa = { version = "0.0.3", optional = true }
 ssh-key = { version = "0.7.0", optional = true, default-features = false, features = [
     "std",
     "ed25519",
@@ -66,6 +69,8 @@ binstalk-bins = { version = "0.10.0", path = "../binstalk-bins" }
 binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", features = [
     "__test-server",
 ] }
+# To make OpenPGP test keys and signatures.
+pgp = { version = "0.21.1", default-features = false, features = ["pqc"] }
 # The rand version rPGP takes, to make test keys.
 rand = "0.8.5"
 tempfile = "3.5.0"
@@ -80,7 +85,15 @@ quickinstall = []
 github-attestations = ["sigstore-signing"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
-openpgp-signing = ["dep:pgp", "dep:digest", "dep:httpdate", "dep:jiff"]
+openpgp-signing = [
+    "dep:aws-lc-rs",
+    "dep:base64",
+    "dep:cx448",
+    "dep:dsa",
+    "dep:httpdate",
+    "dep:jiff",
+    "dep:slh-dsa",
+]
 
 # Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
 sigstore-signing = [
