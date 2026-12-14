@@ -91,7 +91,14 @@ cargo-buildstd := if no-unwind-tables != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
-cargo-env := if no-unwind-tables != "" { "env RUSTC_BOOTSTRAP=1 " } else { "" }
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
+# on x86_64-linux-gnu): nothing unwinds through them, and their
+# `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
+# of your own is replaced; CFLAGS and TARGET_CFLAGS still apply.
+# JUST_KEEP_UNWIND_TABLES keeps them.
+cargo-env := if no-unwind-tables != "" {
+    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='-fno-asynchronous-unwind-tables -fno-unwind-tables' "
+} else { "" }
 
 # which tool to use for compiling
 cargo-bin := cargo-env + (if use-auditable != "" {
