@@ -12,7 +12,9 @@
 //! [OpenPGP]: https://www.rfc-editor.org/rfc/rfc9580
 
 use std::{
+    borrow::Cow,
     fmt,
+    io::Read,
     time::{Duration, SystemTime},
 };
 
@@ -21,6 +23,7 @@ use bytes::Bytes;
 use httpdate::HttpDate;
 use itertools::Itertools;
 use pgp::{
+    armor::Dearmor,
     composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
     packet::{Signature, SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketType},
     ser::Serialize,
@@ -360,14 +363,42 @@ fn armored_blocks(data: &[u8]) -> usize {
         .count()
 }
 
+/// Dearmors `data`, which must be an armored block of a type that rPGP
+/// would read a `T` from, as rPGP's own [`from_armor_many_buf_with_options`]
+/// does.
+///
+/// rPGP's packet parser, [`PacketParser`], is generic over its reader. Given
+/// armored data, rPGP parses packets from `BufReader<Dearmor<R>>`; given
+/// binary data, from `R` itself. Reading armored keys and signatures with
+/// rPGP therefore compiles the whole parser (every packet type, key and
+/// signature) twice, which is about 134 KB of the release binary. Dearmoring
+/// here and always handing rPGP a `&[u8]` compiles it once.
+///
+/// [`from_armor_many_buf_with_options`]: https://github.com/rpgp/rpgp/blob/v0.21.1/src/composed/shared.rs#L82-L118
+/// [`PacketParser`]: https://github.com/rpgp/rpgp/blob/v0.21.1/src/composed/shared.rs#L123-L132
+fn dearmor<T: Deserializable>(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut dearmor = Dearmor::new(data);
+    dearmor.read_header().map_err(|err| err.to_string())?;
+    let typ = dearmor.typ.ok_or("no armor block type")?;
+    if !T::matches_block_type(typ) {
+        return Err(format!("unexpected armor block type: {typ}"));
+    }
+    let mut binary = Vec::new();
+    dearmor
+        .read_to_end(&mut binary)
+        .map_err(|err| err.to_string())?;
+    Ok(binary)
+}
+
 /// The certificates in `pubkey`, which must be exactly one armored block.
 fn parse_certs(pubkey: &str) -> Result<Vec<SignedPublicKey>, String> {
     let blocks = armored_blocks(pubkey.as_bytes());
     if blocks != 1 {
         return Err(format!("expected one armored block, found {blocks}"));
     }
-    let certs = SignedPublicKey::from_string_many(pubkey)
-        .and_then(|(certs, _)| certs.collect::<Result<Vec<_>, _>>())
+    let data = dearmor::<SignedPublicKey>(pubkey.as_bytes())?;
+    let certs = SignedPublicKey::from_bytes_many(&*data)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
         .map_err(|err| err.to_string())?;
     if certs.is_empty() {
         return Err("no certificate in it".into());
@@ -382,8 +413,14 @@ fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
     if blocks > 1 {
         return Err(format!("expected one armored block, found {blocks}"));
     }
-    DetachedSignature::from_reader_many_buf(data)
-        .and_then(|(signatures, _)| {
+    // Binary OpenPGP data starts with a byte that has its high bit set.
+    let data = if data.first().is_some_and(|b| b & 0x80 != 0) {
+        Cow::Borrowed(data)
+    } else {
+        Cow::Owned(dearmor::<DetachedSignature>(data)?)
+    };
+    DetachedSignature::from_bytes_many(&*data)
+        .and_then(|signatures| {
             signatures
                 .take(MAX_SIGNATURES)
                 .map(|s| s.map(|s| s.signature))
