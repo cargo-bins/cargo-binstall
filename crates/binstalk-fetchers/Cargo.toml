@@ -13,10 +13,10 @@ license = "GPL-3.0-only"
 [dependencies]
 async-trait = "0.1.88"
 # `unstable` for `PqdsaVerifier::verify_with_context` (SSH's ML-DSA hybrid
-# keys). Unstable APIs are not covered by semver: a later aws-lc-rs 1.x may
-# change it and break builds that don't use Cargo.lock. It doesn't change the
-# bundled aws-lc build; with a system AWS-LC, it needs AWS-LC 5.7.0 or newer.
-aws-lc-rs = { version = "1.20.0", optional = true, default-features = false, features = [
+# keys). Pinned, as unstable APIs are not covered by semver; dependabot bumps
+# it. It doesn't change the bundled aws-lc build; with a system AWS-LC, it
+# needs AWS-LC 5.7.0 or newer.
+aws-lc-rs = { version = "=1.20.0", optional = true, default-features = false, features = [
     "aws-lc-sys",
     "prebuilt-nasm",
     "unstable",
@@ -65,7 +65,16 @@ binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", fea
 # The rand version rPGP takes, to make test keys.
 rand = "0.8.5"
 # To make SSH test keys and signatures.
-ssh-key = { version = "0.7.0", default-features = false, features = ["std", "mldsa44-ed25519"] }
+# To make test keys and signatures, and to cross-check against.
+ssh-key = { version = "0.7.0", default-features = false, features = [
+    "std",
+    "ed25519",
+    "p256",
+    "p384",
+    "p521",
+    "rsa",
+    "mldsa44-ed25519",
+] }
 tempfile = "3.5.0"
 
 [features]

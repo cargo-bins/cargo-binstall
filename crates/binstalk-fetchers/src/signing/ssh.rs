@@ -17,7 +17,11 @@ use base64::{
 };
 use tracing::trace;
 
-use super::{Verified, hashing::Hashing, weak_key::WeakKey};
+use super::{
+    Verified,
+    hashing::Hashing,
+    weak_key::{WeakKey, rsa_bits},
+};
 use crate::FetchError;
 
 /// The namespace binstall accepts. `ssh-keygen` documents `file` as the
@@ -242,15 +246,15 @@ impl<'a> SshSig<'a> {
         if version > 1 {
             return Err(format!("unsupported version {version}"));
         }
-        let public_key = r.string().ok_or(TRUNCATED)?;
-        let namespace = r.string().ok_or(TRUNCATED)?;
+        let public_key = r.slice().ok_or(TRUNCATED)?;
+        let namespace = r.slice().ok_or(TRUNCATED)?;
         // Reserved: OpenSSH ignores it, as it isn't signed.
-        r.string().ok_or(TRUNCATED)?;
-        let hash_algorithm = r.string().ok_or(TRUNCATED)?;
-        let mut signature = Reader(r.string().ok_or(TRUNCATED)?);
+        r.slice().ok_or(TRUNCATED)?;
+        let hash_algorithm = r.slice().ok_or(TRUNCATED)?;
+        let mut signature = Reader(r.slice().ok_or(TRUNCATED)?);
         r.finish().ok_or("trailing data")?;
         let algorithm = signature.str().ok_or(TRUNCATED)?;
-        let sig = signature.string().ok_or(TRUNCATED)?;
+        let sig = signature.slice().ok_or(TRUNCATED)?;
         signature.finish().ok_or("trailing data in the signature")?;
         Ok(Self {
             public_key,
@@ -274,29 +278,31 @@ impl<'a> Reader<'a> {
         Some(u32::from_be_bytes(*int))
     }
 
-    fn string(&mut self) -> Option<&'a [u8]> {
+    /// A length-prefixed byte slice, which RFC 4251 calls a string.
+    fn slice(&mut self) -> Option<&'a [u8]> {
         let len = usize::try_from(self.u32()?).ok()?;
-        let (string, rest) = self.0.split_at_checked(len)?;
+        let (slice, rest) = self.0.split_at_checked(len)?;
         self.0 = rest;
-        Some(string)
+        Some(slice)
     }
 
     fn str(&mut self) -> Option<&'a str> {
-        std::str::from_utf8(self.string()?).ok()
+        std::str::from_utf8(self.slice()?).ok()
     }
 
-    /// A string of exactly `len` bytes.
+    /// A slice of exactly `len` bytes.
     fn sized(&mut self, len: usize) -> Option<&'a [u8]> {
-        self.string().filter(|string| string.len() == len)
+        self.slice().filter(|slice| slice.len() == len)
     }
 
-    /// A non-negative mpint, without leading zeros.
+    /// A positive mpint, without leading zeros: never empty, as zero is no
+    /// valid RSA or ECDSA integer.
     fn mpint(&mut self) -> Option<&'a [u8]> {
-        let int = self.string()?;
+        let int = self.slice()?;
         if int.first().is_some_and(|b| b & 0x80 != 0) {
             return None;
         }
-        Some(&int[int.iter().take_while(|&&b| b == 0).count()..])
+        Some(&int[int.iter().take_while(|&&b| b == 0).count()..]).filter(|int| !int.is_empty())
     }
 
     fn finish(self) -> Option<()> {
@@ -465,13 +471,6 @@ impl Key {
     }
 }
 
-fn rsa_bits(n: &[u8]) -> usize {
-    match n {
-        [first, ..] => n.len() * 8 - first.leading_zeros() as usize,
-        [] => 0,
-    }
-}
-
 /// Both halves of the hybrid must verify, each over the same message
 /// representative `M'`, as [draft-ietf-sshm-composite-sigs] specifies:
 ///
@@ -636,6 +635,53 @@ mod tests {
         }
     }
 
+    /// Cross-checks with `ssh-keygen -Y check-novalidate` and with ssh-key,
+    /// which binstall used before: each signature, with one bit changed in
+    /// every third byte or emptied, must be accepted or refused as both do.
+    #[test]
+    fn cross_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sig");
+        let openssh = |sig: &[u8]| {
+            std::fs::write(&path, sig).unwrap();
+            let mut child = Command::new("ssh-keygen")
+                .args(["-q", "-Y", "check-novalidate", "-n", "file", "-s"])
+                .arg(&path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(MESSAGE).unwrap();
+            child.wait().unwrap().success()
+        };
+        let ssh_key = |key: &PublicKey, sig: &[u8]| {
+            SshSig::from_pem(sig).is_ok_and(|sig| key.verify(NAMESPACE, MESSAGE, &sig).is_ok())
+        };
+
+        for name in VALID {
+            let (key, sig) = fixture(name);
+            let public_key = PublicKey::from_openssh(key).unwrap();
+            let blob = decode_pem(sig).unwrap();
+            // Every third byte, to keep the number of ssh-keygen runs down.
+            for i in (0..blob.len()).step_by(3).chain([blob.len()]) {
+                let mut blob = blob.clone();
+                match blob.get_mut(i) {
+                    Some(b) => *b ^= 1,
+                    None => blob.clear(),
+                }
+                let sig = format!(
+                    "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
+                    STANDARD.encode(&blob)
+                );
+                let sig = sig.as_bytes();
+                let ours = verify(key, sig, MESSAGE).unwrap_or(false);
+                assert_eq!(ours, openssh(sig), "{name}, byte {i}: OpenSSH");
+                assert_eq!(ours, ssh_key(&public_key, sig), "{name}, byte {i}: ssh-key");
+            }
+        }
+    }
+
     #[test]
     fn tampered_message() {
         let mut message = MESSAGE.to_vec();
@@ -791,7 +837,7 @@ mod tests {
         let blob = decode_pem(fixture(name).1).unwrap();
         let mut r = Reader(&blob[6..]);
         let version = r.u32().unwrap();
-        let fields = (0..5).map(|_| r.string().unwrap().to_vec()).collect();
+        let fields = (0..5).map(|_| r.slice().unwrap().to_vec()).collect();
         (version, fields)
     }
 
@@ -849,11 +895,7 @@ mod tests {
         let (key, _) = fixture("rsa");
         let (version, mut fields) = sig_fields("rsa");
         let mut r = Reader(&fields[0]);
-        let (algorithm, e, n) = (
-            r.string().unwrap(),
-            r.string().unwrap(),
-            r.string().unwrap(),
-        );
+        let (algorithm, e, n) = (r.slice().unwrap(), r.slice().unwrap(), r.slice().unwrap());
         fields[0] = ssh_strings(&[algorithm, &[&[0][..], e].concat(), n]);
         assert!(verify(key, &sig_pem(version, &fields, b""), MESSAGE).unwrap());
     }
@@ -865,9 +907,9 @@ mod tests {
         let (key, _) = fixture("ecdsa256");
         let (version, fields) = sig_fields("ecdsa256");
         let mut r = Reader(&fields[4]);
-        let algorithm = r.string().unwrap();
-        let mut ints = Reader(r.string().unwrap());
-        let (int_r, int_s) = (ints.string().unwrap(), ints.string().unwrap());
+        let algorithm = r.slice().unwrap();
+        let mut ints = Reader(r.slice().unwrap());
+        let (int_r, int_s) = (ints.slice().unwrap(), ints.slice().unwrap());
         let with_r = |int_r: &[u8]| {
             let mut fields = fields.clone();
             fields[4] = ssh_strings(&[algorithm, &ssh_strings(&[int_r, int_s])]);
@@ -882,6 +924,9 @@ mod tests {
         // A value longer than the curve's size is refused.
         let too_long = [&[1][..], &[0; 32]].concat();
         assert!(SshVerifier::new(key, &with_r(&too_long)).is_err());
+        // So is zero, with or without a zero byte.
+        assert!(SshVerifier::new(key, &with_r(&[])).is_err());
+        assert!(SshVerifier::new(key, &with_r(&[0])).is_err());
     }
 
     #[test]
@@ -889,8 +934,8 @@ mod tests {
         let (key, _) = fixture("rsa");
         let (version, mut fields) = sig_fields("rsa");
         let mut r = Reader(&fields[4]);
-        r.string().unwrap();
-        let sig = r.string().unwrap().to_vec();
+        r.slice().unwrap();
+        let sig = r.slice().unwrap().to_vec();
         for algorithm in ["ssh-rsa", "ssh-ed25519"] {
             fields[4] = ssh_strings(&[algorithm.as_bytes(), &sig]);
             assert!(SshVerifier::new(key, &sig_pem(version, &fields, b"")).is_err());
