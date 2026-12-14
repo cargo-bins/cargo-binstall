@@ -4,8 +4,9 @@ set -euxo pipefail
 
 # sccache releases each binary in its own package:
 # `sccache-v{ version }-{ target }` and `sccache-dist-v{ version }-{ target }`,
-# the latter only for Linux. Its `pkg-url` and `bin-dir` name `sccache` rather
-# than `{ bin }`, so they are overridden here the way it would set them.
+# the latter only for x86_64 and aarch64 Linux. Its `pkg-url` and `bin-dir`
+# name `sccache` rather than `{ bin }`, so they are overridden here the way it
+# would set them.
 #
 # `sccache-dist` requires feature `dist-server`, so it is optional: where its
 # package is missing it is skipped.
@@ -35,8 +36,8 @@ check_not_installed() {
 install "$1"
 sccache --version | grep -F '0.20.1'
 
-case "$OSTYPE" in
-    linux*)
+case "$("$1" -vV | sed -n 's/^build-target: //p')" in
+    x86_64-*-linux-* | aarch64-*-linux-*)
         test -x "$CARGO_HOME/bin/sccache-dist"
         cargo uninstall sccache
         check_not_installed sccache
