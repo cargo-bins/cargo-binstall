@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       e2e-tests:
-        description: "Run the e2e tests on the packages of matrix entries with r set; must be false for real releases"
+        description: "Run the e2e tests on the packages; must be false for real releases"
         required: false
         type: boolean
         default: false
@@ -42,14 +42,8 @@ jobs:
       matrix:
         include:
           - { o: macos-latest, t: x86_64-apple-darwin }
-          - { o: macos-latest, t: aarch64-apple-darwin, r: true }
-          - {
-              o: ubuntu-latest,
-              t: x86_64-unknown-linux-gnu,
-              g: 2.17,
-              c: true,
-              r: true,
-            }
+          - { o: macos-latest, t: aarch64-apple-darwin }
+          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17, c: true }
           - {
               o: ubuntu-latest,
               t: armv7-unknown-linux-gnueabihf,
@@ -60,7 +54,7 @@ jobs:
           - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
           - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true }
           - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true }
-          - { o: windows-latest, t: x86_64-pc-windows-msvc, r: true }
+          - { o: windows-latest, t: x86_64-pc-windows-msvc }
           - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
           - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true }
 
@@ -123,10 +117,33 @@ jobs:
           path: target/cargo-timings
           retention-days: 1
 
+      # Linux packages of other architectures, and the binaries they
+      # install, run on the x86_64 runner through qemu-user (binfmt_misc).
+      # gnu ones also need that architecture's glibc, from the cross sysroot.
+      # Emulated, with all the e2e tests running at once, an install takes
+      # many times longer than native, so resolutions get more than the
+      # default 15 s.
+      - name: Set up qemu-user for the e2e tests
+        if: inputs.e2e-tests && runner.os == 'Linux' && !startsWith(matrix.t, 'x86_64-')
+        run: |
+          set -euxo pipefail
+          packages=qemu-user-binfmt
+          case "$CARGO_BUILD_TARGET" in
+            armv7-unknown-linux-gnueabihf) sysroot=arm-linux-gnueabihf packages+=" libc6-armhf-cross" ;;
+            aarch64-unknown-linux-gnu) sysroot=aarch64-linux-gnu packages+=" libc6-arm64-cross" ;;
+          esac
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $packages
+          if [ -n "${sysroot:-}" ]; then
+            echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
+          fi
+          echo "BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT=120" >> "$GITHUB_ENV"
+
       # After the uploads, so that a failing e2e test still leaves the
       # package and timings to look at.
       - name: Run e2e tests on the release binary
-        if: inputs.e2e-tests && matrix.r
+        if: inputs.e2e-tests
         run: just e2e-tests
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}

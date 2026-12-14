@@ -98,10 +98,13 @@ with HttpsServer(serve_dir, routes) as server:
     # A server that accepts the request and never answers it, and one that
     # stops sending partway through the body: given up on after
     # `--http-timeout` (or `CARGO_HTTP_TIMEOUT`) instead of waiting forever,
-    # then retried, and installed.
-    install("silent.tar", "--http-timeout", "2")
+    # then retried, and installed. The timeout leaves room for a busy runner,
+    # or one emulating cargo-binstall through qemu-user, to answer the
+    # requests that do get an answer.
+    timeout = "10"
+    install("silent.tar", "--http-timeout", timeout)
     assert len(requests_for("silent.tar")) == 2
 
-    install("stalled.tar", env={"CARGO_HTTP_TIMEOUT": "2"})
+    install("stalled.tar", env={"CARGO_HTTP_TIMEOUT": timeout})
     assert_resumed("stalled.tar")
     assert len(requests_for("stalled.tar")) == 2
