@@ -41,7 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { o: macos-latest, t: x86_64-apple-darwin }
+          - { o: macos-latest, t: x86_64-apple-darwin, e: true }
           - { o: macos-latest, t: aarch64-apple-darwin }
           - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17, c: true }
           - {
@@ -49,14 +49,21 @@ jobs:
               t: armv7-unknown-linux-gnueabihf,
               g: 2.17,
               c: true,
+              e: true,
             }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, c: true }
+          - {
+              o: ubuntu-latest,
+              t: aarch64-unknown-linux-gnu,
+              g: 2.17,
+              c: true,
+              e: true,
+            }
           - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true }
+          - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
+          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
           - { o: windows-latest, t: x86_64-pc-windows-msvc }
           - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
-          - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true }
+          - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}
     runs-on: ${{ matrix.o }}
@@ -117,28 +124,38 @@ jobs:
           path: target/cargo-timings
           retention-days: 1
 
-      # Linux packages of other architectures, and the binaries they
-      # install, run on the x86_64 runner through qemu-user (binfmt_misc).
-      # gnu ones also need that architecture's glibc, from the cross sysroot.
-      # Emulated, with all the e2e tests running at once, an install takes
-      # many times longer than native, so resolutions get more than the
-      # default 15 s.
-      - name: Set up qemu-user for the e2e tests
-        if: inputs.e2e-tests && runner.os == 'Linux' && !startsWith(matrix.t, 'x86_64-')
+      # Packages for another architecture than the runner's (e) run emulated
+      # in the e2e tests: Linux ones through qemu-user (binfmt_misc), which
+      # also runs the binaries they install, with gnu ones getting that
+      # architecture's glibc from the cross sysroot; x86_64-apple-darwin
+      # through Rosetta. Emulated, with all the e2e tests running at once, an
+      # install takes many times longer than native, so resolutions get 120 s
+      # instead of the default 15 s.
+      - name: Set up emulation for the e2e tests
+        if: inputs.e2e-tests && matrix.e
+        shell: bash
         run: |
           set -euxo pipefail
-          packages=qemu-user-binfmt
-          case "$CARGO_BUILD_TARGET" in
-            armv7-unknown-linux-gnueabihf) sysroot=arm-linux-gnueabihf packages+=" libc6-armhf-cross" ;;
-            aarch64-unknown-linux-gnu) sysroot=aarch64-linux-gnu packages+=" libc6-arm64-cross" ;;
-          esac
-          sudo apt-get update
-          # shellcheck disable=SC2086
-          sudo apt-get install -y --no-install-recommends $packages
-          if [ -n "${sysroot:-}" ]; then
-            echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
-          fi
           echo "BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT=120" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Linux ]; then
+            packages=(qemu-user-binfmt)
+            sysroot=
+            case "$CARGO_BUILD_TARGET" in
+              armv7-unknown-linux-gnueabihf)
+                packages+=(libc6-armhf-cross)
+                sysroot=arm-linux-gnueabihf
+                ;;
+              aarch64-unknown-linux-gnu)
+                packages+=(libc6-arm64-cross)
+                sysroot=aarch64-linux-gnu
+                ;;
+            esac
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            if [ -n "$sysroot" ]; then
+              echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
+            fi
+          fi
 
       # After the uploads, so that a failing e2e test still leaves the
       # package and timings to look at.

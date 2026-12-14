@@ -28,7 +28,8 @@ import sys
 import tarfile
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from email.message import Message
 from email.utils import formatdate
 
@@ -113,6 +114,8 @@ class Request:
     method: str
     path: str
     headers: Message
+    # When the server got it, in time.monotonic() seconds.
+    received_at: float = field(default_factory=time.monotonic)
 
     def __repr__(self):
         range_header = self.headers.get("Range")

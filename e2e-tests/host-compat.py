@@ -21,8 +21,9 @@ from lib.e2e import HttpsServer, binstall, build_target, write_tar
 # only checks when it is built for that architecture too, and not when it runs
 # through an emulator such as qemu-user.
 arch = platform.machine()
-if not build_target().startswith(f"{arch}-"):
-    print(f"cargo-binstall is built for {build_target()}, not for this {arch} host, skipping")
+binstall_target = build_target()
+if not binstall_target.startswith(f"{arch}-"):
+    print(f"cargo-binstall is built for {binstall_target}, not for this {arch} host, skipping")
     sys.exit(0)
 
 true_bin = os.path.realpath(shutil.which("true"))
