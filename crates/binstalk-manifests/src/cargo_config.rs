@@ -330,7 +330,7 @@ impl Config {
         if vec.is_empty() {
             Ok(Default::default())
         } else {
-            let mut config: Config = toml_edit::de::from_slice(&vec)?;
+            let mut config: Config = toml::from_slice(&vec)?;
 
             // As in Cargo, paths are relative to the parent of the dir the
             // config file is in, i.e. of `.cargo`. Only `include` is relative
@@ -439,21 +439,15 @@ pub enum ConfigLoadError {
     Io(#[from] io::Error),
 
     #[error("Failed to deserialize toml: {0}")]
-    TomlParse(Box<toml_edit::de::Error>),
+    TomlParse(Box<toml::de::Error>),
 
     #[error("Detect deadloop in toml at `{path}` with parent `{parent}`")]
     DeadLoopInLoading { path: Box<Path>, parent: Box<Path> },
 }
 
-impl From<toml_edit::de::Error> for ConfigLoadError {
-    fn from(e: toml_edit::de::Error) -> Self {
+impl From<toml::de::Error> for ConfigLoadError {
+    fn from(e: toml::de::Error) -> Self {
         ConfigLoadError::TomlParse(Box::new(e))
-    }
-}
-
-impl From<toml_edit::TomlError> for ConfigLoadError {
-    fn from(e: toml_edit::TomlError) -> Self {
-        ConfigLoadError::TomlParse(Box::new(e.into()))
     }
 }
 

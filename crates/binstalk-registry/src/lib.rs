@@ -348,7 +348,7 @@ impl FromStr for Registry {
 mod test {
     use std::num::NonZeroU16;
 
-    use toml_edit::ser::to_string;
+    use toml::to_string;
 
     use binstalk_types::SecretString;
 
