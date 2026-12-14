@@ -44,7 +44,8 @@ pub struct TrustDnsResolver(Arc<OnceCell<Resolvers>>);
 /// Lax DNSSEC: lookups are validated, and a name that fails validation for any reason is
 /// resolved again without it, and without validation from then on. So names that cannot be
 /// validated (intranet names, broken zones) keep working; a bogus answer is warned about
-/// when the nameservers serve DNSSEC records.
+/// when the nameservers serve DNSSEC records. hickory drops a single address family that
+/// fails validation while the other validates.
 ///
 /// Nameservers that serve no DNSSEC records at all (WSL's DNS proxy, some routers) fail
 /// every validation, so once a probe finds that, or validation times out, lookups skip
@@ -53,7 +54,8 @@ pub struct TrustDnsResolver(Arc<OnceCell<Resolvers>>);
 struct Resolvers {
     validating: TokioAsyncResolver,
     plain: TokioAsyncResolver,
-    /// Whether the nameservers serve DNSSEC records, probed on the first bogus answer.
+    /// Whether the nameservers serve DNSSEC records, probed on the first bogus answer, or
+    /// `false` once validation times out.
     serves_dnssec: tokio::sync::OnceCell<bool>,
     /// Names that failed validation.
     unvalidated: Mutex<HashSet<Box<str>>>,
@@ -105,16 +107,9 @@ impl Resolvers {
                 Ok(Err(err)) => err,
                 Err(_) => NetError::Timeout,
             };
-            self.validation_failed(name, err).await;
-        }
-        self.plain.lookup_ip(name).await
-    }
-
-    async fn validation_failed(&self, name: &str, err: NetError) {
-        let first = self.unvalidated.lock().unwrap().insert(name.into());
-        match err {
-            NetError::Dns(DnsError::DnssecBogus)
-                if *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await =>
+            let first = self.unvalidated.lock().unwrap().insert(name.into());
+            if matches!(err, NetError::Dns(DnsError::DnssecBogus))
+                && *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await
             {
                 if first {
                     warn!(
@@ -122,8 +117,7 @@ impl Resolvers {
                         (`--dns system` skips validation)"
                     );
                 }
-            }
-            err => {
+            } else {
                 debug!("Resolving {name} again without DNSSEC validation: {err}");
                 if matches!(err, NetError::Timeout) {
                     // Fails only if the probe is running or done, which then decides.
@@ -131,6 +125,7 @@ impl Resolvers {
                 }
             }
         }
+        self.plain.lookup_ip(name).await
     }
 
     /// The root zone is signed, so validating its NS RRset succeeds iff the nameservers
@@ -879,14 +874,14 @@ mod dnssec_tests {
         }
         assert_eq!(resolvers.serves_dnssec.get(), Some(&true));
 
-        // hickory drops an address family that fails validation.
-        let v4: Vec<IpAddr> = vec![ip(5).into()];
-        assert_eq!(lookup(&resolvers, "mixed.").await.unwrap(), v4);
-
         // So does a name whose validation times out, while validation stays on.
         assert_eq!(lookup(&resolvers, "slow.").await.unwrap(), ips(4));
         assert_eq!(queries_of("slow.").await, (Ok(ips(4)), 2));
         assert_eq!(resolvers.serves_dnssec.get(), Some(&true));
+
+        // hickory drops an address family that fails validation.
+        let v4: Vec<IpAddr> = vec![ip(5).into()];
+        assert_eq!(lookup(&resolvers, "mixed.").await.unwrap(), v4);
     }
 
     #[tokio::test]
