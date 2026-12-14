@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use binstalk_types::{
-    errors::{Error, Exn, Result},
+    errors::{Error, Exn, FrameExt, Result},
     message,
 };
 use bytes::Bytes;
@@ -84,7 +84,7 @@ pub(super) fn resumable_stream(
                 }
                 Err(err) => {
                     warn!(
-                        ?err,
+                        err = %err.display_chain(),
                         url = %state.url,
                         offset = state.read,
                         "download broke; trying to continue it",
@@ -153,7 +153,7 @@ impl Resumable {
         let response = match request.send(true).await {
             Ok(response) => response,
             Err(err) => {
-                error!(?err, url = %self.url, "download cannot be continued");
+                error!(err = %err.display_chain(), url = %self.url, "download cannot be continued");
                 return false;
             }
         };

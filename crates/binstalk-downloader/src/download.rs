@@ -6,7 +6,7 @@ use std::{
 };
 
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
-use binstalk_types::errors::Result;
+use binstalk_types::errors::{FrameExt, Result};
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream::FusedStream};
 use thiserror::Error as ThisError;
@@ -320,7 +320,7 @@ where
 {
     while let Some(res) = stream.next().await {
         if let Err(err) = res {
-            error!(?err, "failed to consume stream");
+            error!(err = %err.display_chain(), "failed to consume stream");
             break;
         }
     }

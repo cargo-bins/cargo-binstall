@@ -749,12 +749,12 @@ mod test {
                 let client = client.clone();
                 tokio::spawn(async move {
                     loop {
-                        match client.get_repo_info(&repo).await {
-                            Err(err) if err.rate_limit().is_some() => {
-                                sleep(err.rate_limit().flatten().unwrap_or(DEFAULT_RETRY_AFTER))
-                                    .await
+                        let res = client.get_repo_info(&repo).await;
+                        match res.as_ref().err().and_then(|err| err.rate_limit()) {
+                            Some(retry_after) => {
+                                sleep(retry_after.unwrap_or(DEFAULT_RETRY_AFTER)).await
                             }
-                            res => break res,
+                            None => break res,
                         }
                     }
                 })
@@ -802,17 +802,15 @@ mod test {
 
             let release = cargo_binstall_v0_20_1::RELEASE;
             let releases = loop {
-                match client
+                let res = client
                     .get_releases_artifacts(
                         &release.repo,
                         &[release.tag.clone(), CompactString::const_new("v0.18.2")],
                     )
-                    .await
-                {
-                    Err(err) if err.rate_limit().is_some() => {
-                        sleep(err.rate_limit().flatten().unwrap_or(DEFAULT_RETRY_AFTER)).await
-                    }
-                    res => break res.unwrap(),
+                    .await;
+                match res.as_ref().err().and_then(|err| err.rate_limit()) {
+                    Some(retry_after) => sleep(retry_after.unwrap_or(DEFAULT_RETRY_AFTER)).await,
+                    None => break res.unwrap(),
                 }
             };
             let [artifacts, non_existent] = <[_; 2]>::try_from(releases).unwrap();

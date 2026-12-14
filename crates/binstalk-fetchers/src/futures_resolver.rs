@@ -1,7 +1,26 @@
-use std::{fmt::Debug, future::Future, pin::Pin};
+use std::{fmt, future::Future, pin::Pin};
 
+use binstalk_types::errors::{Exn, FrameExt};
 use tokio::sync::mpsc;
 use tracing::warn;
+
+/// An error of a future, logged on one line if it is not fatal.
+pub trait ResolveError: Send + 'static {
+    fn display(&self) -> impl fmt::Display + '_;
+}
+
+impl ResolveError for Exn {
+    fn display(&self) -> impl fmt::Display + '_ {
+        self.display_chain()
+    }
+}
+
+#[cfg(test)]
+impl ResolveError for &'static str {
+    fn display(&self) -> impl fmt::Display + '_ {
+        self
+    }
+}
 
 /// Given multiple futures with output = `Result<Option<T>, E>`,
 /// returns the first `Ok(Some(_))`, or the first `Err(_)` that
@@ -19,7 +38,7 @@ impl<T, E> Default for FuturesResolver<T, E> {
     }
 }
 
-impl<T: Send + 'static, E: Send + Debug + 'static> FuturesResolver<T, E> {
+impl<T: Send + 'static, E: ResolveError> FuturesResolver<T, E> {
     /// Insert new future into this resolver, they will start running
     /// right away.
     pub fn push<Fut>(&self, fut: Fut)
@@ -74,7 +93,7 @@ impl<T: Send + 'static, E: Send + Debug + 'static> FuturesResolver<T, E> {
                 match rx.recv().await {
                     Some(Ok(ret)) => return Ok(Some(ret)),
                     Some(Err(err)) if is_fatal(&err) => return Err(err),
-                    Some(Err(err)) => warn!(?err, "Fail to resolve the future"),
+                    Some(Err(err)) => warn!("Fail to resolve the future: {}", err.display()),
                     None => return Ok(None),
                 }
             }

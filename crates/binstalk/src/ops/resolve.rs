@@ -291,10 +291,7 @@ async fn download_extract_and_verify(
 ) -> Result<Vec<bins::BinFile>> {
     // Download and extract it next to `bin_path`, unless another crate did
     // already. If that fails, then ignore this fetcher.
-    let packages = found
-        .fetch_and_extract(bin_path)
-        .await
-        .or_raise_err(Exit::Fetch)?;
+    let packages = found.fetch_and_extract(bin_path).await?;
     debug!("packages = {packages:#?}");
 
     let mut bin_files = Vec::with_capacity(package_info.binaries.len());
@@ -320,15 +317,15 @@ async fn download_extract_and_verify(
         )?);
     }
 
-    bins::check_aliases_unique(&bin_files).or_raise_err(Exit::BinFile)?;
+    bins::check_aliases_unique(&bin_files)?;
 
     // Bins that are links to these are of the same file, so need no check.
     for bin_file in &bin_files {
         if let Err(reason) = desired_targets.check_binary(bin_file.source()).await {
             let (bin, target) = (&bin_file.base_name, found.target());
-            return Err(Exit::IncompatibleBinary.with(
-                message!("{bin} for {target} can't run on this system: {reason}")
-                    .with_help(format!("pass `--targets {target}` to install it anyway")),
+            bail!(message!(
+                "{bin} for {target} can't run on this system: {reason} \
+                 (pass `--targets {target}` to install it anyway)"
             ));
         }
     }
@@ -388,7 +385,7 @@ fn collect_bin_files(
             bins::infer_bin_dir_template(&bin_data, extracted_files, sole_root_dir)
         });
 
-    let template = Template::parse(&bin_dir).or_raise_err(Exit::TemplateParse)?;
+    let template = Template::parse(&bin_dir)?;
 
     if let Some(name) = bin_data.meta.binary.keys().find(|name| {
         !package_info
@@ -396,7 +393,7 @@ fn collect_bin_files(
             .iter()
             .any(|bin| bin.name == name.as_str())
     }) {
-        return Err(bins::Error::UnknownBinary(name.clone())).or_raise_err(Exit::BinFile);
+        bail!(bins::Error::UnknownBinary(name.clone()));
     }
 
     let name = &package_info.name;
@@ -430,7 +427,7 @@ fn collect_bin_files(
             {
                 err
             }
-            Err(err) => return Err(err).or_raise_err(Exit::BinFile),
+            Err(err) => return Err(err),
         };
 
         let required_features = &bin.required_features;
@@ -442,7 +439,7 @@ This binary is not optional so it must be included in the archive, please contac
 upstream to fix this issue."
             );
             // This bin is not optional, error
-            return Err(err).or_raise_err(Exit::BinFile);
+            return Err(err);
         }
         // Optional, print a warning and continue.
         let features = required_features.iter().format(",");
@@ -456,10 +453,10 @@ But since it requires features {features}, this bin is ignored."
 
     for bin in &bin_files {
         if !source_set.insert(&bin.archive_source_path) {
-            return Err(Exit::DuplicateSourceFilePath.with(message!(
+            bail!(message!(
                 "bin-dir configuration provided generates duplicate source path: {}",
                 bin.archive_source_path.display()
-            )));
+            ));
         }
     }
 

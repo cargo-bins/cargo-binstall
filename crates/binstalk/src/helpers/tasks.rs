@@ -53,7 +53,6 @@ impl<T> DerefMut for AutoAbortJoinHandle<T> {
 impl<T> Future for AutoAbortJoinHandle<T> {
     type Output = Result<T>;
 
-    #[track_caller]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut Pin::into_inner(self).0)
             .poll(cx)
