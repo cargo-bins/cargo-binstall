@@ -6499,9 +6499,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple-git"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3522a731462abd1bde77be6a1680ac24a26463bc2d16a126d97d1500876ef8ee"
+checksum = "4116f57bc6c5010d94c75381e1d07bdbd2f1aaba913bc66d283247ec8f9fc2b7"
 dependencies = [
  "compact_str",
  "derive_destructure2",
