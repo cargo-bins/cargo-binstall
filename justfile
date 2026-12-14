@@ -75,7 +75,18 @@ no-unwind-tables := if nightly-buildstd != "" { ""
     } else if (cargo-profile / target-os) == "release/linux" { "true"
     } else { "" }
 
-cargo-buildstd := if no-unwind-tables != "" { " -Z build-std=std,panic_abort" } else { nightly-buildstd }
+# When std is built here, also:
+# - build it with only the optimize_for_size feature: smaller, slower code
+#   for sorting and number formatting/parsing. The explicit feature list
+#   leaves out std's default `backtrace` feature, so RUST_BACKTRACE does
+#   nothing.
+# - trim paths: std's source paths go back to `/rustc/<hash>/library`
+#   (build-std otherwise embeds the builder's rustup path) and dependencies'
+#   to `/cargo/registry/<hash>/..`, also in compiler diagnostics.
+# JUST_KEEP_UNWIND_TABLES turns these off too.
+cargo-buildstd := if no-unwind-tables != "" {
+    " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
+} else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
 cargo-env := if no-unwind-tables != "" { "env RUSTC_BOOTSTRAP=1 " } else { "" }
 
