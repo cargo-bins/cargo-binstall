@@ -11,6 +11,7 @@ glibc-version := env_var_or_default("GLIBC_VERSION", "")
 use-auditable := env_var_or_default("JUST_USE_AUDITABLE", "")
 timings := env_var_or_default("JUST_TIMINGS", "")
 build-std := env_var_or_default("JUST_BUILD_STD", "")
+keep-unwind-tables := env_var_or_default("JUST_KEEP_UNWIND_TABLES", "")
 enable-h3 := env_var_or_default("JUST_ENABLE_H3", "")
 cargo-nextest-additional-args := env_var_or_default("CARGO_NEXTEST_ADDITIONAL_ARGS", "")
 
@@ -43,13 +44,6 @@ output-profile-folder := if for-release != "" { "release" } else { "debug" }
 output-folder := "target" / target / output-profile-folder
 output-path := output-folder / output-filename
 
-# which tool to use for compiling
-cargo-bin := if use-auditable != "" {
-    "cargo-auditable auditable"
-} else {
-    cargo
-}
-
 # cargo compile options
 cargo-profile := if for-release != "" { "release" } else { "dev" }
 
@@ -58,11 +52,39 @@ ci-or-no := if ci != "" { "ci" } else { "noci" }
 
 # In release builds in CI, build the std library ourselves so it uses our
 # compile profile, and optimise panic messages out with immediate abort.
-cargo-buildstd := if build-std != "" {
+nightly-buildstd := if build-std != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else if target == "x86_64h-apple-darwin" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else { "" }
+
+# Linux release builds leave out unwind tables (about -1.9 MB): with
+# `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
+# function through LTO, so std is built here too, on stable rustc with
+# `RUSTC_BOOTSTRAP=1` for `-Z build-std`. Set JUST_KEEP_UNWIND_TABLES to
+# build as before, e.g. if a new rustc breaks build-std.
+#
+# What it costs: after a panic, RUST_BACKTRACE shows no frames (the
+# stripped binaries show no names anyway); debuggers still unwind with the
+# `.full` packages' debug info. RUSTC_BOOTSTRAP also has two side effects:
+# crates that probe the compiler (proc-macro2, anyhow, thiserror) use
+# unstable APIs, and `cfg(target_feature)` lists unstable target features
+# (on armv7, crypto-bigint then uses 64-bit words).
+no-unwind-tables := if nightly-buildstd != "" { ""
+    } else if keep-unwind-tables != "" { ""
+    } else if (cargo-profile / target-os) == "release/linux" { "true"
+    } else { "" }
+
+cargo-buildstd := if no-unwind-tables != "" { " -Z build-std=std,panic_abort" } else { nightly-buildstd }
+rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
+cargo-env := if no-unwind-tables != "" { "env RUSTC_BOOTSTRAP=1 " } else { "" }
+
+# which tool to use for compiling
+cargo-bin := cargo-env + (if use-auditable != "" {
+    "cargo-auditable auditable"
+} else {
+    cargo
+})
 
 # In musl release builds in CI, statically link gcclibs.
 rustc-gcclibs := if (cargo-profile / ci-or-no / target-libc) == "release/ci/musl" {
@@ -160,7 +182,7 @@ target-glibc-ver-postfix := if glibc-version != "" {
     ""
 }
 
-toolchain-name := if cargo-buildstd != "" { "nightly" } else { "stable" }
+toolchain-name := if nightly-buildstd != "" { "nightly" } else { "stable" }
 cargo-nightly-args := if toolchain-name == "nightly" {
     " -Zprofile-hint-mostly-unused"
 } else {
@@ -169,7 +191,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt
@@ -207,7 +229,7 @@ check: print-env
     {{cargo-bin}} check {{cargo-build-args}} --profile check-only
     {{cargo-bin}} check -p binstalk-downloader --no-default-features --profile check-only
     {{cargo-bin}} check -p cargo-binstall --no-default-features --features rustls {{cargo-check-args}} --profile check-only
-    cargo-hack hack check -p binstalk-downloader \
+    {{cargo-env}}cargo-hack hack check -p binstalk-downloader \
         --feature-powerset \
         --include-features default,json \
         --profile check-only \
