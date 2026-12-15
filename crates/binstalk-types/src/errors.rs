@@ -299,10 +299,14 @@ impl StdError for IoCarrier {
 
 /// Wrap `err` in an [`io::Error`], to be recovered by [`from_io`]. An
 /// [`io::Error`] is returned as it is.
-pub fn into_io<E: Into<Error> + 'static>(err: E) -> io::Error {
+#[track_caller]
+pub fn into_io<E: 'static>(err: E) -> io::Error
+where
+    Error: From<E>,
+{
     match castaway::cast!(err, io::Error) {
         Ok(err) => err,
-        Err(err) => io::Error::other(IoCarrier(err.into())),
+        Err(err) => io::Error::other(IoCarrier(Error::from(err))),
     }
 }
 
@@ -320,7 +324,11 @@ pub trait IntoIo {
     fn into_io(self) -> io::Error;
 }
 
-impl<E: Into<Error> + 'static> IntoIo for E {
+impl<E: 'static> IntoIo for E
+where
+    Error: From<E>,
+{
+    #[track_caller]
     fn into_io(self) -> io::Error {
         into_io(self)
     }

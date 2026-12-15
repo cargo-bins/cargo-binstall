@@ -70,8 +70,7 @@ Please consider supplying a token to cargo-binstall to speedup resolution."
 /// The response is returned with its body unread, to be converted into a
 /// [`Download`] instead of asking again.
 ///
-/// This function returns a future where its size should be at most size of
-/// 2-4 pointers.
+/// The returned future is a single [`Box`], so it is pointer-sized.
 pub(super) fn get_if_exists<'a>(
     client: &'a Client,
     url: &Url,
