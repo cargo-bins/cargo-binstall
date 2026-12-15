@@ -487,8 +487,9 @@ impl Client {
     }
 
     /// Check if remote exists using `Method::GET`.
-    pub async fn remote_gettable(&self, url: Url) -> Result<bool> {
-        Ok(self.get_if_exists(url).await?.is_some())
+    pub fn remote_gettable(&self, url: Url) -> impl Future<Output = Result<bool>> {
+        self.get_if_exists(url)
+            .map_ok(|response| response.is_some())
     }
 
     /// `GET` `url`, returning the response if it is a success, `None` if
@@ -497,13 +498,14 @@ impl Client {
     /// Its body is left unread: convert it into a
     /// [`Download`](crate::download::Download) to download it without asking
     /// again, or drop it if only whether `url` exists matters.
-    pub async fn get_if_exists(&self, url: Url) -> Result<Option<GetResponse>> {
-        let response = self.get(url.clone()).send(false).await?;
-        Ok(response.status().is_success().then(|| GetResponse {
-            client: self.clone(),
-            url,
-            response,
-        }))
+    pub fn get_if_exists(&self, url: Url) -> impl Future<Output = Result<Option<GetResponse>>> {
+        self.get(url.clone()).send(false).map_ok(|response| {
+            response.status().is_success().then(|| GetResponse {
+                client: self.clone(),
+                url,
+                response,
+            })
+        })
     }
 
     /// Attempt to get final redirected url using `Method::HEAD` or fallback
@@ -524,8 +526,11 @@ impl Client {
 
     /// Create `GET` request to `url` and return a stream of the response data.
     /// On status code other than 200, it will return an error.
-    pub async fn get_stream(&self, url: Url) -> Result<impl Stream<Item = Result<Bytes>> + use<>> {
-        Ok(self.get(url).send(true).await?.bytes_stream())
+    pub fn get_stream(
+        &self,
+        url: Url,
+    ) -> impl Future<Output = Result<impl Stream<Item = Result<Bytes>> + use<>>> {
+        self.get(url).send(true).map_ok(Response::bytes_stream)
     }
 
     /// Create a new request.

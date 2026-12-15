@@ -8,7 +8,7 @@ use std::{
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
 use binstalk_types::errors::{FrameExt, Result};
 use bytes::{Bytes, BytesMut};
-use futures_util::{Stream, StreamExt, stream::FusedStream};
+use futures_util::{Stream, StreamExt, TryFutureExt, stream::FusedStream};
 use thiserror::Error as ThisError;
 use tracing::{debug, error, instrument};
 
@@ -94,6 +94,9 @@ enum DownloadContent {
     Response(Response),
 }
 
+/// A response body, see [`DownloadContent::into_byte_stream`].
+type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + Sync>>;
+
 impl DownloadContent {
     /// The body to read, continuing it with `Range` requests if it breaks
     /// partway.
@@ -104,22 +107,20 @@ impl DownloadContent {
     /// as-is.
     ///
     /// Also returns the response's `Last-Modified` time, if any.
-    async fn into_byte_stream(
+    fn into_byte_stream(
         self,
         resume: bool,
-    ) -> Result<(
-        Option<SystemTime>,
-        Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + Sync>>,
-    )> {
-        let response = self.into_response().await?;
-        let last_modified = last_modified(&response.1);
-        let stream: Pin<Box<dyn Stream<Item = _> + Send + Sync>> = match response {
-            (Some((client, url)), response) if resume => {
-                Box::pin(resumable_stream(client, url, response))
-            }
-            (_, response) => Box::pin(response.bytes_stream()),
-        };
-        Ok((last_modified, stream))
+    ) -> impl Future<Output = Result<(Option<SystemTime>, ByteStream)>> {
+        self.into_response().map_ok(move |response| {
+            let last_modified = last_modified(&response.1);
+            let stream: ByteStream = match response {
+                (Some((client, url)), response) if resume => {
+                    Box::pin(resumable_stream(client, url, response))
+                }
+                (_, response) => Box::pin(response.bytes_stream()),
+            };
+            (last_modified, stream)
+        })
     }
 
     /// The response to read the body of, with what to continue it with if it
@@ -286,27 +287,31 @@ impl<'a> Download<'a> {
         }
     }
 
-    async fn get_stream(
+    fn get_stream(
         self,
-    ) -> Result<impl FusedStream<Item = Result<Bytes>> + Send + Unpin + 'a> {
+    ) -> impl Future<Output = Result<impl FusedStream<Item = Result<Bytes>> + Send + Unpin + 'a>>
+    {
         let mut data_verifier = self.data_verifier;
-        let (last_modified, stream) = self.content.into_byte_stream(self.resume).await?;
-        if let (Some(data_verifier), Some(time)) = (&mut data_verifier, last_modified) {
-            data_verifier.last_modified(time);
-        }
-        Ok(stream
-            .map(move |res| {
-                let bytes = res?;
-
-                if let Some(data_verifier) = &mut data_verifier {
-                    data_verifier.update(&bytes);
+        self.content
+            .into_byte_stream(self.resume)
+            .map_ok(move |(last_modified, stream)| {
+                if let (Some(data_verifier), Some(time)) = (&mut data_verifier, last_modified) {
+                    data_verifier.last_modified(time);
                 }
+                stream
+                    .map(move |res| {
+                        let bytes = res?;
 
-                Ok(bytes)
+                        if let Some(data_verifier) = &mut data_verifier {
+                            data_verifier.update(&bytes);
+                        }
+
+                        Ok(bytes)
+                    })
+                    // Call `fuse` at the end to make sure `data_verifier` is only
+                    // called when the stream still has elements left.
+                    .fuse()
             })
-            // Call `fuse` at the end to make sure `data_verifier` is only
-            // called when the stream still has elements left.
-            .fuse())
     }
 }
 

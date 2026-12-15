@@ -24,6 +24,7 @@ use binstalk_git_repo_api::{
     release_assets::{AssetList, AssetListing},
 };
 use compact_str::CompactString;
+use futures_util::TryFutureExt;
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
@@ -135,11 +136,7 @@ impl FetchContext {
     {
         self.packages
             .get(&id)
-            .get_or_try_init(async || {
-                Extracted::extract_to(self, dst, extract)
-                    .await
-                    .map(Arc::new)
-            })
+            .get_or_try_init(|| Extracted::extract_to(self, dst, extract).map_ok(Arc::new))
             .await
             .cloned()
     }

@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Write the download as the single file `name` in `fs`.
-pub async fn extract_bin<S, F>(stream: S, fs: F, name: EntryName) -> Result<F>
+pub fn extract_bin<S, F>(stream: S, fs: F, name: EntryName) -> impl Future<Output = Result<F>>
 where
     S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
@@ -29,7 +29,6 @@ where
     extract_with_blocking_fs(stream, fs, move |mut content, fs| {
         fs.write_file(&name, &mut content)
     })
-    .await
 }
 
 /// Decompress a single binary that was compressed without an archive around
@@ -69,7 +68,7 @@ where
     extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name).await
 }
 
-pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F>
+pub fn extract_zip<S, F>(stream: S, fs: F) -> impl Future<Output = Result<F>>
 where
     S: Stream<Item = Result<Bytes>> + Unpin + Send,
     F: ExtractFs + Send + 'static,
@@ -83,7 +82,6 @@ where
 
         do_extract_zip(spool, fs).map_err(IntoIo::into_io)
     })
-    .await
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar

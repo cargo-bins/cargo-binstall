@@ -351,7 +351,7 @@ pub fn install_crates(
             let mut errors = Vec::new();
 
             for task in tasks {
-                match task.flattened_join().await {
+                match task.await.or_raise_err(Exit::TaskJoin).flatten() {
                     Ok(Resolution::AlreadyUpToDate) => {}
                     Ok(Resolution::Fetch(fetch)) => {
                         fetch.print(&binstall_opts);
@@ -399,7 +399,7 @@ pub fn install_crates(
                 .collect();
 
             for task in tasks {
-                match task.flattened_join().await {
+                match task.await.or_raise_err(Exit::TaskJoin).flatten() {
                     Ok(_) => (),
                     Err(err) => errors.push(err),
                 }
@@ -417,7 +417,7 @@ pub fn install_crates(
             let mut resolution_sources = Vec::new();
 
             for task in tasks {
-                match task.await?? {
+                match task.await.or_raise_err(Exit::TaskJoin)?? {
                     Resolution::AlreadyUpToDate => {}
                     Resolution::Fetch(fetch) => {
                         fetch.print(&binstall_opts);
@@ -455,7 +455,7 @@ pub fn install_crates(
                 .collect();
 
             for task in tasks {
-                task.await??;
+                task.await.or_raise_err(Exit::TaskJoin)??;
             }
 
             Ok(())

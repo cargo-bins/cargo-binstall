@@ -515,7 +515,7 @@ impl GhCrateMeta {
         let mut missing_optional = Vec::new();
 
         for (bin, handle) in bins.iter().zip(handles) {
-            if let Some(mut resolved) = handle.flattened_join().await? {
+            if let Some(mut resolved) = handle.await?? {
                 resolved.bin = Some(bin.name.clone());
                 found.push(GhCrateMetaFound {
                     fetcher: Arc::clone(self),

@@ -10,8 +10,8 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use tracing::debug;
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) async fn get() -> io::Result<Zeroizing<Box<str>>> {
-    get_from("gh".as_ref(), "git".as_ref()).await
+pub(super) fn get() -> impl Future<Output = io::Result<Zeroizing<Box<str>>>> {
+    get_from("gh".as_ref(), "git".as_ref())
 }
 
 async fn get_from(gh: &OsStr, git: &OsStr) -> io::Result<Zeroizing<Box<str>>> {

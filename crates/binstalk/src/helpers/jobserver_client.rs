@@ -22,12 +22,10 @@ impl LazyJobserverClient {
         Self(OnceCell::new_with(opt))
     }
 
-    pub async fn get(&self) -> Result<&Client> {
-        self.0
-            .get_or_try_init(|| async {
-                let ncore = available_parallelism().map(NonZeroUsize::get).unwrap_or(1);
-                Client::new(ncore).or_raise_io()
-            })
-            .await
+    pub fn get(&self) -> impl Future<Output = Result<&Client>> {
+        self.0.get_or_try_init(|| async {
+            let ncore = available_parallelism().map(NonZeroUsize::get).unwrap_or(1);
+            Client::new(ncore).or_raise_io()
+        })
     }
 }

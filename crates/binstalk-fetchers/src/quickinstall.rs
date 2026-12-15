@@ -173,7 +173,7 @@ impl QuickInstall {
         let Some(response) = get_if_exists(&self.client, &self.package_url).await? else {
             return Ok(None);
         };
-        let verifier = download_signature_task.flattened_join().await?;
+        let verifier = download_signature_task.await??;
 
         Ok(Some(Box::new(QuickInstallFound {
             fetcher: self,
