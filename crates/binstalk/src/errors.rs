@@ -388,17 +388,50 @@ pub fn crate_context(err: Error, crate_name: impl Into<CompactString>) -> Error 
     }
 }
 
-/// Combine errors of multiple crates, return `None` if `errors` is empty.
+/// Combine errors of multiple crates, and other errors such as a failed
+/// manifest update, return `None` if `errors` is empty.
 #[track_caller]
 pub fn crate_errors(mut errors: Vec<Error>) -> Option<Error> {
     match errors.len() {
         0 => None,
         1 => errors.pop(),
-        n => Some(
-            errors
-                .into_iter()
-                .raise(message!("Failed to install {n} crates"))
-                .into(),
-        ),
+        n => {
+            // Other errors, such as a failed manifest update, are not crates.
+            let crates = errors
+                .iter()
+                .filter(|err| err.downcast_ref::<CrateContext>().is_some())
+                .count();
+            let msg = if crates == n {
+                message!("Failed to install {n} crates")
+            } else {
+                message!("Failed with {n} errors, {crates} of them from crates")
+            };
+            Some(errors.into_iter().raise(msg).into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn err(msg: &'static str) -> Error {
+        Exn::new(message!("{msg}")).into()
+    }
+
+    #[test]
+    fn crate_errors_counts_only_crates() {
+        let crates = || [crate_context(err("a"), "a"), crate_context(err("b"), "b")];
+
+        let all = crate_errors(crates().into()).unwrap();
+        assert_eq!(all.to_string(), "Failed to install 2 crates");
+
+        let mut mixed = Vec::from(crates());
+        mixed.push(err("manifest"));
+        let mixed = crate_errors(mixed).unwrap();
+        assert_eq!(
+            mixed.to_string(),
+            "Failed with 3 errors, 2 of them from crates"
+        );
     }
 }

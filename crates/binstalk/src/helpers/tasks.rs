@@ -63,6 +63,6 @@ impl<T> Future for AutoAbortJoinHandle<T> {
 
 impl<T> AutoAbortJoinHandle<Result<T, Exn>> {
     pub fn flattened_join(self) -> impl Future<Output = Result<T>> {
-        self.map(|res| res.and_then(|res| res))
+        self.map(Result::flatten)
     }
 }
