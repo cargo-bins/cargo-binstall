@@ -15,7 +15,6 @@ pub(super) use binstalk_types::{
     message,
 };
 pub(super) use compact_str::CompactString;
-pub(super) use tokio::task::JoinHandle;
 pub(super) use tracing::{debug, instrument, warn};
 
 static WARN_RATE_LIMIT_ONCE: Once = Once::new();

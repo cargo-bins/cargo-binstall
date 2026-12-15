@@ -86,7 +86,11 @@ where
 
 /// Extract the regular files, directories, symlinks and hard links of a tar
 /// archive.
-pub async fn extract_tar_based_stream<S, F>(stream: S, fs: F, fmt: TarBasedFmt) -> Result<F>
+pub fn extract_tar_based_stream<S, F>(
+    stream: S,
+    fs: F,
+    fmt: TarBasedFmt,
+) -> impl Future<Output = Result<F>>
 where
     S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
@@ -129,7 +133,6 @@ where
 
         Ok(())
     })
-    .await
 }
 
 /// Run `f` on a blocking thread, with the download as a reader and `fs` to
