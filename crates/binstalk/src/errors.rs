@@ -397,14 +397,13 @@ pub fn crate_errors(mut errors: Vec<Error>) -> Option<Error> {
         1 => errors.pop(),
         n => {
             // Other errors, such as a failed manifest update, are not crates.
-            let crates = errors
+            let msg = if errors
                 .iter()
-                .filter(|err| err.downcast_ref::<CrateContext>().is_some())
-                .count();
-            let msg = if crates == n {
+                .all(|err| err.downcast_ref::<CrateContext>().is_some())
+            {
                 message!("Failed to install {n} crates")
             } else {
-                message!("Failed with {n} errors, {crates} of them from crates")
+                message!("Failed with {n} errors")
             };
             Some(errors.into_iter().raise(msg).into())
         }
@@ -429,9 +428,6 @@ mod tests {
         let mut mixed = Vec::from(crates());
         mixed.push(err("manifest"));
         let mixed = crate_errors(mixed).unwrap();
-        assert_eq!(
-            mixed.to_string(),
-            "Failed with 3 errors, 2 of them from crates"
-        );
+        assert_eq!(mixed.to_string(), "Failed with 3 errors");
     }
 }
