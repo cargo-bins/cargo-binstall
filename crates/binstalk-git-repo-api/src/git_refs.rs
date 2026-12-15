@@ -12,10 +12,7 @@ use std::{
 };
 
 use binstalk_downloader::remote;
-use binstalk_types::{
-    errors::{OptionExt, Result},
-    message,
-};
+use binstalk_types::errors::{OptionExt, Result};
 use compact_str::CompactString;
 use gix_packetline::{
     PacketLineRef,
@@ -203,7 +200,7 @@ pub async fn list_tags(
         .await?;
     let response = check_http_status_and_header(response)?.bytes().await?;
 
-    let existing = parse_ls_refs(&response).ok_or_raise(|| message!("not an ls-refs response"))?;
+    let existing = parse_ls_refs(&response).ok_or_raise_simple_msg("not an ls-refs response")?;
 
     Ok(RepoTags {
         asked: tags,

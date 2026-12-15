@@ -174,8 +174,8 @@ impl Default for Telemetry {
 }
 
 /// The context of an I/O error on the settings file at `path`.
-fn io_error(path: &Path) -> impl FnOnce() -> Message + '_ {
-    move || message!("I/O error on settings file {}", path.display())
+fn io_error(path: &Path) -> Message {
+    message!("I/O error on settings file {}", path.display())
 }
 
 impl<M> Settings<M>
@@ -201,16 +201,17 @@ where
     }
 
     fn load(path: &Path) -> Result<Self> {
-        let parent = path
-            .parent()
-            .ok_or_raise(|| message!("settings file {} has no parent directory", path.display()))?;
-        fs::create_dir_all(parent).or_raise(io_error(path))?;
+        let parent = path.parent().ok_or_raise_msg(format_args!(
+            "settings file {} has no parent directory",
+            path.display()
+        ))?;
+        fs::create_dir_all(parent).or_raise_else(|| io_error(path))?;
 
         debug!(?path, "checking if settings file exists");
         if !path.exists() {
             debug!(?path, "trying to create new settings file");
 
-            let mut tempfile = NamedTempFile::new_in(parent).or_raise(io_error(path))?;
+            let mut tempfile = NamedTempFile::new_in(parent).or_raise_else(|| io_error(path))?;
             let settings = Self::default();
             settings.write(tempfile.as_file_mut(), path)?;
 
@@ -222,7 +223,7 @@ where
         debug!(?path, "loading binstall settings");
         let mut file = File::open(path)
             .and_then(FileLock::new_shared)
-            .or_raise(io_error(path))?;
+            .or_raise_else(|| io_error(path))?;
         let settings = Self::read_from_file(&mut file, path)?;
 
         debug!(?settings, "loaded binstall settings");
@@ -236,10 +237,10 @@ where
             .append(false)
             .open(path)
             .and_then(FileLock::new_exclusive)
-            .or_raise(io_error(path))?;
+            .or_raise_else(|| io_error(path))?;
         let mut settings = Self::read_from_file(&mut file, path)?;
         settings.telemetry = self.telemetry.clone();
-        file.rewind().or_raise(io_error(path))?;
+        file.rewind().or_raise_else(|| io_error(path))?;
         settings.write(&mut file, path)
     }
 
@@ -247,11 +248,11 @@ where
         // It may hold a mirror's credentials. Best effort: toml's own
         // copies while serializing aren't zeroed.
         let settings = Zeroizing::new(
-            toml::to_string_pretty(self).or_raise_err(message!("failed to write settings"))?,
+            toml::to_string_pretty(self).or_raise_simple_msg("failed to write settings")?,
         );
         file.write_all(settings.as_bytes())
             .and_then(|()| file.set_len(settings.len().try_into().unwrap()))
-            .or_raise(io_error(path))
+            .or_raise_else(|| io_error(path))
     }
 
     fn read_from_file(file: &mut File, path: &Path) -> Result<Self> {
@@ -259,11 +260,11 @@ where
         // file so that it doesn't grow, which would leave copies behind. Best
         // effort: toml's parsed values, and the whole file in its errors,
         // aren't zeroed.
-        let len = file.metadata().or_raise(io_error(path))?.len();
+        let len = file.metadata().or_raise_else(|| io_error(path))?.len();
         let mut settings =
             Zeroizing::new(String::with_capacity(len.try_into().unwrap_or_default()));
         file.read_to_string(&mut settings)
-            .or_raise(io_error(path))?;
+            .or_raise_else(|| io_error(path))?;
 
         // Only the line, not the text there: it may hold a mirror's
         // credentials.

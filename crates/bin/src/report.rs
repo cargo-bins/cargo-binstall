@@ -6,66 +6,26 @@ use binstalk::errors::{Error, Exit, Frame, Message};
 use miette::{Diagnostic, LabeledSpan, Severity, SourceCode};
 use ref_cast::RefCast;
 
-/// Renders an [`Error`] with miette, every frame of the tree becomes a
-/// [`Diagnostic`].
-pub struct Report(pub Error);
-
-impl Report {
-    fn root(&self) -> &FrameDiagnostic {
-        FrameDiagnostic::ref_cast(self.0.frame())
-    }
+/// The [`Diagnostic`] of `err`, every frame of the tree becoming one.
+pub fn diagnostic(err: &Error) -> &(dyn Diagnostic + 'static) {
+    FrameDiagnostic::ref_cast(err.frame())
 }
 
-impl fmt::Debug for Report {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
-    }
-}
+/// Renders `err` with miette's default handler, as [`miette::Report`] does.
+pub fn report(err: &Error) -> impl fmt::Debug + '_ {
+    struct Report<'a>(&'a Error);
 
-impl fmt::Display for Report {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.root(), f)
-    }
-}
-
-impl StdError for Report {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.root().source()
-    }
-}
-
-impl Diagnostic for Report {
-    fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        self.root().code()
+    impl fmt::Debug for Report<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            #[cfg(feature = "fancy-no-backtrace")]
+            let handler = miette::MietteHandler::new();
+            #[cfg(not(feature = "fancy-no-backtrace"))]
+            let handler = miette::DebugReportHandler::new();
+            miette::ReportHandler::debug(&handler, diagnostic(self.0), f)
+        }
     }
 
-    fn severity(&self) -> Option<Severity> {
-        self.root().severity()
-    }
-
-    fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        self.root().help()
-    }
-
-    fn url<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        self.root().url()
-    }
-
-    fn source_code(&self) -> Option<&dyn SourceCode> {
-        self.root().source_code()
-    }
-
-    fn labels(&self) -> Option<Box<dyn Iterator<Item = LabeledSpan> + '_>> {
-        self.root().labels()
-    }
-
-    fn related<'a>(&'a self) -> Option<Box<dyn Iterator<Item = &'a dyn Diagnostic> + 'a>> {
-        self.root().related()
-    }
-
-    fn diagnostic_source(&self) -> Option<&dyn Diagnostic> {
-        self.root().diagnostic_source()
-    }
+    Report(err)
 }
 
 /// A [`Diagnostic`] view of one [`Frame`].
@@ -239,7 +199,7 @@ mod tests {
         let mut out = String::new();
         GraphicalReportHandler::new_themed(GraphicalTheme::unicode_nocolor())
             .with_width(200)
-            .render_report(&mut out, &Report(err))
+            .render_report(&mut out, diagnostic(&err))
             .unwrap();
         out
     }

@@ -339,7 +339,7 @@ impl BinFile {
 
         let PackageFile { source, link_kind } = files
             .package_file(&archive_source_path)
-            .ok_or_raise(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
+            .ok_or_raise_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
 
         Ok(Self {
             base_name: format_compact!("{base_name}{binary_ext}"),

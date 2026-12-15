@@ -1,6 +1,14 @@
 #![allow(unused)]
 
-use std::{future::Future, sync::Once};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Once,
+    task::{Context, Poll},
+};
+
+use futures_util::FutureExt;
 
 pub(super) use binstalk_downloader::{
     download::{Download, ExtractDir, ExtractedFiles},
@@ -20,6 +28,12 @@ pub(super) use tracing::{debug, instrument, warn};
 static WARN_RATE_LIMIT_ONCE: Once = Once::new();
 static WARN_UNAUTHORIZED_ONCE: Once = Once::new();
 
+/// Warn with `msg`, which may span multiple lines, the first time `once` is
+/// called.
+fn warn_once(once: &Once, msg: fmt::Arguments<'_>) {
+    once.call_once(|| warn!("{msg}"));
+}
+
 /// Get the assets of `release` with the API, `Ok(None)` if there is no such
 /// release. Warns once when the API can't be used.
 pub(super) async fn get_gh_release_artifacts(
@@ -34,15 +48,21 @@ pub(super) async fn get_gh_release_artifacts(
 
         Err(err) => {
             if let Some(retry_after) = err.rate_limit() {
-                WARN_RATE_LIMIT_ONCE.call_once(|| {
-                    warn!("Your GitHub API token (if any) has reached its rate limit and cannot be used again until {retry_after:?}, so we will fallback to HEAD/GET on the url.");
-                    warn!("If you did not supply a github token, consider doing so: GitHub limits unauthorized users to 60 requests per hour per origin IP address.");
-                });
+                warn_once(
+                    &WARN_RATE_LIMIT_ONCE,
+                    format_args!(
+                        "Your GitHub API token (if any) has reached its rate limit and cannot be used again until {retry_after:?}, so we will fallback to HEAD/GET on the url.
+If you did not supply a github token, consider doing so: GitHub limits unauthorized users to 60 requests per hour per origin IP address."
+                    ),
+                );
             } else if err.is_unauthorized() {
-                WARN_UNAUTHORIZED_ONCE.call_once(|| {
-                    warn!("GitHub API somehow requires a token for the API access, so we will fallback to HEAD/GET on the url.");
-                    warn!("Please consider supplying a token to cargo-binstall to speedup resolution.");
-                });
+                warn_once(
+                    &WARN_UNAUTHORIZED_ONCE,
+                    format_args!(
+                        "GitHub API somehow requires a token for the API access, so we will fallback to HEAD/GET on the url.
+Please consider supplying a token to cargo-binstall to speedup resolution."
+                    ),
+                );
             }
 
             Err(err)
@@ -60,8 +80,11 @@ pub(super) async fn get_gh_release_artifacts(
 ///
 /// This function returns a future where its size should be at most size of
 /// 2-4 pointers.
-pub(super) async fn get_if_exists(client: &Client, url: &Url) -> Result<Option<GetResponse>> {
-    Box::pin(client.get_if_exists(url.clone())).await
+pub(super) fn get_if_exists<'a>(
+    client: &'a Client,
+    url: &Url,
+) -> impl Future<Output = Result<Option<GetResponse>>> + 'a {
+    Box::pin(client.get_if_exists(url.clone()))
 }
 
 #[derive(Debug)]
@@ -85,8 +108,18 @@ impl<T> Drop for AutoAbortJoinHandle<T> {
     }
 }
 
+impl<T> Future for AutoAbortJoinHandle<T> {
+    type Output = Result<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut Pin::into_inner(self).0)
+            .poll(cx)
+            .map(|res| res.map_err(Exn::from))
+    }
+}
+
 impl<T> AutoAbortJoinHandle<Result<T>> {
-    pub(super) async fn flattened_join(mut self) -> Result<T> {
-        (&mut self.0).await?
+    pub(super) fn flattened_join(self) -> impl Future<Output = Result<T>> {
+        self.map(|res| res.and_then(|res| res))
     }
 }

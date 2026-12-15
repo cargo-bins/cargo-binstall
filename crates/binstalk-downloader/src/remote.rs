@@ -31,7 +31,7 @@ mod certificate;
 pub use certificate::Certificate;
 
 mod dns_resolver;
-pub use dns_resolver::{DnsResolver, HickoryDnsError};
+pub use dns_resolver::{DnsResolver, HickoryDnsError, is_hickory_dns_error};
 
 mod client_builder;
 pub use client_builder::ClientBuilder;
@@ -67,7 +67,7 @@ const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
 /// credentials, query or fragment, see [`redact_url`].
 #[track_caller]
 pub fn parse_url(url: &str) -> Result<Url> {
-    Url::parse(url).or_raise(|| message!("Failed to parse url `{}`", redact_url(url)))
+    Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
 }
 
 /// A failed HTTP request, the [`ReqwestError`] or the status is attached as

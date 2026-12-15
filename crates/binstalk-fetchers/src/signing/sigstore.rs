@@ -40,7 +40,7 @@ impl SigstoreVerifier {
     ) -> Result<Self> {
         let bundle = Self::parse(bundle)?;
         let root = trusted_root(&bundle, client).await.map_err(|err| {
-            crate::invalid_signature(format_args!(
+            crate::invalid_signature(&format_args!(
                 "No trusted root for the Sigstore bundle: {err}"
             ))
         })?;
@@ -54,20 +54,20 @@ impl SigstoreVerifier {
 
     fn parse(bundle: &[u8]) -> Result<Bundle> {
         let bundle: Bundle = serde_json::from_slice(bundle).map_err(|err| {
-            crate::invalid_signature(format_args!(
+            crate::invalid_signature(&format_args!(
                 "Signature file is not a valid Sigstore bundle: {err}"
             ))
         })?;
         if let SignatureContent::DsseEnvelope(envelope) = &bundle.content {
             let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
                 .map_err(|err| {
-                    crate::invalid_signature(format_args!(
+                    crate::invalid_signature(&format_args!(
                         "Sigstore bundle has a malformed in-toto statement: {err}"
                     ))
                 })?;
             let predicate_type = statement.predicate_type;
             if predicate_type != SLSA_PROVENANCE {
-                return Err(crate::invalid_signature(format_args!(
+                return Err(crate::invalid_signature(&format_args!(
                     "Sigstore bundle is an attestation of {predicate_type:?}, not SLSA provenance ({SLSA_PROVENANCE})"
                 )));
             }
@@ -88,7 +88,7 @@ impl SigstoreVerifier {
         verify_bundle(&self.bundle, digest, policy, self.root)
             .map(|_| ())
             .map_err(|err| {
-                crate::invalid_signature(format_args!("Sigstore bundle does not verify: {err}"))
+                crate::invalid_signature(&format_args!("Sigstore bundle does not verify: {err}"))
             })
     }
 }

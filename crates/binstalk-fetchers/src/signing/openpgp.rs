@@ -55,7 +55,7 @@ impl OpenPgpVerifier {
     pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self> {
         trace!(key=?pubkey, "parsing OpenPGP public key");
         let mut certs = parse_certs(pubkey).map_err(|err| {
-            crate::invalid_signature(format_args!("Package public key is invalid: {err}"))
+            crate::invalid_signature(&format_args!("Package public key is invalid: {err}"))
         })?;
         // `pubkey` is trusted, so a revocation in it is enough. Revoked
         // subkeys are skipped by `signing_keys`.
@@ -68,13 +68,13 @@ impl OpenPgpVerifier {
         });
         if certs.is_empty() {
             return Err(crate::invalid_signature(
-                "All of the package's public keys are revoked",
+                &"All of the package's public keys are revoked",
             ));
         }
 
         trace!(?signature, "parsing OpenPGP signature");
         let signatures = parse_signatures(signature).map_err(|err| {
-            crate::invalid_signature(format_args!("Signature file is invalid: {err}"))
+            crate::invalid_signature(&format_args!("Signature file is invalid: {err}"))
         })?;
 
         let mut rejected = Vec::new();
@@ -94,7 +94,7 @@ impl OpenPgpVerifier {
             })
             .collect();
         if signatures.is_empty() {
-            return Err(crate::invalid_signature(format_args!(
+            return Err(crate::invalid_signature(&format_args!(
                 "No usable signature by the package's public keys{}{}",
                 if rejected.is_empty() { "" } else { ": " },
                 rejected.iter().format("; ")
@@ -525,9 +525,9 @@ impl OpenPgpDataVerifier<'_> {
         }
 
         Err(if rejected.is_empty() {
-            crate::invalid_signature("OpenPGP signature does not match the package")
+            crate::invalid_signature(&"OpenPGP signature does not match the package")
         } else {
-            crate::invalid_signature(format_args!(
+            crate::invalid_signature(&format_args!(
                 "OpenPGP signature is not accepted: {}",
                 rejected.iter().format("; ")
             ))

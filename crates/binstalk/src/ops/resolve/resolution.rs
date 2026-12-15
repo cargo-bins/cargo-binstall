@@ -21,7 +21,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     bins,
-    errors::{Exit, Result, ResultExt, bail, crate_context, message},
+    errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     fetchers::Found,
     manifests::crate_info::{CrateInfo, CrateSource},
     ops::Options,
@@ -373,7 +373,7 @@ impl ResolutionSource {
                 .get()
                 .await?
                 .configure_and_run(&mut cmd, |cmd| cmd.group_spawn())
-                .or_raise_err(Exit::Io)?;
+                .or_raise_io()?;
 
             debug!("Spawned command pid={:?}", child.id());
 
@@ -383,7 +383,7 @@ impl ResolutionSource {
             // left behind, such as `sccache` servers on Windows (which stay in
             // the job object).
             DropGuard::dismiss(child);
-            let status = status.or_raise_err(Exit::Io)?;
+            let status = status.or_raise_io()?;
             if status.success() {
                 info!("Cargo finished successfully");
                 Ok(())

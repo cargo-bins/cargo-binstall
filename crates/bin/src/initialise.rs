@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use binstalk::errors::{Exit, Result, ResultExt, bail, message};
+use binstalk::errors::{IoResultExt, Result, ResultExt, bail, message};
 use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::Manifests};
 use binstalk_types::TempDir;
 use home::cargo_home;
@@ -96,8 +96,8 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         ));
     };
 
-    fs::create_dir_all(&cargo_root).or_raise_err(Exit::Io)?;
-    fs::create_dir_all(&install_path).or_raise_err(Exit::Io)?;
+    fs::create_dir_all(&cargo_root).or_raise_io()?;
+    fs::create_dir_all(&install_path).or_raise_io()?;
 
     let manifests = if settings.track_installs && !custom_install_path {
         Some(Manifests::open_exclusive(&cargo_root)?)
@@ -111,8 +111,8 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     // some failure modes (e.g., out of space) before touching the existing
     // binaries. This directory will get cleaned up via RAII.
     let temp_dir = TempDir::with_prefix_in("cargo-binstall", &cargo_root)
-        .or_raise_err(Exit::Io)
-        .or_raise_err(message!("Creating a temporary directory failed."))?;
+        .or_raise_io()
+        .or_raise_simple_msg("Creating a temporary directory failed.")?;
 
     Ok(Init {
         cargo_config,

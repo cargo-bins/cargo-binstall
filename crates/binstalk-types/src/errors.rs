@@ -4,7 +4,7 @@
 //! type-erased [`Result`] and `?` converts any [`std::error::Error`] or
 //! [`Exn<E>`] into it while recording the caller location.
 //!
-//! Context is added with `.or_raise(|| message!(...))`; errors that callers
+//! Context is added with `.or_raise_msg(format_args!(...))`; errors that callers
 //! do recover from keep their own type and are looked up with
 //! [`FrameExt::find`].
 
@@ -24,23 +24,35 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// Unlike [`exn::ResultExt`], the result is always type-erased, so it can be
 /// returned directly from a function returning [`Result`].
-pub trait ResultExt<T> {
+pub trait ResultExt<T>: Sized {
     /// Raise the error of `self` as a child of `err()`.
     ///
     /// `err` is only called on error, use it when creating the parent error
-    /// costs something, e.g. a [`message!`](crate::message) with arguments.
-    fn or_raise<A, F>(self, err: F) -> Result<T>
+    /// costs something.
+    fn or_raise_else<A, F>(self, err: F) -> Result<T>
     where
         A: StdError + Send + Sync + 'static,
         F: FnOnce() -> A;
 
     /// Raise the error of `self` as a child of `err`.
     ///
-    /// Use it when `err` is free to create, e.g. an `Exit` code or a
-    /// [`message!`](crate::message) of a string literal.
+    /// Use it when `err` is free to create, e.g. an `Exit` code.
     fn or_raise_err<A>(self, err: A) -> Result<T>
     where
         A: StdError + Send + Sync + 'static;
+
+    /// Raise the error of `self` as a child of a [`Message`] of `msg`, only
+    /// formatted on error, e.g. `.or_raise_msg(format_args!("Failed to read {}", path.display()))`.
+    #[track_caller]
+    fn or_raise_msg(self, msg: fmt::Arguments<'_>) -> Result<T> {
+        self.or_raise_else(|| Message::from_args(msg))
+    }
+
+    /// Raise the error of `self` as a child of a [`Message`] of `msg`.
+    #[track_caller]
+    fn or_raise_simple_msg(self, msg: &'static str) -> Result<T> {
+        self.or_raise_err(Message::from_static(msg))
+    }
 }
 
 impl<T, E> ResultExt<T> for std::result::Result<T, E>
@@ -48,7 +60,7 @@ where
     Error: From<E>,
 {
     #[track_caller]
-    fn or_raise<A, F>(self, err: F) -> Result<T>
+    fn or_raise_else<A, F>(self, err: F) -> Result<T>
     where
         A: StdError + Send + Sync + 'static,
         F: FnOnce() -> A,
@@ -74,16 +86,28 @@ where
 }
 
 /// Turn `None` into an error, returning the type-erased [`Result`].
-pub trait OptionExt<T> {
-    fn ok_or_raise<A, F>(self, err: F) -> Result<T>
+pub trait OptionExt<T>: Sized {
+    fn ok_or_raise_else<A, F>(self, err: F) -> Result<T>
     where
         A: StdError + Send + Sync + 'static,
         F: FnOnce() -> A;
+
+    /// Turn `None` into a [`Message`] of `msg`, only formatted if `None`.
+    #[track_caller]
+    fn ok_or_raise_msg(self, msg: fmt::Arguments<'_>) -> Result<T> {
+        self.ok_or_raise_else(|| Message::from_args(msg))
+    }
+
+    /// Turn `None` into a [`Message`] of `msg`.
+    #[track_caller]
+    fn ok_or_raise_simple_msg(self, msg: &'static str) -> Result<T> {
+        self.ok_or_raise_else(|| Message::from_static(msg))
+    }
 }
 
 impl<T> OptionExt<T> for Option<T> {
     #[track_caller]
-    fn ok_or_raise<A, F>(self, err: F) -> Result<T>
+    fn ok_or_raise_else<A, F>(self, err: F) -> Result<T>
     where
         A: StdError + Send + Sync + 'static,
         F: FnOnce() -> A,
@@ -273,9 +297,13 @@ impl StdError for IoCarrier {
     }
 }
 
-/// Wrap `err` in an [`io::Error`], to be recovered by [`from_io`].
-pub fn into_io(err: impl Into<Error>) -> io::Error {
-    io::Error::other(IoCarrier(err.into()))
+/// Wrap `err` in an [`io::Error`], to be recovered by [`from_io`]. An
+/// [`io::Error`] is returned as it is.
+pub fn into_io<E: Into<Error> + 'static>(err: E) -> io::Error {
+    match castaway::cast!(err, io::Error) {
+        Ok(err) => err,
+        Err(err) => io::Error::other(IoCarrier(err.into())),
+    }
 }
 
 /// Recover the [`Error`] wrapped by [`into_io`], or wrap `err` itself.
@@ -284,6 +312,45 @@ pub fn from_io(err: io::Error) -> Error {
     match err.downcast::<IoCarrier>() {
         Ok(carrier) => carrier.0,
         Err(err) => Exn::from(err),
+    }
+}
+
+/// [`into_io`] as a method.
+pub trait IntoIo {
+    fn into_io(self) -> io::Error;
+}
+
+impl<E: Into<Error> + 'static> IntoIo for E {
+    fn into_io(self) -> io::Error {
+        into_io(self)
+    }
+}
+
+/// [`from_io`] as a method, of an [`io::Error`] or its [`io::Result`].
+pub trait IntoExn {
+    type Output;
+
+    fn into_exn(self) -> Self::Output;
+}
+
+impl IntoExn for io::Error {
+    type Output = Error;
+
+    #[track_caller]
+    fn into_exn(self) -> Error {
+        from_io(self)
+    }
+}
+
+impl<T> IntoExn for io::Result<T> {
+    type Output = Result<T>;
+
+    #[track_caller]
+    fn into_exn(self) -> Result<T> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(err) => Err(from_io(err)),
+        }
     }
 }
 

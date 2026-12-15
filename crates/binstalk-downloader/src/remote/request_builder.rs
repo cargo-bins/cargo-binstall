@@ -3,12 +3,12 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+#[cfg(feature = "json")]
+use binstalk_types::errors::ResultExt;
 use binstalk_types::{
     SecretString,
     errors::{Exn, Result},
 };
-#[cfg(feature = "json")]
-use binstalk_types::{errors::ResultExt, message};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
 use reqwest::{
@@ -188,17 +188,17 @@ impl Response {
     where
         T: serde::de::DeserializeOwned,
     {
-        use futures_util::FutureExt;
+        use futures_util::{FutureExt, future};
 
         /// Not generic, so that reading the body is compiled once for
         /// every `T`.
-        async fn bytes_of_success(response: Response) -> Result<Bytes> {
-            response.error_for_status()?.bytes().await
+        fn bytes_of_success(response: Response) -> impl Future<Output = Result<Bytes>> {
+            future::ready(response.error_for_status()).and_then(Response::bytes)
         }
 
         bytes_of_success(self).map(|bytes| {
             serde_json::from_slice(&bytes?)
-                .or_raise_err(message!("Failed to parse http response body as Json"))
+                .or_raise_simple_msg("Failed to parse http response body as Json")
         })
     }
 }

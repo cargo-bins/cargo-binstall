@@ -8,7 +8,7 @@ use std::{
 use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
-    errors::{Exit, Exn, FrameExt, IteratorExt, Result, ResultExt, crate_errors, message},
+    errors::{Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, crate_errors, message},
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
@@ -405,15 +405,10 @@ pub fn install_crates(
                 }
             }
 
-            match (crate_errors(errors), manifest_update_res) {
-                (None, Ok(())) => Ok(()),
-                (None, Err(err)) => Err(err),
-                (Some(err), Ok(())) => Err(err),
-                (Some(err), Err(manifest_update_err)) => Err([err, manifest_update_err]
-                    .into_iter()
-                    .raise(message!("Failed to install crates and update manifests"))
-                    .into()),
+            if let Err(err) = manifest_update_res {
+                errors.push(err);
             }
+            crate_errors(errors).map_or(Ok(()), Err)
         })
     } else {
         AutoAbortJoinHandle::spawn(async move {
@@ -471,8 +466,8 @@ pub fn install_crates(
 fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
     use std::io::{Read, Seek};
 
-    let mut file = fs::File::open(path).or_raise_err(Exit::Io)?;
-    let file_format = FileFormat::from_reader(&mut file).or_raise_err(Exit::Io)?;
+    let mut file = fs::File::open(path).or_raise_io()?;
+    let file_format = FileFormat::from_reader(&mut file).or_raise_io()?;
 
     let open_cert = match file_format {
         FileFormat::PemCertificate => Certificate::from_pem,
@@ -488,10 +483,10 @@ fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
     };
 
     // Move file back to its head
-    file.rewind().or_raise_err(Exit::Io)?;
+    file.rewind().or_raise_io()?;
 
     let mut buffer = Vec::with_capacity(200);
-    file.read_to_end(&mut buffer).or_raise_err(Exit::Io)?;
+    file.read_to_end(&mut buffer).or_raise_io()?;
 
     open_cert(&buffer).or_raise_err(Exit::Fetch).map(Some)
 }
@@ -693,8 +688,8 @@ pub fn self_install(mut args: Args) -> Result<()> {
         assert!(dest.set_extension("exe"));
     }
 
-    let current_exe = env::current_exe().or_raise_err(Exit::Io)?;
-    atomic_install(&current_exe, &dest).or_raise_err(Exit::Io)?;
+    let current_exe = env::current_exe().or_raise_io()?;
+    atomic_install(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
         manifests.update(vec![CrateInfo {

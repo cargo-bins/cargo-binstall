@@ -10,10 +10,7 @@ use std::{
 };
 
 use binstalk_downloader::{download::Download, remote};
-use binstalk_types::{
-    errors::{Exn, OptionExt, Result, ResultExt, bail},
-    message,
-};
+use binstalk_types::errors::{Exn, OptionExt, Result, ResultExt, bail};
 use compact_str::{CompactString, ToCompactString, format_compact};
 use tracing::{Level, instrument, warn};
 use url::Url;
@@ -218,6 +215,13 @@ impl GhApiClient {
         }
     }
 
+    /// The token, [`GhApiError::Unauthorized`] if there is none.
+    #[track_caller]
+    fn require_auth_token(&self) -> Result<&str> {
+        self.get_auth_token()
+            .ok_or_raise_else(|| GhApiError::Unauthorized)
+    }
+
     /// [`git_refs::list_tags`] for a private repository on github.com,
     /// authenticated with the token: GitHub's git server takes it as the
     /// password of HTTP Basic authentication.
@@ -228,9 +232,7 @@ impl GhApiClient {
         GhRepo { owner, repo }: &GhRepo,
         tags: HashSet<CompactString>,
     ) -> Result<git_refs::RepoTags> {
-        let token = self
-            .get_auth_token()
-            .ok_or_raise(|| GhApiError::Unauthorized)?;
+        let token = self.require_auth_token()?;
 
         let mut url =
             Url::parse("https://github.com/").expect("Literal provided must be a valid url");
@@ -266,13 +268,13 @@ impl GhApiClient {
                 Err(err) if err.is_unauthorized() => {
                     self.0.is_auth_token_valid.store(false, Relaxed);
                 }
-                res => return res.or_raise_err(message!("GraphQL API")),
+                res => return res.or_raise_simple_msg("GraphQL API"),
             }
         }
 
         restful_func(&self.0.client, data, self.get_auth_token())
             .await
-            .or_raise_err(message!("Restful API"))
+            .or_raise_simple_msg("Restful API")
     }
 
     #[instrument(skip(self), ret(level = Level::DEBUG))]
@@ -354,9 +356,7 @@ impl GhApiClient {
         tags: &[CompactString],
     ) -> Result<Vec<Result<Option<ReleaseArtifacts>>>> {
         self.check_retry_after()?;
-        let auth_token = self
-            .get_auth_token()
-            .ok_or_raise(|| GhApiError::Unauthorized)?;
+        let auth_token = self.require_auth_token()?;
 
         let releases = release_artifacts::fetch_releases_artifacts_graphql_api(
             &self.0.client,
@@ -429,7 +429,7 @@ impl GhApiClient {
             Err(err) if err.is_not_found() => Ok(Vec::new()),
             Err(err) => {
                 self.note_error(&err);
-                Err(err).or_raise_err(message!("Restful API"))
+                Err(err).or_raise_simple_msg("Restful API")
             }
         }
     }
@@ -453,9 +453,7 @@ impl GhApiClient {
     ) -> Result<Download<'static>> {
         self.check_retry_after()?;
 
-        let Some(auth_token) = self.get_auth_token() else {
-            bail!(GhApiError::Unauthorized);
-        };
+        let auth_token = self.require_auth_token()?;
 
         let response = self
             .0

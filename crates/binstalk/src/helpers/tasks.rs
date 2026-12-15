@@ -5,6 +5,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use futures_util::FutureExt;
 use tokio::task::JoinHandle;
 
 use crate::errors::{Exit, Exn, Result, ResultExt};
@@ -61,7 +62,7 @@ impl<T> Future for AutoAbortJoinHandle<T> {
 }
 
 impl<T> AutoAbortJoinHandle<Result<T, Exn>> {
-    pub async fn flattened_join(self) -> Result<T> {
-        self.await?
+    pub fn flattened_join(self) -> impl Future<Output = Result<T>> {
+        self.map(|res| res.and_then(|res| res))
     }
 }

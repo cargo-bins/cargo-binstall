@@ -377,6 +377,7 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "either",
+ "futures-util",
  "itertools",
  "jobslot",
  "leon",
@@ -461,6 +462,7 @@ dependencies = [
  "digest 0.10.7",
  "directories",
  "either",
+ "futures-util",
  "httpdate",
  "itertools",
  "jiff",
@@ -559,6 +561,7 @@ name = "binstalk-types"
 version = "0.13.0"
 dependencies = [
  "cargo-platform",
+ "castaway",
  "compact_str",
  "exn",
  "indexmap",

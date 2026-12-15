@@ -3,10 +3,10 @@ use std::{future::Future, io, pin::Pin};
 use async_compression::tokio::bufread;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
-use binstalk_types::errors::{Result, from_io, into_io};
+use binstalk_types::errors::{IntoExn, IntoIo, Result};
 
 use super::{
     CompressionFmt, TarBasedFmt,
@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     download::zip_extraction::do_extract_zip,
-    utils::{StreamReadable, extract_with_blocking_task},
+    utils::{StreamReadable, extract_with_blocking_task, stream_reader},
 };
 
 /// Write the download as the single file `name` in `fs`.
@@ -46,7 +46,7 @@ where
 {
     debug!("Decompressing {fmt} stream");
 
-    let reader = StreamReader::new(stream.map(|res| res.map_err(into_io)));
+    let reader = stream_reader(stream);
 
     // A file made by concatenating compressed streams, which `cat a.gz b.gz`
     // gives and parallel compressors such as pigz and pbzip2 write, is still
@@ -66,12 +66,7 @@ where
         CompressionFmt::Zst => decoder!(ZstdDecoder),
     };
 
-    extract_bin(
-        ReaderStream::new(decoder).map(|res| res.map_err(from_io)),
-        fs,
-        name,
-    )
-    .await
+    extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name).await
 }
 
 pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F>
@@ -86,7 +81,7 @@ where
 
         debug!("Decompressing from zip archive");
 
-        do_extract_zip(spool, fs).map_err(into_io)
+        do_extract_zip(spool, fs).map_err(IntoIo::into_io)
     })
     .await
 }

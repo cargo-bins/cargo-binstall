@@ -17,7 +17,10 @@ use url::Url;
 
 use crate::{
     DesiredTargets, bins,
-    errors::{Exit, Exn, FrameExt, Result, ResultExt, bail, crate_context, is_user_abort, message},
+    errors::{
+        Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
+        message,
+    },
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
         cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
@@ -522,7 +525,7 @@ impl PackageInfo {
                     let reference = reference.clone();
                     let name = name.clone();
                     move || {
-                        let dir = binstalk_types::TempDir::new().or_raise_err(Exit::Io)?;
+                        let dir = binstalk_types::TempDir::new().or_raise_io()?;
                         let repo = GitRepository::shallow_clone_reference(
                             git_url,
                             dir.as_ref(),
@@ -709,7 +712,7 @@ fn exact_version_req(version_req: &VersionReq) -> Option<Version> {
 fn path_source_url(manifest_path: &Path) -> Result<Url> {
     // Like cargo, without resolving symlinks.
     let mut path = std::path::absolute(manifest_path)
-        .or_raise_err(Exit::Io)?
+        .or_raise_io()?
         .normalize();
     if path.is_file() {
         path.pop();

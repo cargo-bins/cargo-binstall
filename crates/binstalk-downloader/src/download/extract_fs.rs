@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use binstalk_types::errors::IntoIo;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 use tracing::warn;
@@ -200,9 +201,10 @@ impl ExtractFs for ExtractDir {
 
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
         if self.files_written == self.max_files.get() {
-            return Err(binstalk_types::errors::into_io(super::TooManyFiles {
+            return Err(super::TooManyFiles {
                 limit: self.max_files.get(),
-            }));
+            }
+            .into_io());
         }
         if self.files_written == 0 {
             fs::create_dir_all(&self.root)?;
@@ -322,7 +324,10 @@ pub(super) mod mem {
 
 #[cfg(test)]
 mod tests {
-    use binstalk_types::{LinkKind, PackageFiles, TempDir, errors::FrameExt};
+    use binstalk_types::{
+        LinkKind, PackageFiles, TempDir,
+        errors::{FrameExt, IntoExn},
+    };
 
     use super::*;
 
@@ -426,7 +431,7 @@ mod tests {
         }
         let err = dir.write_file(&name("3"), &mut &b""[..]).unwrap_err();
         assert!(matches!(
-            binstalk_types::errors::from_io(err).find::<crate::download::TooManyFiles>(),
+            err.into_exn().find::<crate::download::TooManyFiles>(),
             Some(crate::download::TooManyFiles { limit: 3 })
         ));
     }

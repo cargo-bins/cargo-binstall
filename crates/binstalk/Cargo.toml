@@ -25,6 +25,7 @@ detect-targets = { version = "0.1.100", path = "../detect-targets", features = [
     "tracing",
 ] }
 either = "1.11.0"
+futures-util = "0.3.30"
 itertools = "0.15.0"
 jobslot = { version = "0.2.11", features = ["tokio"] }
 leon = "3.0.0"

@@ -1,7 +1,4 @@
-use binstalk_types::{
-    errors::{Result, ResultExt},
-    message,
-};
+use binstalk_types::errors::{Result, ResultExt};
 
 use super::{Mirror, UnpackLimit, proxy::libcurl_proxy_url};
 
@@ -39,7 +36,7 @@ impl ClientBuilder {
         }
 
         // Not in the message: the proxy may have a password in it.
-        let proxy = libcurl_proxy_url(proxy).or_raise_err(message!("invalid proxy URL"))?;
+        let proxy = libcurl_proxy_url(proxy).or_raise_simple_msg("invalid proxy URL")?;
         let proxy = reqwest::Proxy::all(proxy)?.no_proxy(reqwest::NoProxy::from_env());
 
         // `ClientBuilder::proxy` also turns off reqwest's default proxies,

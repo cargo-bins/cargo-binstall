@@ -296,7 +296,7 @@ mod test {
 
             // Not cached: the next crate tries again.
             let err = context
-                .extract_once(id, &dst, async |_| Err(crate::invalid_signature("test")))
+                .extract_once(id, &dst, async |_| Err(crate::invalid_signature(&"test")))
                 .await
                 .unwrap_err();
             assert!(err.find::<crate::InvalidSignature>().is_some(), "{err:?}");

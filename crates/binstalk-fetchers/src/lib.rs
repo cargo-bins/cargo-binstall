@@ -75,7 +75,7 @@ pub struct InvalidPkgFmtError {
 pub struct InvalidSignature(Box<str>);
 
 #[track_caller]
-fn invalid_signature(reason: impl fmt::Display) -> Exn {
+fn invalid_signature(reason: &dyn fmt::Display) -> Exn {
     Exn::from(InvalidSignature(reason.to_string().into()))
 }
 

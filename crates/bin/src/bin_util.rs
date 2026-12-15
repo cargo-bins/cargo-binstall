@@ -1,18 +1,16 @@
 use std::{
-    error::Error as StdError,
-    iter,
     process::{ExitCode, Termination},
     time::Duration,
 };
 
 use binstalk::{
-    errors::{Error, Exit, Frame, Result, ResultExt, exit_code},
-    helpers::{remote::HickoryDnsError, tasks::AutoAbortJoinHandle},
+    errors::{Error, Exit, IoResultExt, Result, exit_code},
+    helpers::{remote::is_hickory_dns_error, tasks::AutoAbortJoinHandle},
 };
 use tokio::runtime::Runtime;
 use tracing::{error, info, warn};
 
-use crate::{report::Report, signal::cancel_on_user_sig_term};
+use crate::{report::report, signal::cancel_on_user_sig_term};
 
 pub enum MainExit {
     Success(Option<Duration>),
@@ -36,11 +34,10 @@ impl Termination for MainExit {
                     return code;
                 }
 
-                let hickory_dns_failed = is_hickory_dns_error(err.frame());
                 error!("Fatal error:");
-                println!("{:?}", miette::Report::new(Report(err)));
+                println!("{:?}", report(&err));
 
-                if hickory_dns_failed {
+                if is_hickory_dns_error(err.frame()) {
                     println!(
                         "The built-in hickory-dns resolver could not resolve a hostname. If other programs \
                         on this machine can, retry with `--dns system` (or `BINSTALL_DNS=system`) to use \
@@ -52,14 +49,6 @@ impl Termination for MainExit {
             }
         }
     }
-}
-
-/// Whether hickory-dns failed anywhere in `frame`. It is in the `source()`
-/// chain of the HTTP error, which the tree keeps only as text.
-fn is_hickory_dns_error(frame: &Frame) -> bool {
-    let error: &(dyn StdError + 'static) = frame.error();
-    iter::successors(Some(error), |&err| err.source()).any(|err| err.is::<HickoryDnsError>())
-        || frame.children().iter().any(is_hickory_dns_error)
 }
 
 impl MainExit {
@@ -77,7 +66,7 @@ impl MainExit {
 pub fn run_tokio_main(
     f: impl FnOnce() -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
 ) -> Result<()> {
-    let rt = Runtime::new().or_raise_err(Exit::Io)?;
+    let rt = Runtime::new().or_raise_io()?;
     let _guard = rt.enter();
 
     if let Some(handle) = f()? {

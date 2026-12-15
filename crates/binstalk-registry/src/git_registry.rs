@@ -12,7 +12,6 @@ use binstalk_downloader::remote::{Client, parse_url};
 use binstalk_types::{
     TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
-    message,
 };
 use compact_str::{CompactString, ToCompactString};
 use fs_lock::FileLock;
@@ -108,8 +107,8 @@ impl GitIndex {
             let _lock = dir.lock()?;
             let config = repo
                 .get_entry_data_by_ref_and_path(dir.reference(), "config.json")
-                .or_raise_err(message!("Failed to read git index"))?
-                .ok_or_raise(|| message!("config.json not found in repository `{url}`"))?;
+                .or_raise_simple_msg("Failed to read git index")?
+                .ok_or_raise_msg(format_args!("config.json not found in repository `{url}`"))?;
 
             json_from_slice(&config)?
         };
@@ -165,9 +164,9 @@ fn clone_to_tempdir(
 ) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
     let repo = Repository::init(tempdir.path())
-        .or_raise_err(message!("Failed to shallow clone git repository"))?;
+        .or_raise_simple_msg("Failed to shallow clone git repository")?;
     repo.fetch_head(url.clone(), true, Some(cancellation_token))
-        .or_raise_err(message!("Failed to shallow clone git repository"))?;
+        .or_raise_simple_msg("Failed to shallow clone git repository")?;
 
     Ok((IndexDir::Temp(tempdir), repo))
 }
@@ -234,10 +233,10 @@ fn open_cargo_clone(
     }
 
     fs::create_dir_all(&shallow)?;
-    let repo = Repository::init(&shallow)
-        .or_raise_err(message!("Failed to shallow clone git repository"))?;
+    let repo =
+        Repository::init(&shallow).or_raise_simple_msg("Failed to shallow clone git repository")?;
     repo.fetch_head(url.clone(), true, Some(cancellation_token))
-        .or_raise_err(message!("Failed to shallow clone git repository"))?;
+        .or_raise_simple_msg("Failed to shallow clone git repository")?;
 
     Ok(Some(repo))
 }
@@ -254,7 +253,7 @@ fn fetch_existing(
     let shallow = repo.is_shallow()?;
     if repo
         .fetch_head(url.clone(), shallow, Some(cancellation_token))
-        .or_raise_err(message!("Failed to fetch git repository"))?
+        .or_raise_simple_msg("Failed to fetch git repository")?
     {
         maybe_gc(&repo);
     }
@@ -491,8 +490,8 @@ impl GitRegistry {
         path.push(&*crate_name.to_lowercase());
         let crate_versions = repo
             .get_entry_data_by_ref_and_path(reference, path)
-            .or_raise_err(message!("Failed to read git index"))?
-            .ok_or_raise(|| not_found(crate_name))?;
+            .or_raise_simple_msg("Failed to read git index")?
+            .ok_or_raise_else(|| not_found(crate_name))?;
 
         MatchedVersion::find(
             &mut JsonDeserializer::from_slice(&crate_versions).into_iter(),

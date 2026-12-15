@@ -140,7 +140,7 @@ impl GithubAttestationsVerifier {
             }
         }
 
-        Err(crate::invalid_signature(format_args!(
+        Err(crate::invalid_signature(&format_args!(
             "None of the {} GitHub attestations of the package is valid and made by {}/{}: {}",
             reasons.len(),
             repo.owner,

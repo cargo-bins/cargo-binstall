@@ -11,7 +11,6 @@ use std::{
 use binstalk_types::{
     SecretString,
     errors::{Result, ResultExt},
-    message,
 };
 use compact_str::CompactString;
 use thiserror::Error;
@@ -280,13 +279,13 @@ impl Netrc {
             Ok(netrc) => Zeroizing::new(netrc),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => {
-                return Err(err).or_raise(|| message!("Failed to read {}", path.display()));
+                return Err(err).or_raise_msg(format_args!("Failed to read {}", path.display()));
             }
         };
         // Only where it is: the text may be a secret.
         let netrc =
-            str::from_utf8(&netrc).or_raise(|| message!("{} is not UTF-8", path.display()))?;
-        Self::parse(netrc).or_raise(|| message!("{} is invalid", path.display()))
+            str::from_utf8(&netrc).or_raise_msg(format_args!("{} is not UTF-8", path.display()))?;
+        Self::parse(netrc).or_raise_msg(format_args!("{} is invalid", path.display()))
     }
 
     /// As for curl, lines starting with `#` are comments, a value may be

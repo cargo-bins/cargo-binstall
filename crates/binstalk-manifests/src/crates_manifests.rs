@@ -1,9 +1,6 @@
 use std::{collections::BTreeMap, fs, io::Seek, path::Path};
 
-use binstalk_types::{
-    errors::{Exn, Result, ResultExt},
-    message,
-};
+use binstalk_types::errors::{Exn, Result, ResultExt};
 use fs_lock::FileLock;
 use tracing::warn;
 
@@ -56,7 +53,7 @@ impl Manifests {
         let metadata_path = binstall_dir.join("crates-v1.json");
 
         let binstall = BinstallCratesV1Records::load_from_path(&metadata_path)
-            .or_raise_err(message!("failed to parse binstall crates-v1 manifest"))?;
+            .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
 
         // Read cargo_install_v1_metadata
         let manifest_path = cargo_roots.join(".crates.toml");
@@ -66,7 +63,7 @@ impl Manifests {
         let (installed_crates, installed_crates_details) =
             CratesToml::load_from_reader(&mut cargo_crates_v1)
                 .and_then(CratesToml::collect_into_crates_details)
-                .or_raise_err(message!("failed to parse cargo v1 manifest"))?;
+                .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         // Read cargo_install_v2_metadata.
         //
@@ -162,7 +159,7 @@ impl Manifests {
         if !pruned.is_empty() {
             self.binstall
                 .overwrite()
-                .or_raise_err(message!("failed to parse binstall crates-v1 manifest"))?;
+                .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
         }
 
         Ok(pruned)
@@ -172,12 +169,12 @@ impl Manifests {
         self.rewind_cargo_crates_v1()?;
 
         let v1 = CratesToml::append_to_file_and_get(&mut self.cargo_crates_v1, &metadata_vec)
-            .or_raise_err(message!("failed to parse cargo v1 manifest"))?;
+            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         if let Some((file, v2)) = &mut self.cargo_crates_v2 {
             v2.update(&metadata_vec, &v1);
             v2.write_to_file(file)
-                .or_raise_err(message!("failed to write cargo v2 manifest"))?;
+                .or_raise_simple_msg("failed to write cargo v2 manifest")?;
         }
 
         // Automatically prune uninstalled and version-drifted records
@@ -191,7 +188,7 @@ impl Manifests {
         }
         self.binstall
             .overwrite()
-            .or_raise_err(message!("failed to parse binstall crates-v1 manifest"))?;
+            .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
 
         Ok(())
     }

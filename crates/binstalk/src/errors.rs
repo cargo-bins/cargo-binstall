@@ -7,7 +7,7 @@
 //! An error that ends the program is tagged with an [`Exit`], which decides
 //! the exit code of cargo-binstall and the diagnostic code shown to the user.
 
-use std::process;
+use std::{io, process};
 
 use compact_str::CompactString;
 use strum::EnumProperty as _;
@@ -338,6 +338,18 @@ impl Exit {
     #[track_caller]
     pub fn with(self, message: Message) -> Error {
         Exn::new(message).raise(self).into()
+    }
+}
+
+/// Tag an I/O error with [`Exit::Io`].
+pub trait IoResultExt<T> {
+    fn or_raise_io(self) -> Result<T>;
+}
+
+impl<T> IoResultExt<T> for io::Result<T> {
+    #[track_caller]
+    fn or_raise_io(self) -> Result<T> {
+        self.or_raise_err(Exit::Io)
     }
 }
 

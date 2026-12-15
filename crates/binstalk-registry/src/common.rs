@@ -56,7 +56,7 @@ async fn parse_manifest(
     let mut manifest_visitor = ManifestVisitor::new(format!("{crate_name}-{version}").into());
 
     let checksum = decode_base16(cksum.as_bytes())
-        .or_raise_err(message!("Failed to parse checksum encoded in hex"))?;
+        .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
     Download::from_response_with_data_verifier(
@@ -65,7 +65,7 @@ async fn parse_manifest(
     )
     .and_visit_tar(TarBasedFmt::Tgz, &mut manifest_visitor)
     .await
-    .or_raise_err(message!("Failed to download crate"))?;
+    .or_raise_simple_msg("Failed to download crate")?;
 
     let actual = digest.0.finalize();
     if actual[..] != checksum[..] {
@@ -170,8 +170,7 @@ pub(super) fn render_dl_template(
     (c1, c2): &(CompactString, Option<CompactString>),
     MatchedVersion { version, cksum, .. }: &MatchedVersion,
 ) -> Result<String> {
-    let template =
-        Template::parse(dl_template).or_raise_err(message!("Failed to parse dl config"))?;
+    let template = Template::parse(dl_template).or_raise_simple_msg("Failed to parse dl config")?;
     if template.keys().next().is_some() {
         let mut crate_prefix = c1.clone();
         if let Some(c2) = c2 {
@@ -206,7 +205,7 @@ pub(super) fn render_dl_template(
                 version,
                 cksum,
             })
-            .or_raise_err(message!("Failed to render dl config"))?)
+            .or_raise_simple_msg("Failed to render dl config")?)
     } else {
         Ok(format!("{dl_template}/{crate_name}/{version}/download"))
     }

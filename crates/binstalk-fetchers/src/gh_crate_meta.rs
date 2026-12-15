@@ -574,12 +574,12 @@ fn sigstore_signer<'a>(
 ) -> Result<(String, &'a str)> {
     let (Some(identity), Some(issuer)) = (&config.identity, &config.issuer) else {
         return Err(crate::invalid_signature(
-            "Sigstore signing requires both `identity` and `issuer`",
+            &"Sigstore signing requires both `identity` and `issuer`",
         ));
     };
     let identity = parse_template(identity)?
         .render(&context(fetcher, resolved))
-        .or_raise_err(message!("Failed to render template"))?;
+        .or_raise_simple_msg("Failed to render template")?;
     Ok((identity, issuer))
 }
 
@@ -1056,7 +1056,7 @@ impl fmt::Debug for Context<'_> {
 
 #[track_caller]
 fn parse_template(template: &str) -> Result<Template<'_>> {
-    Template::parse(template).or_raise_err(message!("Failed to parse template"))
+    Template::parse(template).or_raise_simple_msg("Failed to parse template")
 }
 
 impl leon::Values for Context<'_> {
@@ -1139,7 +1139,7 @@ impl<'c> Context<'c> {
         debug!(?template, context=?self, "render url template");
         let url = template
             .render(self)
-            .or_raise_err(message!("Failed to render template"))?;
+            .or_raise_simple_msg("Failed to render template")?;
         parse_url(&url)
     }
 

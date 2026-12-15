@@ -1,6 +1,6 @@
 use std::{borrow::Cow, path::Path};
 
-use binstalk::errors::{FrameExt, Result, ResultExt, message};
+use binstalk::errors::{FrameExt, Result, ResultExt};
 use binstalk::helpers::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
 use tracing::{info, warn};
@@ -28,7 +28,7 @@ pub(crate) fn load(
         .drain(..)
         .map(|mirror| mirror.parse())
         .collect::<Result<Vec<_>, MirrorError>>()
-        .or_raise_err(message!("invalid `--mirror` or `BINSTALL_MIRRORS`"))?;
+        .or_raise_simple_msg("invalid `--mirror` or `BINSTALL_MIRRORS`")?;
 
     let path = args
         .settings
@@ -67,7 +67,7 @@ pub(crate) fn load(
         ));
         settings
             .save_to_path(&path)
-            .or_raise_err(message!("Saving the settings failed."))?;
+            .or_raise_simple_msg("Saving the settings failed.")?;
         info!(path=?path, "Settings saved");
     }
 

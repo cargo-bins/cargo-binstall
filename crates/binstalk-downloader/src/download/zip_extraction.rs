@@ -4,10 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use binstalk_types::{
-    errors::{Result, ResultExt},
-    message,
-};
+use binstalk_types::errors::{Result, ResultExt};
 use rc_zip_sync::{ReadZip, rc_zip::parse::EntryKind};
 use tracing::warn;
 
@@ -18,7 +15,7 @@ const MAX_LINK_TARGET: u64 = 4096;
 pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<()> {
     for entry in f
         .read_zip()
-        .or_raise_err(message!("Failed to extract zipfile"))?
+        .or_raise_simple_msg("Failed to extract zipfile")?
         .entries()
     {
         let Some(name) = EntryName::new(Path::new(&entry.name)) else {

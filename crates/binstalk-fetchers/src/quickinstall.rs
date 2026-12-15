@@ -155,7 +155,7 @@ impl QuickInstall {
         if signed == Some(expected.as_str()) {
             Ok(())
         } else {
-            Err(crate::invalid_signature(format_args!(
+            Err(crate::invalid_signature(&format_args!(
                 "Signature is for a different file: {}, expected {expected}",
                 signed.unwrap_or("<none>")
             )))

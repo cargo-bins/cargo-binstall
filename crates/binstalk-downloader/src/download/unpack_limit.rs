@@ -20,7 +20,7 @@
 
 use std::io::{self, Write};
 
-use binstalk_types::errors::into_io;
+use binstalk_types::errors::IntoIo;
 
 use super::UnpackLimitExceeded;
 
@@ -79,7 +79,7 @@ impl UnpackBudget {
     }
 
     fn exceeded(&self) -> io::Error {
-        into_io(UnpackLimitExceeded { limit: self.limit })
+        UnpackLimitExceeded { limit: self.limit }.into_io()
     }
 }
 
@@ -118,12 +118,12 @@ impl<W> LimitedWriter<'_, W> {
 
 #[cfg(test)]
 mod tests {
-    use binstalk_types::errors::{FrameExt, from_io};
+    use binstalk_types::errors::{FrameExt, IntoExn};
 
     use super::*;
 
     fn limit_of(err: io::Error) -> u64 {
-        let err = from_io(err);
+        let err = err.into_exn();
         match err.find::<UnpackLimitExceeded>() {
             Some(&UnpackLimitExceeded { limit }) => limit,
             None => panic!("unexpected error {err:?}"),
