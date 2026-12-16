@@ -49,7 +49,7 @@ mod elf;
 mod memfd;
 mod table;
 
-use elf::ElfSpec;
+use elf::{Class, ElfSpec, Endian};
 use memfd::SealedExecutable;
 
 /// A loader probe attesting one Rust target triple.
@@ -93,14 +93,30 @@ impl Probe {
         self.spec.e_machine
     }
 
+    /// Whether binaries with this ELF class, endianness and machine, and
+    /// this `PT_INTERP`, are of this probe's kind.
+    pub(crate) fn matches(
+        &self,
+        is_64: bool,
+        little_endian: bool,
+        e_machine: u16,
+        interp: &str,
+    ) -> bool {
+        let spec = &self.spec;
+        (spec.class == Class::Elf64) == is_64
+            && (spec.endian == Endian::Little) == little_endian
+            && spec.e_machine == e_machine
+            && spec.interp == interp
+    }
+
     /// The synthesized dynamically-linked probe executable.
     pub fn synthesize(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, true)
+        elf::synthesize(&self.spec, true, &[])
     }
 
     /// The synthesized static probe executable (no `PT_INTERP`).
     pub fn synthesize_static(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, false)
+        elf::synthesize(&self.spec, false, &[])
     }
 
     /// Run the dynamically-linked probe executable.
@@ -131,12 +147,45 @@ impl Probe {
         self.exec(self.synthesize_static()).await
     }
 
+    /// Run the dynamically-linked probe executable, needing `libc.so.6`
+    /// with all of `glibc_versions`, such as `GLIBC_2.39`.
+    ///
+    /// The outer error means nothing was tested, as for
+    /// [`ProbeResult::Inconclusive`]. Otherwise glibc's loader reports
+    /// each missing version on stderr: ``version `GLIBC_2.39' not found``.
+    ///
+    /// If the probe fails from a memfd and then can't be run from disk at
+    /// all, e.g. as `/tmp` is `noexec`, the memfd's output is returned:
+    /// a failure caused by running from a memfd never names a version.
+    pub(crate) async fn run_needing(
+        &self,
+        glibc_versions: &[&str],
+    ) -> io::Result<io::Result<Output>> {
+        let executable = elf::synthesize(&self.spec, true, glibc_versions);
+        self.output(executable, true).await
+    }
+
     async fn exec(&self, executable: Vec<u8>) -> ProbeResult {
+        match self.output(executable, false).await {
+            Ok(result) => self.classify(result),
+            Err(err) => ProbeResult::Inconclusive(err),
+        }
+    }
+
+    /// Run `executable`, see [`Self::run_static`] for where it is stored.
+    /// The outer error means it could not be written anywhere, and so
+    /// nothing was tested.
+    ///
+    /// With `keep_memfd_output`, a run that fails from a memfd and can't
+    /// be retried from disk returns the memfd's output, see
+    /// [`Self::run_needing`].
+    async fn output(
+        &self,
+        executable: Vec<u8>,
+        keep_memfd_output: bool,
+    ) -> io::Result<io::Result<Output>> {
         let Some(result) = exec_from_memfd(self.target, &executable).await else {
-            return match exec_from_tempdir(self.target, executable).await {
-                Ok(result) => self.classify(result),
-                Err(err) => ProbeResult::Inconclusive(err),
-            };
+            return exec_from_tempdir(self.target, executable).await;
         };
 
         match result {
@@ -156,17 +205,18 @@ impl Probe {
                     String::from_utf8_lossy(&out.stderr),
                 );
                 match exec_from_tempdir(self.target, executable).await {
-                    Ok(result) => self.classify(result),
+                    Ok(Err(_)) if keep_memfd_output => Ok(Ok(out)),
+                    Ok(result) => Ok(result),
                     // Nothing could be written to disk, so the memfd's
                     // answer is the best there is.
                     Err(_err) => {
                         #[cfg(feature = "tracing")]
                         debug!("probe {}: can't retry from disk: {_err}", self.target);
-                        self.classify(Ok(out))
+                        Ok(Ok(out))
                     }
                 }
             }
-            result => self.classify(result),
+            result => Ok(result),
         }
     }
 

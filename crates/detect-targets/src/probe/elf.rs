@@ -5,13 +5,18 @@
 //! headers (`PT_PHDR`, `PT_LOAD`, `PT_INTERP`, `PT_DYNAMIC`,
 //! `PT_GNU_STACK`), the interpreter path string, an empty-but-valid
 //! dynamic section (empty `DT_HASH`, one null `DT_SYMTAB` entry, a
-//! one-byte `DT_STRTAB` — glibc's loader dereferences these for the
+//! `DT_STRTAB` — glibc's loader dereferences these for the
 //! main program without checking they exist) and a tiny
 //! `exit_group(0)` stub as the entry point. There are no section
 //! headers, no relocations and no `DT_NEEDED` entries, so a clean
 //! `exit(0)` proves exactly one thing: the kernel found and
 //! successfully ran the dynamic loader at the embedded `PT_INTERP`
 //! path.
+//!
+//! Given glibc version names, the probe also needs `libc.so.6` with
+//! those versions (`DT_NEEDED`, `DT_VERNEED`, and a `DT_VERSYM` that
+//! glibc's loader requires along with it), so a clean exit also proves
+//! that the loader found a `libc.so.6` defining all of them.
 //!
 //! The binary is emitted as `ET_DYN` (PIE-style) since every loader
 //! accepts that, including Android's bionic linker which rejects
@@ -22,7 +27,10 @@ use goblin::{
     container::{Container, Ctx},
     elf::{
         Dyn, Header, ProgramHeader, Sym,
-        dynamic::{DT_HASH, DT_NULL, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB},
+        dynamic::{
+            DT_HASH, DT_NEEDED, DT_NULL, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, DT_VERNEED,
+            DT_VERNEEDNUM, DT_VERSYM,
+        },
         header::ET_DYN,
         program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR},
     },
@@ -84,7 +92,11 @@ pub(crate) struct ElfSpec {
 /// stub, so a clean exit only proves the kernel can execute this
 /// architecture (natively, via compat mode, or through a binfmt
 /// handler).
-pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool) -> Vec<u8> {
+///
+/// With `glibc_versions`, such as `GLIBC_2.39`, the executable also
+/// needs `libc.so.6` defining all of them. They are only used along with
+/// `with_interp`.
+pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
     let ctx = spec.class.ctx(spec.endian);
     let ehsize = Header::size(ctx);
     let phentsize = ProgramHeader::size(ctx);
@@ -113,23 +125,58 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool) -> Vec<u8> {
     let hash_size = 4 * 4;
     // DT_SYMTAB with only the mandatory null symbol.
     let symtab_off = hash_off + hash_size;
-    // DT_STRTAB with only the initial NUL.
-    let strtab_off = symtab_off + syment;
-    let dyn_off = (strtab_off + 1).next_multiple_of(8);
-    let dynamic = [
+    // DT_VERSYM: the null symbol's version, 0.
+    let versym_off = symtab_off + syment;
+    // DT_STRTAB: the initial NUL, then any `libc.so.6` and versions.
+    let strtab_off = versym_off + 2;
+    let glibc_versions = if with_interp { glibc_versions } else { &[] };
+    let mut strtab = vec![0];
+    let mut add_str = |s: &str| {
+        let off = strtab.len();
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+    let (libc, versions): (_, Vec<_>) = match glibc_versions {
+        [] => (0, Vec::new()),
+        _ => (
+            add_str("libc.so.6"),
+            glibc_versions
+                .iter()
+                .map(|v| (elf_hash(v), add_str(v)))
+                .collect(),
+        ),
+    };
+    // DT_VERNEED: one `Elf_Verneed` for libc.so.6, followed by one
+    // `Elf_Vernaux` per version, each 16 bytes in either class.
+    let verneed_off = (strtab_off + strtab.len()).next_multiple_of(8);
+    let verneed_size = match versions.len() {
+        0 => 0,
+        n => 16 * (1 + n),
+    };
+    let dyn_off = (verneed_off + verneed_size).next_multiple_of(8);
+    let mut dynamic = vec![
         (DT_HASH, hash_off),
         (DT_STRTAB, strtab_off),
         (DT_SYMTAB, symtab_off),
-        (DT_STRSZ, 1),
+        (DT_STRSZ, strtab.len()),
         (DT_SYMENT, syment),
-        (DT_NULL, 0),
     ];
+    if !versions.is_empty() {
+        dynamic.extend([
+            (DT_NEEDED, libc),
+            (DT_VERSYM, versym_off),
+            (DT_VERNEED, verneed_off),
+            (DT_VERNEEDNUM, 1),
+        ]);
+    }
+    dynamic.push((DT_NULL, 0));
     let dyn_size = dynamic.len() * dynent;
     let stub_off = (dyn_off + dyn_size).next_multiple_of(16);
     let total = stub_off + spec.stub.len();
 
-    // Everything not written below (padding, the null symbol, the
-    // one-NUL string table, the hash table's bucket and chain) is zero.
+    // Everything not written below (padding, the null symbol and its
+    // version, the hash table's bucket and chain) is zero.
     let mut buf = vec![0; total];
     // `buf` is sized for this layout, so no write can run out of room.
     const FITS: &str = "the probe buffer is sized for its layout";
@@ -179,6 +226,28 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool) -> Vec<u8> {
     buf.pwrite_with(1u32, hash_off, le).expect(FITS);
     buf.pwrite_with(1u32, hash_off + 4, le).expect(FITS);
 
+    buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+
+    if !versions.is_empty() {
+        // Elf_Verneed: vn_version, vn_cnt, vn_file, vn_aux, vn_next.
+        buf.pwrite_with(1u16, verneed_off, le).expect(FITS);
+        buf.pwrite_with(versions.len() as u16, verneed_off + 2, le)
+            .expect(FITS);
+        buf.pwrite_with(libc as u32, verneed_off + 4, le)
+            .expect(FITS);
+        buf.pwrite_with(16u32, verneed_off + 8, le).expect(FITS);
+        for (i, &(hash, name)) in versions.iter().enumerate() {
+            // Elf_Vernaux: vna_hash, vna_flags, vna_other (the version
+            // index, 2 and up), vna_name, vna_next.
+            let off = verneed_off + 16 * (1 + i);
+            let next = if i + 1 < versions.len() { 16 } else { 0 };
+            buf.pwrite_with(hash, off, le).expect(FITS);
+            buf.pwrite_with(i as u16 + 2, off + 6, le).expect(FITS);
+            buf.pwrite_with(name as u32, off + 8, le).expect(FITS);
+            buf.pwrite_with(next as u32, off + 12, le).expect(FITS);
+        }
+    }
+
     for (i, (d_tag, d_val)) in dynamic.into_iter().enumerate() {
         let off = dyn_off + i * dynent;
         let entry = Dyn {
@@ -190,6 +259,15 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool) -> Vec<u8> {
 
     buf[stub_off..].copy_from_slice(spec.stub);
     buf
+}
+
+/// The System V ABI hash of a symbol version name, `vna_hash`.
+fn elf_hash(name: &str) -> u32 {
+    name.bytes().fold(0, |h: u32, c| {
+        let h = (h << 4).wrapping_add(c.into());
+        let g = h & 0xf000_0000;
+        (h ^ (g >> 24)) & !g
+    })
 }
 
 #[cfg(test)]
@@ -210,7 +288,7 @@ mod tests {
     #[test]
     fn elf64_layout() {
         let spec = x86_64_gnu_spec();
-        let elf = synthesize(&spec, true);
+        let elf = synthesize(&spec, true, &[]);
 
         // ELF magic, class, endian
         assert_eq!(&elf[..6], &[0x7f, b'E', b'L', b'F', 2, 1]);
@@ -245,7 +323,7 @@ mod tests {
             interp: "/lib/ld-linux.so.2",
             stub: &[0x31, 0xdb, 0xb8, 0xfc, 0, 0, 0, 0xcd, 0x80],
         };
-        let elf = synthesize(&spec, true);
+        let elf = synthesize(&spec, true, &[]);
 
         assert_eq!(&elf[..6], &[0x7f, b'E', b'L', b'F', 1, 1]);
         // e_phoff = 52
@@ -271,17 +349,47 @@ mod tests {
             interp: "/lib/ld64.so.1",
             stub: &[0xa7, 0x29, 0, 0, 0x0a, 0xf8],
         };
-        let elf = synthesize(&spec, true);
+        let elf = synthesize(&spec, true, &[]);
 
         assert_eq!(&elf[..6], &[0x7f, b'E', b'L', b'F', 2, 2]);
         assert_eq!(&elf[16..20], &[0, 3, 0, 22]);
         assert_eq!(&elf[32..40], 64u64.to_be_bytes());
     }
 
+    /// Hashes as in `readelf -V` of a glibc binary.
+    #[test]
+    fn version_hashes() {
+        assert_eq!(elf_hash("GLIBC_2.3"), 0x0d69_6913);
+        assert_eq!(elf_hash("GLIBC_2.3.4"), 0x0969_1974);
+        assert_eq!(elf_hash("GLIBC_2.16"), 0x0696_9196);
+    }
+
+    #[test]
+    fn glibc_versions_need_libc() {
+        let elf = synthesize(&x86_64_gnu_spec(), true, &["GLIBC_2.3", "GLIBC_2.16"]);
+        let find = |needle: &[u8]| elf.windows(needle.len()).position(|w| w == needle);
+        // The strings, and a Verneed for libc.so.6 with two Vernaux.
+        let strtab = find(b"\0libc.so.6\0GLIBC_2.3\0GLIBC_2.16\0").unwrap();
+        let verneed = find(&[1, 0, 2, 0, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(&elf[verneed + 16..][..4], 0x0d69_6913u32.to_le_bytes());
+        assert_eq!(&elf[verneed + 32..][..4], 0x0696_9196u32.to_le_bytes());
+        assert!(strtab < verneed);
+
+        // Without versions, or without a loader, libc.so.6 isn't needed.
+        let needs_libc = |elf: &[u8]| elf.windows(10).any(|w| w == b"libc.so.6\0");
+        assert!(needs_libc(&elf));
+        assert!(!needs_libc(&synthesize(&x86_64_gnu_spec(), true, &[])));
+        assert!(!needs_libc(&synthesize(
+            &x86_64_gnu_spec(),
+            false,
+            &["GLIBC_2.3"]
+        )));
+    }
+
     #[test]
     fn static_layout() {
         let spec = x86_64_gnu_spec();
-        let elf = synthesize(&spec, false);
+        let elf = synthesize(&spec, false, &[]);
 
         // e_phnum = 4: no PT_INTERP
         assert_eq!(&elf[56..58], 4u16.to_le_bytes());

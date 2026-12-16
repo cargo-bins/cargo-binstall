@@ -4,12 +4,13 @@
 //! Detecting the host's targets says which *kinds* of binaries run here,
 //! but a given binary can still need a dynamic loader the host lacks (a
 //! musl binary linked dynamically on a glibc host), or a newer glibc than
-//! the host's. [`check`] reads both from the binary without running
-//! anything. Shared libraries other than glibc aren't checked: the user
-//! may be expected to install them. Binaries for another architecture
-//! aren't checked either, as an emulator may give them a sysroot of their
-//! own. When something can't be determined, the binary passes. The check
-//! only does something on Linux and Android.
+//! the host's. [`check`] reads both from the binary, which it never runs.
+//! For glibc, it runs a probe executable of its own instead, needing the
+//! same versions from `libc.so.6`, so that glibc's loader decides, also
+//! for a binary of another architecture run by an emulator with a sysroot
+//! of its own. Shared libraries other than glibc aren't checked: the user
+//! may be expected to install them. When something can't be determined,
+//! the binary passes. The check only does something on Linux and Android.
 
 use std::{error::Error, fmt};
 
@@ -33,10 +34,10 @@ cfg_select! {
 pub enum Incompatible {
     /// The binary's dynamic loader (its `PT_INTERP`) isn't installed.
     Loader { interp: String },
-    /// The binary needs a `GLIBC_*` version the host's `libc.so.6` doesn't
-    /// define, e.g. `needed` is `2.39`, or `ABI_DT_RELR` (glibc 2.36), and
-    /// `available`, the newest it defines, is `2.35`.
-    Glibc { needed: String, available: String },
+    /// The binary needs a `GLIBC_*` version the system's `libc.so.6`
+    /// doesn't define, e.g. `needed` is `2.39`, or `ABI_DT_RELR` (glibc
+    /// 2.36).
+    Glibc { needed: String },
 }
 
 impl fmt::Display for Incompatible {
@@ -47,10 +48,12 @@ impl fmt::Display for Incompatible {
                 "its dynamic loader {interp} is missing (it is dynamically linked against musl libc)"
             ),
             Self::Loader { interp } => write!(f, "its dynamic loader {interp} is missing"),
-            Self::Glibc { needed, available } => write!(
-                f,
-                "it needs GLIBC_{needed}, but the newest this system has is GLIBC_{available}"
-            ),
+            Self::Glibc { needed } => {
+                write!(
+                    f,
+                    "it needs GLIBC_{needed}, which this system's glibc lacks"
+                )
+            }
         }
     }
 }
