@@ -8,7 +8,11 @@
 //! For glibc, it runs a probe executable of its own instead, needing the
 //! same versions from `libc.so.6`, so that glibc's loader decides, also
 //! for a binary of another architecture run by an emulator with a sysroot
-//! of its own. Shared libraries other than glibc aren't checked: the user
+//! of its own. Only loaders it knows are run, so a binary naming another
+//! one, e.g. in a Nix store, isn't checked for glibc versions, and
+//! neither is any binary where the probe can't be run at all (no
+//! executable memfd, and a `noexec` temporary directory). Shared
+//! libraries other than glibc aren't checked: the user
 //! may be expected to install them. When something can't be determined,
 //! the binary passes. The check only does something on Linux and Android.
 
@@ -33,10 +37,12 @@ cfg_select! {
 #[non_exhaustive]
 pub enum Incompatible {
     /// The binary's dynamic loader (its `PT_INTERP`) isn't installed.
+    #[non_exhaustive]
     Loader { interp: String },
     /// The binary needs a `GLIBC_*` version the system's `libc.so.6`
     /// doesn't define, e.g. `needed` is `2.39`, or `ABI_DT_RELR` (glibc
     /// 2.36).
+    #[non_exhaustive]
     Glibc { needed: String },
 }
 

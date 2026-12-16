@@ -17,7 +17,10 @@ use crate::{
 /// `path` is not an ELF file or can't be read.
 pub async fn check(path: &Path) -> Result<(), Incompatible> {
     let path = path.to_owned();
-    let needs = spawn_blocking(move || parse(&path, needs)).await.ok().flatten();
+    let needs = spawn_blocking(move || parse(&path, needs))
+        .await
+        .ok()
+        .flatten();
     let Some((probe, versions)) = needs.transpose()?.flatten() else {
         return Ok(());
     };
@@ -51,12 +54,15 @@ fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, Vec<String>)>, Incompa
     }
     // Only a loader from the probe table is ever run, never one the binary
     // names.
-    let Some(probe) = probes().iter().find(|probe| {
-        probe.matches(elf.is_64, elf.little_endian, elf.header.e_machine, &interp)
-    }) else {
+    let Some(probe) = probes()
+        .iter()
+        .find(|probe| probe.matches(elf.is_64, elf.little_endian, elf.header.e_machine, &interp))
+    else {
         return Ok(None);
     };
-    Ok(glibc_needs(elf).filter(|versions| !versions.is_empty()).map(|versions| (probe, versions)))
+    Ok(glibc_needs(elf)
+        .filter(|versions| !versions.is_empty())
+        .map(|versions| (probe, versions)))
 }
 
 /// Parse the ELF file at `path` with `f`, or `None` if it is not one or
@@ -90,7 +96,8 @@ fn glibc_version(name: &str) -> Option<[u32; 3]> {
 }
 
 /// The versions `elf` requires from libc.so.6, e.g. `GLIBC_2.39` or
-/// `GLIBC_ABI_DT_RELR`, or `None` if there are implausibly many.
+/// `GLIBC_ABI_DT_RELR`, or `None` if one can't be read, or if there are
+/// implausibly many or long ones.
 fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
     // A real binary needs a few dozen at most, each a short name. The
     // limits keep a crafted binary from making a huge probe.
@@ -158,8 +165,14 @@ mod tests {
         let versions = ["GLIBC_2.39", "GLIBC_2.40", "GLIBC_ABI_DT_RELR"];
         // The newest numbered one, and only versions the probe needed.
         assert_eq!(missing_glibc(stderr, &versions), Some("GLIBC_2.40"));
-        assert_eq!(missing_glibc(stderr, &versions[2..]), Some("GLIBC_ABI_DT_RELR"));
-        assert_eq!(missing_glibc("cannot open shared object file", &versions), None);
+        assert_eq!(
+            missing_glibc(stderr, &versions[2..]),
+            Some("GLIBC_ABI_DT_RELR")
+        );
+        assert_eq!(
+            missing_glibc("cannot open shared object file", &versions),
+            None
+        );
     }
 
     /// This test binary runs, so it must pass the check.

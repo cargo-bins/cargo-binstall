@@ -8,8 +8,9 @@
 //! `DT_STRTAB` — glibc's loader dereferences these for the
 //! main program without checking they exist) and a tiny
 //! `exit_group(0)` stub as the entry point. There are no section
-//! headers, no relocations and no `DT_NEEDED` entries, so a clean
-//! `exit(0)` proves exactly one thing: the kernel found and
+//! headers, no relocations and, unless glibc versions are given (see
+//! below), no `DT_NEEDED` entries, so a clean `exit(0)` proves exactly
+//! one thing: the kernel found and
 //! successfully ran the dynamic loader at the embedded `PT_INTERP`
 //! path.
 //!
@@ -94,7 +95,7 @@ pub(crate) struct ElfSpec {
 /// handler).
 ///
 /// With `glibc_versions`, such as `GLIBC_2.39`, the executable also
-/// needs `libc.so.6` defining all of them. They are only used along with
+/// needs `libc.so.6` defining all of them. They need a loader, and so
 /// `with_interp`.
 pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
     let ctx = spec.class.ctx(spec.endian);
@@ -129,7 +130,9 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     let versym_off = symtab_off + syment;
     // DT_STRTAB: the initial NUL, then any `libc.so.6` and versions.
     let strtab_off = versym_off + 2;
-    let glibc_versions = if with_interp { glibc_versions } else { &[] };
+    debug_assert!(with_interp || glibc_versions.is_empty());
+    // Version indices (`vna_other`) are 16-bit, and start at 2.
+    debug_assert!(glibc_versions.len() < usize::from(u16::MAX) - 2);
     let mut strtab = vec![0];
     let mut add_str = |s: &str| {
         let off = strtab.len();
@@ -375,15 +378,10 @@ mod tests {
         assert_eq!(&elf[verneed + 32..][..4], 0x0696_9196u32.to_le_bytes());
         assert!(strtab < verneed);
 
-        // Without versions, or without a loader, libc.so.6 isn't needed.
+        // Without versions, libc.so.6 isn't needed.
         let needs_libc = |elf: &[u8]| elf.windows(10).any(|w| w == b"libc.so.6\0");
         assert!(needs_libc(&elf));
         assert!(!needs_libc(&synthesize(&x86_64_gnu_spec(), true, &[])));
-        assert!(!needs_libc(&synthesize(
-            &x86_64_gnu_spec(),
-            false,
-            &["GLIBC_2.3"]
-        )));
     }
 
     #[test]
