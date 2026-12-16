@@ -362,10 +362,14 @@ fn spawn(prog: &Path) -> io::Result<Child> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: `restrict` only makes system calls, which are
-    // async-signal-safe, as needed between fork and exec.
-    unsafe { command.pre_exec(sandbox::restrict) };
+        .stderr(Stdio::piped())
+        // The probe runs in a session of its own, so Ctrl-C doesn't reach
+        // it.
+        .kill_on_drop(true);
+    let exec = sandbox::Exec::new(prog)?;
+    // SAFETY: `run` only makes system calls, which are async-signal-safe,
+    // as needed between fork and exec.
+    unsafe { command.pre_exec(move || Err(exec.run())) };
     command.spawn()
 }
 
@@ -430,17 +434,16 @@ mod tests {
     async fn probes_are_restricted() {
         use rustix::io::{FdFlags, fcntl_setfd};
 
-        // A file descriptor our parent could have left without CLOEXEC.
-        let inherited = std::fs::File::open("/proc/self/status").unwrap();
-        fcntl_setfd(&inherited, FdFlags::empty()).unwrap();
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&inherited);
-
         let dir = tempfile::tempdir().unwrap();
-        let script = format!(
+        // A file descriptor our parent could have left without CLOEXEC.
+        let inherited = std::fs::File::create(dir.path().join("inherited")).unwrap();
+        fcntl_setfd(&inherited, FdFlags::empty()).unwrap();
+
+        let script = String::from(
             "#!/bin/sh\n\
              grep -E '^(NoNewPrivs|CapInh|CapPrm|CapEff|CapAmb):' /proc/self/status\n\
-             test -e /proc/self/fd/{fd} && echo leaked\n\
-             exit 0\n"
+             ls -l /proc/self/fd/ | grep -q inherited && echo leaked\n\
+             exit 0\n",
         );
         let out = exec_from(&dir.path().join("probe"), script.into_bytes())
             .await
