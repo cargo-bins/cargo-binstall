@@ -31,6 +31,7 @@ pub(super) struct Exec {
 impl Exec {
     pub(super) fn new(prog: &Path) -> io::Result<Self> {
         // File descriptors opened later are ours, and so close-on-exec.
+        // Without /proc, none are marked.
         let max_fd = std::fs::read_dir("/proc/self/fd")
             .into_iter()
             .flatten()
@@ -92,7 +93,9 @@ impl Exec {
 
         // Not std's `execvp`: glibc's runs a file the kernel can't execute
         // (ENOEXEC), such as a probe for an architecture without a binfmt
-        // handler, as a shell script.
+        // handler, as a shell script. This also skips what std would do
+        // after `pre_exec`, so arguments or environment variables set on
+        // the `Command` are ignored.
         ffi::execve(&self.path)
     }
 }
