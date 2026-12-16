@@ -182,7 +182,7 @@ rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 # size on x86_64-linux-gnu with LLVM 23 (-262 KB / -117 KB gzip there,
 # -64 KB / -84 KB on aarch64). Most of it is size-aware block placement
 # (ext-tsp) and no machine LICM. Re-check them on LLVM upgrades.
-lld-mllvm := "-enable-ext-tsp-block-placement -apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -two-entry-phi-node-folding-threshold=2 -disable-lsr -disable-machine-licm"
+lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -disable-lsr -disable-machine-licm"
 rust-lld := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
 } else { "" }
