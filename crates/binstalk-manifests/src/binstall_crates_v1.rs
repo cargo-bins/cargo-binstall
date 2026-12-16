@@ -155,16 +155,12 @@ impl Records {
     }
 
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        fn inner(path: &Path) -> Result<Records> {
-            let mut this = Records {
-                file: create_if_not_exist(path)?,
-                data: BTreeSet::default(),
-            };
-            this.load_impl()?;
-            Ok(this)
-        }
-
-        inner(path.as_ref())
+        let mut this = Self {
+            file: create_if_not_exist(path.as_ref())?,
+            data: BTreeSet::default(),
+        };
+        this.load_impl()?;
+        Ok(this)
     }
 
     pub fn load() -> Result<Self> {

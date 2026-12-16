@@ -271,10 +271,7 @@ impl Netrc {
 
     /// Reads and parses the netrc file at `path`, empty if there is none.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load_from(path.as_ref())
-    }
-
-    fn load_from(path: &Path) -> Result<Self> {
+        let path = path.as_ref();
         // It holds the passwords of other hosts too, so it is read as bytes
         // that are zeroed even if they are not UTF-8. Best effort: one of
         // unknown size, such as a pipe, grows and leaves copies behind.
