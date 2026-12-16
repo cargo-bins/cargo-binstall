@@ -13,6 +13,17 @@ use crate::{
 };
 
 pub fn do_main() -> impl Termination {
+    // Capabilities in the inheritable set, and so in the ambient set (a
+    // subset of it), can carry over exec into the programs we run (cargo,
+    // git, gh, credential providers, ...), which need none of ours.
+    // Capabilities are per-thread: this runs before any thread exists, so all
+    // inherit it. Best effort.
+    #[cfg(target_os = "linux")]
+    if let Ok(mut caps) = rustix::thread::capabilities(None) {
+        caps.inheritable = rustix::thread::CapabilitySet::empty();
+        let _ = rustix::thread::set_capabilities(None, caps);
+    }
+
     let (args, cli_overrides) = args::parse();
 
     if args.version {
