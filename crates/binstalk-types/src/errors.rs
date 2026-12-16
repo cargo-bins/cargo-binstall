@@ -315,9 +315,10 @@ impl StdError for IoCarrier {
 ///
 /// An [`io::Error`] is returned as it is, and so is one that [`from_io`]
 /// turned into an [`Error`] without anything raised on it since. An
-/// [`io::Error`] that entered otherwise, e.g. by `?`, is only rebuilt if it
-/// is an OS error. Any other is wrapped, with the [`io::ErrorKind`] of the
-/// first [`io::Error`] down the chain of sole children.
+/// [`io::Error`] that entered otherwise, e.g. by `?`, and is the sole error,
+/// is rebuilt if it is an OS error or only an [`io::ErrorKind`]. Any other is
+/// wrapped, with the [`io::ErrorKind`] of the first [`io::Error`] down the
+/// chain of sole children.
 #[track_caller]
 pub fn into_io<E: 'static>(err: E) -> io::Error
 where
@@ -332,15 +333,29 @@ where
             {
                 return io_err;
             }
-            if let Some(code) = err
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::raw_os_error)
+            if err.frame().children().is_empty()
+                && let Some(io_err) = err.downcast_ref::<io::Error>().and_then(rebuild_io)
             {
-                return io::Error::from_raw_os_error(code);
+                return io_err;
             }
             io::Error::new(io_kind(err.frame()), IoCarrier(err))
         }
     }
+}
+
+/// An equal [`io::Error`], if `err` is an OS error or only an
+/// [`io::ErrorKind`].
+fn rebuild_io(err: &io::Error) -> Option<io::Error> {
+    if let Some(code) = err.raw_os_error() {
+        return Some(io::Error::from_raw_os_error(code));
+    }
+    if err.get_ref().is_some() {
+        return None;
+    }
+    // One with a static message, e.g. from `write_all`, has no `get_ref()`
+    // either, only its message tells it apart.
+    let simple = io::Error::from(err.kind());
+    (simple.to_string() == err.to_string()).then_some(simple)
 }
 
 fn io_kind(mut frame: &Frame) -> io::ErrorKind {
@@ -430,7 +445,13 @@ pub fn from_io(err: io::Error) -> Error {
     }
 }
 
-/// The sources of `err` as a chain of [`IoSource`] frames.
+/// The sources of `err` as a chain of [`IoSource`] frames, for the children of
+/// an [`IoSlot`].
+///
+/// [`Exn::new`] turns the [`source()`](StdError::source) chain of an error
+/// into its children. An [`IoSlot`] has no `source()`, as it can't lend out
+/// the [`io::Error`] behind its lock, so the children are built here the same
+/// way, and the causes are still printed.
 #[track_caller]
 fn io_sources(err: &dyn StdError) -> Option<Error> {
     let source = err.source()?;
@@ -546,6 +567,21 @@ mod tests {
         assert_eq!(back.kind(), io::ErrorKind::NotFound);
         let back_ptr = back.get_ref().unwrap() as *const _ as *const ();
         assert_eq!(back_ptr, inner_ptr, "the same boxed error");
+
+        // An `io::Error` that entered by `?` is rebuilt if it is only a kind,
+        // but not if it has a static message or anything raised on it.
+        let back = into_io(Error::from(io::Error::from(io::ErrorKind::WouldBlock)));
+        assert!(back.get_ref().is_none());
+        let mut empty = [0u8; 0];
+        let write_zero = io::Write::write_all(&mut &mut empty[..], b"x").unwrap_err();
+        let msg = write_zero.to_string();
+        let back = into_io(Error::from(write_zero));
+        assert_eq!(back.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(back.to_string(), msg);
+        let raised = [Error::from(io::Error::from_raw_os_error(2))]
+            .into_iter()
+            .raise(io::Error::from(io::ErrorKind::Other));
+        assert!(into_io(Error::from(raised)).get_ref().is_some());
 
         // With an error raised on it, it is carried with the kind under it.
         let err = from_io(io::Error::new(io::ErrorKind::Interrupted, "gone"))
