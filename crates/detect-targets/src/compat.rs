@@ -37,13 +37,17 @@ cfg_select! {
 #[non_exhaustive]
 pub enum Incompatible {
     /// The binary's dynamic loader (its `PT_INTERP`) isn't installed.
-    #[non_exhaustive]
     Loader { interp: String },
     /// The binary needs a `GLIBC_*` version the system's `libc.so.6`
     /// doesn't define, e.g. `needed` is `2.39`, or `ABI_DT_RELR` (glibc
     /// 2.36).
-    #[non_exhaustive]
-    Glibc { needed: String },
+    Glibc {
+        needed: String,
+        /// Always empty: glibc's loader, which now does the check,
+        /// doesn't report which versions it has.
+        #[deprecated(note = "always empty")]
+        available: String,
+    },
 }
 
 impl fmt::Display for Incompatible {
@@ -54,7 +58,7 @@ impl fmt::Display for Incompatible {
                 "its dynamic loader {interp} is missing (it is dynamically linked against musl libc)"
             ),
             Self::Loader { interp } => write!(f, "its dynamic loader {interp} is missing"),
-            Self::Glibc { needed } => {
+            Self::Glibc { needed, .. } => {
                 write!(
                     f,
                     "it needs GLIBC_{needed}, which this system's glibc lacks"

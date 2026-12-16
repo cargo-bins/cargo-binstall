@@ -31,8 +31,10 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
         return Ok(());
     };
     match missing_glibc(&String::from_utf8_lossy(&out.stderr), &versions) {
+        #[allow(deprecated)]
         Some(missing) => Err(Incompatible::Glibc {
             needed: missing.strip_prefix("GLIBC_").unwrap_or(missing).to_owned(),
+            available: String::new(),
         }),
         None => Ok(()),
     }
