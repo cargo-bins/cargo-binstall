@@ -341,7 +341,9 @@ impl Exit {
     }
 
     /// The inverse of [`Exit::with`]: the [`Exit`] of `frame` and the frame
-    /// of its [`Message`], if `frame` is the root of an error created by it.
+    /// of its [`Message`], if `frame` is an [`Exit`] whose sole child is a
+    /// [`Message`] without children, as [`Exit::with`] creates, or
+    /// `Err(message).or_raise_err(exit)`.
     pub fn split_with(frame: &Frame) -> Option<(Self, &Frame)> {
         let exit = *frame.error().downcast_ref::<Self>()?;
         match frame.children() {
@@ -380,9 +382,7 @@ pub fn exit_code(err: &Error) -> process::ExitCode {
 /// Returns true if the installation was cancelled by the user, i.e. there is
 /// an [`Exit::UserAbort`] anywhere in `frame`.
 pub fn is_user_abort(frame: &Frame) -> bool {
-    frame
-        .find_map(|exit: &Exit| (*exit == Exit::UserAbort).then_some(()))
-        .is_some()
+    frame.any(|exit: &Exit| *exit == Exit::UserAbort)
 }
 
 /// Context of which crate the child error is about.
@@ -428,6 +428,22 @@ mod tests {
 
     fn err(msg: &'static str) -> Error {
         Exn::new(message!("{msg}")).into()
+    }
+
+    #[test]
+    fn split_with() {
+        let with = Exit::SubProcess.with(message!("failed"));
+        let (exit, message) = Exit::split_with(with.frame()).unwrap();
+        assert_eq!(exit, Exit::SubProcess);
+        assert_eq!(message.error().to_string(), "failed");
+
+        // Not when the message has a cause, nor without an `Exit`.
+        let caused: Error = Exn::new(io::Error::other("cause"))
+            .raise(message!("failed"))
+            .raise(Exit::Io)
+            .into();
+        assert!(Exit::split_with(caused.frame()).is_none());
+        assert!(Exit::split_with(err("failed").frame()).is_none());
     }
 
     #[test]

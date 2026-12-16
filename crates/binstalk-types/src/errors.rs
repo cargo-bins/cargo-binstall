@@ -220,6 +220,11 @@ pub trait FrameExt {
         self.find::<T>().is_some()
     }
 
+    /// Whether the tree has an error of type `T` for which `f` returns true.
+    fn any<T: StdError + 'static>(&self, mut f: impl FnMut(&T) -> bool) -> bool {
+        self.find_map(|err| f(err).then_some(())).is_some()
+    }
+
     /// Find the first error of type `T` in the tree (depth-first, pre-order)
     /// for which `f` returns `Some`.
     fn find_map<'a, T, U>(&'a self, mut f: impl FnMut(&'a T) -> Option<U>) -> Option<U>
@@ -309,9 +314,10 @@ impl StdError for IoCarrier {
 /// Wrap `err` in an [`io::Error`], to be recovered by [`from_io`].
 ///
 /// An [`io::Error`] is returned as it is, and so is one that [`from_io`]
-/// turned into an [`Error`] without anything raised on it since. Otherwise
-/// the wrapper takes the [`io::ErrorKind`] of the first [`io::Error`] down
-/// the chain of sole children.
+/// turned into an [`Error`] without anything raised on it since. An
+/// [`io::Error`] that entered otherwise, e.g. by `?`, is only rebuilt if it
+/// is an OS error. Any other is wrapped, with the [`io::ErrorKind`] of the
+/// first [`io::Error`] down the chain of sole children.
 #[track_caller]
 pub fn into_io<E: 'static>(err: E) -> io::Error
 where
@@ -326,8 +332,11 @@ where
             {
                 return io_err;
             }
-            if let Some(io_err) = err.downcast_ref::<io::Error>().and_then(rebuild_io) {
-                return io_err;
+            if let Some(code) = err
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+            {
+                return io::Error::from_raw_os_error(code);
             }
             io::Error::new(io_kind(err.frame()), IoCarrier(err))
         }
@@ -353,23 +362,8 @@ fn io_kind(mut frame: &Frame) -> io::ErrorKind {
     }
 }
 
-/// An equal [`io::Error`], if `err` is made only of an OS error code or of
-/// an [`io::ErrorKind`].
-fn rebuild_io(err: &io::Error) -> Option<io::Error> {
-    if err.get_ref().is_some() {
-        return None;
-    }
-    if let Some(code) = err.raw_os_error() {
-        return Some(io::Error::from_raw_os_error(code));
-    }
-    // Neither is one with a static message, which can only be told apart by
-    // its message.
-    let simple = io::Error::from(err.kind());
-    (simple.to_string() == err.to_string()).then_some(simple)
-}
-
-/// Holds an [`io::Error`] that [`rebuild_io`] can't rebuild, for [`into_io`]
-/// to take it back.
+/// Holds an [`io::Error`] that is not an OS error, which can't be rebuilt from
+/// its parts, for [`into_io`] to take it back.
 ///
 /// Unlike an [`io::Error`] frame, it is not found by [`FrameExt::find`].
 struct IoSlot(Mutex<Option<io::Error>>);
@@ -382,7 +376,10 @@ impl IoSlot {
 
 impl fmt::Debug for IoSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.lock(), f)
+        match &*self.lock() {
+            Some(err) => fmt::Debug::fmt(err, f),
+            None => Ok(()),
+        }
     }
 }
 
@@ -413,13 +410,15 @@ impl StdError for IoSource {}
 
 /// Recover the [`Error`] wrapped by [`into_io`], or wrap `err` itself, so
 /// that [`into_io`] gives it back as it is.
+///
+/// An OS error stays an [`io::Error`] frame, found by [`FrameExt::find`].
 #[track_caller]
 pub fn from_io(err: io::Error) -> Error {
     let err = match err.downcast::<IoCarrier>() {
         Ok(carrier) => return carrier.0,
         Err(err) => err,
     };
-    if rebuild_io(&err).is_some() {
+    if err.raw_os_error().is_some() {
         return Exn::from(err);
     }
 
