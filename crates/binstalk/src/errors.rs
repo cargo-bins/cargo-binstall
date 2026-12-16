@@ -339,6 +339,18 @@ impl Exit {
     pub fn with(self, message: Message) -> Error {
         Exn::new(message).raise(self).into()
     }
+
+    /// The inverse of [`Exit::with`]: the [`Exit`] of `frame` and the frame
+    /// of its [`Message`], if `frame` is the root of an error created by it.
+    pub fn split_with(frame: &Frame) -> Option<(Self, &Frame)> {
+        let exit = *frame.error().downcast_ref::<Self>()?;
+        match frame.children() {
+            [message] if message.error().is::<Message>() && message.children().is_empty() => {
+                Some((exit, message))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Tag an I/O error with [`Exit::Io`].

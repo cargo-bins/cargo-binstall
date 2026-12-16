@@ -253,7 +253,7 @@ impl super::Fetcher for QuickInstall {
             // Reported by `QuickInstallFound::fetch_and_extract`.
             Ok(Some(_)) => None,
             Ok(None) => Some(Status::NotFound),
-            Err(err) if err.find::<InvalidSignature>().is_some() => Some(Status::InvalidSignature),
+            Err(err) if err.contains::<InvalidSignature>() => Some(Status::InvalidSignature),
             Err(_) => Some(Status::Start),
         };
         if let Some(status) = status {
@@ -332,7 +332,7 @@ impl Found for QuickInstallFound {
 
         self.fetcher.clone().send_report(match &ret {
             Ok(_) => Status::InstalledFromTarball,
-            Err(err) if err.find::<InvalidSignature>().is_some() => Status::InvalidSignature,
+            Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
             Err(_) => Status::AttemptingInstall,
         });
 

@@ -70,6 +70,17 @@ pub fn parse_url(url: &str) -> Result<Url> {
     Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
 }
 
+/// Inspect the [`HttpError`] in an error tree.
+pub trait HttpErrorExt: FrameExt {
+    /// The status the server answered with, if the tree has an [`HttpError`]
+    /// from a status, see [`HttpError::status`].
+    fn http_status(&self) -> Option<StatusCode> {
+        self.find::<HttpError>().and_then(HttpError::status)
+    }
+}
+
+impl<T: FrameExt + ?Sized> HttpErrorExt for T {}
+
 /// Raise a [`ReqwestError`] as a child of an [`HttpError`].
 pub(crate) trait ReqwestErrorExt {
     /// `url` is the one asked for, not [`ReqwestError::url`]: that is the
@@ -479,10 +490,7 @@ impl Client {
         };
 
         let retry_with_get = match &res {
-            Err(err) => err
-                .find::<HttpError>()
-                .and_then(HttpError::status)
-                .is_some_and(is_retryable),
+            Err(err) => err.http_status().is_some_and(is_retryable),
             Ok(response) => is_retryable(response.status()),
         };
         if !retry_with_get {
@@ -892,7 +900,7 @@ mod tests {
                 .get_redirected_final_url(url, true)
                 .await
                 .unwrap_err();
-            assert!(err.find::<MirrorUnauthorized>().is_some(), "{err:?}");
+            assert!(err.contains::<MirrorUnauthorized>(), "{err:?}");
 
             assert_eq!(server.requests().await.len(), 2);
         }

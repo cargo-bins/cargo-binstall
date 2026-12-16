@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
-use binstalk_downloader::remote::{HttpError, MirrorUnauthorized, StatusCode, parse_url};
+use binstalk_downloader::remote::{HttpErrorExt, MirrorUnauthorized, StatusCode, parse_url};
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
 };
@@ -105,7 +105,7 @@ fn unknown_github_attestations() -> Exn {
 
 /// Whether a mirror answered 401, as it then does for every other request.
 fn is_mirror_unauthorized(err: &Exn) -> bool {
-    err.find::<MirrorUnauthorized>().is_some()
+    err.contains::<MirrorUnauthorized>()
 }
 
 #[async_trait::async_trait]
@@ -434,8 +434,7 @@ impl RepoInfo {
                 && is_github_com(&repo)
                 && matches!(
                     &redirected,
-                    Err(err) if err.find::<HttpError>().and_then(HttpError::status)
-                        == Some(StatusCode::NOT_FOUND)
+                    Err(err) if err.http_status() == Some(StatusCode::NOT_FOUND)
                 );
             let mut repo = redirected.unwrap_or(repo);
             let repository_host = RepositoryHost::guess_git_hosting_services(&repo);

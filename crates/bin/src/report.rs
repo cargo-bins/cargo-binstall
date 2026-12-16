@@ -47,16 +47,10 @@ impl FrameDiagnostic {
         self.0.error().downcast_ref::<Exit>().copied()
     }
 
-    /// The frame whose error describes this frame.
+    /// The frame whose error describes this frame: the message of an
+    /// [`Exit::with`] error, else this frame itself.
     fn describing(&self) -> &Frame {
-        if self.exit().is_some()
-            && let [child] = self.0.children()
-            && child.error().is::<Message>()
-            && child.children().is_empty()
-        {
-            return child;
-        }
-        &self.0
+        Exit::split_with(&self.0).map_or(&self.0, |(_, message)| message)
     }
 
     fn message(&self) -> Option<&Message> {
