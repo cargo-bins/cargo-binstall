@@ -303,6 +303,9 @@ impl StdError for IoCarrier {
 /// An [`Error`] can't give back an [`io::Error`] it holds, so the wrapper
 /// takes the [`io::ErrorKind`] of the first [`io::Error`] down its chain of
 /// sole children instead, e.g. that of `io::Error -> Error -> io::Error`.
+/// [`Interrupted`](io::ErrorKind::Interrupted) and
+/// [`WouldBlock`](io::ErrorKind::WouldBlock) become `Other`, as they ask to
+/// retry.
 #[track_caller]
 pub fn into_io<E: 'static>(err: E) -> io::Error
 where
@@ -320,7 +323,11 @@ where
 fn io_kind(mut frame: &Frame) -> io::ErrorKind {
     loop {
         if let Some(err) = frame.error().downcast_ref::<io::Error>() {
-            break err.kind();
+            // Callers may retry these, which would be wrong for an error.
+            break match err.kind() {
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => io::ErrorKind::Other,
+                kind => kind,
+            };
         }
         match frame.children() {
             [child] => frame = child,
