@@ -32,7 +32,8 @@ goblin = { version = "0.10.7", default-features = false, features = [
     "endian_fd",
 ] }
 memmap2 = "0.9.12"
-rustix = { version = "1.1.6", features = ["fs", "std"], default-features = false }
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["fs", "process", "std", "thread"], default-features = false }
 scroll = { version = "0.13.0", features = ["derive"] }
 tempfile = "3.5.0"
 tokio = { version = "1.52.3", features = ["fs", "macros"], default-features = false }

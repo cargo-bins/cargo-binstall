@@ -47,6 +47,7 @@ use tracing::debug;
 
 mod elf;
 mod memfd;
+mod sandbox;
 mod table;
 
 use elf::{Class, ElfSpec, Endian};
@@ -357,11 +358,15 @@ async fn exec_from(prog: &Path, executable: Vec<u8>) -> io::Result<io::Result<Ou
 }
 
 fn spawn(prog: &Path) -> io::Result<Child> {
-    Command::new(prog)
+    let mut command = Command::new(prog);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    // SAFETY: `restrict` only makes system calls, which are
+    // async-signal-safe, as needed between fork and exec.
+    unsafe { command.pre_exec(sandbox::restrict) };
+    command.spawn()
 }
 
 #[cfg(test)]
@@ -417,6 +422,39 @@ mod tests {
             ProbeResult::Runnable => (),
             res => panic!("expected Runnable, got {res:?}"),
         }
+    }
+
+    /// Probes run without inherited file descriptors, privileges to
+    /// gain, or capabilities.
+    #[tokio::test]
+    async fn probes_are_restricted() {
+        use rustix::io::{FdFlags, fcntl_setfd};
+
+        // A file descriptor our parent could have left without CLOEXEC.
+        let inherited = std::fs::File::open("/proc/self/status").unwrap();
+        fcntl_setfd(&inherited, FdFlags::empty()).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&inherited);
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             grep -E '^(NoNewPrivs|CapInh|CapPrm|CapEff|CapAmb):' /proc/self/status\n\
+             test -e /proc/self/fd/{fd} && echo leaked\n\
+             exit 0\n"
+        );
+        let out = exec_from(&dir.path().join("probe"), script.into_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("NoNewPrivs:\t1"), "{stdout}");
+        for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            assert!(
+                stdout.contains(&format!("{set}:\t0000000000000000")),
+                "{stdout}"
+            );
+        }
+        assert!(!stdout.contains("leaked"), "{stdout}");
     }
 
     /// No system has a uClibc loader unless deeply embedded; this

@@ -1782,6 +1782,7 @@ version = "0.1.100"
 dependencies = [
  "goblin",
  "guess_host_triple",
+ "libc",
  "memmap2",
  "rustix",
  "scroll",
