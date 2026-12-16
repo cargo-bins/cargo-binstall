@@ -92,21 +92,18 @@ cargo-buildstd := if no-unwind-tables != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
-# Linux gnu release builds with JUST_GLIBC_SYSROOT (CI sets it to a Debian 12
-# sysroot, see .github/scripts/debian-sysroot.sh) build against glibc 2.36
-# with clang and rustup's rust-lld instead of cargo-zigbuild, whose linker
-# can't do RELR or read rustc's bitcode. On x86_64-linux-gnu that gives,
-# stripped / gzip:
-# - RELR relocations (`-z pack-relative-relocs`): -717 KB / -72 KB
+# Linux gnu release builds with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7
+# glibc 2.17 sysroot, see .github/scripts/centos7-sysroot.sh) link with clang
+# and rustup's rust-lld instead of cargo-zigbuild, whose linker can't read
+# rustc's bitcode. On x86_64-linux-gnu that saves 733 KB / 267 KB gzip
+# (stripped), mostly from:
 # - rust-lld optimising rustc's fat-LTO bitcode once more
-#   (`-C linker-plugin-lto`), with LLVM knobs tuned for size (glibc-sysroot-link
-#   below): -464 KB / -176 KB
-# - identical code folding (`--icf=all`): -135 KB / -59 KB
+#   (`-C linker-plugin-lto`): -191 KB / -55 KB
+# - LLVM knobs tuned for size for that LTO (lld-mllvm below): -259 KB / -116 KB
+# - identical code folding (`--icf=safe`): -182 KB / -76 KB
 # - lld's `-O2` (string tail merging): -1 KB / -15 KB
-# The binary then needs glibc 2.36: older hosts get the musl package, as
-# binstall's host compat check refuses its GLIBC_ABI_DT_RELR need and the
-# install script always installs musl. Unlike the zig-linked binary, it
-# needs libgcc_s.so.1 (std's backtrace), like any Rust gnu binary.
+# Unlike the zig-linked binary, it needs libgcc_s.so.1 (std's backtrace),
+# like any Rust gnu binary.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {
@@ -187,7 +184,7 @@ rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 # (ext-tsp) and no machine LICM. Re-check them on LLVM upgrades.
 lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -disable-lsr -disable-machine-licm"
 glibc-sysroot-link := if glibc-sysroot-build != "" {
-    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
+    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-O2" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
 } else { "" }
 
 # ICF: link-time identical code folding
