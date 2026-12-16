@@ -34,11 +34,12 @@ use goblin::{
         },
         header::ET_DYN,
         program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR},
+        symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL},
     },
 };
 use scroll::{
-    Pwrite,
-    ctx::{IntoCtx, SizeWith},
+    Pwrite, SizeWith,
+    ctx::{IntoCtx, SizeWith as _},
 };
 
 /// ELF file class, `e_ident[EI_CLASS]`.
@@ -126,13 +127,13 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     let hash_size = 4 * 4;
     // DT_SYMTAB with only the mandatory null symbol.
     let symtab_off = hash_off + hash_size;
-    // DT_VERSYM: the null symbol's version, 0.
+    // DT_VERSYM: the null symbol's version.
     let versym_off = symtab_off + syment;
     // DT_STRTAB: the initial NUL, then any `libc.so.6` and versions.
-    let strtab_off = versym_off + 2;
+    let strtab_off = versym_off + size_of_val(&VER_NDX_LOCAL);
     debug_assert!(with_interp || glibc_versions.is_empty());
-    // Version indices (`vna_other`) are 16-bit, and start at 2.
-    debug_assert!(glibc_versions.len() < usize::from(u16::MAX) - 2);
+    // Version indices (`vna_other`) are 16-bit, after VER_NDX_GLOBAL.
+    debug_assert!(glibc_versions.len() < usize::from(u16::MAX - VER_NDX_GLOBAL));
     let mut strtab = vec![0];
     let mut add_str = |s: &str| {
         let off = strtab.len();
@@ -150,14 +151,18 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
                 .collect(),
         ),
     };
-    // DT_VERNEED: one `Elf_Verneed` for libc.so.6, followed by one
-    // `Elf_Vernaux` per version, each 16 bytes in either class.
+    // DT_VERNEED: a `Verneed` for libc.so.6, followed by a `Vernaux` per
+    // version.
+    let le = ctx.le;
+    let verneed_size = Verneed::size_with(&le);
+    let vernaux_size = Vernaux::size_with(&le);
     let verneed_off = (strtab_off + strtab.len()).next_multiple_of(8);
-    let verneed_size = match versions.len() {
-        0 => 0,
-        n => 16 * (1 + n),
+    let vernaux_off = verneed_off + verneed_size;
+    let verneed_end = match versions.len() {
+        0 => verneed_off,
+        n => vernaux_off + n * vernaux_size,
     };
-    let dyn_off = (verneed_off + verneed_size).next_multiple_of(8);
+    let dyn_off = verneed_end.next_multiple_of(8);
     let mut dynamic = vec![
         (DT_HASH, hash_off),
         (DT_STRTAB, strtab_off),
@@ -225,29 +230,32 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     }
 
     // Hash table: nbucket = nchain = 1.
-    let le = ctx.le;
     buf.pwrite_with(1u32, hash_off, le).expect(FITS);
     buf.pwrite_with(1u32, hash_off + 4, le).expect(FITS);
 
     buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
 
     if !versions.is_empty() {
-        // Elf_Verneed: vn_version, vn_cnt, vn_file, vn_aux, vn_next.
-        buf.pwrite_with(1u16, verneed_off, le).expect(FITS);
-        buf.pwrite_with(versions.len() as u16, verneed_off + 2, le)
-            .expect(FITS);
-        buf.pwrite_with(libc as u32, verneed_off + 4, le)
-            .expect(FITS);
-        buf.pwrite_with(16u32, verneed_off + 8, le).expect(FITS);
-        for (i, &(hash, name)) in versions.iter().enumerate() {
-            // Elf_Vernaux: vna_hash, vna_flags, vna_other (the version
-            // index, 2 and up), vna_name, vna_next.
-            let off = verneed_off + 16 * (1 + i);
-            let next = if i + 1 < versions.len() { 16 } else { 0 };
-            buf.pwrite_with(hash, off, le).expect(FITS);
-            buf.pwrite_with(i as u16 + 2, off + 6, le).expect(FITS);
-            buf.pwrite_with(name as u32, off + 8, le).expect(FITS);
-            buf.pwrite_with(next as u32, off + 12, le).expect(FITS);
+        buf.pwrite_with(VER_NDX_LOCAL, versym_off, le).expect(FITS);
+        let verneed = Verneed {
+            vn_version: VER_NEED_CURRENT,
+            vn_cnt: versions.len() as u16,
+            vn_file: libc as u32,
+            vn_aux: verneed_size as u32,
+            vn_next: 0,
+        };
+        buf.pwrite_with(verneed, verneed_off, le).expect(FITS);
+        for (i, &(vna_hash, name)) in versions.iter().enumerate() {
+            let last = i + 1 == versions.len();
+            let vernaux = Vernaux {
+                vna_hash,
+                vna_flags: 0,
+                vna_other: VER_NDX_GLOBAL + 1 + i as u16,
+                vna_name: name as u32,
+                vna_next: if last { 0 } else { vernaux_size as u32 },
+            };
+            let off = vernaux_off + i * vernaux_size;
+            buf.pwrite_with(vernaux, off, le).expect(FITS);
         }
     }
 
@@ -264,7 +272,33 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     buf
 }
 
-/// The System V ABI hash of a symbol version name, `vna_hash`.
+/// `Elf32_Verneed` and `Elf64_Verneed`, which are the same: the
+/// versions needed from one library.
+#[derive(Pwrite, SizeWith)]
+struct Verneed {
+    vn_version: u16,
+    vn_cnt: u16,
+    vn_file: u32,
+    vn_aux: u32,
+    vn_next: u32,
+}
+
+/// `Elf32_Vernaux` and `Elf64_Vernaux`, which are the same: one version
+/// needed.
+#[derive(Pwrite, SizeWith)]
+struct Vernaux {
+    vna_hash: u32,
+    vna_flags: u16,
+    vna_other: u16,
+    vna_name: u32,
+    vna_next: u32,
+}
+
+/// `vn_version` of the only `Verneed` format there is.
+const VER_NEED_CURRENT: u16 = 1;
+
+/// The System V ABI `elf_hash` of a version name, `vna_hash`, which the
+/// loader compares with the `vd_hash` of the library's definition.
 fn elf_hash(name: &str) -> u32 {
     name.bytes().fold(0, |h: u32, c| {
         let h = (h << 4).wrapping_add(c.into());

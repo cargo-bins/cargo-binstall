@@ -99,7 +99,7 @@ fn glibc_version(name: &str) -> Option<[u32; 3]> {
 
 /// The versions `elf` requires from libc.so.6, e.g. `GLIBC_2.39` or
 /// `GLIBC_ABI_DT_RELR`, or `None` if one can't be read, or if there are
-/// implausibly many or long ones.
+/// implausibly many, long or strange ones.
 fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
     // A real binary needs a few dozen at most, each a short name. The
     // limits keep a crafted binary from making a huge probe.
@@ -119,7 +119,10 @@ fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
                 continue;
             }
             let name = elf.dynstrtab.get_at(aux.vna_name)?;
-            if name.len() > MAX_LEN {
+            // glibc's names are like `GLIBC_2.39`. Others are never passed
+            // on, nor printed, so they can't carry e.g. terminal escapes.
+            let glibc_like = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+            if name.len() > MAX_LEN || !name.chars().all(glibc_like) {
                 return None;
             }
             needs.insert(name);
