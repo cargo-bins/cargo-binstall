@@ -64,9 +64,12 @@ impl<'v1> CratesToml<'v1> {
     }
 
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = FileLock::new_shared(File::open(path)?)?.set_file_path(path);
-        Self::load_from_reader(file)
+        fn inner(path: &Path) -> Result<CratesToml<'static>> {
+            let file = FileLock::new_shared(File::open(path)?)?.set_file_path(path);
+            CratesToml::load_from_reader(file)
+        }
+
+        inner(path.as_ref())
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -105,9 +108,12 @@ impl<'v1> CratesToml<'v1> {
     }
 
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let mut file = FileLock::new_exclusive(File::create(path)?)?.set_file_path(path);
-        self.write_to_file(&mut file)
+        fn inner(this: &CratesToml<'_>, path: &Path) -> Result<()> {
+            let mut file = FileLock::new_exclusive(File::create(path)?)?.set_file_path(path);
+            this.write_to_file(&mut file)
+        }
+
+        inner(self, path.as_ref())
     }
 
     pub fn add_crate(&mut self, metadata: &'v1 CrateInfo) {
