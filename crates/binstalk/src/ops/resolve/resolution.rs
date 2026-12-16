@@ -368,6 +368,7 @@ impl ResolutionSource {
         debug!("Running `{}`", format_cmd(&cmd));
 
         if !opts.dry_run {
+            no_new_privs(&mut cmd);
             let child = opts
                 .jobserver_client
                 .get()
@@ -503,9 +504,44 @@ fn format_cmd(cmd: &Command) -> impl fmt::Display + '_ {
     iter::once(program).chain(program_args).format(" ")
 }
 
+/// The crate's build scripts and proc macros run in cargo, so nothing they
+/// execute may gain privileges through setuid or file capabilities. Cargo
+/// itself needs none.
+///
+/// Best effort: kernels before Linux 3.5 lack it.
+fn no_new_privs(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl is async-signal-safe, so it is fine between fork and
+    // exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = rustix::thread::set_no_new_privs(true);
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cargo_runs_with_no_new_privs() {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        if status.contains("\nNoNewPrivs:\t1\n") {
+            eprintln!("skipped: the test itself runs with no_new_privs");
+            return;
+        }
+
+        let mut cmd = Command::new("grep");
+        cmd.args(["NoNewPrivs", "/proc/self/status"]);
+        no_new_privs(&mut cmd);
+        let output = cmd.output().await.unwrap();
+        assert_eq!(output.stdout, b"NoNewPrivs:\t1\n");
+    }
 
     #[test]
     fn test_apply_registry_selection_uses_registry_name() {

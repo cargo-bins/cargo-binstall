@@ -383,6 +383,7 @@ dependencies = [
  "maybe-owned",
  "miette",
  "normalize-path",
+ "rustix",
  "semver",
  "simple-git",
  "strum",

@@ -45,6 +45,9 @@ tracing = "0.1.43"
 url = { version = "2.5.8", features = ["serde"] }
 zeroize = "1.9.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["thread"] }
+
 [features]
 default = [
     "static",
