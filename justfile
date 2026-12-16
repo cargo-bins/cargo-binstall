@@ -98,9 +98,9 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # can't do RELR or read rustc's bitcode. On x86_64-linux-gnu that gives,
 # stripped / gzip:
 # - RELR relocations (`-z pack-relative-relocs`): -717 KB / -72 KB
-# - cross-language LTO with the C dependencies: -218 KB / -64 KB; it needs
-#   them without unwind tables (below), or clang's uwtable module flag brings
-#   them back for the whole program (+1.4 MB)
+# - rust-lld optimising rustc's fat-LTO bitcode once more
+#   (`-C linker-plugin-lto`), with LLVM knobs tuned for size (rust-lld
+#   below): -464 KB / -176 KB
 # - identical code folding (`--icf=all`): -135 KB / -59 KB
 # - lld's `-O2` (string tail merging): -1 KB / -15 KB
 # The binary then needs glibc 2.36: older hosts get the musl package, as
@@ -117,11 +117,11 @@ glibc-sysroot-build := if glibc-sysroot == "" { ""
 # of your own is replaced; CFLAGS and TARGET_CFLAGS still apply.
 # JUST_KEEP_UNWIND_TABLES keeps them.
 cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + (if glibc-sysroot-build != "" {
-    " -flto=full --sysroot=" + glibc-sysroot
+    " --sysroot=" + glibc-sysroot
 } else { "" })
 cargo-env := if no-unwind-tables != "" {
     "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if glibc-sysroot-build != "" {
-        "CC_" + replace(target, "-", "_") + "=clang AR_" + replace(target, "-", "_") + "=\"$(rustc --print sysroot)/lib/rustlib/" + target-host + "/bin/llvm-ar\" "
+        "CC_" + replace(target, "-", "_") + "=clang "
     } else { "" })
 } else { "" }
 
@@ -176,9 +176,15 @@ rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 
 # With a glibc sysroot (see glibc-sysroot-build), link with clang as the
 # driver and rustup's rust-lld as the linker: its LLVM is rustc's, so it can
-# run the cross-language LTO.
+# read rustc's bitcode (linker-plugin-lto below).
+#
+# The `-mllvm` knobs apply to rust-lld's LTO and were found by tuning for
+# size on x86_64-linux-gnu with LLVM 23 (-262 KB / -117 KB gzip there,
+# -64 KB / -84 KB on aarch64). Most of it is size-aware block placement
+# (ext-tsp) and no machine LICM. Re-check them on LLVM upgrades.
+lld-mllvm := "-enable-ext-tsp-block-placement -apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -two-entry-phi-node-folding-threshold=2 -disable-lsr -disable-machine-licm"
 rust-lld := if glibc-sysroot-build != "" {
-    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2"
+    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
 } else { "" }
 
 # ICF: link-time identical code folding
@@ -196,8 +202,9 @@ rustc-icf := if for-release != "" {
     ""
 }
 
-# Cross-language LTO: rustc and clang (`-flto=full` in cflags) both emit
-# bitcode, and rust-lld optimises it as one program.
+# rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
+# more before codegen (-202 KB on x86_64-linux-gnu even without the knobs).
+# C built with `-flto` too would add only -16 KB.
 linker-plugin-lto := if glibc-sysroot-build != "" { " -C linker-plugin-lto" } else { "" }
 
 target-glibc-ver-postfix := if glibc-version != "" {
