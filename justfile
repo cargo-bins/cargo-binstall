@@ -198,10 +198,11 @@ linker-plugin-lto := if for-release == "" {
 # rustc here, or to the linker when it does LTO. Each rustc process applies
 # them to every crate, including those built at opt-level 3 for speed
 # (zlib-rs, miniz_oxide); their inflate speed on x86_64 stayed the same.
-# Lowering the inliner thresholds made the binary bigger. Re-check them on
-# LLVM upgrades: an unknown option fails the build at cargo's first rustc
-# call, and an option can also silently stop doing anything.
-llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2 " + (if target-arch == "arm64" {
+# In rustc's own LTO, lowering the inliner thresholds made the binary bigger.
+# Re-check the options on LLVM upgrades: an unknown option fails the build at
+# cargo's first rustc call, and an option can also silently stop doing
+# anything.
+llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2 " + (if target =~ "^aarch64" {
     "-aarch64-min-jump-table-entries=6"
 } else if target =~ "^riscv" {
     "-riscv-min-jump-table-entries=6"
