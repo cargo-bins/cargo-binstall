@@ -607,7 +607,11 @@ jobs:
           docker logs artifactory 2>&1 | tail -100
           exit 1
 
+      # The first install of an asset waits for Artifactory to fetch it from
+      # GitHub, which can take more than the default 15 s to resolve.
       - run: bash e2e-tests/run_tests.sh artifactory-mirror "$PWD/packages/cargo-binstall"
+        env:
+          BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
       - if: failure()
         run: docker exec artifactory tail -200 /var/opt/jfrog/artifactory/log/artifactory-request.log

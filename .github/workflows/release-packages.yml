@@ -158,8 +158,9 @@ jobs:
       # package and timings to look at.
       #
       # With all the e2e tests running at once, an install takes many times
-      # longer than alone, emulated or not, and on a runner with a slow link
-      # to GitHub checking a fetcher can take more than the default 15 s.
+      # longer than alone, emulated or not, and on some runners GitHub
+      # answers slowly or stalls, so checking a fetcher can take more than the
+      # default 15 s.
       # Crates the tests expect prebuilt then fall back to `cargo install`
       # (or fail with that disabled), so resolutions get 120 s.
       - name: Run e2e tests on the release binary
