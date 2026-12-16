@@ -66,3 +66,13 @@ impl<T> AutoAbortJoinHandle<Result<T, Exn>> {
         self.map(Result::flatten)
     }
 }
+
+/// [`tokio::task::spawn_blocking`] for an `f` that may fail, a join error is
+/// tagged [`Exit::TaskJoin`].
+pub fn spawn_blocking<T, F>(f: F) -> impl Future<Output = Result<T>>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).map(|res| res.or_raise_err(Exit::TaskJoin).flatten())
+}

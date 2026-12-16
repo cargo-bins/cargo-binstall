@@ -80,9 +80,10 @@ impl FrameDiagnostic {
     /// includes it in its message.
     fn children(&self) -> &[Frame] {
         let describing = self.describing();
+        let message = describing.error().to_string();
         let mut children = describing.children();
         while let [child] = children {
-            if child.error().to_string() != describing.error().to_string() {
+            if child.error().to_string() != message {
                 break;
             }
             children = child.children();

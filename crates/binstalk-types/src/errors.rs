@@ -299,6 +299,10 @@ impl StdError for IoCarrier {
 
 /// Wrap `err` in an [`io::Error`], to be recovered by [`from_io`]. An
 /// [`io::Error`] is returned as it is.
+///
+/// An [`Error`] can't give back an [`io::Error`] it holds, so the wrapper
+/// takes the [`io::ErrorKind`] of the first [`io::Error`] down its chain of
+/// sole children instead, e.g. that of `io::Error -> Error -> io::Error`.
 #[track_caller]
 pub fn into_io<E: 'static>(err: E) -> io::Error
 where
@@ -306,7 +310,22 @@ where
 {
     match castaway::cast!(err, io::Error) {
         Ok(err) => err,
-        Err(err) => io::Error::other(IoCarrier(Error::from(err))),
+        Err(err) => {
+            let err = Error::from(err);
+            io::Error::new(io_kind(err.frame()), IoCarrier(err))
+        }
+    }
+}
+
+fn io_kind(mut frame: &Frame) -> io::ErrorKind {
+    loop {
+        if let Some(err) = frame.error().downcast_ref::<io::Error>() {
+            break err.kind();
+        }
+        match frame.children() {
+            [child] => frame = child,
+            _ => break io::ErrorKind::Other,
+        }
     }
 }
 
@@ -391,6 +410,15 @@ mod tests {
     fn find_and_io_round_trip() {
         let err: Error = Kind.raise().raise(crate::message!("context {}", 1)).into();
         assert!(from_io(into_io(err)).find::<Kind>().is_some());
+
+        // `io::Error -> Error -> io::Error` keeps the kind and the message.
+        let err = from_io(io::Error::new(io::ErrorKind::NotFound, "gone"))
+            .raise(crate::message!("context"));
+        let io_err = into_io(Error::from(err));
+        assert_eq!(io_err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(io_err.to_string(), "context");
+        assert_eq!(from_io(io_err).display_chain().to_string(), "context: gone");
+        assert_eq!(into_io(Kind.raise()).kind(), io::ErrorKind::Other);
 
         // A literal with `{` may capture variables.
         let path = "some/path";

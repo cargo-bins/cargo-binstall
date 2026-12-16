@@ -70,6 +70,28 @@ pub fn parse_url(url: &str) -> Result<Url> {
     Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
 }
 
+/// Raise a [`ReqwestError`] as a child of an [`HttpError`].
+pub(crate) trait ReqwestErrorExt {
+    /// `url` is the one asked for, not [`ReqwestError::url`]: that is the
+    /// mirrored url when a mirror is used, and `None` for an error reading
+    /// the body.
+    fn raise_http(self, method: &Method, url: &Url) -> Exn;
+}
+
+impl ReqwestErrorExt for ReqwestError {
+    #[track_caller]
+    fn raise_http(self, method: &Method, url: &Url) -> Exn {
+        let status = self.status();
+        Exn::new(self)
+            .raise(HttpError {
+                method: method.clone(),
+                url: url.clone(),
+                status,
+            })
+            .into()
+    }
+}
+
 /// A failed HTTP request, the [`ReqwestError`] or the status is attached as
 /// its child frame.
 ///
@@ -95,19 +117,6 @@ impl HttpError {
         self.status
     }
 
-    /// Raise `err` as a child of an [`HttpError`] for `method` on `url`.
-    #[track_caller]
-    pub(crate) fn raise(method: Method, url: Url, err: reqwest::Error) -> Exn {
-        let status = err.status();
-        Exn::new(err)
-            .raise(HttpError {
-                method,
-                url,
-                status,
-            })
-            .into()
-    }
-
     /// `Err` unless `response` is a success.
     ///
     /// Unlike [`reqwest::Response::error_for_status`], a status that is
@@ -120,7 +129,7 @@ impl HttpError {
         response: &reqwest::Response,
     ) -> Result<()> {
         if let Err(err) = response.error_for_status_ref() {
-            return Err(Self::raise(method.clone(), url.clone(), err));
+            return Err(err.raise_http(method, url));
         }
         let status = response.status();
         if status.is_success() {
@@ -435,9 +444,8 @@ impl Client {
         self.0
             .mirrors
             .send(request, |to_send| {
-                self.send_request_inner(to_send).map_err(|err| {
-                    HttpError::raise(request.method().clone(), request.url().clone(), err)
-                })
+                self.send_request_inner(to_send)
+                    .map_err(|err| err.raise_http(request.method(), request.url()))
             })
             .map(move |response| {
                 let response = response?;
