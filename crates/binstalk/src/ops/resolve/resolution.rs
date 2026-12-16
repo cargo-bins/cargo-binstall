@@ -370,8 +370,7 @@ impl ResolutionSource {
         if !opts.dry_run {
             let child = opts
                 .jobserver_client
-                .get()
-                .await?
+                .get()?
                 .configure_and_run(&mut cmd, |cmd| cmd.group_spawn())
                 .or_raise_io()?;
 

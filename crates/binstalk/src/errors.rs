@@ -13,6 +13,7 @@ use compact_str::CompactString;
 use strum::EnumProperty as _;
 use strum_macros::EnumProperty;
 use thiserror::Error as ThisError;
+use tokio::task::JoinError;
 
 pub use binstalk_types::{errors::*, message};
 
@@ -350,6 +351,19 @@ impl<T> IoResultExt<T> for io::Result<T> {
     #[track_caller]
     fn or_raise_io(self) -> Result<T> {
         self.or_raise_err(Exit::Io)
+    }
+}
+
+/// Tag the [`JoinError`] of a task that panicked or was cancelled with
+/// [`Exit::TaskJoin`].
+pub trait JoinResultExt<T> {
+    fn or_raise_join(self) -> Result<T>;
+}
+
+impl<T> JoinResultExt<T> for Result<T, JoinError> {
+    #[track_caller]
+    fn or_raise_join(self) -> Result<T> {
+        self.or_raise_err(Exit::TaskJoin)
     }
 }
 

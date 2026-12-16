@@ -8,7 +8,9 @@ use std::{
 use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
-    errors::{Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, crate_errors, message},
+    errors::{
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, crate_errors, message,
+    },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
@@ -351,7 +353,7 @@ pub fn install_crates(
             let mut errors = Vec::new();
 
             for task in tasks {
-                match task.await.or_raise_err(Exit::TaskJoin).flatten() {
+                match task.await.or_raise_join().flatten() {
                     Ok(Resolution::AlreadyUpToDate) => {}
                     Ok(Resolution::Fetch(fetch)) => {
                         fetch.print(&binstall_opts);
@@ -399,7 +401,7 @@ pub fn install_crates(
                 .collect();
 
             for task in tasks {
-                match task.await.or_raise_err(Exit::TaskJoin).flatten() {
+                match task.await.or_raise_join().flatten() {
                     Ok(_) => (),
                     Err(err) => errors.push(err),
                 }
@@ -417,7 +419,7 @@ pub fn install_crates(
             let mut resolution_sources = Vec::new();
 
             for task in tasks {
-                match task.await.or_raise_err(Exit::TaskJoin)?? {
+                match task.await.or_raise_join()?? {
                     Resolution::AlreadyUpToDate => {}
                     Resolution::Fetch(fetch) => {
                         fetch.print(&binstall_opts);
@@ -455,7 +457,7 @@ pub fn install_crates(
                 .collect();
 
             for task in tasks {
-                task.await.or_raise_err(Exit::TaskJoin)??;
+                task.await.or_raise_join()??;
             }
 
             Ok(())

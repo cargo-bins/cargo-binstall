@@ -33,14 +33,14 @@ where
 
 /// Decompress a single binary that was compressed without an archive around
 /// it, and write it as [`extract_bin`] does.
-pub async fn extract_compressed_bin<S, F>(
+pub fn extract_compressed_bin<'a, S, F>(
     stream: S,
     fs: F,
     name: EntryName,
     fmt: CompressionFmt,
-) -> Result<F>
+) -> impl Future<Output = Result<F>>
 where
-    S: Stream<Item = Result<Bytes>> + Send + Unpin,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin + 'a,
     F: ExtractFs + Send + 'static,
 {
     debug!("Decompressing {fmt} stream");
@@ -54,7 +54,7 @@ where
         ($decoder:ident) => {{
             let mut decoder = bufread::$decoder::new(reader);
             decoder.multiple_members(true);
-            Box::pin(decoder) as Pin<Box<dyn tokio::io::AsyncRead + Send + '_>>
+            Box::pin(decoder) as Pin<Box<dyn tokio::io::AsyncRead + Send + 'a>>
         }};
     }
 
@@ -65,7 +65,7 @@ where
         CompressionFmt::Zst => decoder!(ZstdDecoder),
     };
 
-    extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name).await
+    extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name)
 }
 
 pub fn extract_zip<S, F>(stream: S, fs: F) -> impl Future<Output = Result<F>>

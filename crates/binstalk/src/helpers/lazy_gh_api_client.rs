@@ -1,7 +1,11 @@
-use std::{future::Future, sync::Mutex};
+use std::{future::Future, sync::Arc};
 
 use binstalk_git_repo_api::gh_api_client::GhApiClient;
-use tokio::sync::OnceCell;
+use futures_util::{
+    FutureExt,
+    future::{Map, Shared},
+};
+use tokio::{sync::OnceCell, task::JoinError};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -11,11 +15,20 @@ use crate::{
 
 pub type GitHubToken = Option<Zeroizing<Box<str>>>;
 
+/// The task getting the token, shared by every [`LazyGhApiClient::get`]
+/// until one of them creates the client.
+type TokenTask = Shared<
+    Map<
+        AutoAbortJoinHandle<GitHubToken>,
+        fn(Result<GitHubToken, JoinError>) -> Result<GitHubToken, Arc<JoinError>>,
+    >,
+>;
+
 #[derive(Debug)]
 pub struct LazyGhApiClient {
     client: remote::Client,
     inner: OnceCell<GhApiClient>,
-    task: Mutex<Option<AutoAbortJoinHandle<GitHubToken>>>,
+    token_task: Option<TokenTask>,
 }
 
 impl LazyGhApiClient {
@@ -23,7 +36,7 @@ impl LazyGhApiClient {
         Self {
             inner: OnceCell::new_with(Some(GhApiClient::new(client.clone(), auth_token))),
             client,
-            task: Mutex::new(None),
+            token_task: None,
         }
     }
 
@@ -31,24 +44,25 @@ impl LazyGhApiClient {
     where
         Fut: Future<Output = GitHubToken> + Send + Sync + 'static,
     {
+        let map_err: fn(_) -> _ = |res: Result<_, _>| res.map_err(Arc::new);
         Self {
             inner: OnceCell::new(),
-            task: Mutex::new(Some(AutoAbortJoinHandle::spawn(get_auth_token_future))),
+            token_task: Some(
+                AutoAbortJoinHandle::spawn(get_auth_token_future)
+                    .map(map_err)
+                    .shared(),
+            ),
             client,
         }
     }
 
     pub fn get(&self) -> impl Future<Output = Result<&GhApiClient>> {
         self.inner.get_or_try_init(|| async {
-            let task = self.task.lock().unwrap().take();
-            Ok(if let Some(task) = task {
-                GhApiClient::new(
-                    self.client.clone(),
-                    task.await.or_raise_err(Exit::TaskJoin)?,
-                )
-            } else {
-                GhApiClient::new(self.client.clone(), None)
-            })
+            let token = match &self.token_task {
+                Some(task) => task.clone().await.or_raise_err(Exit::TaskJoin)?,
+                None => None,
+            };
+            Ok(GhApiClient::new(self.client.clone(), token))
         })
     }
 }

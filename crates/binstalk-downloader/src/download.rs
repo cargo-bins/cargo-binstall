@@ -10,7 +10,7 @@ use binstalk_types::errors::{FrameExt, Result};
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, TryFutureExt, stream::FusedStream};
 use thiserror::Error as ThisError;
-use tracing::{debug, error, instrument};
+use tracing::{Instrument, debug, error, info_span, instrument};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
 pub use rc_zip_sync::rc_zip::error::Error as ZipError;
@@ -399,16 +399,20 @@ impl Download<'_> {
         res
     }
 
-    #[instrument(skip(self))]
-    pub async fn into_bytes(self) -> Result<Bytes> {
-        let (last_modified, bytes) = self.content.into_bytes(self.resume).await?;
-        if let Some(verifier) = self.data_verifier {
-            if let Some(time) = last_modified {
-                verifier.last_modified(time);
-            }
-            verifier.update(&bytes);
-        }
-        Ok(bytes)
+    pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
+        let data_verifier = self.data_verifier;
+        self.content
+            .into_bytes(self.resume)
+            .map_ok(|(last_modified, bytes)| {
+                if let Some(verifier) = data_verifier {
+                    if let Some(time) = last_modified {
+                        verifier.last_modified(time);
+                    }
+                    verifier.update(&bytes);
+                }
+                bytes
+            })
+            .instrument(info_span!("into_bytes"))
     }
 }
 

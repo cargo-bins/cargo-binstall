@@ -18,8 +18,8 @@ use url::Url;
 use crate::{
     DesiredTargets, bins,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
-        message,
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
+        is_user_abort, message,
     },
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
@@ -505,7 +505,7 @@ impl PackageInfo {
                     move || load_manifest_path(manifest_path, &name)
                 })
                 .await
-                .or_raise_err(Exit::TaskJoin)??,
+                .or_raise_join()??,
                 CrateSource {
                     source_type: SourceType::Path,
                     url: MaybeOwned::Owned(path_source_url(manifest_path)?),
@@ -542,7 +542,7 @@ impl PackageInfo {
                     }
                 })
                 .await
-                .or_raise_err(Exit::TaskJoin)??;
+                .or_raise_join()??;
 
                 // Git operation done, disarm it
                 cancel_on_drop.disarm();
