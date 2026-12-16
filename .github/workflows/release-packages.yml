@@ -43,21 +43,9 @@ jobs:
         include:
           - { o: macos-latest, t: x86_64-apple-darwin, e: true }
           - { o: macos-latest, t: aarch64-apple-darwin }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17, c: true }
-          - {
-              o: ubuntu-latest,
-              t: armv7-unknown-linux-gnueabihf,
-              g: 2.17,
-              c: true,
-              e: true,
-            }
-          - {
-              o: ubuntu-latest,
-              t: aarch64-unknown-linux-gnu,
-              g: 2.17,
-              c: true,
-              e: true,
-            }
+          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36 }
+          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, e: true }
+          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, e: true }
           - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
           - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
           - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
@@ -103,6 +91,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
 
       - run: just toolchain rust-src
+
+      # Linux gnu packages (g) link against glibc 2.36 from Debian 12 with
+      # clang and rust-lld (see JUST_GLIBC_SYSROOT in the justfile).
+      - name: Set up a Debian 12 sysroot
+        if: matrix.g
+        run: |
+          .github/scripts/debian-sysroot.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sysroot"
+          echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
+          rustup component add llvm-tools
 
       - run: just package
       - if: runner.os == 'Windows'

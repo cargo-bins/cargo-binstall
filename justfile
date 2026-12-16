@@ -13,6 +13,7 @@ timings := env_var_or_default("JUST_TIMINGS", "")
 build-std := env_var_or_default("JUST_BUILD_STD", "")
 keep-unwind-tables := env_var_or_default("JUST_KEEP_UNWIND_TABLES", "")
 enable-h3 := env_var_or_default("JUST_ENABLE_H3", "")
+glibc-sysroot := env_var_or_default("JUST_GLIBC_SYSROOT", "")
 cargo-nextest-additional-args := env_var_or_default("CARGO_NEXTEST_ADDITIONAL_ARGS", "")
 
 export BINSTALL_LOG_LEVEL := if env_var_or_default("RUNNER_DEBUG", "0") == "1" { "debug" } else { "info" }
@@ -91,13 +92,37 @@ cargo-buildstd := if no-unwind-tables != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
+# Linux gnu release builds with JUST_GLIBC_SYSROOT (CI sets it to a Debian 12
+# sysroot, see .github/scripts/debian-sysroot.sh) build against glibc 2.36
+# with clang and rustup's rust-lld instead of cargo-zigbuild, whose linker
+# can't do RELR or read rustc's bitcode. On x86_64-linux-gnu that gives,
+# stripped / gzip:
+# - RELR relocations (`-z pack-relative-relocs`): -717 KB / -72 KB
+# - cross-language LTO with the C dependencies: -218 KB / -64 KB; it needs
+#   them without unwind tables (below), or clang's uwtable module flag brings
+#   them back for the whole program (+1.4 MB)
+# - identical code folding (`--icf=all`): -135 KB / -59 KB
+# - lld's `-O2` (string tail merging): -1 KB / -15 KB
+# The binary then needs glibc 2.36: older hosts get the musl package, as
+# binstall's host compat check refuses its GLIBC_ABI_DT_RELR need and the
+# install script always installs musl. Unlike the zig-linked binary, it
+# needs libgcc_s.so.1 (std's backtrace), like any Rust gnu binary.
+glibc-sysroot-build := if glibc-sysroot == "" { ""
+    } else if (no-unwind-tables / target-libc) == "true/gnu" { "true"
+    } else { "" }
+
 # C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
 # on x86_64-linux-gnu): nothing unwinds through them, and their
 # `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
 # of your own is replaced; CFLAGS and TARGET_CFLAGS still apply.
 # JUST_KEEP_UNWIND_TABLES keeps them.
+cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + (if glibc-sysroot-build != "" {
+    " -flto=full --sysroot=" + glibc-sysroot
+} else { "" })
 cargo-env := if no-unwind-tables != "" {
-    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='-fno-asynchronous-unwind-tables -fno-unwind-tables' "
+    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if glibc-sysroot-build != "" {
+        "CC_" + replace(target, "-", "_") + "=clang AR_" + replace(target, "-", "_") + "=\"$(rustc --print sysroot)/lib/rustlib/" + target-host + "/bin/llvm-ar\" "
+    } else { "" })
 } else { "" }
 
 # which tool to use for compiling
@@ -149,22 +174,12 @@ cargo-debuginfo := if for-release == "" { ""
 # **DISABLED because it's buggy**
 rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 
-# Use rust-lld that is bundled with rustup to speedup linking
-# and support for icf=safe.
-#
-# -Zgcc-ld=lld uses the rust-lld that is bundled with rustup.
-#
-# TODO: There is ongoing effort to stabilise this and we will need to update
-# this once it is merged.
-# https://github.com/rust-lang/compiler-team/issues/510
-#
-# If cargo-zigbuild is used, then it will provide the lld linker.
-# This option is disabled on windows since it not supported.
-rust-lld := "" #if use-cargo-zigbuild != "" {
-#""
-#} else {
-#" -C link-arg=-fuse-ld=lld"
-#}
+# With a glibc sysroot (see glibc-sysroot-build), link with clang as the
+# driver and rustup's rust-lld as the linker: its LLVM is rustc's, so it can
+# run the cross-language LTO.
+rust-lld := if glibc-sysroot-build != "" {
+    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2"
+} else { "" }
 
 # ICF: link-time identical code folding
 #
@@ -172,8 +187,8 @@ rust-lld := "" #if use-cargo-zigbuild != "" {
 rustc-icf := if for-release != "" {
     if target-os == "windows" {
         " -C link-arg=-Wl,--icf=safe"
-     } else if target-os == "linux" {
-        ""
+     } else if glibc-sysroot-build != "" {
+        " -C link-arg=-Wl,--icf=all"
      } else {
         ""
     }
@@ -181,17 +196,9 @@ rustc-icf := if for-release != "" {
     ""
 }
 
-# Only enable linker-plugin-lto for release
-# Also disable this on windows since it uses msvc.
-#
-# Temporarily disable this on linux due to mismatch llvm version
-# } else if target-os == "linux" {
-#     "-C linker-plugin-lto "
-linker-plugin-lto := if for-release == "" {
-    ""
-} else {
-    ""
-}
+# Cross-language LTO: rustc and clang (`-flto=full` in cflags) both emit
+# bitcode, and rust-lld optimises it as one program.
+linker-plugin-lto := if glibc-sysroot-build != "" { " -C linker-plugin-lto" } else { "" }
 
 target-glibc-ver-postfix := if glibc-version != "" {
     if use-cargo-zigbuild != "" {
