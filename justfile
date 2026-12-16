@@ -280,13 +280,16 @@ get-output file outdir=".":
 get-binary outdir=".": (get-output output-filename outdir)
     -chmod +x {{ outdir / output-filename }}
 
-# The binary under test detects its host with `$CARGO -vV`, which answers
-# for the machine running the tests: for a target that runs emulated, make
-# it fail so that detection falls back to what the emulated binary sees.
-e2e-cargo := if target == target-host { cargo } else { "false" }
+# The binary under test detects its host with `$CARGO -vV` first, which
+# answers for the machine running the tests. For a target of another
+# architecture, which runs emulated, use a cargo whose `-vV` fails, so that
+# detection falls back to what the emulated binary sees. (`cargo binstall`
+# in the tests still gets rustup's cargo.)
+e2e-cargo := if replace_regex(target, "-.*", "") == replace_regex(target-host, "-.*", "") { cargo
+    } else { justfile_directory() / "e2e-tests/emulated-cargo/cargo" }
 
 e2e-test file *arguments:
-    CARGO={{e2e-cargo}} bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
+    CARGO={{quote(e2e-cargo)}} bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
 
 e2e-test-live: (e2e-test "live")
 e2e-test-subcrate: (e2e-test "subcrate")

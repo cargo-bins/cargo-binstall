@@ -1,0 +1,6 @@
+#!/bin/sh
+# $CARGO for e2e tests of a binary that runs emulated (see e2e-cargo in the
+# justfile): `cargo -vV` would report the runner's target, so fail it and
+# let the binary detect what it runs on. Everything else is real cargo.
+[ "$1" = -vV ] && exit 1
+exec cargo "$@"
