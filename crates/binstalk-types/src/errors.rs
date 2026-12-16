@@ -572,12 +572,14 @@ mod tests {
         // but not if it has a static message or anything raised on it.
         let back = into_io(Error::from(io::Error::from(io::ErrorKind::WouldBlock)));
         assert!(back.get_ref().is_none());
+        assert_eq!(back.kind(), io::ErrorKind::WouldBlock);
         let mut empty = [0u8; 0];
         let write_zero = io::Write::write_all(&mut &mut empty[..], b"x").unwrap_err();
         let msg = write_zero.to_string();
         let back = into_io(Error::from(write_zero));
         assert_eq!(back.kind(), io::ErrorKind::WriteZero);
         assert_eq!(back.to_string(), msg);
+        assert!(back.get_ref().is_some(), "carried, not rebuilt");
         let raised = [Error::from(io::Error::from_raw_os_error(2))]
             .into_iter()
             .raise(io::Error::from(io::ErrorKind::Other));
