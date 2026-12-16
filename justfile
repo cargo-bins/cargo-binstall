@@ -186,6 +186,32 @@ linker-plugin-lto := if for-release == "" {
     ""
 }
 
+# LLVM options that make release binaries smaller, tuned with full
+# x86_64-unknown-linux-gnu builds (-225 KB, gzip -107 KB):
+# - apply-ext-tsp-for-size: size-aware basic block layout
+# - disable-machine-licm: don't hoist loop-invariant machine code
+# - disable-lsr: no loop strength reduction
+# - tail-merge-size=2: merge shorter common tails
+# - min-jump-table-entries=6: no jump tables for small switches. AArch64
+#   and RISC-V ignore it and read their own option.
+# All of them are codegen options, so they go wherever codegen runs: to
+# rustc here, or to the linker when it does LTO. Each rustc process applies
+# them to every crate, including those built at opt-level 3 for speed
+# (zlib-rs, miniz_oxide); their inflate speed on x86_64 stayed the same.
+# Lowering the inliner thresholds made the binary bigger. Re-check them on
+# LLVM upgrades: an unknown option fails the build at cargo's first rustc
+# call, and an option can also silently stop doing anything.
+llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2 " + (if target-arch == "arm64" {
+    "-aarch64-min-jump-table-entries=6"
+} else if target =~ "^riscv" {
+    "-riscv-min-jump-table-entries=6"
+} else {
+    "-min-jump-table-entries=6"
+})
+rustc-llvm-args := if for-release == "" { ""
+    } else if linker-plugin-lto != "" { ""
+    } else { replace_regex(" " + llvm-size-opts, " -", " -C llvm-args=-") }
+
 target-glibc-ver-postfix := if glibc-version != "" {
     if use-cargo-zigbuild != "" {
         "." + glibc-version
@@ -205,7 +231,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (rustc-llvm-args) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt
