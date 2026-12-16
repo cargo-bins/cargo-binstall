@@ -148,6 +148,9 @@ jobs:
             esac
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            # The e2e tests use cargo-zigbuild as $CARGO (see e2e-cargo in
+            # the justfile).
+            pip3 install -r zigbuild-requirements.txt
             if [ -n "$sysroot" ]; then
               echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
             fi
