@@ -2,8 +2,8 @@ use std::{future::Future, sync::Arc};
 
 use binstalk_git_repo_api::gh_api_client::GhApiClient;
 use futures_util::{
-    FutureExt,
-    future::{Map, Shared},
+    FutureExt, TryFutureExt,
+    future::{MapErr, Shared},
 };
 use tokio::{sync::OnceCell, task::JoinError};
 use zeroize::Zeroizing;
@@ -17,12 +17,7 @@ pub type GitHubToken = Option<Zeroizing<Box<str>>>;
 
 /// The task getting the token, shared by every [`LazyGhApiClient::get`]
 /// until one of them creates the client.
-type TokenTask = Shared<
-    Map<
-        AutoAbortJoinHandle<GitHubToken>,
-        fn(Result<GitHubToken, JoinError>) -> Result<GitHubToken, Arc<JoinError>>,
-    >,
->;
+type TokenTask = Shared<MapErr<AutoAbortJoinHandle<GitHubToken>, fn(JoinError) -> Arc<JoinError>>>;
 
 #[derive(Debug)]
 pub struct LazyGhApiClient {
@@ -44,12 +39,11 @@ impl LazyGhApiClient {
     where
         Fut: Future<Output = GitHubToken> + Send + Sync + 'static,
     {
-        let map_err: fn(_) -> _ = |res: Result<_, _>| res.map_err(Arc::new);
         Self {
             inner: OnceCell::new(),
             token_task: Some(
                 AutoAbortJoinHandle::spawn(get_auth_token_future)
-                    .map(map_err)
+                    .map_err(Arc::new as _)
                     .shared(),
             ),
             client,
