@@ -124,13 +124,13 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     };
     // Empty DT_HASH: nbucket = 1, nchain = 1, bucket[0] = 0, chain[0] = 0.
     let hash_off = (interp_off + interp_size).next_multiple_of(8);
-    let hash_size = 4 * 4;
+    let hash_size = 4 * size_of::<u32>();
     // DT_SYMTAB with only the mandatory null symbol.
     let symtab_off = hash_off + hash_size;
-    // DT_VERSYM: the null symbol's version.
+    // DT_VERSYM: the null symbol's version, an `Elf_Versym` (u16).
     let versym_off = symtab_off + syment;
     // DT_STRTAB: the initial NUL, then any `libc.so.6` and versions.
-    let strtab_off = versym_off + size_of_val(&VER_NDX_LOCAL);
+    let strtab_off = versym_off + size_of::<u16>();
     debug_assert!(with_interp || glibc_versions.is_empty());
     // Version indices (`vna_other`) are 16-bit, after VER_NDX_GLOBAL.
     debug_assert!(glibc_versions.len() < usize::from(u16::MAX - VER_NDX_GLOBAL));
@@ -231,7 +231,8 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
 
     // Hash table: nbucket = nchain = 1.
     buf.pwrite_with(1u32, hash_off, le).expect(FITS);
-    buf.pwrite_with(1u32, hash_off + 4, le).expect(FITS);
+    buf.pwrite_with(1u32, hash_off + size_of::<u32>(), le)
+        .expect(FITS);
 
     buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
 
@@ -403,19 +404,58 @@ mod tests {
 
     #[test]
     fn glibc_versions_need_libc() {
-        let elf = synthesize(&x86_64_gnu_spec(), true, &["GLIBC_2.3", "GLIBC_2.16"]);
-        let find = |needle: &[u8]| elf.windows(needle.len()).position(|w| w == needle);
-        // The strings, and a Verneed for libc.so.6 with two Vernaux.
-        let strtab = find(b"\0libc.so.6\0GLIBC_2.3\0GLIBC_2.16\0").unwrap();
-        let verneed = find(&[1, 0, 2, 0, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        assert_eq!(&elf[verneed + 16..][..4], 0x0d69_6913u32.to_le_bytes());
-        assert_eq!(&elf[verneed + 32..][..4], 0x0696_9196u32.to_le_bytes());
-        assert!(strtab < verneed);
+        use goblin::elf::{Elf, dynamic::DT_VERNEED};
+
+        let bytes = synthesize(&x86_64_gnu_spec(), true, &["GLIBC_2.3", "GLIBC_2.16"]);
+        let elf = Elf::parse(&bytes).unwrap();
+        assert_eq!(elf.libraries, ["libc.so.6"]);
+
+        // goblin reads version needs from section headers only, which the
+        // probe has none of: compare what DT_VERNEED points at instead.
+        let dynamic = elf.dynamic.as_ref().unwrap();
+        let verneed_off = dynamic
+            .dyns
+            .iter()
+            .find(|d| d.d_tag == DT_VERNEED)
+            .unwrap()
+            .d_val as usize;
+        // Where `name` is in the string table (addresses are offsets).
+        let strtab = &bytes[dynamic.info.strtab..][..dynamic.info.strsz];
+        let str_off = |name: &str| {
+            let entry = format!("\0{name}\0");
+            let pos = strtab
+                .windows(entry.len())
+                .position(|w| w == entry.as_bytes());
+            pos.unwrap() as u32 + 1
+        };
+        let le = scroll::LE;
+        let (verneed_size, vernaux_size) = (Verneed::size_with(&le), Vernaux::size_with(&le));
+        let mut expected = vec![0; verneed_size + 2 * vernaux_size];
+        let verneed = Verneed {
+            vn_version: VER_NEED_CURRENT,
+            vn_cnt: 2,
+            vn_file: str_off("libc.so.6"),
+            vn_aux: verneed_size as u32,
+            vn_next: 0,
+        };
+        expected.pwrite_with(verneed, 0, le).unwrap();
+        for (i, version) in ["GLIBC_2.3", "GLIBC_2.16"].into_iter().enumerate() {
+            let vernaux = Vernaux {
+                vna_hash: elf_hash(version),
+                vna_flags: 0,
+                vna_other: VER_NDX_GLOBAL + 1 + i as u16,
+                vna_name: str_off(version),
+                vna_next: if i == 0 { vernaux_size as u32 } else { 0 },
+            };
+            expected
+                .pwrite_with(vernaux, verneed_size + i * vernaux_size, le)
+                .unwrap();
+        }
+        assert_eq!(&bytes[verneed_off..][..expected.len()], expected);
 
         // Without versions, libc.so.6 isn't needed.
-        let needs_libc = |elf: &[u8]| elf.windows(10).any(|w| w == b"libc.so.6\0");
-        assert!(needs_libc(&elf));
-        assert!(!needs_libc(&synthesize(&x86_64_gnu_spec(), true, &[])));
+        let bytes = synthesize(&x86_64_gnu_spec(), true, &[]);
+        assert!(Elf::parse(&bytes).unwrap().libraries.is_empty());
     }
 
     #[test]

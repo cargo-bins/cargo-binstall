@@ -122,7 +122,7 @@ fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
             // glibc's names are like `GLIBC_2.39`. Others are never passed
             // on, nor printed, so they can't carry e.g. terminal escapes.
             let glibc_like = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
-            if name.len() > MAX_LEN || !name.chars().all(glibc_like) {
+            if name.is_empty() || name.len() > MAX_LEN || !name.chars().all(glibc_like) {
                 return None;
             }
             needs.insert(name);
