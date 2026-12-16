@@ -99,7 +99,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # stripped / gzip:
 # - RELR relocations (`-z pack-relative-relocs`): -717 KB / -72 KB
 # - rust-lld optimising rustc's fat-LTO bitcode once more
-#   (`-C linker-plugin-lto`), with LLVM knobs tuned for size (rust-lld
+#   (`-C linker-plugin-lto`), with LLVM knobs tuned for size (glibc-sysroot-link
 #   below): -464 KB / -176 KB
 # - identical code folding (`--icf=all`): -135 KB / -59 KB
 # - lld's `-O2` (string tail merging): -1 KB / -15 KB
@@ -108,16 +108,19 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # install script always installs musl. Unlike the zig-linked binary, it
 # needs libgcc_s.so.1 (std's backtrace), like any Rust gnu binary.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
-    } else if (no-unwind-tables / target-libc) == "true/gnu" { "true"
-    } else { "" }
+    } else if (cargo-profile / target-libc) != "release/gnu" { ""
+    } else if no-unwind-tables == "" {
+        error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_KEEP_UNWIND_TABLES and JUST_BUILD_STD")
+    } else { "true" }
 
 # C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
 # on x86_64-linux-gnu): nothing unwinds through them, and their
 # `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
-# of your own is replaced; CFLAGS and TARGET_CFLAGS still apply.
+# (and with JUST_GLIBC_SYSROOT, CC_<target_with_underscores>) of your own is
+# replaced; CFLAGS and TARGET_CFLAGS still apply.
 # JUST_KEEP_UNWIND_TABLES keeps them.
 cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + (if glibc-sysroot-build != "" {
-    " --sysroot=" + glibc-sysroot
+    " -fno-lto --sysroot=" + glibc-sysroot
 } else { "" })
 cargo-env := if no-unwind-tables != "" {
     "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if glibc-sysroot-build != "" {
@@ -183,7 +186,7 @@ rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 # -64 KB / -84 KB on aarch64). Most of it is size-aware block placement
 # (ext-tsp) and no machine LICM. Re-check them on LLVM upgrades.
 lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -disable-lsr -disable-machine-licm"
-rust-lld := if glibc-sysroot-build != "" {
+glibc-sysroot-link := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
 } else { "" }
 
@@ -194,7 +197,7 @@ rustc-icf := if for-release != "" {
     if target-os == "windows" {
         " -C link-arg=-Wl,--icf=safe"
      } else if glibc-sysroot-build != "" {
-        " -C link-arg=-Wl,--icf=all"
+        " -C link-arg=-Wl,--icf=safe"
      } else {
         ""
     }
@@ -203,8 +206,10 @@ rustc-icf := if for-release != "" {
 }
 
 # rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
-# more before codegen (-202 KB on x86_64-linux-gnu even without the knobs).
-# C built with `-flto` too would add only -16 KB.
+# more before codegen (-191 KB / -55 KB gzip on x86_64-linux-gnu without
+# the knobs). cc-rs then builds C as bitcode too (`-flto=thin`), which
+# saves only 11 KB more but needs clang's LLVM to be no newer than rustc's,
+# so cflags has `-fno-lto`.
 linker-plugin-lto := if glibc-sysroot-build != "" { " -C linker-plugin-lto" } else { "" }
 
 target-glibc-ver-postfix := if glibc-version != "" {
@@ -226,7 +231,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (glibc-sysroot-link) + (rustc-icf) + (rustc-unwind-tables) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt

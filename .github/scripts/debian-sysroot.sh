@@ -27,12 +27,16 @@ docker run --rm -v "$(realpath "$out"):/out" -e arch="$arch" -e owner="$(id -u):
     dpkg --add-architecture "$arch"
     apt-get update -qq
     cd /tmp
-    apt-get download libc6:$arch libc6-dev:$arch linux-libc-dev:$arch libgcc-12-dev:$arch libgcc-s1:$arch
-    for deb in *.deb; do dpkg-deb -x "$deb" /out; done
+    apt-get download "libc6:$arch" "libc6-dev:$arch" "linux-libc-dev:$arch" "libgcc-12-dev:$arch" "libgcc-s1:$arch"
+    # apt takes the newest bookworm point release, so log what went in.
+    for deb in *.deb; do
+        dpkg-deb -f "$deb" Package Version
+        dpkg-deb -x "$deb" /out
+    done
     # Make absolute symlinks (e.g. libm.so -> /lib/...) relative, so that
     # they point into the sysroot rather than at the host.
     find /out -type l -lname "/*" | while read -r link; do
-        ln -sfn "$(realpath -m --relative-to="$(dirname "$link")" "/out$(readlink "$link")")" "$link"
+        ln -sfn "$(realpath -ms --relative-to="$(dirname "$link")" "/out$(readlink "$link")")" "$link"
     done
     chown -R "$owner" /out
 '

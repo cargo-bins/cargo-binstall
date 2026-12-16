@@ -124,10 +124,10 @@ jobs:
       # Packages for another architecture than the runner's (e) run emulated
       # in the e2e tests: Linux ones through qemu-user (binfmt_misc), which
       # also runs the binaries they install, with gnu ones getting that
-      # architecture's glibc from the cross sysroot; x86_64-apple-darwin
-      # through Rosetta. Emulated, with all the e2e tests running at once, an
-      # install takes many times longer than native, so resolutions get 120 s
-      # instead of the default 15 s.
+      # architecture's glibc (and libgcc_s) from the sysroot they were built
+      # against; x86_64-apple-darwin through Rosetta. Emulated, with all the
+      # e2e tests running at once, an install takes many times longer than
+      # native, so resolutions get 120 s instead of the default 15 s.
       - name: Set up emulation for the e2e tests
         if: inputs.e2e-tests && matrix.e
         shell: bash
@@ -135,22 +135,10 @@ jobs:
           set -euxo pipefail
           echo "BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT=120" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Linux ]; then
-            packages=(qemu-user-binfmt)
-            sysroot=
-            case "$CARGO_BUILD_TARGET" in
-              armv7-unknown-linux-gnueabihf)
-                packages+=(libc6-armhf-cross)
-                sysroot=arm-linux-gnueabihf
-                ;;
-              aarch64-unknown-linux-gnu)
-                packages+=(libc6-arm64-cross)
-                sysroot=aarch64-linux-gnu
-                ;;
-            esac
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${packages[@]}"
-            if [ -n "$sysroot" ]; then
-              echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
+            sudo apt-get install -y --no-install-recommends qemu-user-binfmt
+            if [ -n "${JUST_GLIBC_SYSROOT:-}" ]; then
+              echo "QEMU_LD_PREFIX=$JUST_GLIBC_SYSROOT" >> "$GITHUB_ENV"
             fi
           fi
 
