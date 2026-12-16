@@ -457,11 +457,12 @@ lipo-prepare: package-dir
 # compressed harder than `gzip -9`/`zip -9`, about 3.5% smaller: zopfli
 # (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
 # for the macOS zips. Both are still plain gzip/zip that every tool reads.
-# zopfli is slow, so the large .full packages keep -9.
+# The .full packages, which carry the large debug files, keep -9. Locally,
+# this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
 [linux]
 package: package-prepare
     cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}.tgz"
-    gzip -t "packages/cargo-binstall-{{target}}.tgz"
+    tar tvzf "packages/cargo-binstall-{{target}}.tgz" | grep -q '^-rwx'
     cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}.full.tgz"
 
 [macos]
