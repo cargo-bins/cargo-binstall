@@ -116,10 +116,7 @@ glibc-sysroot-build := if glibc-sysroot == "" { ""
 # lld then makes the binary need GLIBC_ABI_DT_RELR, i.e. glibc 2.36, so it
 # ships as a separate `-glibc2.36` package that only binstall versions
 # checking for that pick (see the overrides in crates/bin/Cargo.toml).
-glibc-relr := if env_var_or_default("JUST_GLIBC_RELR", "") == "" { ""
-    } else if glibc-sysroot-build == "" {
-        error("JUST_GLIBC_RELR needs a Linux gnu release build with JUST_GLIBC_SYSROOT")
-    } else { "true" }
+glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
 package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
 
 # C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
@@ -272,6 +269,7 @@ print-rustflags:
     @echo "$RUSTFLAGS"
 
 build: print-env
+    {{ if glibc-relr != "" { if glibc-sysroot-build == "" { error("JUST_GLIBC_RELR needs a Linux gnu release build with JUST_GLIBC_SYSROOT") } else { "" } } else { "" } }}
     {{cargo-bin}} build {{cargo-build-args}}
 
 check: print-env
