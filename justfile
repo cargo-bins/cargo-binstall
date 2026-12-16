@@ -107,7 +107,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {
-        error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_KEEP_UNWIND_TABLES and JUST_BUILD_STD")
+        error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_KEEP_UNWIND_TABLES and JUST_BUILD_STD (in CI, also drop the gnu sysroot step and build gnu with cargo-zigbuild again)")
     } else { "true" }
 
 # C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
@@ -280,8 +280,13 @@ get-output file outdir=".":
 get-binary outdir=".": (get-output output-filename outdir)
     -chmod +x {{ outdir / output-filename }}
 
+# The binary under test detects its host with `$CARGO -vV`, which answers
+# for the machine running the tests: for a target that runs emulated, make
+# it fail so that detection falls back to what the emulated binary sees.
+e2e-cargo := if target == target-host { cargo } else { "false" }
+
 e2e-test file *arguments:
-    bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
+    CARGO={{e2e-cargo}} bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
 
 e2e-test-live: (e2e-test "live")
 e2e-test-subcrate: (e2e-test "subcrate")

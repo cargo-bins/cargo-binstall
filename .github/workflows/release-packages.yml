@@ -99,7 +99,6 @@ jobs:
         run: |
           .github/scripts/centos7-sysroot.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sysroot"
           echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
-          rustup component add llvm-tools
 
       - run: just package
       - if: runner.os == 'Windows'

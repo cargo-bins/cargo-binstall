@@ -56,7 +56,7 @@ while read -r sha256 rpm; do
     [ -n "$rpm" ] || continue
     curl --fail --silent --show-error --location --retry 3 -O "https://vault.centos.org/$repo/Packages/$rpm"
     echo "$sha256  $rpm" | sha256sum --check --strict
-    rpm2cpio "$rpm" | (cd "$out" && cpio --extract --make-directories --preserve-modification-time --quiet)
+    rpm2cpio "$rpm" | (cd "$out" && cpio --extract --make-directories --preserve-modification-time --no-absolute-filenames --quiet)
 done <<< "$packages"
 
 # Make absolute symlinks (e.g. lib64/libm.so -> /lib64/libm.so.6) relative,
