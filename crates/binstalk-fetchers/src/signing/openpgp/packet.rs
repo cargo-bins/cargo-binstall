@@ -8,6 +8,7 @@ use aws_lc_rs::digest;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::key::KeyMaterial;
+use crate::signing::encoding::Reader;
 
 /// The hash algorithms binstall accepts in signatures, from
 /// [RFC 9580 section 9.5]: none of under 256 bits.
@@ -115,26 +116,14 @@ pub(super) fn subpacket_name(typ: u8) -> String {
     }
 }
 
-/// Reads big-endian integers, MPIs and the like.
-pub(super) struct Reader<'a>(pub(super) &'a [u8]);
-
+/// OpenPGP's integers, MPIs and curve OIDs.
 impl<'a> Reader<'a> {
-    pub(super) fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
-        let (taken, rest) = self.0.split_at_checked(len).ok_or("truncated")?;
-        self.0 = rest;
-        Ok(taken)
-    }
-
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
 
     fn u16(&mut self) -> Result<u16, String> {
         Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
-    }
-
-    fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
     }
 
     /// A multiprecision integer ([RFC 9580 section 3.2]), without leading
@@ -154,14 +143,6 @@ impl<'a> Reader<'a> {
             return Err("invalid curve OID".into());
         }
         self.take(len.into())
-    }
-
-    pub(super) fn finish(&self) -> Result<(), String> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err("trailing data".into())
-        }
     }
 }
 
@@ -488,24 +469,15 @@ impl Signature {
             .map(|p| p.data)
     }
 
-    /// The fingerprints of the key that made it, as it says, each prefixed
-    /// with the key version.
-    fn issuer_fingerprints(&self) -> impl Iterator<Item = &[u8]> {
-        self.issuers(subpacket::ISSUER_FINGERPRINT)
-    }
-
-    /// The key IDs of the key that made it, as it says.
-    fn issuer_key_ids(&self) -> impl Iterator<Item = &[u8]> {
-        self.issuers(subpacket::ISSUER_KEY_ID)
-    }
-
-    /// Whether it says it was made by `key`: by its fingerprint, else by
-    /// its key ID, else not at all.
+    /// Whether it says it was made by `key`: by its fingerprint (prefixed
+    /// with the key version), else by its key ID, else not at all.
     pub(super) fn may_be_issued_by(&self, key: &PublicKey) -> bool {
-        if self.issuer_fingerprints().next().is_some() {
-            self.issuer_fingerprints().any(|f| key.is_fingerprint(f))
-        } else if self.issuer_key_ids().next().is_some() {
-            self.issuer_key_ids().any(|id| id == key.key_id())
+        let mut fingerprints = self.issuers(subpacket::ISSUER_FINGERPRINT).peekable();
+        let mut key_ids = self.issuers(subpacket::ISSUER_KEY_ID).peekable();
+        if fingerprints.peek().is_some() {
+            fingerprints.any(|f| key.is_fingerprint(f))
+        } else if key_ids.peek().is_some() {
+            key_ids.any(|id| id == key.key_id())
         } else {
             true
         }
@@ -513,8 +485,11 @@ impl Signature {
 
     /// Whether it says it was made by `key`, by fingerprint or key ID.
     pub(super) fn names_issuer(&self, key: &PublicKey) -> bool {
-        self.issuer_fingerprints().any(|f| key.is_fingerprint(f))
-            || self.issuer_key_ids().any(|id| id == key.key_id())
+        self.issuers(subpacket::ISSUER_FINGERPRINT)
+            .any(|f| key.is_fingerprint(f))
+            || self
+                .issuers(subpacket::ISSUER_KEY_ID)
+                .any(|id| id == key.key_id())
     }
 
     /// Hash what the signature covers after the data, as

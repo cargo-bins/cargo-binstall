@@ -16,6 +16,7 @@ use pgp::{
 use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
+use crate::signing::weak_key::WeakKey;
 
 const MESSAGE: &[u8] = b"cargo-binstall OpenPGP test message\n";
 
@@ -494,7 +495,7 @@ fn post_quantum() {
         assert!(!verify(&key, &sig, &tampered).unwrap(), "{name}");
         let (certs, _) = parse_certs(&key).unwrap();
         assert!(
-            signing_keys(&certs[0]).all(|k| weak_key(k).is_none()),
+            signing_keys(&certs[0]).all(|k| k.material.weak().is_none()),
             "{name}"
         );
     }
@@ -544,7 +545,9 @@ fn weak_keys() {
     // What each signing key of the certificate is warned about.
     let weak = |key: &str| {
         let (certs, _) = parse_certs(key).unwrap();
-        signing_keys(&certs[0]).map(weak_key).collect::<Vec<_>>()
+        signing_keys(&certs[0])
+            .map(|k| k.material.weak())
+            .collect::<Vec<_>>()
     };
     assert_eq!(weak(&f.ed25519.key), [Some(WeakKey::Ed25519)]);
     assert_eq!(weak(&f.v6.key), [Some(WeakKey::Ed25519)]);

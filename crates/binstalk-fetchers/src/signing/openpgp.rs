@@ -23,12 +23,13 @@ use httpdate::HttpDate;
 use itertools::Itertools;
 use tracing::{debug, trace, warn};
 
-use super::{Verified, weak_key::WeakKey};
+use super::Verified;
 use crate::FetchError;
 
 mod key;
 mod packet;
 
+use key::KeyMaterial;
 use packet::{Cert, PublicKey, Signature, hex, signature_type, subpacket};
 
 /// Most signatures read from a signature file: each one may be hashed over
@@ -158,7 +159,7 @@ fn verified(cert: &Cert, key: &PublicKey) -> Verified {
         ),
         None => format!("OpenPGP key {fingerprint}"),
     };
-    let weak_key = weak_key(key).map(|weak| {
+    let weak_key = key.material.weak().map(|weak| {
         weak.warning(
             hex(&key.fingerprint),
             "a P-384, P-521, Ed448 or post-quantum",
@@ -294,7 +295,7 @@ fn check_key(signature: &Signature, key: &PublicKey) -> Result<(), Option<String
     }
     let hash = signature.hash.expect("checked by check_signature");
     let fingerprint = fmt::from_fn(|f| f.write_str(&hex(&key.fingerprint)));
-    Err(Some(if !key.material.is_supported() {
+    Err(Some(if matches!(key.material, KeyMaterial::Unsupported) {
         format!("the algorithm of key {fingerprint} is not supported")
     } else if let Some(bits) = key.material.bits()
         && !(2048..=8192).contains(&bits)
@@ -313,12 +314,6 @@ fn check_key(signature: &Signature, key: &PublicKey) -> Result<(), Option<String
     } else {
         return Ok(());
     }))
-}
-
-/// What is weak about `key`, if anything: such keys are accepted with a
-/// warning.
-fn weak_key(key: &PublicKey) -> Option<WeakKey> {
-    key.material.weak()
 }
 
 /// The certificates in `pubkey`, which must be exactly one armored block.
@@ -410,7 +405,9 @@ impl OpenPgpDataVerifier<'_> {
                 signing_keys(cert)
                     .find(|k| {
                         check_key(signature, k).is_ok()
-                            && k.material.verify(hash, &digest, &signature.material)
+                            && k.material
+                                .verify(hash, &digest, &signature.material)
+                                .is_some()
                     })
                     .map(|k| (cert, k))
             });

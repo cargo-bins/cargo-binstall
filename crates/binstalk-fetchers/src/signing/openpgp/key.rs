@@ -15,8 +15,11 @@ use aws_lc_rs::{
     signature::{self as aws, UnparsedPublicKey, VerificationAlgorithm},
 };
 
-use super::packet::{HashAlgorithm, Reader};
-use crate::signing::weak_key::WeakKey;
+use super::packet::HashAlgorithm;
+use crate::signing::{
+    encoding::{Reader, left_pad},
+    weak_key::{WeakKey, rsa_bits},
+};
 
 /// Public-key algorithm IDs, from [RFC 9580 section 9.1] and [RFC 9980].
 ///
@@ -241,7 +244,7 @@ impl KeyMaterial {
     /// to 8192 of.
     pub(super) fn bits(&self) -> Option<usize> {
         match self {
-            Self::Rsa { n, .. } => Some(bit_len(n)),
+            Self::Rsa { n, .. } => Some(rsa_bits(n)),
             Self::Dsa { p_bits, .. } => Some(*p_bits),
             _ => None,
         }
@@ -251,18 +254,13 @@ impl KeyMaterial {
     /// a warning.
     pub(super) fn weak(&self) -> Option<WeakKey> {
         match self {
-            Self::Rsa { n, .. } => WeakKey::rsa(bit_len(n)),
+            Self::Rsa { n, .. } => WeakKey::rsa(rsa_bits(n)),
             Self::Dsa { p_bits, .. } => WeakKey::dsa(*p_bits),
             Self::Ecdsa(Curve::P256, _) => Some(WeakKey::P256),
             Self::Ecdsa(Curve::Secp256k1, _) => Some(WeakKey::Secp256k1),
             Self::Ed25519 { .. } => Some(WeakKey::Ed25519),
             _ => None,
         }
-    }
-
-    /// Whether binstall supports the key's algorithm.
-    pub(super) fn is_supported(&self) -> bool {
-        !matches!(self, Self::Unsupported)
     }
 
     /// Whether signatures by this key over a `hash` digest are accepted:
@@ -281,11 +279,12 @@ impl KeyMaterial {
 
     /// Whether `signature`, the signature material of a signature by this
     /// key, verifies the `hash` digest `digest`.
-    pub(super) fn verify(&self, hash: HashAlgorithm, digest: &Digest, signature: &[u8]) -> bool {
-        self.try_verify(hash, digest, signature).is_some()
-    }
-
-    fn try_verify(&self, hash: HashAlgorithm, digest: &Digest, signature: &[u8]) -> Option<()> {
+    pub(super) fn verify(
+        &self,
+        hash: HashAlgorithm,
+        digest: &Digest,
+        signature: &[u8],
+    ) -> Option<()> {
         let mut r = Reader(signature);
         let message = digest.as_ref();
         let ok = match self {
@@ -294,7 +293,7 @@ impl KeyMaterial {
                 // shorter.
                 let sig = left_pad(r.mpi().ok()?, n.len())?;
                 r.finish().ok()?;
-                UnparsedPublicKey::new(rsa_parameters(hash)?, der_sequence(&[n, e]))
+                UnparsedPublicKey::new(rsa_parameters(hash)?, der_sequence(n, e)?)
                     .verify_digest(digest, &sig)
                     .is_ok()
             }
@@ -307,10 +306,10 @@ impl KeyMaterial {
                 key.verify_prehash(message, &sig).is_ok()
             }
             Self::Ecdsa(curve, point) => {
-                let rs = [r.mpi().ok()?, r.mpi().ok()?];
+                let sig = der_sequence(r.mpi().ok()?, r.mpi().ok()?)?;
                 r.finish().ok()?;
                 UnparsedPublicKey::new(curve.algorithm(hash)?, point)
-                    .verify_digest(digest, &der_sequence(&rs))
+                    .verify_digest(digest, &sig)
                     .is_ok()
             }
             Self::Ed25519 { key, legacy } => {
@@ -404,51 +403,12 @@ fn slh_dsa_key<P: slh_dsa::ParameterSet>(
         .map_err(|_| "invalid SLH-DSA key".into())
 }
 
-/// Bit length of a big-endian integer without leading zeros.
-fn bit_len(int: &[u8]) -> usize {
-    match int {
-        [first, ..] => int.len() * 8 - first.leading_zeros() as usize,
-        [] => 0,
-    }
-}
-
-/// `int`, left-padded with zeros to `len` bytes, if it isn't longer.
-fn left_pad(int: &[u8], len: usize) -> Option<Vec<u8>> {
-    let pad = len.checked_sub(int.len())?;
-    Some([&vec![0; pad][..], int].concat())
-}
-
-/// The DER encoding of a SEQUENCE of the non-negative INTEGERs `ints`
-/// (big-endian, without leading zeros): an RSA public key (n, e) for
-/// aws-lc, or an ECDSA signature (r, s).
-fn der_sequence(ints: &[&[u8]]) -> Vec<u8> {
-    fn header(out: &mut Vec<u8>, tag: u8, len: usize) {
-        out.push(tag);
-        if len < 0x80 {
-            out.push(len as u8);
-        } else {
-            let bytes = len.to_be_bytes();
-            let bytes = &bytes[bytes.iter().take_while(|&&b| b == 0).count()..];
-            out.push(0x80 | bytes.len() as u8);
-            out.extend_from_slice(bytes);
-        }
-    }
-
-    let mut body = Vec::new();
-    for int in ints {
-        // A zero, or a leading zero byte to keep the top bit clear, as an
-        // INTEGER is signed.
-        let pad = int.first().is_none_or(|b| b & 0x80 != 0);
-        header(&mut body, 0x02, int.len() + usize::from(pad));
-        if pad {
-            body.push(0);
-        }
-        body.extend_from_slice(int);
-    }
-    let mut out = Vec::with_capacity(body.len() + 6);
-    header(&mut out, 0x30, body.len());
-    out.extend_from_slice(&body);
-    out
+/// The DER encoding of a SEQUENCE of the non-negative INTEGERs `a` and `b`
+/// (big-endian): an RSA public key (n, e) for aws-lc, or an ECDSA signature
+/// (r, s).
+fn der_sequence(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    use der::{Encode, asn1::UintRef};
+    [UintRef::new(a).ok()?, UintRef::new(b).ok()?].to_der().ok()
 }
 
 #[cfg(test)]
@@ -457,14 +417,8 @@ mod tests {
 
     #[test]
     fn der() {
-        assert_eq!(
-            der_sequence(&[&[1], &[0x80]]),
-            [0x30, 7, 2, 1, 1, 2, 2, 0, 0x80]
-        );
-        assert_eq!(der_sequence(&[&[]]), [0x30, 3, 2, 1, 0]);
-        let long = der_sequence(&[&[1; 300]]);
-        assert_eq!(long[..8], [0x30, 0x82, 1, 48, 2, 0x82, 1, 44]);
-        assert_eq!(long.len(), 8 + 300);
+        let der = der_sequence(&[1], &[0x80]).unwrap();
+        assert_eq!(der, [0x30, 7, 2, 1, 1, 2, 2, 0, 0x80]);
     }
 
     /// RFC 9580 and RFC 9980 tie some algorithms to key versions.
