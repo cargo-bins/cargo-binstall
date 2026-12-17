@@ -1,10 +1,7 @@
 use std::time::Duration;
 
-use binstalk_downloader::remote::{Client, HttpError, Url, parse_url};
-use binstalk_types::{
-    cargo_toml_binstall::Meta,
-    errors::{FrameExt, Result},
-};
+use binstalk_downloader::remote::{Client, HttpErrorExt, Url, parse_url};
+use binstalk_types::{cargo_toml_binstall::Meta, errors::Result};
 use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString};
 use jiff::Timestamp;
@@ -122,7 +119,7 @@ pub async fn fetch_crate_cratesio_api(
     let versions = fetch_crate_cratesio_versions(&client, url.clone(), version_req)
         .await
         .map_err(|err| {
-            if err.find::<HttpError>().is_some_and(HttpError::is_status) {
+            if err.http_status().is_some() {
                 err.raise(not_found(name)).into()
             } else {
                 err

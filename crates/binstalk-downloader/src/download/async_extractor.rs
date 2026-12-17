@@ -303,7 +303,7 @@ mod tests {
         let err = extract_tar_based_stream(chunked(tgz.clone()), dir, TarBasedFmt::Tgz)
             .await
             .unwrap_err();
-        assert!(err.find::<UnpackLimitExceeded>().is_some(), "{err:?}");
+        assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
         // `a` whole, and no more of `b` than is left.
         let written = stored(&path);
         assert!(written <= (1 << 20) + (1 << 19), "{written}");

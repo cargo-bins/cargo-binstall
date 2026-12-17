@@ -11,20 +11,21 @@ use leon::Template;
 use maybe_owned::MaybeOwned;
 use normalize_path::NormalizePath;
 use semver::{Comparator, Op as ComparatorOp, Version, VersionReq};
-use tokio::{task::spawn_blocking, time::timeout};
+use tokio::time::timeout;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 use url::Url;
 
 use crate::{
     DesiredTargets, bins,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
-        is_user_abort, message,
+        Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
+        message,
     },
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
         cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
         download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
+        tasks::spawn_blocking,
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -504,8 +505,7 @@ impl PackageInfo {
 
                     move || load_manifest_path(manifest_path, &name)
                 })
-                .await
-                .or_raise_join()??,
+                .await?,
                 CrateSource {
                     source_type: SourceType::Path,
                     url: MaybeOwned::Owned(path_source_url(manifest_path)?),
@@ -534,15 +534,14 @@ impl PackageInfo {
                         )
                         .or_raise_err(Exit::Git)?;
 
-                        Ok::<_, Exn>((
+                        Ok((
                             load_manifest_from_workspace(dir.as_ref(), &name)
                                 .or_raise_err(Exit::LoadManifestFromWorkspace)?,
                             repo.get_head_commit_hash().or_raise_err(Exit::Git)?,
                         ))
                     }
                 })
-                .await
-                .or_raise_join()??;
+                .await?;
 
                 // Git operation done, disarm it
                 cancel_on_drop.disarm();

@@ -17,7 +17,7 @@ use reqwest::{
 };
 use zeroize::Zeroizing;
 
-use super::{Client, HttpError, StatusCode, Url, header};
+use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
 
 pub use reqwest::Body;
 
@@ -136,11 +136,7 @@ impl Response {
     pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
         match self.inner.chunk().await {
             Ok(chunk) => Ok(chunk),
-            Err(err) => Err(HttpError::raise(
-                self.method.clone(),
-                self.url().clone(),
-                err,
-            )),
+            Err(err) => Err(err.raise_http(&self.method, self.url())),
         }
     }
 
@@ -148,9 +144,9 @@ impl Response {
         let url = Box::new(self.url().clone());
         let method = self.method;
 
-        self.inner.bytes_stream().map(move |res| {
-            res.map_err(|err| HttpError::raise(method.clone(), Url::clone(&*url), err))
-        })
+        self.inner
+            .bytes_stream()
+            .map(move |res| res.map_err(|err| err.raise_http(&method, &url)))
     }
 
     pub fn status(&self) -> StatusCode {

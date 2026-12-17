@@ -296,7 +296,7 @@ mod test {
             })
             .await
             .unwrap_err();
-            assert!(err.find::<crate::InvalidSignature>().is_some(), "{err:?}");
+            assert!(err.contains::<crate::InvalidSignature>(), "{err:?}");
         });
         // Waits for the removals on the blocking pool.
         drop(rt);

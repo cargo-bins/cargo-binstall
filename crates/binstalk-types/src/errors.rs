@@ -8,7 +8,11 @@
 //! do recover from keep their own type and are looked up with
 //! [`FrameExt::find`].
 
-use std::{error::Error as StdError, fmt, io};
+use std::{
+    error::Error as StdError,
+    fmt, io,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use compact_str::{CompactString, ToCompactString};
 
@@ -211,6 +215,16 @@ pub trait FrameExt {
         self.find_map(Some)
     }
 
+    /// Whether the tree has an error of type `T`.
+    fn contains<T: StdError + 'static>(&self) -> bool {
+        self.find::<T>().is_some()
+    }
+
+    /// Whether the tree has an error of type `T` for which `f` returns true.
+    fn any<T: StdError + 'static>(&self, mut f: impl FnMut(&T) -> bool) -> bool {
+        self.find_map(|err| f(err).then_some(())).is_some()
+    }
+
     /// Find the first error of type `T` in the tree (depth-first, pre-order)
     /// for which `f` returns `Some`.
     fn find_map<'a, T, U>(&'a self, mut f: impl FnMut(&'a T) -> Option<U>) -> Option<U>
@@ -297,8 +311,14 @@ impl StdError for IoCarrier {
     }
 }
 
-/// Wrap `err` in an [`io::Error`], to be recovered by [`from_io`]. An
-/// [`io::Error`] is returned as it is.
+/// Wrap `err` in an [`io::Error`], to be recovered by [`from_io`].
+///
+/// An [`io::Error`] is returned as it is, and so is one that [`from_io`]
+/// turned into an [`Error`] without anything raised on it since. An
+/// [`io::Error`] that entered otherwise, e.g. by `?`, and is the sole error,
+/// is rebuilt if it is an OS error or only an [`io::ErrorKind`]. Any other is
+/// wrapped, with the [`io::ErrorKind`] of the first [`io::Error`] down the
+/// chain of sole children.
 #[track_caller]
 pub fn into_io<E: 'static>(err: E) -> io::Error
 where
@@ -306,17 +326,140 @@ where
 {
     match castaway::cast!(err, io::Error) {
         Ok(err) => err,
-        Err(err) => io::Error::other(IoCarrier(Error::from(err))),
+        Err(err) => {
+            let err = Error::from(err);
+            if let Some(slot) = err.downcast_ref::<IoSlot>()
+                && let Some(io_err) = slot.lock().take()
+            {
+                return io_err;
+            }
+            if err.frame().children().is_empty()
+                && let Some(io_err) = err.downcast_ref::<io::Error>().and_then(rebuild_io)
+            {
+                return io_err;
+            }
+            io::Error::new(io_kind(err.frame()), IoCarrier(err))
+        }
     }
 }
 
-/// Recover the [`Error`] wrapped by [`into_io`], or wrap `err` itself.
+/// An equal [`io::Error`], if `err` is an OS error or only an
+/// [`io::ErrorKind`].
+fn rebuild_io(err: &io::Error) -> Option<io::Error> {
+    if let Some(code) = err.raw_os_error() {
+        return Some(io::Error::from_raw_os_error(code));
+    }
+    if err.get_ref().is_some() {
+        return None;
+    }
+    // One with a static message, e.g. from `write_all`, has no `get_ref()`
+    // either, only its message tells it apart.
+    let simple = io::Error::from(err.kind());
+    (simple.to_string() == err.to_string()).then_some(simple)
+}
+
+fn io_kind(mut frame: &Frame) -> io::ErrorKind {
+    loop {
+        let err = frame.error();
+        if let Some(err) = err.downcast_ref::<io::Error>() {
+            break err.kind();
+        }
+        if let Some(kind) = err
+            .downcast_ref::<IoSlot>()
+            .and_then(|slot| Some(slot.lock().as_ref()?.kind()))
+        {
+            break kind;
+        }
+        match frame.children() {
+            [child] => frame = child,
+            _ => break io::ErrorKind::Other,
+        }
+    }
+}
+
+/// Holds an [`io::Error`] that is not an OS error, which can't be rebuilt from
+/// its parts, for [`into_io`] to take it back.
+///
+/// Unlike an [`io::Error`] frame, it is not found by [`FrameExt::find`].
+struct IoSlot(Mutex<Option<io::Error>>);
+
+impl IoSlot {
+    fn lock(&self) -> MutexGuard<'_, Option<io::Error>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl fmt::Debug for IoSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &*self.lock() {
+            Some(err) => fmt::Debug::fmt(err, f),
+            None => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for IoSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &*self.lock() {
+            Some(err) => fmt::Display::fmt(err, f),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Its sources are children of its frame, as [`Exn::new`] makes them.
+impl StdError for IoSlot {}
+
+/// A source of an [`io::Error`] held by an [`IoSlot`], as text like
+/// [`Exn::new`] keeps sources.
+#[derive(Debug)]
+struct IoSource(String);
+
+impl fmt::Display for IoSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for IoSource {}
+
+/// Recover the [`Error`] wrapped by [`into_io`], or wrap `err` itself, so
+/// that [`into_io`] gives it back as it is.
+///
+/// An OS error stays an [`io::Error`] frame, found by [`FrameExt::find`].
 #[track_caller]
 pub fn from_io(err: io::Error) -> Error {
-    match err.downcast::<IoCarrier>() {
-        Ok(carrier) => carrier.0,
-        Err(err) => Exn::from(err),
+    let err = match err.downcast::<IoCarrier>() {
+        Ok(carrier) => return carrier.0,
+        Err(err) => err,
+    };
+    if err.raw_os_error().is_some() {
+        return Exn::from(err);
     }
+
+    let sources = io_sources(&err);
+    let slot = IoSlot(Mutex::new(Some(err)));
+    match sources {
+        Some(child) => child.raise(slot).into(),
+        None => Exn::from(slot),
+    }
+}
+
+/// The sources of `err` as a chain of [`IoSource`] frames, for the children of
+/// an [`IoSlot`].
+///
+/// [`Exn::new`] turns the [`source()`](StdError::source) chain of an error
+/// into its children. An [`IoSlot`] has no `source()`, as it can't lend out
+/// the [`io::Error`] behind its lock, so the children are built here the same
+/// way, and the causes are still printed.
+#[track_caller]
+fn io_sources(err: &dyn StdError) -> Option<Error> {
+    let source = err.source()?;
+    let text = IoSource(source.to_string());
+    Some(match io_sources(source) {
+        Some(child) => child.raise(text).into(),
+        None => Exn::from(text),
+    })
 }
 
 /// [`into_io`] as a method.
@@ -377,6 +520,21 @@ mod tests {
 
     impl StdError for Kind {}
 
+    #[derive(Debug)]
+    struct Wrapper(Kind);
+
+    impl fmt::Display for Wrapper {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("wrapper")
+        }
+    }
+
+    impl StdError for Wrapper {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
+
     #[test]
     fn display_chain_one_line() {
         let err: Error = io::Error::other("c")
@@ -390,7 +548,60 @@ mod tests {
     #[test]
     fn find_and_io_round_trip() {
         let err: Error = Kind.raise().raise(crate::message!("context {}", 1)).into();
-        assert!(from_io(into_io(err)).find::<Kind>().is_some());
+        assert!(from_io(into_io(err)).contains::<Kind>());
+
+        // `io::Error -> Error -> io::Error` gives back the same `io::Error`.
+        let os = io::Error::from_raw_os_error(2);
+        let back = into_io(from_io(io::Error::from_raw_os_error(2)));
+        assert_eq!(back.raw_os_error(), Some(2));
+        assert_eq!(back.to_string(), os.to_string());
+        let back = into_io(from_io(io::Error::from(io::ErrorKind::WouldBlock)));
+        assert_eq!(back.kind(), io::ErrorKind::WouldBlock);
+        assert!(back.get_ref().is_none());
+
+        let inner = io::Error::new(io::ErrorKind::NotFound, Kind);
+        let inner_ptr = inner.get_ref().unwrap() as *const _ as *const ();
+        let err = from_io(inner);
+        assert_eq!(err.to_string(), "kind");
+        let back = into_io(err);
+        assert_eq!(back.kind(), io::ErrorKind::NotFound);
+        let back_ptr = back.get_ref().unwrap() as *const _ as *const ();
+        assert_eq!(back_ptr, inner_ptr, "the same boxed error");
+
+        // An `io::Error` that entered by `?` is rebuilt if it is only a kind,
+        // but not if it has a static message or anything raised on it.
+        let back = into_io(Error::from(io::Error::from(io::ErrorKind::WouldBlock)));
+        assert!(back.get_ref().is_none());
+        assert_eq!(back.kind(), io::ErrorKind::WouldBlock);
+        let mut empty = [0u8; 0];
+        let write_zero = io::Write::write_all(&mut &mut empty[..], b"x").unwrap_err();
+        let msg = write_zero.to_string();
+        let back = into_io(Error::from(write_zero));
+        assert_eq!(back.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(back.to_string(), msg);
+        assert!(back.get_ref().is_some(), "carried, not rebuilt");
+        let raised = [Error::from(io::Error::from_raw_os_error(2))]
+            .into_iter()
+            .raise(io::Error::from(io::ErrorKind::Other));
+        assert!(into_io(Error::from(raised)).get_ref().is_some());
+
+        // With an error raised on it, it is carried with the kind under it.
+        let err = from_io(io::Error::new(io::ErrorKind::Interrupted, "gone"))
+            .raise(crate::message!("context"));
+        let io_err = into_io(Error::from(err));
+        assert_eq!(io_err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(io_err.to_string(), "context");
+        assert_eq!(from_io(io_err).display_chain().to_string(), "context: gone");
+        assert_eq!(into_io(Kind.raise()).kind(), io::ErrorKind::Other);
+
+        // Sources of a held `io::Error` are its children, as with `Exn::new`.
+        let nested = io::Error::other(Wrapper(Kind));
+        assert_eq!(
+            from_io(nested).display_chain().to_string(),
+            Exn::new(io::Error::other(Wrapper(Kind)))
+                .display_chain()
+                .to_string()
+        );
 
         // A literal with `{` may capture variables.
         let path = "some/path";
