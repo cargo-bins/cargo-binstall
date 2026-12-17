@@ -85,13 +85,10 @@ impl ResolvedRegistry {
         client: binstalk_downloader::remote::Client,
         crate_name: &str,
         version_req: &semver::VersionReq,
-    ) -> Result<
-        (
-            cargo_toml_workspace::cargo_toml::Manifest<binstalk_types::cargo_toml_binstall::Meta>,
-            Option<CompactString>,
-        ),
-        crate::RegistryError,
-    > {
+    ) -> binstalk_types::errors::Result<(
+        cargo_toml_workspace::cargo_toml::Manifest<binstalk_types::cargo_toml_binstall::Meta>,
+        Option<CompactString>,
+    )> {
         self.registry
             .fetch_crate_matched_with_auth(
                 client,
@@ -110,7 +107,7 @@ impl ResolvedRegistry {
         client: binstalk_downloader::remote::Client,
         crate_name: &str,
         version_req: &semver::VersionReq,
-    ) -> impl Future<Output = Result<crate::MatchedCrate, crate::RegistryError>> {
+    ) -> impl Future<Output = binstalk_types::errors::Result<crate::MatchedCrate>> {
         self.registry.find_crate_matched_with_auth(
             client,
             self.auth.as_ref(),

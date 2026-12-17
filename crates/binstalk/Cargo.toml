@@ -17,7 +17,7 @@ binstalk-fetchers = { version = "0.12.0", path = "../binstalk-fetchers", default
     "quickinstall",
 ] }
 binstalk-registry = { version = "0.15.0", path = "../binstalk-registry" }
-binstalk-types = { version = "0.13.0", path = "../binstalk-types" }
+binstalk-types = { version = "0.13.0", path = "../binstalk-types", features = ["exn"] }
 cargo-toml-workspace = { version = "7.0.12", path = "../cargo-toml-workspace" }
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
@@ -25,15 +25,16 @@ detect-targets = { version = "0.1.100", path = "../detect-targets", features = [
     "tracing",
 ] }
 either = "1.11.0"
+futures-util = "0.3.30"
 itertools = "0.15.0"
 jobslot = { version = "0.2.11", features = ["tokio"] }
 leon = "3.0.0"
 maybe-owned = "0.3.4"
-miette = "7.0.0"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 semver = { version = "1.0.28", features = ["serde"] }
 simple-git = { version = "0.3.3", optional = true, default-features = false }
 strum = "0.28.0"
+strum_macros = "0.28.0"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
     "rt",

@@ -377,15 +377,16 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "either",
+ "futures-util",
  "itertools",
  "jobslot",
  "leon",
  "maybe-owned",
- "miette",
  "normalize-path",
  "semver",
  "simple-git",
  "strum",
+ "strum_macros",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -402,7 +403,6 @@ dependencies = [
  "compact_str",
  "itertools",
  "leon",
- "miette",
  "normalize-path",
  "tempfile",
  "thiserror 2.0.21",
@@ -462,12 +462,12 @@ dependencies = [
  "digest 0.10.7",
  "directories",
  "either",
+ "futures-util",
  "httpdate",
  "itertools",
  "jiff",
  "leon",
  "leon-macros",
- "miette",
  "minisign-verify",
  "pgp",
  "rand 0.8.8",
@@ -489,6 +489,7 @@ name = "binstalk-git-repo-api"
 version = "0.6.1"
 dependencies = [
  "binstalk-downloader",
+ "binstalk-types",
  "compact_str",
  "futures-util",
  "gix-packetline",
@@ -513,7 +514,6 @@ dependencies = [
  "detect-targets",
  "fs-lock",
  "home",
- "miette",
  "normalize-path",
  "semver",
  "serde",
@@ -541,7 +541,6 @@ dependencies = [
  "fs-lock",
  "jiff",
  "leon",
- "miette",
  "normalize-path",
  "once_cell",
  "rustc-stable-hash",
@@ -562,7 +561,9 @@ name = "binstalk-types"
 version = "0.13.0"
 dependencies = [
  "cargo-platform",
+ "castaway",
  "compact_str",
+ "exn",
  "indexmap",
  "maybe-owned",
  "semver",
@@ -824,9 +825,11 @@ dependencies = [
  "file-format",
  "home",
  "itertools",
+ "leon",
  "log",
  "miette",
  "mimalloc",
+ "ref-cast",
  "rlimit",
  "semver",
  "serde_json",
@@ -2114,6 +2117,12 @@ dependencies = [
  "cc",
  "libc",
 ]
+
+[[package]]
+name = "exn"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06d1f963905ff5a97dd4945a13168d13b22f552e1257468b1b6192184d380e29"
 
 [[package]]
 name = "faster-hex"
@@ -5678,6 +5687,26 @@ checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

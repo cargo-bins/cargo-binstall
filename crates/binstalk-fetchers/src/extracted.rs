@@ -4,11 +4,12 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_downloader::download::{DownloadError, ExtractedFiles};
+use binstalk_downloader::download::ExtractedFiles;
 use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
 use compact_str::CompactString;
 
-use crate::{FetchContext, FetchError};
+use crate::FetchContext;
+use binstalk_types::errors::Result;
 
 /// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
 /// extracted, maybe for other crates in the same package too.
@@ -30,8 +31,8 @@ impl Extracted {
     pub(crate) async fn extract_to(
         context: &FetchContext,
         dst: &Path,
-        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
-    ) -> Result<Self, FetchError> {
+        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles>,
+    ) -> Result<Self> {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
@@ -46,8 +47,7 @@ impl Extracted {
                 None => Err(io::ErrorKind::NotFound.into()),
             },
             None => TempDir::with_prefix_in(name, parent),
-        }
-        .map_err(DownloadError::from)?;
+        }?;
         let dir = temp_dir.path().join(name);
         let res = extract(&dir).await;
         if res.is_ok() || context.keep_extracted {
