@@ -91,6 +91,12 @@ cargo-buildstd := if no-unwind-tables != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
+# on x86_64-linux-gnu): nothing unwinds through them, and their
+# `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
+# of your own is replaced; CFLAGS and TARGET_CFLAGS still apply.
+# JUST_KEEP_UNWIND_TABLES keeps them.
+#
 # On armv7, also compile everything to Thumb-2 instead of A32 instructions:
 # std and our crates (-2.8 MB on the stripped binary, gzip -0.6 MB) and the C
 # dependencies (-180 KB, gzip -31 KB), -27% in all. Every ARMv7-A core runs
@@ -101,16 +107,15 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # probes for the target: e.g. num-traits, rustix and thiserror take their
 # fallbacks for newer std APIs (same size). zig cc ignores `-mthumb`, so it
 # gets clang's target feature instead; that doesn't define `__thumb__` /
-# `__thumb2__`, so C code that checks those (e.g. for inline asm) sees A32. A
-# CFLAGS_<target_with_underscores> of your own is replaced.
+# `__thumb2__`, so C code that checks those (e.g. for inline asm) sees A32.
 thumb := if (no-unwind-tables / target) =~ "^true/armv7-" { "true" } else { "" }
 rustc-thumb := if thumb != "" { " -Zllvm-target-feature=+thumb-mode" } else { "" }
-cflags := if thumb == "" { ""
-    } else if use-cargo-zigbuild != "" { "-Xclang -target-feature -Xclang +thumb-mode"
-    } else { "-mthumb" }
-cargo-env := if no-unwind-tables == "" { "" } else {
-    "env RUSTC_BOOTSTRAP=1 " + if cflags == "" { "" } else { "CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " }
-}
+cflags-thumb := if thumb == "" { ""
+    } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
+    } else { " -mthumb" }
+cargo-env := if no-unwind-tables != "" {
+    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + "' "
+} else { "" }
 
 # which tool to use for compiling
 cargo-bin := cargo-env + (if use-auditable != "" {

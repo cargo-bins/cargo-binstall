@@ -33,9 +33,9 @@ cfg_select! {
 pub enum Incompatible {
     /// The binary's dynamic loader (its `PT_INTERP`) isn't installed.
     Loader { interp: String },
-    /// The binary needs a newer `GLIBC_*` version than the host's
-    /// `libc.so.6` defines, e.g. `needed` is `2.39` and `available` is
-    /// `2.35`.
+    /// The binary needs a `GLIBC_*` version the host's `libc.so.6` doesn't
+    /// define, e.g. `needed` is `2.39`, or `ABI_DT_RELR` (glibc 2.36), and
+    /// `available`, the newest it defines, is `2.35`.
     Glibc { needed: String, available: String },
 }
 
