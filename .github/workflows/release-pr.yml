@@ -26,7 +26,7 @@ jobs:
           rustup default nightly
       - uses: chainguard-dev/actions/setup-gitsign@66cc166db82dbe7322a81f751e1208ec9ce7d96b # v1.8.5
       - name: Install cargo-release
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-release,cargo-semver-checks
         env:
