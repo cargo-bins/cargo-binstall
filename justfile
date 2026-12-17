@@ -477,14 +477,22 @@ lipo-prepare: package-dir
     rm -rf packages/prep/{arm64,x64}
 
 
+# The plain packages, which installs and self-upgrades download, are
+# compressed harder than `gzip -9`/`zip -9`, about 3.5% smaller: zopfli
+# (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
+# for the macOS zips. Both are still plain gzip/zip that every tool reads.
+# The .full packages, which carry the large debug files, keep -9. Locally,
+# this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
 [linux]
 package: package-prepare
-    cd packages/prep && tar cv {{output-filename}} | gzip -9 > "../cargo-binstall-{{target}}.tgz"
+    cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}.tgz"
+    tar tvzf "packages/cargo-binstall-{{target}}.tgz" | grep -q '^-rwx'
     cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}.full.tgz"
 
 [macos]
 package: package-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-{{target}}.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.full.zip" *
 
 [windows]
@@ -494,7 +502,8 @@ package: package-prepare
 
 [macos]
 package-lipo: lipo-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # assuming x64 and arm64 packages are already built, extract and lipo them
@@ -517,7 +526,8 @@ repackage-lipo: package-dir
     ./packages/prep/{{output-filename}} -vV
 
     rm -rf packages/prep/{arm64,x64}
-    cd packages/prep && zip -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # Merge the per-arch dSYM bundles of an extracted .full package into a
