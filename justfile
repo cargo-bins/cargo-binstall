@@ -96,8 +96,25 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
 # of your own is replaced; CFLAGS and TARGET_CFLAGS still apply.
 # JUST_KEEP_UNWIND_TABLES keeps them.
+#
+# On armv7, also compile everything to Thumb-2 instead of A32 instructions:
+# std and our crates (-2.8 MB on the stripped binary, gzip -0.6 MB) and the C
+# dependencies (-180 KB, gzip -31 KB), -27% in all. Every ARMv7-A core runs
+# Thumb-2. `-Zllvm-target-feature` is the replacement for
+# `-C target-feature=+thumb-mode`, which rustc is phasing out (rust#162235);
+# it needs std built with it, so armv7 runs with JUST_FOR_RELEASE but without
+# build-std (check, clippy, unit-tests) fail, and so do build scripts' rustc
+# probes for the target: e.g. num-traits, rustix and thiserror take their
+# fallbacks for newer std APIs (same size). zig cc ignores `-mthumb`, so it
+# gets clang's target feature instead; that doesn't define `__thumb__` /
+# `__thumb2__`, so C code that checks those (e.g. for inline asm) sees A32.
+thumb := if (no-unwind-tables / target) =~ "^true/armv7-" { "true" } else { "" }
+rustc-thumb := if thumb != "" { " -Zllvm-target-feature=+thumb-mode" } else { "" }
+cflags-thumb := if thumb == "" { ""
+    } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
+    } else { " -mthumb" }
 cargo-env := if no-unwind-tables != "" {
-    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='-fno-asynchronous-unwind-tables -fno-unwind-tables' "
+    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + "' "
 } else { "" }
 
 # which tool to use for compiling
@@ -212,7 +229,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (rustc-thumb) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt
