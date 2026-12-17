@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 
 from lib.e2e import HttpsServer, binstall, build_target
 
@@ -98,10 +99,24 @@ with HttpsServer(serve_dir, routes) as server:
     # A server that accepts the request and never answers it, and one that
     # stops sending partway through the body: given up on after
     # `--http-timeout` (or `CARGO_HTTP_TIMEOUT`) instead of waiting forever,
-    # then retried, and installed.
-    install("silent.tar", "--http-timeout", "2")
-    assert len(requests_for("silent.tar")) == 2
+    # then retried, and installed. The timeout also covers setting up the
+    # connection, so it leaves room for that on a busy or emulated runner.
+    # The wait counts towards the resolution timeout, so that is raised past
+    # it.
+    timeout = 15
+    started = time.monotonic()
+    install("silent.tar", "--http-timeout", str(timeout), "--maximum-resolution-timeout", "120")
+    silent = requests_for("silent.tar")
+    assert len(silent) == 2
+    # Given up on after --http-timeout, not the 30 s default: the clock starts
+    # once cargo-binstall makes the request, after `started`.
+    waited = silent[0].hung_up_at - started
+    print(f"silent.tar was given up on after {waited:.1f} s")
+    assert timeout <= waited < 30
 
-    install("stalled.tar", env={"CARGO_HTTP_TIMEOUT": "2"})
+    install(
+        "stalled.tar", "--maximum-resolution-timeout", "120",
+        env={"CARGO_HTTP_TIMEOUT": str(timeout)},
+    )
     assert_resumed("stalled.tar")
     assert len(requests_for("stalled.tar")) == 2
