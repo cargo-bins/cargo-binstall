@@ -8,7 +8,7 @@ use std::{
 use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
-    errors::{BinstallError, CrateContextError},
+    errors::{Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, crate_errors, message},
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
@@ -32,7 +32,6 @@ use compact_str::{CompactString, format_compact};
 use file_format::FileFormat;
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
-use miette::{Report, Result};
 use semver::{Version, VersionReq};
 use terminal_size::{Width, terminal_size};
 use tokio::task::block_in_place;
@@ -129,7 +128,7 @@ pub fn install_crates(
         debug!("Using the proxy from Cargo's http.proxy");
         client_builder = client_builder
             .cargo_http_proxy(&proxy)
-            .map_err(BinstallError::from)?;
+            .or_raise_err(Exit::Fetch)?;
     }
 
     // As in Cargo: `--http-timeout`/`CARGO_HTTP_TIMEOUT`, then `http.timeout`,
@@ -163,7 +162,7 @@ pub fn install_crates(
         rate_limit.duration,
         rate_limit.request_count,
     )
-    .map_err(BinstallError::from)?;
+    .or_raise_err(Exit::Fetch)?;
 
     let gh_api_client = args
         .github_token
@@ -211,11 +210,15 @@ pub fn install_crates(
                     .or_else(|| cargo_config.get_registry_index(registry_name));
 
                 if let Some(index) = index {
-                    index.parse().map_err(BinstallError::from)?
+                    index
+                        .parse::<binstalk::registry::Registry>()
+                        .or_raise_err(Exit::RegistryParse)?
                 } else if registry_name.eq_ignore_ascii_case("crates-io") {
                     Default::default()
                 } else {
-                    return Err(BinstallError::UnknownRegistryName(registry_name.into()).into());
+                    return Err(Exit::UnknownRegistryName.with(message!(
+                        "Unknown registry name {registry_name}, env `CARGO_REGISTRIES_{registry_name}_INDEX` nor is it in .cargo/config.toml"
+                    )));
                 }
             } else {
                 Default::default()
@@ -338,7 +341,7 @@ pub fn install_crates(
                 ))
             })
         })
-        .collect::<Result<Vec<_>, BinstallError>>()?;
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(Some(if continue_on_failure {
         AutoAbortJoinHandle::spawn(async move {
@@ -358,14 +361,13 @@ pub fn install_crates(
                         source.print();
                         resolution_sources.push(source)
                     }
-                    Err(BinstallError::CrateContext(err)) => errors.push(err),
-                    Err(e) => panic!("Expected BinstallError::CrateContext(_), got {e}"),
+                    Err(err) => errors.push(err),
                 }
             }
 
             if resolution_fetches.is_empty() && resolution_sources.is_empty() {
-                return if let Some(err) = BinstallError::crate_errors(errors) {
-                    Err(err.into())
+                return if let Some(err) = crate_errors(errors) {
+                    Err(err)
                 } else {
                     debug!("Nothing to do");
                     Ok(())
@@ -377,11 +379,8 @@ pub fn install_crates(
                 && !no_confirm
                 && let Err(abort_err) = confirm(&time_in_prompts).await
             {
-                return if let Some(err) = BinstallError::crate_errors(errors) {
-                    Err(Report::new(abort_err).wrap_err(err))
-                } else {
-                    Err(abort_err.into())
-                };
+                errors.push(abort_err);
+                return Err(crate_errors(errors).expect("errors is not empty"));
             }
 
             let manifest_update_res = do_install_fetches_continue_on_failure(
@@ -402,19 +401,14 @@ pub fn install_crates(
             for task in tasks {
                 match task.flattened_join().await {
                     Ok(_) => (),
-                    Err(BinstallError::CrateContext(err)) => errors.push(err),
-                    Err(e) => panic!("Expected BinstallError::CrateContext(_), got {e}"),
+                    Err(err) => errors.push(err),
                 }
             }
 
-            match (BinstallError::crate_errors(errors), manifest_update_res) {
-                (None, Ok(())) => Ok(()),
-                (None, Err(err)) => Err(err),
-                (Some(err), Ok(())) => Err(err.into()),
-                (Some(err), Err(manifest_update_err)) => {
-                    Err(Report::new(err).wrap_err(manifest_update_err))
-                }
+            if let Err(err) = manifest_update_res {
+                errors.push(err);
             }
+            crate_errors(errors).map_or(Ok(()), Err)
         })
     } else {
         AutoAbortJoinHandle::spawn(async move {
@@ -469,11 +463,11 @@ pub fn install_crates(
     }))
 }
 
-fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>, BinstallError> {
+fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
     use std::io::{Read, Seek};
 
-    let mut file = fs::File::open(path)?;
-    let file_format = FileFormat::from_reader(&mut file)?;
+    let mut file = fs::File::open(path).or_raise_io()?;
+    let file_format = FileFormat::from_reader(&mut file).or_raise_io()?;
 
     let open_cert = match file_format {
         FileFormat::PemCertificate => Certificate::from_pem,
@@ -489,12 +483,12 @@ fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>, BinstallError> 
     };
 
     // Move file back to its head
-    file.rewind()?;
+    file.rewind().or_raise_io()?;
 
     let mut buffer = Vec::with_capacity(200);
-    file.read_to_end(&mut buffer)?;
+    file.read_to_end(&mut buffer).or_raise_io()?;
 
-    open_cert(&buffer).map_err(From::from).map(Some)
+    open_cert(&buffer).or_raise_err(Exit::Fetch).map(Some)
 }
 
 fn read_root_certs(
@@ -508,8 +502,9 @@ fn read_root_certs(
             Ok(optional_cert) => optional_cert,
             Err(err) => {
                 warn!(
-                    "Failed to load root certificate at {}: {err}",
-                    path.display()
+                    "Failed to load root certificate at {}: {}",
+                    path.display(),
+                    err.display_chain()
                 );
                 None
             }
@@ -525,14 +520,11 @@ fn filter_out_installed_crates<'a>(
     manifests: Option<&'a Manifests>,
     version_req: Option<VersionReq>,
 ) -> impl Iterator<
-    Item = Result<
-        (
-            CrateName,
-            Option<semver::Version>,
-            Option<PkgUrlHintForTarget>,
-        ),
-        BinstallError,
-    >,
+    Item = Result<(
+        CrateName,
+        Option<semver::Version>,
+        Option<PkgUrlHintForTarget>,
+    )>,
 > + 'a {
     let installed_crates = manifests.map(|m| m.installed_crates());
 
@@ -549,7 +541,7 @@ fn filter_out_installed_crates<'a>(
 
         match (crate_name.version_req.is_some(), version_req.is_some()) {
             (false, true) => crate_name.version_req = version_req.clone(),
-            (true, true) => return Some(Err(BinstallError::SuperfluousVersionOption)),
+            (true, true) => return Some(Err(Exn::from(Exit::SuperfluousVersionOption))),
             _ => (),
         };
 
@@ -614,7 +606,7 @@ fn do_install_fetches(
         let metadata_vec = resolution_fetches
             .into_iter()
             .map(|fetch| fetch.install(binstall_opts))
-            .collect::<Result<Vec<_>, BinstallError>>()?;
+            .collect::<Result<Vec<_>>>()?;
 
         update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
     })
@@ -628,7 +620,7 @@ fn do_install_fetches_continue_on_failure(
     dry_run: bool,
     temp_dir: TempDir,
     no_cleanup: bool,
-    errors: &mut Vec<Box<CrateContextError>>,
+    errors: &mut Vec<Exn>,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
         return Ok(());
@@ -647,11 +639,10 @@ fn do_install_fetches_continue_on_failure(
             .into_iter()
             .filter_map(|fetch| match fetch.install(binstall_opts) {
                 Ok(crate_info) => Some(crate_info),
-                Err(BinstallError::CrateContext(err)) => {
+                Err(err) => {
                     errors.push(err);
                     None
                 }
-                Err(e) => panic!("Expected BinstallError::CrateContext(_), got {e}"),
             })
             .collect::<Vec<_>>();
 
@@ -660,7 +651,7 @@ fn do_install_fetches_continue_on_failure(
 }
 
 fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
-    Ok(manifests_root.map(Manifests::open_exclusive).transpose()?)
+    manifests_root.map(Manifests::open_exclusive).transpose()
 }
 
 fn update_manifest(
@@ -697,8 +688,8 @@ pub fn self_install(mut args: Args) -> Result<()> {
         assert!(dest.set_extension("exe"));
     }
 
-    atomic_install(&env::current_exe().map_err(BinstallError::from)?, &dest)
-        .map_err(BinstallError::from)?;
+    let current_exe = env::current_exe().or_raise_io()?;
+    atomic_install(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
         manifests.update(vec![CrateInfo {
@@ -750,7 +741,7 @@ pub fn list_crates(mut args: Args) -> Result<()> {
     let crates = manifests.list_crates();
 
     if args.json_output {
-        let json_str = serde_json::to_string_pretty(&crates).map_err(|e| miette::miette!("{e}"))?;
+        let json_str = serde_json::to_string_pretty(&crates)?;
         println!("{json_str}");
         return Ok(());
     }
@@ -843,8 +834,7 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({
             "pruned": pruned,
-        }))
-        .map_err(|e| miette::miette!("{e}"))?;
+        }))?;
         println!("{json_str}");
         return Ok(());
     }

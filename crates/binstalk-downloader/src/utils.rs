@@ -3,32 +3,28 @@ use std::{
     io::{self, BufRead, Read},
 };
 
+use binstalk_types::errors::{Exn, IntoExn, IntoIo, Result};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, Stream, StreamExt};
 use tokio::{sync::mpsc, task};
+use tokio_util::io::StreamReader;
 
-pub(super) fn extract_with_blocking_task<E, StreamError, S, F, T>(
+/// Errors returned by `f` are recovered with [`IntoExn`], so `f`
+/// may use [`IntoIo`] to propagate an [`Exn`].
+pub(super) fn extract_with_blocking_task<S, F, T>(
     stream: S,
     f: F,
-) -> impl Future<Output = Result<T, E>>
+) -> impl Future<Output = Result<T>>
 where
     T: Send + 'static,
-    E: From<io::Error>,
-    E: From<StreamError>,
-    S: Stream<Item = Result<Bytes, StreamError>> + Send + Unpin,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: FnOnce(mpsc::Receiver<Bytes>) -> io::Result<T> + Send + 'static,
 {
-    async fn inner<S, StreamError, Fut, T, E>(
-        mut stream: S,
-        task: Fut,
-        tx: mpsc::Sender<Bytes>,
-    ) -> Result<T, E>
+    async fn inner<S, Fut, T>(mut stream: S, task: Fut, tx: mpsc::Sender<Bytes>) -> Result<T>
     where
-        E: From<io::Error>,
-        E: From<StreamError>,
         // We do not use trait object for S since there will only be one
         // S used with this function.
-        S: Stream<Item = Result<Bytes, StreamError>> + Send + Unpin,
+        S: Stream<Item = Result<Bytes>> + Send + Unpin,
         // asyncify would always return the same future, so no need to
         // use trait object here.
         Fut: Future<Output = io::Result<T>> + Send + Sync,
@@ -54,11 +50,11 @@ where
                 }
             }
 
-            Ok::<_, E>(())
+            Ok::<_, Exn>(())
         };
         tokio::pin!(read_fut);
 
-        let task_fut = async move { task.await.map_err(E::from) };
+        let task_fut = task.map(IntoExn::into_exn);
         tokio::pin!(task_fut);
 
         tokio::select! {
@@ -167,4 +163,16 @@ impl BufRead for StreamReadable {
     fn consume(&mut self, amt: usize) {
         self.bytes.advance(amt);
     }
+}
+
+/// Read `stream` as an [`AsyncRead`](tokio::io::AsyncRead), its errors
+/// carried through [`io::Error`] by [`IntoIo`], to be recovered by
+/// [`IntoExn`].
+pub(super) fn stream_reader<S>(
+    stream: S,
+) -> StreamReader<impl Stream<Item = io::Result<Bytes>>, Bytes>
+where
+    S: Stream<Item = Result<Bytes>>,
+{
+    StreamReader::new(stream.map(|res| res.map_err(IntoIo::into_io)))
 }

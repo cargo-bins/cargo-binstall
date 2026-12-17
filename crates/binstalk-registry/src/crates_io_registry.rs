@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use binstalk_downloader::remote::{Client, Error as RemoteError, Url};
-use binstalk_types::cargo_toml_binstall::Meta;
+use binstalk_downloader::remote::{Client, HttpErrorExt, Url, parse_url};
+use binstalk_types::{cargo_toml_binstall::Meta, errors::Result};
 use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString};
 use jiff::Timestamp;
@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tracing::{debug, instrument};
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryError, RegistryIndexEntry, publish_age::publish_cutoff,
+    MatchedCrate, MatchedVersion, RegistryIndexEntry, not_found, publish_age::publish_cutoff,
 };
 
 #[derive(Deserialize)]
@@ -52,7 +52,7 @@ async fn fetch_crate_cratesio_versions(
     client: &Client,
     mut url: Url,
     version_req: &VersionReq,
-) -> Result<Vec<Version>, RemoteError> {
+) -> Result<Vec<Version>> {
     #[derive(Deserialize)]
     struct CrateInfo {
         versions: Vec<Version>,
@@ -113,14 +113,17 @@ pub async fn fetch_crate_cratesio_api(
     name: &str,
     version_req: &VersionReq,
     min_publish_age: Option<Duration>,
-) -> Result<(Manifest<Meta>, Option<CompactString>), RegistryError> {
-    let url = Url::parse(&format!("https://crates.io/api/v1/crates/{name}"))?;
+) -> Result<(Manifest<Meta>, Option<CompactString>)> {
+    let url = parse_url(&format!("https://crates.io/api/v1/crates/{name}"))?;
 
     let versions = fetch_crate_cratesio_versions(&client, url.clone(), version_req)
         .await
-        .map_err(|e| match e {
-            RemoteError::Http(e) if e.is_status() => RegistryError::NotFound(name.into()),
-            e => e.into(),
+        .map_err(|err| {
+            if err.http_status().is_some() {
+                err.raise(not_found(name)).into()
+            } else {
+                err
+            }
         })?;
 
     let matched_version = MatchedVersion::find(

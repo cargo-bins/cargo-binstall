@@ -19,7 +19,7 @@ async-compression = { version = "0.4.29", features = [
     "tokio",
 ] }
 base64 = "0.23.1"
-binstalk-types = { version = "0.13.0", path = "../binstalk-types" }
+binstalk-types = { version = "0.13.0", path = "../binstalk-types", features = ["exn"] }
 bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"

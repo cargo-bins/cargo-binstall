@@ -32,7 +32,11 @@ use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
 };
 
-use crate::{Extracted, FetchError, RepoInfo};
+use binstalk_types::errors::Result;
+
+use crate::{Extracted, RepoInfo};
+#[cfg(test)]
+use binstalk_types::errors::FrameExt;
 
 /// Shared by the fetchers of all crates resolved together, through
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
@@ -125,9 +129,9 @@ impl FetchContext {
         id: PackageId,
         dst: &Path,
         extract: F,
-    ) -> Result<Arc<Extracted>, FetchError>
+    ) -> Result<Arc<Extracted>>
     where
-        F: AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
+        F: AsyncFnOnce(&Path) -> Result<ExtractedFiles>,
     {
         self.packages
             .get(&id)
@@ -284,20 +288,18 @@ mod test {
                 .extract_once(id.clone(), &dst, async |dir| {
                     std::fs::create_dir(dir).unwrap();
                     std::fs::write(dir.join("partial"), b"x").unwrap();
-                    Err(FetchError::MissingSignature)
+                    Err(crate::missing_signature())
                 })
                 .await
                 .unwrap_err();
-            assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
+            assert_eq!(err.to_string(), "No signature present", "{err:?}");
 
             // Not cached: the next crate tries again.
             let err = context
-                .extract_once(id, &dst, async |_| {
-                    Err(FetchError::invalid_signature("test"))
-                })
+                .extract_once(id, &dst, async |_| Err(crate::invalid_signature(&"test")))
                 .await
                 .unwrap_err();
-            assert!(matches!(err, FetchError::InvalidSignature(_)), "{err:?}");
+            assert!(err.contains::<crate::InvalidSignature>(), "{err:?}");
         });
         // Waits for the removals on the blocking pool.
         drop(rt);

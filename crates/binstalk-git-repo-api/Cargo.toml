@@ -13,6 +13,7 @@ license = "Apache-2.0 OR MIT"
 binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", default-features = false, features = [
     "json",
 ] }
+binstalk-types = { version = "0.13.0", path = "../binstalk-types", features = ["exn"] }
 compact_str = "0.10.0"
 # Already a dependency of binstalk-downloader.
 futures-util = "0.3.30"
