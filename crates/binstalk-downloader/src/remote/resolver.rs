@@ -31,7 +31,6 @@ use hickory_resolver::{
 use hickory_resolver::system_conf;
 use once_cell::sync::OnceCell;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use tokio::time::timeout;
 use tracing::{debug, instrument, warn};
 
 #[cfg(windows)]
@@ -42,19 +41,16 @@ use super::HickoryDnsError;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Default, Clone)]
-pub struct TrustDnsResolver(Arc<OnceCell<Resolvers>>);
+pub struct TrustDnsResolver(Arc<OnceCell<Arc<Resolvers>>>);
 
-/// Lax DNSSEC: lookups are validated, and a name that fails validation for any reason is
-/// resolved again without it, and without validation from then on. So names that cannot be
-/// validated (intranet names, broken zones) keep working; a bogus answer is warned about
-/// when the nameservers serve DNSSEC records. hickory drops a single address family that
-/// fails validation while the other validates.
+/// Lax DNSSEC: names are resolved without validation, and each name is validated once per
+/// run in the background, so validation never delays or fails a lookup. A bogus answer is
+/// warned about when the nameservers serve DNSSEC records.
 ///
 /// Nameservers that serve no DNSSEC records at all (WSL's DNS proxy, some routers) fail
-/// every validation, so once a probe finds that, or validation times out, lookups skip
-/// validation for the rest of the run, like systemd-resolved's `DNSSEC=allow-downgrade`.
-/// This is per run, not per nameserver: the configured nameservers are normally alike, and
-/// where they are not, a name that fails validation is still resolved without it.
+/// every validation, so once a probe finds that, or validation times out, names are no
+/// longer validated, like systemd-resolved's `DNSSEC=allow-downgrade`. This is per run, not
+/// per nameserver: the configured nameservers are normally alike.
 #[derive(Debug)]
 struct Resolvers {
     /// Asks with the DNSSEC OK bit and checks each answer's DNSSEC chain of trust from the root.
@@ -64,13 +60,9 @@ struct Resolvers {
     /// Cleared once the nameservers turn out to serve no DNSSEC records, or validation
     /// times out.
     validate: AtomicBool,
-    /// Names that failed validation.
-    unvalidated: Mutex<HashSet<Box<str>>>,
+    /// Names validated, or being validated.
+    validated: Mutex<HashSet<Box<str>>>,
 }
-
-/// How long validation may take before it is skipped for the run, e.g. behind a middlebox
-/// that drops queries with the DNSSEC OK bit.
-const VALIDATION_DEADLINE: Duration = Duration::from_secs(2);
 
 impl Resolvers {
     fn new(
@@ -89,46 +81,42 @@ impl Resolvers {
             builder
         };
 
-        let mut validating = builder(true).with_trust_anchor(trust_anchor);
-        // hickory doesn't trust the TTL of a validated negative answer, so with no floor it
-        // caches none and asks for the AAAA records of an IPv4-only name on every lookup.
-        validating
-            .options_mut()
-            .negative_min_ttl
-            .get_or_insert(Duration::from_secs(60));
-
         Ok(Self {
-            validating: validating.build()?,
+            validating: builder(true).with_trust_anchor(trust_anchor).build()?,
             plain: builder(false).build()?,
             validate: AtomicBool::new(true),
-            unvalidated: Default::default(),
+            validated: Default::default(),
         })
     }
 
-    async fn lookup_ip(&self, name: &str) -> Result<LookupIp, NetError> {
-        if self.validate.load(Ordering::Relaxed) && !self.unvalidated.lock().unwrap().contains(name)
+    /// Resolves `name` without validation, validating it in the background the first time.
+    async fn lookup_ip(self: &Arc<Self>, name: &str) -> Result<LookupIp, NetError> {
+        if self.validate.load(Ordering::Relaxed)
+            && self.validated.lock().unwrap().insert(name.into())
         {
-            // Any error, even `NoRecordsFound`: hickory reports only the AAAA error of the
-            // last search name, which may hide a bogus A or search name.
-            let err = match timeout(VALIDATION_DEADLINE, self.validating.lookup_ip(name)).await {
-                Ok(Ok(lookup)) => return Ok(lookup),
-                Ok(Err(err)) => err,
-                Err(_) => NetError::Timeout,
-            };
-            let first = self.unvalidated.lock().unwrap().insert(name.into());
-            if matches!(err, NetError::Dns(DnsError::DnssecBogus)) && self.probe_dnssec().await {
-                if first {
-                    warn!("DNSSEC validation failed for {name}, resolving it without validation");
-                }
-            } else {
-                debug!("Resolving {name} again without DNSSEC validation: {err}");
-                if matches!(err, NetError::Timeout) {
-                    debug!("Skipping DNSSEC validation for the rest of the run");
-                    self.validate.store(false, Ordering::Relaxed);
-                }
-            }
+            let this = self.clone();
+            let name = name.to_owned();
+            tokio::spawn(async move { this.check(&name).await });
         }
         self.plain.lookup_ip(name).await
+    }
+
+    /// Validates `name`, warning about a bogus answer. Returns whether it validated.
+    async fn check(&self, name: &str) -> bool {
+        let err = match self.validating.lookup_ip(name).await {
+            Ok(_) => return true,
+            Err(err) => err,
+        };
+        if matches!(err, NetError::Dns(DnsError::DnssecBogus)) && self.probe_dnssec().await {
+            warn!("DNSSEC validation failed for {name}");
+        } else {
+            debug!("DNSSEC validation of {name} failed: {err}");
+            if matches!(err, NetError::Timeout) {
+                debug!("Skipping DNSSEC validation for the rest of the run");
+                self.validate.store(false, Ordering::Relaxed);
+            }
+        }
+        false
     }
 
     /// Tells a bogus answer from nameservers that serve no DNSSEC records, clearing
@@ -356,12 +344,12 @@ fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
 }
 
 #[instrument]
-fn new_resolver() -> Result<Resolvers, BoxError> {
+fn new_resolver() -> Result<Arc<Resolvers>, BoxError> {
     let (config, opts) = get_configs()?;
 
     debug!("Resolver configuration complete");
 
-    Resolvers::new(config, opts, Default::default())
+    Ok(Arc::new(Resolvers::new(config, opts, Default::default())?))
 }
 
 #[cfg(windows)]
@@ -597,7 +585,7 @@ mod dnssec_tests {
     };
     use tokio::net::UdpSocket;
 
-    use super::{Resolvers, VALIDATION_DEADLINE};
+    use super::Resolvers;
 
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
@@ -682,7 +670,7 @@ mod dnssec_tests {
         Record::from_rdata(Name::root(), 300, RData::NS(rdata::NS(name("ns."))))
     }
 
-    async fn lookup(resolvers: &Resolvers, host: &str) -> Result<Vec<IpAddr>, String> {
+    async fn lookup(resolvers: &Arc<Resolvers>, host: &str) -> Result<Vec<IpAddr>, String> {
         resolvers
             .lookup_ip(host)
             .await
@@ -708,14 +696,17 @@ mod dnssec_tests {
         zone
     }
 
-    /// Resolves `host.` then `other.`, which must skip validation: one A and one AAAA query.
-    async fn assert_downgraded(resolvers: &Resolvers, queries: &AtomicUsize) {
-        assert_eq!(lookup(resolvers, "host.").await.unwrap(), ips(1));
+    /// Validates `host.`, which turns validation off, so `other.` is resolved with one A and
+    /// one AAAA query.
+    async fn assert_downgraded(resolvers: Resolvers, queries: &AtomicUsize) {
+        assert!(!resolvers.check("host.").await);
         assert!(!resolvers.validate.load(Ordering::Relaxed));
 
+        let resolvers = Arc::new(resolvers);
         let before = queries.load(Ordering::Relaxed);
-        assert_eq!(lookup(resolvers, "other.").await.unwrap(), ips(2));
+        assert_eq!(lookup(&resolvers, "other.").await.unwrap(), ips(2));
         assert_eq!(queries.load(Ordering::Relaxed) - before, 2);
+        assert!(resolvers.validated.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -728,7 +719,7 @@ mod dnssec_tests {
             vec![],
         )
         .await;
-        assert_downgraded(&resolvers, &queries).await;
+        assert_downgraded(resolvers, &queries).await;
     }
 
     #[tokio::test]
@@ -738,20 +729,25 @@ mod dnssec_tests {
         opts.attempts = 1;
         let (resolvers, queries) =
             resolvers(unsigned_zone(), TrustAnchors::default(), true, opts, vec![]).await;
-        assert_downgraded(&resolvers, &queries).await;
+        assert_downgraded(resolvers, &queries).await;
     }
 
     #[tokio::test]
-    async fn downgrades_after_validation_deadline() {
+    async fn lookups_do_not_wait_for_validation() {
         let mut opts = uncached();
         opts.timeout = Duration::from_secs(10);
-        let (resolvers, queries) =
+        let (resolvers, _) =
             resolvers(unsigned_zone(), TrustAnchors::default(), true, opts, vec![]).await;
+        let resolvers = Arc::new(resolvers);
+
         let start = Instant::now();
-        assert_downgraded(&resolvers, &queries).await;
-        let elapsed = start.elapsed();
-        assert!(elapsed >= VALIDATION_DEADLINE, "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert_eq!(lookup(&resolvers, "host.").await.unwrap(), ips(1));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(resolvers.validated.lock().unwrap().contains("host."));
     }
 
     /// A root zone signed with a test key: `good.` is signed, `bad.` carries signatures over
@@ -860,64 +856,39 @@ mod dnssec_tests {
         let mut opts = uncached();
         opts.timeout = Duration::from_millis(100);
         opts.attempts = 1;
-        let (resolvers, queries) = resolvers(zone, trust_anchor, false, opts, vec![]).await;
-        let queries_of = async |host| {
-            let before = queries.load(Ordering::Relaxed);
-            let ips = lookup(&resolvers, host).await;
-            (ips, queries.load(Ordering::Relaxed) - before)
-        };
+        let (resolvers, _) = resolvers(zone, trust_anchor, false, opts, vec![]).await;
 
-        assert_eq!(lookup(&resolvers, "good.").await.unwrap(), ips(1));
-        // Errors other than bogus answers are tried again without validation.
-        lookup(&resolvers, "servfail.").await.unwrap_err();
-        assert!(resolvers.validate.load(Ordering::Relaxed));
-
-        // Lax: names failing validation are resolved again without it, and skip validation
-        // from then on: one A and one AAAA query.
-        for (host, last) in [("bad.", 2), ("unsigned.", 3)] {
-            assert_eq!(lookup(&resolvers, host).await.unwrap(), ips(last), "{host}");
-            assert_eq!(queries_of(host).await, (Ok(ips(last)), 2), "{host}");
+        for host in ["good.", "v4only.", "v6only."] {
+            assert!(resolvers.check(host).await, "{host}");
         }
-        assert!(resolvers.validate.load(Ordering::Relaxed));
-
-        // hickory drops an address family that fails validation.
-        let v4: Vec<IpAddr> = vec![ip(5).into()];
-        assert_eq!(lookup(&resolvers, "mixed.").await.unwrap(), v4);
-
-        // A name whose validation times out is resolved without it, and so is every name
-        // from then on.
-        assert_eq!(lookup(&resolvers, "slow.").await.unwrap(), ips(4));
+        // Validation stays on after names that fail it, bogus or not.
+        for host in ["bad.", "unsigned.", "v4bogus.", "servfail.", "slow."] {
+            assert!(!resolvers.check(host).await, "{host}");
+            if host != "slow." {
+                assert!(resolvers.validate.load(Ordering::Relaxed), "{host}");
+            }
+        }
+        // Except after a timeout.
         assert!(!resolvers.validate.load(Ordering::Relaxed));
-        assert_eq!(queries_of("good.").await, (Ok(ips(1)), 2));
     }
 
     #[tokio::test]
-    async fn validates_single_stack_names() {
+    async fn validates_each_name_once() {
         let (zone, trust_anchor) = signed_zone();
-        let (resolvers, queries) =
-            resolvers(zone, trust_anchor, false, ResolverOpts::default(), vec![]).await;
+        let (resolvers, queries) = resolvers(zone, trust_anchor, false, uncached(), vec![]).await;
+        let resolvers = Arc::new(resolvers);
 
-        let v4: Vec<IpAddr> = vec![ip(6).into()];
-        assert_eq!(lookup(&resolvers, "v4only.").await.unwrap(), v4);
-        let v6: Vec<IpAddr> = vec![ip(7).to_ipv6_mapped().into()];
-        assert_eq!(lookup(&resolvers, "v6only.").await.unwrap(), v6);
-        assert!(resolvers.validate.load(Ordering::Relaxed));
-        assert!(resolvers.unvalidated.lock().unwrap().is_empty());
-
-        // The proven absent AAAA is cached too.
+        assert_eq!(lookup(&resolvers, "bad.").await.unwrap(), ips(2));
+        assert!(resolvers.validated.lock().unwrap().contains("bad."));
         let before = queries.load(Ordering::Relaxed);
-        assert_eq!(lookup(&resolvers, "v4only.").await.unwrap(), v4);
-        assert_eq!(queries.load(Ordering::Relaxed), before);
-
-        // A forged A next to a proven absent AAAA is not taken for an absence: hickory
-        // reports only the AAAA error, so it is resolved without validation, unwarned.
-        let v4: Vec<IpAddr> = vec![ip(8).into()];
-        assert_eq!(lookup(&resolvers, "v4bogus.").await.unwrap(), v4);
-        assert!(resolvers.unvalidated.lock().unwrap().contains("v4bogus."));
+        assert_eq!(lookup(&resolvers, "bad.").await.unwrap(), ips(2));
+        // The background validation of the first lookup may still be asking.
+        assert!(queries.load(Ordering::Relaxed) - before >= 2);
+        assert_eq!(resolvers.validated.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn validated_lookups_read_hosts_for_every_search_name() {
+    async fn validation_reads_hosts_for_every_search_name() {
         let (zone, trust_anchor) = signed_zone();
         let (mut resolvers, _) =
             resolvers(zone, trust_anchor, false, uncached(), vec![name("corp.")]).await;
@@ -929,13 +900,12 @@ mod dnssec_tests {
         resolvers.validating.set_hosts(hosts.clone());
         resolvers.plain.set_hosts(hosts);
 
-        // `mirror.corp.` is tried first, then `mirror.` comes from the hosts file.
+        // `mirror.corp.` is proven absent, then `mirror.` comes from the hosts file.
+        assert!(resolvers.check("mirror").await);
+        let resolvers = Arc::new(resolvers);
         let from_hosts: Vec<IpAddr> = vec![ip(9).into()];
         assert_eq!(lookup(&resolvers, "mirror").await.unwrap(), from_hosts);
-        assert!(resolvers.validate.load(Ordering::Relaxed));
-        assert!(resolvers.unvalidated.lock().unwrap().is_empty());
-
-        // `intra.corp.` fails validation, `intra.` is proven absent: still resolved.
+        // `intra.corp.` is unsigned.
         assert_eq!(lookup(&resolvers, "intra").await.unwrap(), ips(10));
     }
 }
