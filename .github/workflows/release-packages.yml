@@ -3,14 +3,6 @@ name: Build packages for release
 on:
   workflow_call:
     inputs:
-      CARGO_PROFILE_RELEASE_LTO:
-        description: "Used to speed up CI"
-        required: false
-        type: string
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS:
-        description: "Used to speed up CI"
-        required: false
-        type: string
       cache:
         description: "Restore and save build caches; must be false for real releases"
         required: false
@@ -66,20 +58,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Override release profile lto settings
-        if: inputs.CARGO_PROFILE_RELEASE_LTO
-        run: echo "CARGO_PROFILE_RELEASE_LTO=$LTO" >> "$GITHUB_ENV"
-        shell: bash
-        env:
-          LTO: ${{ inputs.CARGO_PROFILE_RELEASE_LTO }}
-
-      - name: Override release profile codegen-units settings
-        if: inputs.CARGO_PROFILE_RELEASE_CODEGEN_UNITS
-        run: echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CODEGEN_UNITS" >> "$GITHUB_ENV"
-        shell: bash
-        env:
-          CODEGEN_UNITS: ${{ inputs.CARGO_PROFILE_RELEASE_CODEGEN_UNITS }}
 
       - uses: ./.github/actions/just-setup
         with:

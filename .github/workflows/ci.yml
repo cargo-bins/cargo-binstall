@@ -243,8 +243,6 @@ jobs:
           "version": "0.0.0",
           "notes": ""
         }
-      CARGO_PROFILE_RELEASE_LTO: no
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 4
 
   detect-targets-build:
     needs: changed-files
