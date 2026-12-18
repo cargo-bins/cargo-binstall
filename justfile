@@ -238,7 +238,13 @@ lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=
 # (Gnu passes lld-args through clang's `-Wl,`, which splits them at commas,
 # and has no riscv64 sysroot, so this is musl only.)
 lld-mattr := if (musl-lld-build / target) =~ "^true/riscv64gc-" { " -plugin-opt=-mattr=+m,+a,+f,+d,+c,+zicsr,+zifencei" } else { "" }
-lld-args := "--icf=safe -O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+# No ICF on 32-bit Arm: its relocations are REL (the addend sits in the
+# instruction or data word), which lld's ICF ignores when the target is a
+# mergeable constant section (llvm/llvm-project#32772 and #138764). It then
+# folds functions that load different constants, e.g. two `type_id`s, which
+# made clap panic in the armv7 musl dry run (LTO=no, so many LTO objects).
+lld-icf := if target =~ "^(arm|thumb)" { "" } else { "--icf=safe " }
+lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
 rust-lld := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
         + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
