@@ -63,11 +63,13 @@ impl Exec {
         // simpler, but Android before 13 kills apps calling it, and Linux
         // before 5.11 can't mark a range close-on-exec.
         for fd in 3..=self.max_fd {
-            // SAFETY: the borrow is only passed to fcntl, which reads and
-            // changes the flags of `fd`, or fails with EBADF if it isn't
-            // open.
+            // SAFETY: the forked child is single-threaded, so nothing can
+            // close or reuse `fd` while it is borrowed. If it isn't open,
+            // fcntl fails with EBADF.
             let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-            if let Ok(flags) = fcntl_getfd(fd) {
+            if let Ok(flags) = fcntl_getfd(fd)
+                && !flags.contains(FdFlags::CLOEXEC)
+            {
                 let _ = fcntl_setfd(fd, flags | FdFlags::CLOEXEC);
             }
         }

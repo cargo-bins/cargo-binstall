@@ -34,7 +34,7 @@ use goblin::{
         },
         header::ET_DYN,
         program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR},
-        symver::VER_NDX_GLOBAL,
+        symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL},
     },
 };
 use scroll::{
@@ -129,13 +129,14 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     let hash_size = 4 * size_of::<u32>();
     // DT_SYMTAB with only the mandatory null symbol.
     let symtab_off = hash_off + hash_size;
-    // DT_VERSYM: the null symbol's version, an `Elf_Versym` (u16): 0,
-    // VER_NDX_LOCAL.
+    // DT_VERSYM: the null symbol's version, an `Elf_Versym` (u16).
     let versym_off = symtab_off + syment;
     // DT_STRTAB: the initial NUL, then any names of DT_VERNEED, which is a
     // `Verneed` for libc.so.6 and a `Vernaux` per version.
     let strtab_off = versym_off + size_of::<u16>();
     debug_assert!(with_interp || glibc_versions.is_empty());
+    // Version indices (`vna_other`) are 16-bit, after VER_NDX_GLOBAL.
+    debug_assert!(glibc_versions.len() < usize::from(u16::MAX - VER_NDX_GLOBAL));
     let le = ctx.le;
     let mut strtab = vec![0];
     let mut add_str = |s: &str| {
@@ -193,8 +194,8 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     let stub_off = (dyn_off + dyn_size).next_multiple_of(16);
     let total = stub_off + spec.stub.len();
 
-    // Everything not written below (padding, the null symbol and its
-    // version, the hash table's bucket and chain) is zero.
+    // Everything not written below (padding, the null symbol, the hash
+    // table's bucket and chain) is zero.
     let mut buf = vec![0; total];
 
     let mut header = Header::new(ctx);
@@ -231,6 +232,8 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
         let off = phoff + i * phentsize;
         buf.pwrite_with(phdr, off, ctx).expect(FITS);
     }
+
+    buf.pwrite_with(VER_NDX_LOCAL, versym_off, le).expect(FITS);
 
     if with_interp {
         // NUL-terminated by the zeroed byte that follows.
