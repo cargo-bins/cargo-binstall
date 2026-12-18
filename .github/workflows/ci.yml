@@ -482,6 +482,34 @@ jobs:
             --mount src="$PWD/detect-targets",dst=/detect-targets,type=bind \
             nixos/nix /detect-targets | head -n1)" = x86_64-unknown-linux-musl ]
 
+  detect-targets-qemu-test:
+    needs:
+      - detect-targets-build
+      - changed-files
+    if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-x86_64
+      - run: chmod +x detect-targets
+
+      # An aarch64 glibc binary on an x86_64 host, run by qemu-user through
+      # binfmt_misc with an aarch64 glibc of its own: only aarch64's loader
+      # can tell whether it has the glibc versions the binary needs.
+      - name: Check aarch64 binaries under qemu-user
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+        run: |
+          set -exuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-binfmt libc6-arm64-cross
+          curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-aarch64-unknown-linux-gnu.tgz | tar xz
+          perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
+          ./detect-targets --probe-all | grep -x 'aarch64-unknown-linux-gnu: runnable, static: runnable'
+          [ "$(./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
   detect-targets-android-check:
     needs: changed-files
     if: needs.changed-files.outputs.has_detect_target_changed == 'true'
@@ -633,6 +661,7 @@ jobs:
       - detect-targets-more-glibc-test
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
+      - detect-targets-qemu-test
       - detect-targets-android-check
       - atomic-file-install-windows-test
       - artifactory-mirror
