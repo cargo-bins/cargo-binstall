@@ -24,6 +24,8 @@ use rustix::{
     },
 };
 
+mod seccomp;
+
 /// A probe to execute in a forked child, prepared in the parent, as the
 /// child may not allocate.
 pub(super) struct Exec {
@@ -78,6 +80,10 @@ impl Exec {
         // included, can gain privileges through setuid or file
         // capabilities.
         let _ = set_no_new_privs(true);
+
+        // System calls no probe needs fail, see `seccomp`. This needs
+        // no_new_privs.
+        let _ = seccomp::install();
 
         // As root, the kernel grants the probe no capabilities at exec, and
         // the ambient set is empty. This needs CAP_SETPCAP: root without it

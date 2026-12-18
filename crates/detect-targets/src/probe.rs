@@ -441,7 +441,7 @@ mod tests {
 
         let script = String::from(
             "#!/bin/sh\n\
-             grep -E '^(NoNewPrivs|CapInh|CapPrm|CapEff|CapAmb):' /proc/self/status\n\
+             grep -E '^(NoNewPrivs|Seccomp|CapInh|CapPrm|CapEff|CapAmb):' /proc/self/status\n\
              ls -l /proc/self/fd/ | grep -q inherited && echo leaked\n\
              exit 0\n",
         );
@@ -451,6 +451,7 @@ mod tests {
             .unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
         assert!(stdout.contains("NoNewPrivs:\t1"), "{stdout}");
+        assert!(stdout.contains("Seccomp:\t2"), "{stdout}");
         for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
             assert!(
                 stdout.contains(&format!("{set}:\t0000000000000000")),

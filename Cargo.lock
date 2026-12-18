@@ -1787,9 +1787,11 @@ dependencies = [
  "goblin",
  "guess_host_triple",
  "libc",
+ "linux-raw-sys",
  "memmap2",
  "rustix",
  "scroll",
+ "syscall-numbers",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -6825,6 +6827,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "syscall-numbers"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "586ceb725d61ce8bf7c52b8e6ac0919563493f514efe7f8588b8e618b3f5f042"
 
 [[package]]
 name = "system-configuration"

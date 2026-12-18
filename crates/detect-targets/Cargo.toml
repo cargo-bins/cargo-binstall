@@ -33,8 +33,10 @@ goblin = { version = "0.10.7", default-features = false, features = [
 ] }
 memmap2 = "0.9.12"
 libc = "0.2.191"
+linux-raw-sys = { version = "0.12.1", default-features = false, features = ["no_std", "ptrace"] }
 rustix = { version = "1.1.6", features = ["fs", "process", "std", "thread"], default-features = false }
 scroll = { version = "0.13.0", features = ["derive"] }
+syscall-numbers = "4.0.3"
 tempfile = "3.5.0"
 tokio = { version = "1.52.3", features = ["fs", "macros"], default-features = false }
 tokio-util = { version = "0.7.18", features = ["rt"], default-features = false }
