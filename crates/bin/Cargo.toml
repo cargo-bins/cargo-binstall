@@ -32,12 +32,12 @@ pkg-fmt = "zip"
 pkg-fmt = "zip"
 
 # The smaller RELR build needs glibc 2.36 (GLIBC_ABI_DT_RELR). Binstall 1.31
-# and newer refuse a binary the host's glibc can't run and fall back to the
-# musl package, so only they take it; older versions never match this and
-# keep the glibc 2.17 build. Keep the version at the first release that
-# checks for GLIBC_ABI_DT_RELR. Binstall gives armv7-unknown-linux-gnueabihf
-# target_env "gnueabihf", not "gnu" like rustc.
-[package.metadata.binstall.overrides.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "gnueabihf"), binstall_version_at_least = "1.31"))']
+# and newer check the host's glibc before picking a package, so hosts with
+# an older glibc keep the glibc 2.17 build. Older Binstall versions don't
+# know binstall_host_glibc_has, never match this and keep the 2.17 build too.
+# Binstall gives armv7-unknown-linux-gnueabihf target_env "gnueabihf", not
+# "gnu" like rustc.
+[package.metadata.binstall.overrides.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "gnueabihf"), binstall_host_glibc_has = "ABI_DT_RELR"))']
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36.{ archive-format }"
 
 [dependencies]
