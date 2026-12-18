@@ -268,6 +268,50 @@ impl PkgOverrides {
     }
 }
 
+impl PkgOverrides {
+    /// The glibc versions that `cfg(binstall_host_glibc_has = "VERSION")`
+    /// overrides ask about, each once. Those the host has for a target go
+    /// into the `cfgs` passed to [`Self::get_matching`] for it, as
+    /// [`host_glibc_has`].
+    pub fn host_glibc_versions(&self) -> Vec<&str> {
+        fn collect<'a>(expr: &'a CfgExpr, versions: &mut Vec<&'a str>) {
+            match expr {
+                CfgExpr::Not(e) => collect(e, versions),
+                CfgExpr::All(e) | CfgExpr::Any(e) => e.iter().for_each(|e| collect(e, versions)),
+                CfgExpr::Value(Cfg::KeyPair(key, version))
+                    if key.name == HOST_GLIBC_HAS && !versions.contains(&version.as_str()) =>
+                {
+                    versions.push(version)
+                }
+                _ => (),
+            }
+        }
+
+        let mut versions = Vec::new();
+        for platform in self.0.keys() {
+            if let Platform::Cfg(expr) = platform {
+                collect(expr, &mut versions);
+            }
+        }
+        versions
+    }
+}
+
+const HOST_GLIBC_HAS: &str = "binstall_host_glibc_has";
+
+/// `cfg(binstall_host_glibc_has = "VERSION")`: binaries for the target that
+/// need `GLIBC_VERSION` from `libc.so.6`, e.g. `2.36` or `ABI_DT_RELR`, run
+/// on this host. See [`PkgOverrides::host_glibc_versions`].
+pub fn host_glibc_has(version: &str) -> Cfg {
+    Cfg::KeyPair(
+        cargo_platform::Ident {
+            name: HOST_GLIBC_HAS.to_owned(),
+            raw: false,
+        },
+        version.to_owned(),
+    )
+}
+
 /// [`CfgExpr::matches`], plus `binstall_version_at_least = "X.Y[.Z]"`
 /// matching `binstall_version` >= `X.Y[.Z]`.
 fn cfg_matches(expr: &CfgExpr, cfgs: &[Cfg], binstall_version: &Version) -> bool {
@@ -583,6 +627,30 @@ mod tests {
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].pkg_fmt, Some(PkgFmt::Tgz)); // Unix.
         assert_eq!(matches[1].pkg_fmt, Some(PkgFmt::Tar)); // Linux.
+    }
+
+    #[test]
+    fn test_pkg_overrides_binstall_host_glibc_has() {
+        let overrides: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(all(target_env = "gnu", binstall_host_glibc_has = "ABI_DT_RELR"))"#: { "pkg-fmt": "zip" },
+            r#"cfg(not(any(binstall_host_glibc_has = "2.39", binstall_host_glibc_has = "ABI_DT_RELR")))"#: { "pkg-fmt": "tar" },
+            "x86_64-unknown-linux-gnu": { "pkg-fmt": "tgz" },
+        }))
+        .unwrap();
+        assert_eq!(overrides.host_glibc_versions(), ["ABI_DT_RELR", "2.39"]);
+
+        let target = "x86_64-unknown-linux-gnu";
+        let fmts = |host: &[&str]| {
+            let mut cfgs = TargetTriple::from_str(target).unwrap().cfgs();
+            cfgs.extend(host.iter().map(|version| host_glibc_has(version)));
+            overrides
+                .get_matching(target, &cfgs, &V1)
+                .map(|o| o.pkg_fmt.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fmts(&[]), [PkgFmt::Tgz, PkgFmt::Tar]);
+        assert_eq!(fmts(&["2.39"]), [PkgFmt::Tgz]);
+        assert_eq!(fmts(&["ABI_DT_RELR"]), [PkgFmt::Tgz, PkgFmt::Zip]);
     }
 
     #[test]

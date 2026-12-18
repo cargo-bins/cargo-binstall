@@ -40,6 +40,31 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
     }
 }
 
+/// Whether dynamically linked binaries for the glibc `target` that need
+/// the version `GLIBC_{version}` of `libc.so.6`, e.g. `2.36` or
+/// `ABI_DT_RELR`, run on this system, natively or under an emulator.
+///
+/// It runs a probe of our own needing that version. Anything that can't be
+/// established, including an unknown target, a target without glibc or an
+/// invalid version, is `false`.
+///
+/// A glibc defines a numbered version only if that release added symbols
+/// for the architecture, so ask for one that exists on `target`, e.g.
+/// `2.37` doesn't on x86_64.
+pub async fn has_glibc_version(target: &str, version: &str) -> bool {
+    let name = format!("GLIBC_{version}");
+    let Some(probe) = find(target).filter(|_| target.contains("-linux-gnu")) else {
+        return false;
+    };
+    if !is_glibc_like(&name) {
+        return false;
+    }
+    matches!(
+        probe.run_needing(&[&name]).await,
+        Ok(Ok(out)) if out.status.success() && out.stderr.is_empty()
+    )
+}
+
 /// The probe for the loader of `elf` and the glibc versions it needs
 /// from `libc.so.6`, if there are any to check.
 fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, Vec<String>)>, Incompatible> {
@@ -220,6 +245,20 @@ mod tests {
     #[tokio::test]
     async fn own_executable_compatible() {
         check(&std::env::current_exe().unwrap()).await.unwrap();
+    }
+
+    /// Every glibc defines `GLIBC_2.17` (aarch64's oldest), none yet
+    /// `GLIBC_2.99`; other names, other libcs and unknown targets are
+    /// never matched.
+    #[tokio::test]
+    async fn glibc_versions_probed() {
+        if TARGET.contains("-linux-gnu") && find(TARGET).is_some() {
+            assert!(has_glibc_version(TARGET, "2.17").await);
+            assert!(!has_glibc_version(TARGET, "2.99").await);
+            assert!(!has_glibc_version(TARGET, "2.17\n").await);
+        }
+        assert!(!has_glibc_version("x86_64-unknown-linux-musl", "2.17").await);
+        assert!(!has_glibc_version("x86_64-unknown-none", "2.17").await);
     }
 
     /// Not an ELF file, or missing: nothing to check.

@@ -2,10 +2,12 @@ use std::{borrow::Cow, collections::BTreeSet, iter, mem, path::Path, str::FromSt
 
 use binstalk_types::{
     PackageFiles,
-    cargo_toml_binstall::{BinaryMeta, Strategy},
+    cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
 use compact_str::{CompactString, ToCompactString};
+use detect_targets::compat::has_glibc_version;
+use futures_util::future;
 use itertools::Itertools;
 use leon::Template;
 use maybe_owned::MaybeOwned;
@@ -86,17 +88,34 @@ async fn resolve_inner(
         return Ok(Resolution::AlreadyUpToDate);
     };
 
-    let desired_targets = opts
-        .desired_targets
-        .get()
-        .await
+    // The glibc versions overrides ask the host about, and the targets'
+    // binaries that have them here.
+    let host_glibc_versions = package_info.overrides.host_glibc_versions();
+    let targets = opts.desired_targets.get().await;
+    let host_glibc = future::join_all(targets.iter().map(|target| {
+        let host_glibc_versions = &host_glibc_versions;
+        async move {
+            let mut cfgs = Vec::new();
+            for version in host_glibc_versions {
+                if has_glibc_version(target, version).await {
+                    cfgs.push(host_glibc_has(version));
+                }
+            }
+            cfgs
+        }
+    }))
+    .await;
+
+    let desired_targets = targets
         .iter()
-        .map(|target| {
+        .zip(host_glibc)
+        .map(|(target, host_glibc)| {
             debug!("Building metadata for target: {target}");
 
             let target_related_info = TargetTriple::from_str(target)?;
 
-            let cfgs = target_related_info.cfgs();
+            let mut cfgs = target_related_info.cfgs();
+            cfgs.extend(host_glibc);
             let meta = package_info.meta.merge_overrides(
                 iter::once(&opts.cli_overrides).chain(package_info.overrides.get_matching(
                     target,

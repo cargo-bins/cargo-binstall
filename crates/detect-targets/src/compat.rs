@@ -21,13 +21,19 @@ use std::{error::Error, fmt};
 cfg_select! {
     any(target_os = "linux", target_os = "android") => {
         mod linux;
-        pub use linux::check;
+        pub use linux::{check, has_glibc_version};
     }
     _ => {
         /// Check whether the executable at `path` can run here: always
         /// `Ok` on this OS.
         pub async fn check(_path: &std::path::Path) -> Result<(), Incompatible> {
             Ok(())
+        }
+
+        /// Whether binaries for `target` needing glibc's `GLIBC_{version}`
+        /// run here: always `false` on this OS.
+        pub async fn has_glibc_version(_target: &str, _version: &str) -> bool {
+            false
         }
     }
 }
