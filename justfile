@@ -114,8 +114,8 @@ glibc-sysroot-build := if glibc-sysroot == "" { ""
 # packs relative relocations as RELR (`-z pack-relative-relocs`): -620 KB /
 # -59 KB gzip on x86_64-linux-gnu (stripped), against the glibc 2.17 build.
 # lld then makes the binary need GLIBC_ABI_DT_RELR, i.e. glibc 2.36, so it
-# ships as a separate `-glibc2.36` package that only binstall versions
-# checking for that pick (see the overrides in crates/bin/Cargo.toml).
+# ships as a separate `-glibc2.36` package that binstall 1.31+ picks only on
+# hosts whose glibc has GLIBC_ABI_DT_RELR (see crates/bin/Cargo.toml).
 glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
 package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
 

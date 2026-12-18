@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use cargo_platform::{Cfg, CfgExpr, Platform};
 use compact_str::CompactString;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use semver::{Comparator, Op, Version};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -266,34 +266,30 @@ impl PkgOverrides {
         });
         name.into_iter().chain(cfgs)
     }
-}
 
-impl PkgOverrides {
     /// The glibc versions that `cfg(binstall_host_glibc_has = "VERSION")`
-    /// overrides ask about, each once. Those the host has for a target go
-    /// into the `cfgs` passed to [`Self::get_matching`] for it, as
-    /// [`host_glibc_has`].
+    /// overrides ask about, each once, in declaration order. Those the
+    /// host has for a target go into the `cfgs` passed to
+    /// [`Self::get_matching`] for it, as [`host_glibc_has`].
     pub fn host_glibc_versions(&self) -> Vec<&str> {
-        fn collect<'a>(expr: &'a CfgExpr, versions: &mut Vec<&'a str>) {
+        fn collect<'a>(expr: &'a CfgExpr, versions: &mut IndexSet<&'a str>) {
             match expr {
                 CfgExpr::Not(e) => collect(e, versions),
                 CfgExpr::All(e) | CfgExpr::Any(e) => e.iter().for_each(|e| collect(e, versions)),
-                CfgExpr::Value(Cfg::KeyPair(key, version))
-                    if key.name == HOST_GLIBC_HAS && !versions.contains(&version.as_str()) =>
-                {
-                    versions.push(version)
+                CfgExpr::Value(Cfg::KeyPair(key, version)) if key.name == HOST_GLIBC_HAS => {
+                    versions.insert(version);
                 }
                 _ => (),
             }
         }
 
-        let mut versions = Vec::new();
+        let mut versions = IndexSet::new();
         for platform in self.0.keys() {
             if let Platform::Cfg(expr) = platform {
                 collect(expr, &mut versions);
             }
         }
-        versions
+        versions.into_iter().collect()
     }
 }
 
@@ -633,7 +629,7 @@ mod tests {
     fn test_pkg_overrides_binstall_host_glibc_has() {
         let overrides: PkgOverrides = serde_json::from_value(json!({
             r#"cfg(all(target_env = "gnu", binstall_host_glibc_has = "ABI_DT_RELR"))"#: { "pkg-fmt": "zip" },
-            r#"cfg(not(any(binstall_host_glibc_has = "2.39", binstall_host_glibc_has = "ABI_DT_RELR")))"#: { "pkg-fmt": "tar" },
+            r#"cfg(any(binstall_host_glibc_has = "2.39", binstall_host_glibc_has = "ABI_DT_RELR"))"#: { "pkg-fmt": "tar" },
             "x86_64-unknown-linux-gnu": { "pkg-fmt": "tgz" },
         }))
         .unwrap();
@@ -648,9 +644,12 @@ mod tests {
                 .map(|o| o.pkg_fmt.unwrap())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(fmts(&[]), [PkgFmt::Tgz, PkgFmt::Tar]);
-        assert_eq!(fmts(&["2.39"]), [PkgFmt::Tgz]);
-        assert_eq!(fmts(&["ABI_DT_RELR"]), [PkgFmt::Tgz, PkgFmt::Zip]);
+        assert_eq!(fmts(&[]), [PkgFmt::Tgz]);
+        assert_eq!(fmts(&["2.39"]), [PkgFmt::Tgz, PkgFmt::Tar]);
+        assert_eq!(
+            fmts(&["ABI_DT_RELR"]),
+            [PkgFmt::Tgz, PkgFmt::Zip, PkgFmt::Tar]
+        );
     }
 
     #[test]

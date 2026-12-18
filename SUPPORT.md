@@ -137,7 +137,8 @@ Keep the metadata for older versions as the default, as above.
 `cfg(binstall_host_glibc_has = "VERSION")` matches a Linux glibc target if its binaries that need the glibc version `GLIBC_VERSION` run on this system, e.g. `"2.36"`, or `"ABI_DT_RELR"` for binaries with packed relative relocations (glibc 2.36).
 `cargo-binstall` asks the system's glibc loader, with a small program of its own needing that version, before downloading anything.
 Use a version your binary needs and glibc defines for that architecture: glibc only defines `GLIBC_X.Y` when that release added functions for it, e.g. there is no `GLIBC_2.37` on x86_64.
-Where it can't tell, e.g. on another OS, for a musl target, or with no glibc loader for the target, it doesn't match.
+Where it can't tell, e.g. on another OS, for a musl target, with no glibc loader for the target, or with musl's loader standing in for glibc's (gcompat), it doesn't match.
+Only the first 16 versions a crate asks about are checked; the others never match.
 
 ```toml
 [package.metadata.binstall]
@@ -148,7 +149,9 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36{ archive-suffix }"
 ```
 
-It is supported since `cargo-binstall` 1.31; older versions never match it, so they keep the default metadata.
+It is supported since `cargo-binstall` 1.31.
+Don't use `not(binstall_host_glibc_has = ...)` for systems with an older glibc: 1.17 to 1.30 match it whatever their glibc, older ones don't, and newer ones match it wherever they can't tell.
+Keep the metadata for older glibc versions as the default, as above.
 
 
 ### Aliases

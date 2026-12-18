@@ -197,7 +197,8 @@ impl Probe {
             // handler without the `O` flag is handed a `/proc/self/fd`
             // path that is closed once the exec is done. Real binaries
             // run from disk, so check from disk before saying no.
-            Ok(out) if !Self::exited_cleanly(&out) => {
+            // A loader that reports a missing version did run the probe.
+            Ok(out) if !Self::exited_cleanly(&out) && !reports_version(&out) => {
                 #[cfg(feature = "tracing")]
                 debug!(
                     "probe {}: failed from a memfd ({:?}, stderr={:?}), retrying from disk",
@@ -278,6 +279,12 @@ impl Probe {
 /// forks stay out of a temporary-directory probe's write window, while
 /// temporary-directory probes take it exclusively.
 static EXEC_LOCK: RwLock<()> = RwLock::const_new(());
+
+/// Whether glibc's loader reported a missing version, as for
+/// [`Probe::run_needing`]: then it ran the probe, wherever it was stored.
+fn reports_version(out: &Output) -> bool {
+    String::from_utf8_lossy(&out.stderr).contains("version `")
+}
 
 /// Run the probe from a sealed memfd, or return `None` if that isn't
 /// possible here and a temporary directory should be tried.

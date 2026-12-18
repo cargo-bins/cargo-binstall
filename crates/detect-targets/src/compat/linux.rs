@@ -40,29 +40,57 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
     }
 }
 
-/// Whether dynamically linked binaries for the glibc `target` that need
-/// the version `GLIBC_{version}` of `libc.so.6`, e.g. `2.36` or
-/// `ABI_DT_RELR`, run on this system, natively or under an emulator.
+/// The `versions`, e.g. `2.36` or `ABI_DT_RELR`, that dynamically linked
+/// binaries for the glibc `target` can need from `libc.so.6` and still run
+/// on this system, natively or under an emulator: those that the glibc
+/// there defines.
 ///
-/// It runs a probe of our own needing that version. Anything that can't be
-/// established, including an unknown target, a target without glibc or an
-/// invalid version, is `false`.
+/// It runs one probe of our own needing all of them, plus a version that
+/// no glibc defines: a loader that doesn't report that one missing doesn't
+/// check versions at all, e.g. musl's under gcompat, so then none count.
+/// Anything that can't be established, including an unknown target, a
+/// target without glibc or an invalid version, leaves versions out, as
+/// does asking for more than 16: only the first 16 are probed.
 ///
 /// A glibc defines a numbered version only if that release added symbols
 /// for the architecture, so ask for one that exists on `target`, e.g.
 /// `2.37` doesn't on x86_64.
-pub async fn has_glibc_version(target: &str, version: &str) -> bool {
-    let name = format!("GLIBC_{version}");
+pub async fn glibc_versions<'a>(target: &str, versions: &[&'a str]) -> Vec<&'a str> {
+    // Each one makes the probe a little larger.
+    const MAX_VERSIONS: usize = 16;
+    const CANARY: &str = "GLIBC_BINSTALL_CANARY";
+
     let Some(probe) = find(target).filter(|_| target.contains("-linux-gnu")) else {
-        return false;
+        return Vec::new();
     };
-    if !is_glibc_like(&name) {
-        return false;
+    let asked: Vec<(&'a str, String)> = versions
+        .iter()
+        .take(MAX_VERSIONS)
+        .map(|version| (*version, format!("GLIBC_{version}")))
+        .filter(|(_, name)| is_glibc_like(name) && name != CANARY)
+        .collect();
+    if asked.is_empty() {
+        return Vec::new();
     }
-    matches!(
-        probe.run_needing(&[&name]).await,
-        Ok(Ok(out)) if out.status.success() && out.stderr.is_empty()
-    )
+
+    let names: Vec<&str> = asked
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .chain([CANARY])
+        .collect();
+    let Ok(Ok(out)) = probe.run_needing(&names).await else {
+        return Vec::new();
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let missing: BTreeSet<&str> = missing_versions(&stderr).collect();
+    if !missing.contains(CANARY) {
+        return Vec::new();
+    }
+    asked
+        .into_iter()
+        .filter(|(_, name)| !missing.contains(name.as_str()))
+        .map(|(version, _)| version)
+        .collect()
 }
 
 /// The probe for the loader of `elf` and the glibc versions it needs
@@ -174,11 +202,16 @@ fn is_glibc_like(name: &str) -> bool {
 /// missing in `stderr`, or else another missing one, e.g.
 /// `GLIBC_ABI_DT_RELR`.
 fn missing_glibc<'a>(stderr: &str, versions: &[&'a str]) -> Option<&'a str> {
+    missing_versions(stderr)
+        .filter_map(|name| versions.iter().find(|version| **version == name).copied())
+        .max_by_key(|name| glibc_version(name))
+}
+
+/// The versions glibc's loader reported missing in `stderr`.
+fn missing_versions(stderr: &str) -> impl Iterator<Item = &str> {
     stderr
         .lines()
-        .filter_map(|line| line.split_once("version `")?.1.split_once("' not found"))
-        .filter_map(|(name, _)| versions.iter().find(|version| **version == name).copied())
-        .max_by_key(|name| glibc_version(name))
+        .filter_map(|line| Some(line.split_once("version `")?.1.split_once("' not found")?.0))
 }
 
 #[cfg(test)]
@@ -253,12 +286,21 @@ mod tests {
     #[tokio::test]
     async fn glibc_versions_probed() {
         if TARGET.contains("-linux-gnu") && find(TARGET).is_some() {
-            assert!(has_glibc_version(TARGET, "2.17").await);
-            assert!(!has_glibc_version(TARGET, "2.99").await);
-            assert!(!has_glibc_version(TARGET, "2.17\n").await);
+            assert_eq!(
+                glibc_versions(TARGET, &["2.99", "2.17", "2.17\n", "BINSTALL_CANARY"]).await,
+                ["2.17"]
+            );
+            assert_eq!(glibc_versions(TARGET, &["2.99"]).await, [""; 0]);
         }
-        assert!(!has_glibc_version("x86_64-unknown-linux-musl", "2.17").await);
-        assert!(!has_glibc_version("x86_64-unknown-none", "2.17").await);
+        assert_eq!(glibc_versions(TARGET, &[]).await, [""; 0]);
+        assert_eq!(
+            glibc_versions("x86_64-unknown-linux-musl", &["2.17"]).await,
+            [""; 0]
+        );
+        assert_eq!(
+            glibc_versions("x86_64-unknown-none", &["2.17"]).await,
+            [""; 0]
+        );
     }
 
     /// Not an ELF file, or missing: nothing to check.
