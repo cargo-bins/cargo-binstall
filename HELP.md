@@ -239,7 +239,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Note that this is insecure and not recommended outside of testing.
 * `--dns <RESOLVER>` — Select the DNS resolver used for all network requests.
 
-   `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself and falls back to public DNS. It also validates each name with DNSSEC in the background, without delaying the lookup, and warns about answers that fail validation; validation is skipped when the nameservers serve no DNSSEC records or it times out. It does not protect against forged answers (HTTPS certificate checks do). `system` uses the operating system's resolver (`getaddrinfo`) instead, which helps on hosts where hickory-dns cannot resolve names, for example behind some VPNs or in containers that rely on NSS. The value can also be set with the `BINSTALL_DNS` environment variable.
+   `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself and falls back to public DNS. It also validates each name with DNSSEC in the background, without delaying the lookup, and may warn about answers that fail validation; validation is skipped when the nameservers serve no DNSSEC records or it times out. It does not protect against forged answers (HTTPS certificate checks do). `system` uses the operating system's resolver (`getaddrinfo`) instead, which helps on hosts where hickory-dns cannot resolve names, for example behind some VPNs or in containers that rely on NSS. The value can also be set with the `BINSTALL_DNS` environment variable.
 
    `hickory` is only available when cargo-binstall was built with the `trust-dns` feature (enabled by default); without it `system` is the only resolver.
 

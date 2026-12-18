@@ -550,7 +550,7 @@ pub struct Args {
     ///
     /// `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself
     /// and falls back to public DNS. It also validates each name with DNSSEC in the
-    /// background, without delaying the lookup, and warns about answers that fail validation;
+    /// background, without delaying the lookup, and may warn about answers that fail validation;
     /// validation is skipped when the nameservers serve no DNSSEC records or it times out. It
     /// does not protect against forged answers (HTTPS certificate checks do). `system` uses the
     /// operating system's resolver (`getaddrinfo`)
