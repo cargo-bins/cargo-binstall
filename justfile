@@ -92,9 +92,9 @@ cargo-buildstd := if no-unwind-tables != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
-# Linux release builds link with clang as the driver and rustup's rust-lld as
-# the linker (see rust-lld below) instead of zig's linker (cargo-zigbuild),
-# whose LLVM is older than rustc's and can't read rustc's bitcode:
+# Linux release builds link with rustup's rust-lld (see rust-lld below)
+# instead of zig's linker (cargo-zigbuild), whose LLVM is older than rustc's
+# and can't read rustc's bitcode:
 # - gnu with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7 glibc 2.17 sysroot,
 #   see .github/scripts/centos7-sysroot.sh).
 # - musl with JUST_USE_CARGO_ZIGBUILD; rustup ships musl's crt objects,
@@ -113,7 +113,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - aarch64:  8,971,176 / 5,242,019 ->  8,735,192 / 5,096,479
 # - armv7:    7,694,720 / 4,924,630 ->  7,285,808 / 4,660,582
 # - riscv64:  9,889,448 / 5,389,743 ->  8,851,816 / 5,124,288
-# This needs clang (any version) on the build host.
+# Gnu needs clang (any version) on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {
@@ -221,38 +221,33 @@ cargo-debuginfo := if for-release == "" { ""
 # **DISABLED because it's buggy**
 rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 
-# Link with clang as the driver and rustup's rust-lld as the linker (see
-# lld-build): its LLVM is rustc's, so it can read rustc's bitcode
-# (linker-plugin-lto below). clang only drives the link; its own LLVM version
-# doesn't matter. Musl links rustup's crt objects and libc
-# (`link-self-contained=yes`); `-Qunused-arguments` keeps clang from warning
-# about rustc's `-no-pie`, which it ignores when rustc passes the crt objects.
+# Link with rustup's rust-lld (see lld-build): its LLVM is rustc's, so it can
+# read rustc's bitcode (linker-plugin-lto below). Musl runs it directly, with
+# rustup's crt objects and libc (`link-self-contained=yes`). Gnu needs the
+# sysroot's glibc and crt objects, so clang drives the link there; its own
+# LLVM version doesn't matter.
 #
 # The `-mllvm` knobs apply to rust-lld's LTO and were found by tuning for
 # size on x86_64-linux-gnu with LLVM 23 (-262 KB / -117 KB gzip there,
 # -64 KB / -84 KB on aarch64). Most of it is size-aware block placement
 # (ext-tsp) and no machine LICM. Re-check them on LLVM upgrades.
 lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -disable-lsr -disable-machine-licm"
-clang-target := replace(target, "riscv64gc-", "riscv64-")
 # rustc tells rust-lld's LTO the CPU but not the target's features; on
 # riscv64gc that prints a "Hard-float 'd' ABI" warning, and functions LTO
 # creates without features could get the soft-float ABI.
-lto-mattr := if target =~ "^riscv64gc-" { " -C link-arg=-Xlinker -C link-arg=-plugin-opt=-mattr=+m,+a,+f,+d,+c,+zicsr,+zifencei" } else { "" }
-rust-lld := if lld-build == "" { "" } else {
-    " -C linker=clang -C link-arg=--target=" + clang-target + " -Z unstable-options -C linker-features=+lld" + (if glibc-sysroot-build != "" {
-        " -C link-arg=--sysroot=" + glibc-sysroot + " -C link-self-contained=+linker"
-    } else {
-        " -C link-self-contained=yes -C link-arg=-Qunused-arguments"
-    }) + " -C link-arg=-Wl,-O2" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-") + lto-mattr
-}
+lld-mattr := if target =~ "^riscv64gc-" { " -plugin-opt=-mattr=+m,+a,+f,+d,+c,+zicsr,+zifencei" } else { "" }
+lld-args := "--icf=safe -O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+rust-lld := if glibc-sysroot-build != "" {
+    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld" + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
+} else if musl-lld-build != "" {
+    " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
+} else { "" }
 
 # ICF: link-time identical code folding
 #
 # On windows it works out of the box.
 rustc-icf := if for-release != "" {
     if target-os == "windows" {
-        " -C link-arg=-Wl,--icf=safe"
-     } else if lld-build != "" {
         " -C link-arg=-Wl,--icf=safe"
      } else {
         ""
