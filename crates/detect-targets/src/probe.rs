@@ -128,8 +128,8 @@ impl Probe {
     /// execute this architecture and that the dynamic loader of this
     /// target's libc is present and working — i.e. dynamically-linked
     /// binaries for this target run here.
-    pub async fn run(&self) -> ProbeResult {
-        self.exec(self.synthesize()).await
+    pub fn run(&self) -> impl Future<Output = ProbeResult> {
+        self.exec(self.synthesize())
     }
 
     /// Run the static probe executable.
@@ -144,8 +144,8 @@ impl Probe {
     /// mode (e.g. ia32 on x86_64, aarch32 on arm64), or through a
     /// binfmt handler. That is the requirement for *statically*
     /// linked binaries, which Rust musl artifacts typically are.
-    pub async fn run_static(&self) -> ProbeResult {
-        self.exec(self.synthesize_static()).await
+    pub fn run_static(&self) -> impl Future<Output = ProbeResult> {
+        self.exec(self.synthesize_static())
     }
 
     /// Run the dynamically-linked probe executable, needing `libc.so.6`
@@ -158,12 +158,12 @@ impl Probe {
     /// If the probe fails from a memfd and then can't be run from disk at
     /// all, e.g. as `/tmp` is `noexec`, the memfd's output is returned:
     /// a failure caused by running from a memfd never names a version.
-    pub(crate) async fn run_needing(
+    pub(crate) fn run_needing(
         &self,
         glibc_versions: &[&str],
-    ) -> io::Result<io::Result<Output>> {
+    ) -> impl Future<Output = io::Result<io::Result<Output>>> {
         let executable = elf::synthesize(&self.spec, true, glibc_versions);
-        self.output(executable, true).await
+        self.output(executable, true)
     }
 
     async fn exec(&self, executable: Vec<u8>) -> ProbeResult {

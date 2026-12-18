@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use binstalk::errors::BinstallError;
+use binstalk::errors::{Exit, Exn, Result};
 use tokio::sync::oneshot;
 
 fn ask_for_confirm(stdin: &mut StdinLock, input: &mut String, prompt: &str) -> io::Result<()> {
@@ -38,7 +38,7 @@ impl TimeInPrompts {
     }
 }
 
-pub async fn confirm(time_in_prompts: &TimeInPrompts) -> Result<(), BinstallError> {
+pub async fn confirm(time_in_prompts: &TimeInPrompts) -> Result<()> {
     let (tx, rx) = oneshot::channel();
     let time_in_prompts = time_in_prompts.clone();
 
@@ -52,7 +52,7 @@ pub async fn confirm(time_in_prompts: &TimeInPrompts) -> Result<(), BinstallErro
     if rx.await.unwrap() {
         Ok(())
     } else {
-        Err(BinstallError::UserAbort)
+        Err(Exn::from(Exit::UserAbort))
     }
 }
 
