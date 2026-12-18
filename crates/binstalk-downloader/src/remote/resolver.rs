@@ -45,7 +45,8 @@ pub struct TrustDnsResolver(Arc<OnceCell<Arc<Resolvers>>>);
 
 /// Lax DNSSEC: names are resolved without validation, and each name is validated once per
 /// run in the background, so validation never delays or fails a lookup. A bogus answer is
-/// warned about when the nameservers serve DNSSEC records.
+/// warned about when the nameservers serve DNSSEC records. hickory drops a single address
+/// family that fails validation while the other validates, so such a name is not warned about.
 ///
 /// Nameservers that serve no DNSSEC records at all (WSL's DNS proxy, some routers) fail
 /// every validation, so once a probe finds that, or validation times out, names are no
@@ -91,12 +92,14 @@ impl Resolvers {
 
     /// Resolves `name` without validation, validating it in the background the first time.
     async fn lookup_ip(self: &Arc<Self>, name: &str) -> Result<LookupIp, NetError> {
-        if self.validate.load(Ordering::Relaxed)
-            && self.validated.lock().unwrap().insert(name.into())
-        {
-            let this = self.clone();
-            let name = name.to_owned();
-            tokio::spawn(async move { this.check(&name).await });
+        if self.validate.load(Ordering::Relaxed) {
+            let mut validated = self.validated.lock().unwrap();
+            if !validated.contains(name) {
+                validated.insert(name.into());
+                let this = self.clone();
+                let name = name.to_owned();
+                tokio::spawn(async move { this.check(&name).await });
+            }
         }
         self.plain.lookup_ip(name).await
     }
@@ -589,6 +592,13 @@ mod dnssec_tests {
 
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
+    #[derive(Default)]
+    struct Queries {
+        all: AtomicUsize,
+        /// With the DNSSEC OK bit, so from the validating resolver.
+        dnssec_ok: AtomicUsize,
+    }
+
     /// Serves `zone` over UDP on 127.0.0.1, NSEC records in the authority section: SERVFAIL
     /// for `servfail.`, NOERROR with no records for anything else not in `zone`. Queries with
     /// the DNSSEC OK bit get no answer for `slow.`, or for any name with `drop_dnssec_ok`.
@@ -599,20 +609,23 @@ mod dnssec_tests {
         drop_dnssec_ok: bool,
         opts: ResolverOpts,
         search: Vec<Name>,
-    ) -> (Resolvers, Arc<AtomicUsize>) {
+    ) -> (Resolvers, Arc<Queries>) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut name_server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
         name_server.connections[0].port = socket.local_addr().unwrap().port();
-        let queries = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(Queries::default());
         let counter = queries.clone();
         tokio::spawn(async move {
             let mut buf = [0; 4096];
             loop {
                 let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
-                counter.fetch_add(1, Ordering::Relaxed);
                 let mut msg = Message::from_vec(&buf[..len]).unwrap().into_response();
                 let query = msg.queries[0].clone();
                 let dnssec_ok = msg.edns.as_ref().is_some_and(|edns| edns.flags().dnssec_ok);
+                counter.all.fetch_add(1, Ordering::Relaxed);
+                if dnssec_ok {
+                    counter.dnssec_ok.fetch_add(1, Ordering::Relaxed);
+                }
                 if dnssec_ok && (drop_dnssec_ok || *query.name() == name("slow.")) {
                     continue;
                 }
@@ -698,14 +711,14 @@ mod dnssec_tests {
 
     /// Validates `host.`, which turns validation off, so `other.` is resolved with one A and
     /// one AAAA query.
-    async fn assert_downgraded(resolvers: Resolvers, queries: &AtomicUsize) {
+    async fn assert_downgraded(resolvers: Resolvers, queries: &Queries) {
         assert!(!resolvers.check("host.").await);
         assert!(!resolvers.validate.load(Ordering::Relaxed));
 
         let resolvers = Arc::new(resolvers);
-        let before = queries.load(Ordering::Relaxed);
+        let before = queries.all.load(Ordering::Relaxed);
         assert_eq!(lookup(&resolvers, "other.").await.unwrap(), ips(2));
-        assert_eq!(queries.load(Ordering::Relaxed) - before, 2);
+        assert_eq!(queries.all.load(Ordering::Relaxed) - before, 2);
         assert!(resolvers.validated.lock().unwrap().is_empty());
     }
 
@@ -861,6 +874,8 @@ mod dnssec_tests {
         for host in ["good.", "v4only.", "v6only."] {
             assert!(resolvers.check(host).await, "{host}");
         }
+        // hickory drops the AAAA that fails validation.
+        assert!(resolvers.check("mixed.").await);
         // Validation stays on after names that fail it, bogus or not.
         for host in ["bad.", "unsigned.", "v4bogus.", "servfail.", "slow."] {
             assert!(!resolvers.check(host).await, "{host}");
@@ -877,14 +892,17 @@ mod dnssec_tests {
         let (zone, trust_anchor) = signed_zone();
         let (resolvers, queries) = resolvers(zone, trust_anchor, false, uncached(), vec![]).await;
         let resolvers = Arc::new(resolvers);
+        let validating_queries_after = async |host| {
+            assert_eq!(lookup(&resolvers, host).await.unwrap(), ips(2));
+            // Let the background validation finish.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            queries.dnssec_ok.load(Ordering::Relaxed)
+        };
 
-        assert_eq!(lookup(&resolvers, "bad.").await.unwrap(), ips(2));
-        assert!(resolvers.validated.lock().unwrap().contains("bad."));
-        let before = queries.load(Ordering::Relaxed);
-        assert_eq!(lookup(&resolvers, "bad.").await.unwrap(), ips(2));
-        // The background validation of the first lookup may still be asking.
-        assert!(queries.load(Ordering::Relaxed) - before >= 2);
-        assert_eq!(resolvers.validated.lock().unwrap().len(), 1);
+        let first = validating_queries_after("bad.").await;
+        assert!(first > 0);
+        assert_eq!(validating_queries_after("bad.").await, first);
+        assert!(resolvers.validate.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
