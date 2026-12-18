@@ -34,7 +34,7 @@ use goblin::{
         },
         header::ET_DYN,
         program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR},
-        symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL},
+        symver::VER_NDX_GLOBAL,
     },
 };
 use scroll::{
@@ -99,6 +99,8 @@ pub(crate) struct ElfSpec {
 /// needs `libc.so.6` defining all of them. They need a loader, and so
 /// `with_interp`.
 pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
+    // Buffers are sized for their layout, so no write can run out of room.
+    const FITS: &str = "the probe buffer is sized for its layout";
     let ctx = spec.class.ctx(spec.endian);
     let ehsize = Header::size(ctx);
     let phentsize = ProgramHeader::size(ctx);
@@ -127,42 +129,50 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     let hash_size = 4 * size_of::<u32>();
     // DT_SYMTAB with only the mandatory null symbol.
     let symtab_off = hash_off + hash_size;
-    // DT_VERSYM: the null symbol's version, an `Elf_Versym` (u16).
+    // DT_VERSYM: the null symbol's version, an `Elf_Versym` (u16): 0,
+    // VER_NDX_LOCAL.
     let versym_off = symtab_off + syment;
-    // DT_STRTAB: the initial NUL, then any `libc.so.6` and versions.
+    // DT_STRTAB: the initial NUL, then any names of DT_VERNEED, which is a
+    // `Verneed` for libc.so.6 and a `Vernaux` per version.
     let strtab_off = versym_off + size_of::<u16>();
     debug_assert!(with_interp || glibc_versions.is_empty());
-    // Version indices (`vna_other`) are 16-bit, after VER_NDX_GLOBAL.
-    debug_assert!(glibc_versions.len() < usize::from(u16::MAX - VER_NDX_GLOBAL));
+    let le = ctx.le;
     let mut strtab = vec![0];
     let mut add_str = |s: &str| {
-        let off = strtab.len();
-        strtab.extend_from_slice(s.as_bytes());
-        strtab.push(0);
+        let off = strtab.len() as u32;
+        strtab.extend(s.bytes().chain([0]));
         off
     };
-    let (libc, versions): (_, Vec<_>) = match glibc_versions {
-        [] => (0, Vec::new()),
-        _ => (
-            add_str("libc.so.6"),
-            glibc_versions
-                .iter()
-                .map(|v| (elf_hash(v), add_str(v)))
-                .collect(),
-        ),
-    };
-    // DT_VERNEED: a `Verneed` for libc.so.6, followed by a `Vernaux` per
-    // version.
-    let le = ctx.le;
-    let verneed_size = Verneed::size_with(&le);
-    let vernaux_size = Vernaux::size_with(&le);
+    let mut verneed = Vec::new();
+    let mut libc = 0;
+    if !glibc_versions.is_empty() {
+        let (verneed_size, vernaux_size) = (Verneed::size_with(&le), Vernaux::size_with(&le));
+        verneed.resize(verneed_size + glibc_versions.len() * vernaux_size, 0);
+        libc = add_str("libc.so.6");
+        let need = Verneed {
+            vn_version: VER_NEED_CURRENT,
+            vn_cnt: glibc_versions.len() as u16,
+            vn_file: libc,
+            vn_aux: verneed_size as u32,
+            vn_next: 0,
+        };
+        verneed.pwrite_with(need, 0, le).expect(FITS);
+        for (i, version) in glibc_versions.iter().enumerate() {
+            let last = i + 1 == glibc_versions.len();
+            let aux = Vernaux {
+                vna_hash: elf_hash(version),
+                vna_flags: 0,
+                vna_other: VER_NDX_GLOBAL + 1 + i as u16,
+                vna_name: add_str(version),
+                vna_next: if last { 0 } else { vernaux_size as u32 },
+            };
+            verneed
+                .pwrite_with(aux, verneed_size + i * vernaux_size, le)
+                .expect(FITS);
+        }
+    }
     let verneed_off = (strtab_off + strtab.len()).next_multiple_of(8);
-    let vernaux_off = verneed_off + verneed_size;
-    let verneed_end = match versions.len() {
-        0 => verneed_off,
-        n => vernaux_off + n * vernaux_size,
-    };
-    let dyn_off = verneed_end.next_multiple_of(8);
+    let dyn_off = (verneed_off + verneed.len()).next_multiple_of(8);
     let mut dynamic = vec![
         (DT_HASH, hash_off),
         (DT_STRTAB, strtab_off),
@@ -170,9 +180,9 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
         (DT_STRSZ, strtab.len()),
         (DT_SYMENT, syment),
     ];
-    if !versions.is_empty() {
+    if !verneed.is_empty() {
         dynamic.extend([
-            (DT_NEEDED, libc),
+            (DT_NEEDED, libc as usize),
             (DT_VERSYM, versym_off),
             (DT_VERNEED, verneed_off),
             (DT_VERNEEDNUM, 1),
@@ -186,8 +196,6 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     // Everything not written below (padding, the null symbol and its
     // version, the hash table's bucket and chain) is zero.
     let mut buf = vec![0; total];
-    // `buf` is sized for this layout, so no write can run out of room.
-    const FITS: &str = "the probe buffer is sized for its layout";
 
     let mut header = Header::new(ctx);
     header.e_type = ET_DYN;
@@ -236,29 +244,7 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
 
     buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
 
-    if !versions.is_empty() {
-        buf.pwrite_with(VER_NDX_LOCAL, versym_off, le).expect(FITS);
-        let verneed = Verneed {
-            vn_version: VER_NEED_CURRENT,
-            vn_cnt: versions.len() as u16,
-            vn_file: libc as u32,
-            vn_aux: verneed_size as u32,
-            vn_next: 0,
-        };
-        buf.pwrite_with(verneed, verneed_off, le).expect(FITS);
-        for (i, &(vna_hash, name)) in versions.iter().enumerate() {
-            let last = i + 1 == versions.len();
-            let vernaux = Vernaux {
-                vna_hash,
-                vna_flags: 0,
-                vna_other: VER_NDX_GLOBAL + 1 + i as u16,
-                vna_name: name as u32,
-                vna_next: if last { 0 } else { vernaux_size as u32 },
-            };
-            let off = vernaux_off + i * vernaux_size;
-            buf.pwrite_with(vernaux, off, le).expect(FITS);
-        }
-    }
+    buf[verneed_off..verneed_off + verneed.len()].copy_from_slice(&verneed);
 
     for (i, (d_tag, d_val)) in dynamic.into_iter().enumerate() {
         let off = dyn_off + i * dynent;
