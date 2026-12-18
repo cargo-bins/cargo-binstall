@@ -14,6 +14,7 @@ use binstalk_types::redact_url;
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
+use futures_util::TryFutureExt;
 use itertools::Itertools;
 use semver::Version;
 use tokio::process::Command;
@@ -270,10 +271,9 @@ fn is_executable(path: &Path) -> bool {
 }
 
 impl ResolutionSource {
-    pub async fn install(self, opts: Arc<Options>) -> Result<()> {
+    pub fn install(self, opts: Arc<Options>) -> impl Future<Output = Result<()>> {
         let crate_name = self.name.clone();
         self.install_inner(opts)
-            .await
             .map_err(|err| crate_context(err, crate_name))
     }
 
@@ -370,8 +370,7 @@ impl ResolutionSource {
         if !opts.dry_run {
             let child = opts
                 .jobserver_client
-                .get()
-                .await?
+                .get()?
                 .configure_and_run(&mut cmd, |cmd| cmd.group_spawn())
                 .or_raise_io()?;
 

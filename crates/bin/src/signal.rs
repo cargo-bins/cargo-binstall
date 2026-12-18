@@ -1,7 +1,7 @@
 use std::io;
 
 use binstalk::{
-    errors::{Exit, Exn, IoResultExt, Result},
+    errors::{Exit, Exn, IoResultExt, JoinResultExt, Result},
     helpers::tasks::AutoAbortJoinHandle,
 };
 use tokio::signal;
@@ -25,7 +25,7 @@ pub async fn cancel_on_user_sig_term<T>(handle: AutoAbortJoinHandle<T>) -> Resul
             res.or_raise_io()
                 .and(Err(Exn::from(Exit::UserAbort)))
         }
-        res = handle => res,
+        res = handle => res.or_raise_join(),
     }
 }
 

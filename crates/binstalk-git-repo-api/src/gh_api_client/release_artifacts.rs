@@ -9,6 +9,7 @@ use std::{
 use binstalk_downloader::remote::{self};
 use binstalk_types::errors::{Result, bail};
 use compact_str::{CompactString, ToCompactString};
+use futures_util::FutureExt;
 use serde::Deserialize;
 use url::Url;
 
@@ -324,15 +325,15 @@ fn parse_batch(data: GraphQLBatchData, count: usize) -> Result<Vec<BatchedReleas
 /// Fetch the assets of every release of `repo` in `tags` with one query.
 ///
 /// Returns one entry per tag, in the same order.
-pub(super) async fn fetch_releases_artifacts_graphql_api<'a>(
+pub(super) fn fetch_releases_artifacts_graphql_api<'a>(
     client: &remote::Client,
     repo: &GhRepo,
     tags: impl ExactSizeIterator<Item = &'a str>,
     auth_token: &str,
-) -> Result<Vec<BatchedRelease>> {
+) -> impl Future<Output = Result<Vec<BatchedRelease>>> {
     let count = tags.len();
-    let data = issue_graphql_query(client, batch_query(repo, tags), auth_token).await?;
-    parse_batch(data, count)
+    issue_graphql_query(client, batch_query(repo, tags), auth_token)
+        .map(move |data| parse_batch(data?, count))
 }
 
 #[cfg(test)]

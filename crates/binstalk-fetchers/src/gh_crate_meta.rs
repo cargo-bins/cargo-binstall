@@ -8,6 +8,7 @@ use binstalk_types::{
 use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
+use futures_util::TryFutureExt;
 use itertools::Itertools;
 use leon::Template;
 use strum::IntoEnumIterator;
@@ -515,7 +516,7 @@ impl GhCrateMeta {
         let mut missing_optional = Vec::new();
 
         for (bin, handle) in bins.iter().zip(handles) {
-            if let Some(mut resolved) = handle.flattened_join().await? {
+            if let Some(mut resolved) = handle.await?? {
                 resolved.bin = Some(bin.name.clone());
                 found.push(GhCrateMetaFound {
                     fetcher: Arc::clone(self),
@@ -846,8 +847,15 @@ impl GhCrateMetaFound {
         let id = self.package_id()?;
         let context = Arc::clone(&self.fetcher.data.context);
         context
-            .extract_once(id, dst, async |dir| self.download_and_extract(dir).await)
+            .package(&id)
+            .get_or_try_init(|| {
+                Extracted::extract_to(&context, dst, async |dir| {
+                    self.download_and_extract(dir).await
+                })
+                .map_ok(Arc::new)
+            })
             .await
+            .cloned()
     }
 }
 

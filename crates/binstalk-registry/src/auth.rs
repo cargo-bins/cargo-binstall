@@ -80,24 +80,24 @@ impl ResolvedRegistry {
         }
     }
 
-    pub async fn fetch_crate_matched(
+    pub fn fetch_crate_matched(
         &self,
         client: binstalk_downloader::remote::Client,
         crate_name: &str,
         version_req: &semver::VersionReq,
-    ) -> binstalk_types::errors::Result<(
-        cargo_toml_workspace::cargo_toml::Manifest<binstalk_types::cargo_toml_binstall::Meta>,
-        Option<CompactString>,
-    )> {
-        self.registry
-            .fetch_crate_matched_with_auth(
-                client,
-                self.auth.as_ref(),
-                crate_name,
-                version_req,
-                self.min_publish_age,
-            )
-            .await
+    ) -> impl Future<
+        Output = binstalk_types::errors::Result<(
+            cargo_toml_workspace::cargo_toml::Manifest<binstalk_types::cargo_toml_binstall::Meta>,
+            Option<CompactString>,
+        )>,
+    > {
+        self.registry.fetch_crate_matched_with_auth(
+            client,
+            self.auth.as_ref(),
+            crate_name,
+            version_req,
+            self.min_publish_age,
+        )
     }
 
     /// Find the latest version of `crate_name` matching `version_req`,
