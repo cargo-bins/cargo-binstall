@@ -243,6 +243,9 @@ jobs:
           "version": "0.0.0",
           "notes": ""
         }
+      # Only splits rustc's work before fat LTO, which still hands the
+      # linker one module, so the binaries stay close to a release.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
   detect-targets-build:
     needs: changed-files
