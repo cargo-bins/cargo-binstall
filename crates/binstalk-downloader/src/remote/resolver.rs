@@ -52,7 +52,9 @@ pub struct TrustDnsResolver(Arc<OnceCell<Resolvers>>);
 /// validation for the rest of the run, like systemd-resolved's `DNSSEC=allow-downgrade`.
 #[derive(Debug)]
 struct Resolvers {
+    /// Asks with the DNSSEC OK bit and checks the signatures of every answer up to the root.
     validating: TokioAsyncResolver,
+    /// Asks without the DNSSEC OK bit and takes answers as they come, like before DNSSEC.
     plain: TokioAsyncResolver,
     /// Whether the nameservers serve DNSSEC records, probed on the first bogus answer, or
     /// `false` once validation times out.
@@ -73,14 +75,16 @@ impl Resolvers {
     ) -> Result<Self, BoxError> {
         opts.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
 
-        let builder = |config| {
-            let mut builder = TokioAsyncResolver::builder_with_config(config, Default::default());
-            *builder.options_mut() = opts.clone();
+        let builder = |validate| {
+            let mut builder =
+                TokioAsyncResolver::builder_with_config(config.clone(), Default::default());
+            let builder_opts = builder.options_mut();
+            *builder_opts = opts.clone();
+            builder_opts.validate = validate;
             builder
         };
 
-        // Setting a trust anchor turns validation on.
-        let mut validating = builder(config.clone()).with_trust_anchor(trust_anchor);
+        let mut validating = builder(true).with_trust_anchor(trust_anchor);
         // hickory doesn't trust the TTL of a validated negative answer, so with no floor it
         // caches none and asks for the AAAA records of an IPv4-only name on every lookup.
         validating
@@ -90,7 +94,7 @@ impl Resolvers {
 
         Ok(Self {
             validating: validating.build()?,
-            plain: builder(config).build()?,
+            plain: builder(false).build()?,
             serves_dnssec: Default::default(),
             unvalidated: Default::default(),
         })
@@ -112,10 +116,7 @@ impl Resolvers {
                 && *self.serves_dnssec.get_or_init(|| self.probe_dnssec()).await
             {
                 if first {
-                    warn!(
-                        "DNSSEC validation failed for {name}, resolving it without validation \
-                        (`--dns system` skips validation)"
-                    );
+                    warn!("DNSSEC validation failed for {name}, resolving it without validation");
                 }
             } else {
                 debug!("Resolving {name} again without DNSSEC validation: {err}");
