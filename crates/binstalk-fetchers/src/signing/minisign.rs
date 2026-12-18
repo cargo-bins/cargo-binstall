@@ -8,7 +8,7 @@ use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use tracing::trace;
 
 use super::Verified;
-use crate::FetchError;
+use binstalk_types::errors::Result;
 
 pub struct MinisignVerifier {
     pubkey: PublicKey,
@@ -16,24 +16,24 @@ pub struct MinisignVerifier {
 }
 
 impl MinisignVerifier {
-    pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self, FetchError> {
+    pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self> {
         trace!(key=?config.pubkey, "parsing public key");
         let pubkey = PublicKey::from_base64(&config.pubkey).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Package public key is invalid: {err}"))
+            crate::invalid_signature(&format_args!("Package public key is invalid: {err}"))
         })?;
 
         trace!(?signature, "parsing signature");
         let signature = Signature::decode(std::str::from_utf8(signature).map_err(|err| {
-            FetchError::invalid_signature(format_args!("Signature file is not UTF-8! {err}"))
+            crate::invalid_signature(&format_args!("Signature file is not UTF-8! {err}"))
         })?)
         .map_err(|err| {
-            FetchError::invalid_signature(format_args!("Signature file is invalid: {err}"))
+            crate::invalid_signature(&format_args!("Signature file is invalid: {err}"))
         })?;
 
         // Refuse a signature by another key, or one that can't be streamed,
         // before the package is downloaded.
         pubkey.verify_stream(&signature).map_err(|err| {
-            FetchError::invalid_signature(format_args!(
+            crate::invalid_signature(&format_args!(
                 "Signature does not match the package's public key: {err}"
             ))
         })?;
@@ -71,9 +71,9 @@ impl DataVerifier for MinisignDataVerifier<'_> {
 }
 
 impl MinisignDataVerifier<'_> {
-    pub(super) fn finish(mut self) -> Result<Verified, FetchError> {
+    pub(super) fn finish(mut self) -> Result<Verified> {
         self.stream.finalize().map_err(|err| {
-            FetchError::invalid_signature(format_args!(
+            crate::invalid_signature(&format_args!(
                 "Minisign signature does not match the package: {err}"
             ))
         })?;

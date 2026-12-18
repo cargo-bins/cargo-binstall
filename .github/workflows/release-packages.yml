@@ -134,15 +134,12 @@ jobs:
       # in the e2e tests: Linux ones through qemu-user (binfmt_misc), which
       # also runs the binaries they install, with gnu ones getting that
       # architecture's glibc and libgcc_s from the cross packages;
-      # x86_64-apple-darwin through Rosetta. Emulated, with all the e2e tests
-      # running at once, an install takes many times longer than native, so
-      # resolutions get 120 s instead of the default 15 s.
+      # x86_64-apple-darwin through Rosetta.
       - name: Set up emulation for the e2e tests
         if: inputs.e2e-tests && matrix.e
         shell: bash
         run: |
           set -euxo pipefail
-          echo "BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT=120" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Linux ]; then
             packages=(qemu-user-binfmt)
             sysroot=
@@ -168,11 +165,19 @@ jobs:
 
       # After the uploads, so that a failing e2e test still leaves the
       # package and timings to look at.
+      #
+      # With all the e2e tests running at once, an install takes many times
+      # longer than alone, emulated or not, and on some runners GitHub
+      # answers slowly or stalls, so checking a fetcher can take more than the
+      # default 15 s.
+      # Crates the tests expect prebuilt then fall back to `cargo install`
+      # (or fail with that disabled), so resolutions get 120 s.
       - name: Run e2e tests on the release binary
         if: inputs.e2e-tests
         run: just e2e-tests
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
+          BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
   lipo:
     needs: build

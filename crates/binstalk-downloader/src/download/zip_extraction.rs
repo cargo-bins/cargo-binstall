@@ -4,18 +4,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use binstalk_types::errors::{Result, ResultExt};
 use rc_zip_sync::{ReadZip, rc_zip::parse::EntryKind};
 use tracing::warn;
 
-use super::{
-    DownloadError,
-    extract_fs::{EntryName, ExtractFs},
-};
+use super::extract_fs::{EntryName, ExtractFs};
 
 const MAX_LINK_TARGET: u64 = 4096;
 
-pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<(), DownloadError> {
-    for entry in f.read_zip()?.entries() {
+pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<()> {
+    for entry in f
+        .read_zip()
+        .or_raise_simple_msg("Failed to extract zipfile")?
+        .entries()
+    {
         let Some(name) = EntryName::new(Path::new(&entry.name)) else {
             continue;
         };
@@ -210,7 +212,7 @@ mod tests {
             self.root.path().join("out")
         }
 
-        fn extract(&self, entries: &[TestEntry]) -> Result<ExtractedFiles, DownloadError> {
+        fn extract(&self, entries: &[TestEntry]) -> Result<ExtractedFiles> {
             let mut f = tempfile::tempfile().unwrap();
             f.write_all(&build_zip(entries)).unwrap();
             f.rewind().unwrap();

@@ -2,17 +2,20 @@
 
 use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
-use binstalk_downloader::{
-    download::DownloadError,
-    remote::{Error as RemoteError, StatusCode},
+use binstalk_downloader::remote::{HttpErrorExt, MirrorUnauthorized, StatusCode, parse_url};
+use binstalk_git_repo_api::gh_api_client::{
+    GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
 };
-use binstalk_git_repo_api::gh_api_client::{GhApiError, GhRepo, RepoInfo as GhRepoInfo};
 use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
+    errors::{Exn, FrameExt, Result},
+    message,
 };
+use futures_util::TryFutureExt;
 use thiserror::Error as ThisError;
-use tokio::{sync::OnceCell, task::JoinError, time::sleep};
+use tokio::{sync::OnceCell, time::sleep};
+use tracing::{Instrument, info_span};
 pub use url::ParseError as UrlParseError;
 
 mod gh_crate_meta;
@@ -66,76 +69,45 @@ pub struct InvalidPkgFmtError {
     pub reason: &'static &'static str,
 }
 
-#[derive(Debug, ThisError, miette::Diagnostic)]
-#[non_exhaustive]
-pub enum FetchError {
-    #[error(transparent)]
-    Download(#[from] DownloadError),
+/// The package failed signature verification.
+///
+/// Find it in an error tree with [`FrameExt::find`].
+#[derive(Debug, ThisError)]
+#[error("Failed to verify signature: {0}")]
+pub struct InvalidSignature(Box<str>);
 
-    #[error("Failed to parse template: {0}")]
-    #[diagnostic(transparent)]
-    TemplateParse(#[from] leon::ParseError),
+#[track_caller]
+fn invalid_signature(reason: &dyn fmt::Display) -> Exn {
+    Exn::from(InvalidSignature(reason.to_string().into()))
+}
 
-    #[error("Failed to render template: {0}")]
-    #[diagnostic(transparent)]
-    TemplateRender(#[from] leon::RenderError),
+#[track_caller]
+fn missing_signature() -> Exn {
+    Exn::from(message!("No signature present"))
+}
 
-    #[error("Failed to render template: {0}")]
-    GhApi(#[from] GhApiError),
+#[track_caller]
+fn unsupported_signing_algorithm(algorithm: SigningAlgorithm) -> Exn {
+    Exn::from(message!("Signing algorithm not supported: {algorithm:?}"))
+}
 
-    #[error(transparent)]
-    InvalidPkgFmt(Box<InvalidPkgFmtError>),
+#[track_caller]
+fn unknown_signing_algorithm() -> Exn {
+    Exn::from(message!(
+        "Package is signed with an algorithm from a newer Binstall, please upgrade Binstall"
+    ))
+}
 
-    #[error("Failed to parse url: {0}")]
-    UrlParse(#[from] UrlParseError),
-
-    #[error("Signing algorithm not supported: {0:?}")]
-    UnsupportedSigningAlgorithm(SigningAlgorithm),
-
-    #[error("Package is signed with an algorithm from a newer Binstall, please upgrade Binstall")]
-    UnknownSigningAlgorithm,
-
-    #[error(
+#[track_caller]
+fn unknown_github_attestations() -> Exn {
+    Exn::from(message!(
         "Package's `github-attestations` setting is misspelled or from a newer Binstall, please upgrade Binstall"
-    )]
-    UnknownGithubAttestations,
-
-    #[error("No signature present")]
-    MissingSignature,
-
-    #[error("Failed to verify signature: {0}")]
-    InvalidSignature(Box<str>),
-
-    #[error("Failed to wait for task: {0}")]
-    TaskJoinError(#[from] JoinError),
+    ))
 }
 
-impl FetchError {
-    pub(crate) fn invalid_signature(reason: impl fmt::Display) -> Self {
-        Self::InvalidSignature(reason.to_string().into())
-    }
-
-    /// Whether a mirror answered 401, as it then does for every other request.
-    pub(crate) fn is_mirror_unauthorized(&self) -> bool {
-        matches!(
-            self,
-            Self::Download(DownloadError::Remote(
-                RemoteError::MirrorUnauthorized { .. }
-            ))
-        )
-    }
-}
-
-impl From<RemoteError> for FetchError {
-    fn from(e: RemoteError) -> Self {
-        DownloadError::from(e).into()
-    }
-}
-
-impl From<InvalidPkgFmtError> for FetchError {
-    fn from(e: InvalidPkgFmtError) -> Self {
-        Self::InvalidPkgFmt(Box::new(e))
-    }
+/// Whether a mirror answered 401, as it then does for every other request.
+fn is_mirror_unauthorized(err: &Exn) -> bool {
+    err.contains::<MirrorUnauthorized>()
 }
 
 #[async_trait::async_trait]
@@ -163,7 +135,7 @@ pub trait Fetcher: Send + Sync {
     ///
     /// Must return `None` if no package is available, and reserve errors to
     /// fatal conditions only.
-    async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>, FetchError>;
+    async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>>;
 
     /// A short human-readable name, must contains only characters
     /// and numbers and it also must be unique.
@@ -186,7 +158,7 @@ pub trait Found: Send + Sync {
     ///
     /// Returns one package, or one per binary when `pkg-url` contains
     /// `{ bin }`, each next to `dst-BIN`.
-    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>, FetchError>;
+    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>>;
 
     /// Return the package format
     fn pkg_fmt(&self) -> PkgFmt;
@@ -352,8 +324,10 @@ impl Data {
     /// It is kept in `context` by the repository without the path of the
     /// subcrate, so that crates in subdirectories of the same repository,
     /// e.g. nushell's plugins, ask about it once.
-    #[instrument(skip(client))]
-    async fn get_repo_info(&self, client: &GhApiClient) -> Result<Option<&RepoInfo>, FetchError> {
+    fn get_repo_info(
+        &self,
+        client: &GhApiClient,
+    ) -> impl Future<Output = Result<Option<&RepoInfo>>> {
         self.repo_info
             .get_or_try_init(|| async {
                 let Some(repo) = self.repo.as_deref() else {
@@ -368,8 +342,8 @@ impl Data {
                         ..info.clone()
                     }))
             })
-            .await
-            .map(Option::as_ref)
+            .map_ok(Option::as_ref)
+            .instrument(info_span!("get_repo_info", self = ?self))
     }
 }
 
@@ -417,7 +391,7 @@ fn strip_github_dot_git(url: &mut Url) {
 /// A mirror follows redirects itself, and one such as a generic remote of
 /// Artifactory stores the page of a repository asked for as a file, after
 /// which nothing under it, i.e. its releases, can be fetched through it.
-async fn redirected_final_url(client: &GhApiClient, url: Url) -> Result<Url, RemoteError> {
+async fn redirected_final_url(client: &GhApiClient, url: Url) -> Result<Url> {
     let client = client.remote_client();
     if client.is_mirrored(&url) {
         return Ok(url);
@@ -433,31 +407,24 @@ impl RepoInfo {
         cell: &'a OnceCell<Option<RepoInfo>>,
         repo: Option<&str>,
         client: &GhApiClient,
-    ) -> Result<Option<&'a RepoInfo>, FetchError> {
-        async fn gh_get_repo_info(
-            client: &GhApiClient,
-            gh_repo: &GhRepo,
-        ) -> Result<GhRepoInfo, GhApiError> {
+    ) -> Result<Option<&'a RepoInfo>> {
+        async fn gh_get_repo_info(client: &GhApiClient, gh_repo: &GhRepo) -> Result<GhRepoInfo> {
             loop {
                 match client.get_repo_info(gh_repo).await {
                     Ok(Some(gh_repo_info)) => break Ok(gh_repo_info),
-                    Ok(None) => break Err(GhApiError::NotFound),
-                    Err(GhApiError::RateLimit { retry_after }) => {
-                        match gh_api_rate_limit_wait(retry_after) {
-                            Some(wait) => sleep(wait).await,
-                            None => break Err(GhApiError::RateLimit { retry_after }),
-                        }
+                    Ok(None) => break Err(Exn::from(GhApiError::NotFound)),
+                    Err(err) => {
+                        let Some(wait) = err.rate_limit().and_then(gh_api_rate_limit_wait) else {
+                            break Err(err);
+                        };
+                        sleep(wait).await
                     }
-                    Err(err) => break Err(err),
                 }
             }
         }
 
-        async fn get_repo_info_inner(
-            repo: &str,
-            client: &GhApiClient,
-        ) -> Result<RepoInfo, FetchError> {
-            let mut repo = Url::parse(repo)?;
+        async fn get_repo_info_inner(repo: &str, client: &GhApiClient) -> Result<RepoInfo> {
+            let mut repo = parse_url(repo)?;
             strip_github_dot_git(&mut repo);
             let redirected = redirected_final_url(client, repo.clone()).await;
             // github.com shows a private repository only to its members
@@ -471,7 +438,7 @@ impl RepoInfo {
                 && is_github_com(&repo)
                 && matches!(
                     &redirected,
-                    Err(RemoteError::Http(err)) if err.status() == Some(StatusCode::NOT_FOUND)
+                    Err(err) if err.http_status() == Some(StatusCode::NOT_FOUND)
                 );
             let mut repo = redirected.unwrap_or(repo);
             let repository_host = RepositoryHost::guess_git_hosting_services(&repo);

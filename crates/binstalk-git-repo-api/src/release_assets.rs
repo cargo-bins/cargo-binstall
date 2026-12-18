@@ -12,13 +12,14 @@
 use std::{collections::HashSet, fmt};
 
 use binstalk_downloader::remote;
+use binstalk_types::errors::FrameExt;
 use compact_str::CompactString;
 use serde::{Deserialize, de::IgnoredAny};
 use tracing::debug;
 use url::Url;
 
 use crate::{
-    gh_api_client::{GhApiError, check_http_status_and_header},
+    gh_api_client::{GhApiErrorExt, check_http_status_and_header},
     percent_decode,
 };
 
@@ -228,12 +229,11 @@ impl AssetList {
             .get(url.clone())
             .send(false)
             .await
-            .map_err(GhApiError::from)
             .and_then(check_http_status_and_header);
         let body = match response {
             Ok(response) => response.bytes().await,
             // A mirror may 404 a page it doesn't serve.
-            Err(GhApiError::NotFound) if !client.is_mirrored(url) => {
+            Err(err) if err.is_not_found() && !client.is_mirrored(url) => {
                 return Self(match kind {
                     Kind::Forgejo {
                         trust_not_found: false,
@@ -242,14 +242,20 @@ impl AssetList {
                 });
             }
             Err(err) => {
-                debug!("Failed to get release assets from {url}: {err}");
+                debug!(
+                    "Failed to get release assets from {url}: {}",
+                    err.display_chain()
+                );
                 return Self(List::Unknown);
             }
         };
         let list = match body {
             Ok(body) => parse(kind, &body),
             Err(err) => {
-                debug!("Failed to get release assets from {url}: {err}");
+                debug!(
+                    "Failed to get release assets from {url}: {}",
+                    err.display_chain()
+                );
                 return Self(List::Unknown);
             }
         };
