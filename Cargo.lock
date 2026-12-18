@@ -383,6 +383,7 @@ dependencies = [
  "leon",
  "maybe-owned",
  "normalize-path",
+ "once_cell",
  "semver",
  "simple-git",
  "strum",
