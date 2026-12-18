@@ -388,6 +388,10 @@ jobs:
       matrix:
         container:
           - archlinux
+          # glibc < 2.34 writes to the probe's dynamic section
+          - centos:7
+          - debian:11
+          - ubuntu:20.04
           - fedora:37
           - fedora:38
           - fedora:39
