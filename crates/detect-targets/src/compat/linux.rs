@@ -62,9 +62,7 @@ fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, Vec<String>)>, Incompa
     else {
         return Ok(None);
     };
-    Ok(glibc_needs(elf)
-        .filter(|versions| !versions.is_empty())
-        .map(|versions| (probe, versions)))
+    Ok(glibc_needs(elf).map(|versions| (probe, versions)))
 }
 
 /// Parse the ELF file at `path` with `f`, or `None` if it is not one or
@@ -98,13 +96,12 @@ fn glibc_version(name: &str) -> Option<[u32; 3]> {
 }
 
 /// The versions `elf` requires from libc.so.6, e.g. `GLIBC_2.39` or
-/// `GLIBC_ABI_DT_RELR`, or `None` if one can't be read, or if there are
-/// implausibly many, long or strange ones.
+/// `GLIBC_ABI_DT_RELR`, or `None` if there are none, or if one can't be
+/// read or isn't like glibc's.
 fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
-    // A real binary needs a few dozen at most, each a short name. The
-    // limits keep a crafted binary from making a huge probe.
+    // A binary needs a few dozen. The bound keeps a crafted one from
+    // making a huge probe.
     const MAX_VERSIONS: usize = 256;
-    const MAX_LEN: usize = 64;
 
     let mut needs = BTreeSet::new();
     for need in elf.verneed.iter().flat_map(|section| section.iter()) {
@@ -119,10 +116,7 @@ fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
                 continue;
             }
             let name = elf.dynstrtab.get_at(aux.vna_name)?;
-            // glibc's names are like `GLIBC_2.39`. Others are never passed
-            // on, nor printed, so they can't carry e.g. terminal escapes.
-            let glibc_like = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
-            if name.is_empty() || name.len() > MAX_LEN || !name.chars().all(glibc_like) {
+            if !is_glibc_like(name) {
                 return None;
             }
             needs.insert(name);
@@ -131,7 +125,24 @@ fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
             }
         }
     }
-    Some(needs.into_iter().map(str::to_owned).collect())
+    (!needs.is_empty()).then(|| needs.into_iter().map(str::to_owned).collect())
+}
+
+/// Whether `name` is like the versions glibc defines, e.g. `GLIBC_2.39`.
+/// Other names are never passed on, nor printed, so they can't carry e.g.
+/// terminal escapes.
+fn is_glibc_like(name: &str) -> bool {
+    // glibc's longest so far is `GLIBC_ABI_DT_X86_64_PLT`. Names are
+    // offsets into a string table, so every suffix of a string is one too:
+    // without a bound, a crafted binary's names could add up to the square
+    // of its size.
+    const MAX_LEN: usize = 64;
+
+    let glibc_like = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    name.len() <= MAX_LEN
+        && name
+            .strip_prefix("GLIBC_")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(glibc_like))
 }
 
 /// The newest numbered version of `versions` that glibc's loader reported
@@ -178,6 +189,31 @@ mod tests {
             missing_glibc("cannot open shared object file", &versions),
             None
         );
+    }
+
+    #[test]
+    fn glibc_like() {
+        for name in [
+            "GLIBC_2.39",
+            "GLIBC_2.2.5",
+            "GLIBC_ABI_DT_RELR",
+            "GLIBC_PRIVATE",
+        ] {
+            assert!(is_glibc_like(name), "{name:?}");
+        }
+        let long = format!("GLIBC_{}", "9".repeat(58));
+        assert!(is_glibc_like(&long));
+        for name in [
+            "",
+            "GLIBC_",
+            "GLIBCXX_3.4",
+            "GLIBC_2.39\x1b[2J",
+            "GLIBC_2 39",
+            &long[1..],
+            &format!("{long}9"),
+        ] {
+            assert!(!is_glibc_like(name), "{name:?}");
+        }
     }
 
     /// This test binary runs, so it must pass the check.
