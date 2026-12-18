@@ -2,8 +2,11 @@
 //!
 //! It denies rather than allows: a probe runs a loader, and maybe an
 //! emulator such as qemu-user, whose system calls vary by version. Calls
-//! needing a capability aren't listed: the probe has none, see
-//! [`Exec::run`](super::Exec::run).
+//! needing a capability aren't listed: the probe has none, unless it runs
+//! as root without CAP_SETPCAP, see [`Exec::run`](super::Exec::run).
+//!
+//! `socketcall`, which some 32-bit ABIs have, is denied outright, as its
+//! arguments are in memory: there, a probe calling it gets no socket.
 
 use std::{io, mem::offset_of};
 
@@ -215,7 +218,7 @@ mod tests {
     fn run(arch: u32, nr: c_long, arg0: u64) -> u32 {
         let mut data: seccomp_data = unsafe { std::mem::zeroed() };
         data.arch = arch;
-        data.nr = nr as i32;
+        data.nr = nr as _;
         data.args[0] = arg0;
         // SAFETY: `seccomp_data` is plain integers.
         let bytes = unsafe {
@@ -244,20 +247,26 @@ mod tests {
     #[test]
     fn filter_denies_listed_calls() {
         let (allow, deny) = (ALLOW.k, DENY.k);
+        let (unix, inet) = (libc::AF_UNIX as u64, libc::AF_INET as u64);
         for (arch, abis) in DENIED {
+            let listed = |nr| abis.iter().any(|abi| abi.denied.contains(&nr));
+            let socket = |nr| abis.iter().any(|abi| abi.socket == nr);
+            // Every number of an ABI, x32's included.
+            for nr in (0..0x800).chain(0x4000_0000..0x4000_0800) {
+                let expected = if listed(nr) || socket(nr) {
+                    deny
+                } else {
+                    allow
+                };
+                assert_eq!(run(*arch, nr, inet), expected, "{arch:#x} {nr}");
+                // Only for the listed architectures.
+                assert_eq!(run(0, nr, inet), allow, "{nr}");
+            }
             for abi in *abis {
-                for &nr in abi.denied {
-                    assert_eq!(run(*arch, nr, 0), deny, "{arch:#x} {nr}");
-                    assert_eq!(run(0, nr, 0), allow, "{nr}");
-                }
-                let unix = libc::AF_UNIX as u64;
                 assert_eq!(run(*arch, abi.socket, unix), allow);
-                assert_eq!(run(*arch, abi.socket, libc::AF_INET as u64), deny);
                 // Only the low half is the domain.
                 assert_eq!(run(*arch, abi.socket, unix | 1 << 32), allow);
             }
-            // e.g. `exit_group`, which no ABI numbers like this.
-            assert_eq!(run(*arch, 0x3fff_ffff, 0), allow);
         }
     }
 
@@ -274,10 +283,14 @@ mod tests {
             command.pre_exec(|| {
                 rustix::thread::set_no_new_privs(true)?;
                 install()?;
-                if libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) < 0 {
+                // Not `libc::socket`, which may call `socketcall`.
+                let socket = |domain: libc::c_int| {
+                    libc::syscall(libc::SYS_socket, domain, libc::SOCK_STREAM, 0)
+                };
+                if socket(libc::AF_UNIX) < 0 {
                     return Err(io::Error::other("a Unix socket was denied"));
                 }
-                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                let fd = socket(libc::AF_INET);
                 match io::Error::last_os_error().raw_os_error() {
                     Some(libc::EPERM) if fd < 0 => Ok(()),
                     _ => Err(io::Error::other("an IP socket wasn't denied")),
