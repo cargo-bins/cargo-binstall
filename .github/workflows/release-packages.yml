@@ -43,21 +43,9 @@ jobs:
         include:
           - { o: macos-latest, t: x86_64-apple-darwin, e: true }
           - { o: macos-latest, t: aarch64-apple-darwin }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17, c: true }
-          - {
-              o: ubuntu-latest,
-              t: armv7-unknown-linux-gnueabihf,
-              g: 2.17,
-              c: true,
-              e: true,
-            }
-          - {
-              o: ubuntu-latest,
-              t: aarch64-unknown-linux-gnu,
-              g: 2.17,
-              c: true,
-              e: true,
-            }
+          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
+          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
+          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
           - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
           - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
           - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
@@ -104,6 +92,14 @@ jobs:
 
       - run: just toolchain rust-src
 
+      # Linux gnu packages (g) link against glibc 2.17 from CentOS 7 with
+      # clang and rust-lld (see JUST_GLIBC_SYSROOT in the justfile).
+      - name: Set up a CentOS 7 sysroot
+        if: matrix.g
+        run: |
+          .github/scripts/centos7-sysroot.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sysroot"
+          echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
+
       - run: just package
       - if: runner.os == 'Windows'
         run: Get-ChildItem packages/
@@ -127,8 +123,8 @@ jobs:
       # Packages for another architecture than the runner's (e) run emulated
       # in the e2e tests: Linux ones through qemu-user (binfmt_misc), which
       # also runs the binaries they install, with gnu ones getting that
-      # architecture's glibc from the cross sysroot; x86_64-apple-darwin
-      # through Rosetta.
+      # architecture's glibc and libgcc_s from the cross packages;
+      # x86_64-apple-darwin through Rosetta.
       - name: Set up emulation for the e2e tests
         if: inputs.e2e-tests && matrix.e
         shell: bash
@@ -139,16 +135,19 @@ jobs:
             sysroot=
             case "$CARGO_BUILD_TARGET" in
               armv7-unknown-linux-gnueabihf)
-                packages+=(libc6-armhf-cross)
+                packages+=(libc6-armhf-cross libgcc-s1-armhf-cross)
                 sysroot=arm-linux-gnueabihf
                 ;;
               aarch64-unknown-linux-gnu)
-                packages+=(libc6-arm64-cross)
+                packages+=(libc6-arm64-cross libgcc-s1-arm64-cross)
                 sysroot=aarch64-linux-gnu
                 ;;
             esac
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            # The e2e tests use cargo-zigbuild as $CARGO (see e2e-cargo in
+            # the justfile).
+            pip3 install -r zigbuild-requirements.txt
             if [ -n "$sysroot" ]; then
               echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
             fi
