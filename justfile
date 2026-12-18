@@ -109,10 +109,10 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
 # Musl, stripped / gzip -9, compared with the zig link:
-# - x86_64:  11,220,336 / 5,464,107 -> 10,645,800 / 5,170,718
-# - aarch64:  8,971,176 / 5,242,019 ->  8,735,192 / 5,096,479
-# - armv7:    7,694,720 / 4,924,630 ->  7,285,808 / 4,660,582
-# - riscv64:  9,889,448 / 5,389,743 ->  8,851,816 / 5,124,288
+# - x86_64:  11,220,336 / 5,464,107 -> 10,645,584 / 5,170,959
+# - aarch64:  8,971,176 / 5,242,019 ->  8,735,112 / 5,096,362
+# - armv7:    7,694,720 / 4,924,630 ->  7,285,628 / 4,660,537
+# - riscv64:  9,889,448 / 5,389,743 ->  8,851,608 / 5,124,282
 # Gnu needs clang (any version) on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
@@ -235,10 +235,13 @@ lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=
 # rustc tells rust-lld's LTO the CPU but not the target's features; on
 # riscv64gc that prints a "Hard-float 'd' ABI" warning, and functions LTO
 # creates without features could get the soft-float ABI.
-lld-mattr := if target =~ "^riscv64gc-" { " -plugin-opt=-mattr=+m,+a,+f,+d,+c,+zicsr,+zifencei" } else { "" }
+# (Gnu passes lld-args through clang's `-Wl,`, which splits them at commas,
+# and has no riscv64 sysroot, so this is musl only.)
+lld-mattr := if (musl-lld-build / target) =~ "^true/riscv64gc-" { " -plugin-opt=-mattr=+m,+a,+f,+d,+c,+zicsr,+zifencei" } else { "" }
 lld-args := "--icf=safe -O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
 rust-lld := if glibc-sysroot-build != "" {
-    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld" + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
+    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
+        + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
 } else if musl-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
 } else { "" }
