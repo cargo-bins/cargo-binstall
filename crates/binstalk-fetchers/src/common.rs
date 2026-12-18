@@ -1,14 +1,6 @@
 #![allow(unused)]
 
-use std::{
-    fmt,
-    future::Future,
-    pin::Pin,
-    sync::Once,
-    task::{Context, Poll},
-};
-
-use futures_util::FutureExt;
+use std::{fmt, future::Future, sync::Once};
 
 pub(super) use binstalk_downloader::{
     download::{Download, ExtractDir, ExtractedFiles},
@@ -17,12 +9,12 @@ pub(super) use binstalk_downloader::{
 pub(super) use binstalk_git_repo_api::gh_api_client::GhApiClient;
 use binstalk_git_repo_api::gh_api_client::{GhApiErrorExt, GhRelease, ReleaseArtifacts};
 pub(super) use binstalk_types::{
+    AutoAbortJoinHandle,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
     message,
 };
 pub(super) use compact_str::CompactString;
-pub(super) use tokio::task::JoinHandle;
 pub(super) use tracing::{debug, instrument, warn};
 
 static WARN_RATE_LIMIT_ONCE: Once = Once::new();
@@ -84,41 +76,4 @@ pub(super) fn get_if_exists<'a>(
     url: &Url,
 ) -> impl Future<Output = Result<Option<GetResponse>>> + 'a {
     Box::pin(client.get_if_exists(url.clone()))
-}
-
-#[derive(Debug)]
-pub(super) struct AutoAbortJoinHandle<T>(JoinHandle<T>);
-
-impl<T> AutoAbortJoinHandle<T>
-where
-    T: Send + 'static,
-{
-    pub(super) fn spawn<F>(future: F) -> Self
-    where
-        F: Future<Output = T> + Send + 'static,
-    {
-        Self(tokio::spawn(future))
-    }
-}
-
-impl<T> Drop for AutoAbortJoinHandle<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> Future for AutoAbortJoinHandle<T> {
-    type Output = Result<T>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut Pin::into_inner(self).0)
-            .poll(cx)
-            .map(|res| res.map_err(Exn::from))
-    }
-}
-
-impl<T> AutoAbortJoinHandle<Result<T>> {
-    pub(super) fn flattened_join(self) -> impl Future<Output = Result<T>> {
-        self.map(Result::flatten)
-    }
 }

@@ -94,14 +94,10 @@ where
     F: FnOnce() -> io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    async fn inner<T: Send + 'static>(handle: task::JoinHandle<io::Result<T>>) -> io::Result<T> {
-        match handle.await {
-            Ok(res) => res,
-            Err(err) => Err(io::Error::other(format!("background task failed: {err}"))),
-        }
-    }
-
-    inner(task::spawn_blocking(f))
+    task::spawn_blocking(f).map(|res| match res {
+        Ok(res) => res,
+        Err(err) => Err(io::Error::other(format!("background task failed: {err}"))),
+    })
 }
 
 /// This wraps an AsyncIterator as a `Read`able.
