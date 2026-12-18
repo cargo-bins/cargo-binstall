@@ -111,7 +111,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # Musl, stripped / gzip -9, compared with the zig link:
 # - x86_64:  11,220,336 / 5,464,107 -> 10,645,584 / 5,170,959
 # - aarch64:  8,971,176 / 5,242,019 ->  8,735,112 / 5,096,362
-# - armv7:    7,694,720 / 4,924,630 ->  7,285,628 / 4,660,537
+# - armv7:    7,694,720 / 4,924,630 ->  7,398,196 / 4,723,623 (no ICF)
 # - riscv64:  9,889,448 / 5,389,743 ->  8,851,608 / 5,124,282
 # Gnu needs clang (any version) on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
