@@ -123,6 +123,7 @@ impl Resolvers {
             } else {
                 debug!("Resolving {name} again without DNSSEC validation: {err}");
                 if matches!(err, NetError::Timeout) {
+                    debug!("Skipping DNSSEC validation for the rest of the run");
                     self.validate.store(false, Ordering::Relaxed);
                 }
             }
@@ -132,7 +133,8 @@ impl Resolvers {
 
     /// Tells a bogus answer from nameservers that serve no DNSSEC records, clearing
     /// `validate` for the latter: the root zone is signed, so its NS RRset validates iff the
-    /// nameservers pass DNSSEC records through. Once it does, it is answered from the cache.
+    /// nameservers pass DNSSEC records through. Once that NS RRset validates, later probes
+    /// are answered from hickory's cache.
     async fn probe_dnssec(&self) -> bool {
         let probe = self
             .validating
