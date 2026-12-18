@@ -7,7 +7,7 @@ use tokio::task::spawn_blocking;
 use super::Incompatible;
 use crate::{
     TARGET,
-    probe::{Probe, find, probes},
+    probe::{Probe, find, missing_versions, probes},
 };
 
 /// Check whether the executable at `path` can run on this system, see
@@ -55,7 +55,7 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
 /// A glibc defines a numbered version only if that release added symbols
 /// for the architecture, so ask for one that exists on `target`, e.g.
 /// `2.37` doesn't on x86_64.
-pub async fn glibc_versions<'a>(target: &str, versions: &[&'a str]) -> Vec<&'a str> {
+pub async fn available_glibc_versions<'a>(target: &str, versions: &[&'a str]) -> Vec<&'a str> {
     // Each one makes the probe a little larger.
     const MAX_VERSIONS: usize = 16;
     const CANARY: &str = "GLIBC_BINSTALL_CANARY";
@@ -83,14 +83,19 @@ pub async fn glibc_versions<'a>(target: &str, versions: &[&'a str]) -> Vec<&'a s
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
     let missing: BTreeSet<&str> = missing_versions(&stderr).collect();
-    if !missing.contains(CANARY) {
-        return Vec::new();
-    }
-    asked
-        .into_iter()
-        .filter(|(_, name)| !missing.contains(name.as_str()))
-        .map(|(version, _)| version)
-        .collect()
+    let available: Vec<&'a str> = if missing.contains(CANARY) {
+        asked
+            .into_iter()
+            .filter(|(_, name)| !missing.contains(name.as_str()))
+            .map(|(version, _)| version)
+            .collect()
+    } else {
+        // Not a loader that checks versions.
+        Vec::new()
+    };
+    #[cfg(feature = "tracing")]
+    tracing::debug!("glibc versions for {target} here: {available:?} of {versions:?}");
+    available
 }
 
 /// The probe for the loader of `elf` and the glibc versions it needs
@@ -207,13 +212,6 @@ fn missing_glibc<'a>(stderr: &str, versions: &[&'a str]) -> Option<&'a str> {
         .max_by_key(|name| glibc_version(name))
 }
 
-/// The versions glibc's loader reported missing in `stderr`.
-fn missing_versions(stderr: &str) -> impl Iterator<Item = &str> {
-    stderr
-        .lines()
-        .filter_map(|line| Some(line.split_once("version `")?.1.split_once("' not found")?.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,18 +285,19 @@ mod tests {
     async fn glibc_versions_probed() {
         if TARGET.contains("-linux-gnu") && find(TARGET).is_some() {
             assert_eq!(
-                glibc_versions(TARGET, &["2.99", "2.17", "2.17\n", "BINSTALL_CANARY"]).await,
+                available_glibc_versions(TARGET, &["2.99", "2.17", "2.17\n", "BINSTALL_CANARY"])
+                    .await,
                 ["2.17"]
             );
-            assert_eq!(glibc_versions(TARGET, &["2.99"]).await, [""; 0]);
+            assert_eq!(available_glibc_versions(TARGET, &["2.99"]).await, [""; 0]);
         }
-        assert_eq!(glibc_versions(TARGET, &[]).await, [""; 0]);
+        assert_eq!(available_glibc_versions(TARGET, &[]).await, [""; 0]);
         assert_eq!(
-            glibc_versions("x86_64-unknown-linux-musl", &["2.17"]).await,
+            available_glibc_versions("x86_64-unknown-linux-musl", &["2.17"]).await,
             [""; 0]
         );
         assert_eq!(
-            glibc_versions("x86_64-unknown-none", &["2.17"]).await,
+            available_glibc_versions("x86_64-unknown-none", &["2.17"]).await,
             [""; 0]
         );
     }

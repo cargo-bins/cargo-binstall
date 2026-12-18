@@ -21,7 +21,7 @@ use std::{error::Error, fmt};
 cfg_select! {
     any(target_os = "linux", target_os = "android") => {
         mod linux;
-        pub use linux::{check, glibc_versions};
+        pub use linux::{available_glibc_versions, check};
     }
     _ => {
         /// Check whether the executable at `path` can run here: always
@@ -32,7 +32,10 @@ cfg_select! {
 
         /// The `versions` of glibc that binaries for `target` can need
         /// and still run here: none on this OS.
-        pub async fn glibc_versions<'a>(_target: &str, _versions: &[&'a str]) -> Vec<&'a str> {
+        pub async fn available_glibc_versions<'a>(
+            _target: &str,
+            _versions: &[&'a str],
+        ) -> Vec<&'a str> {
             Vec::new()
         }
     }

@@ -6,7 +6,7 @@ use binstalk_types::{
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
 use compact_str::{CompactString, ToCompactString};
-use detect_targets::compat::glibc_versions;
+use detect_targets::compat::available_glibc_versions;
 use futures_util::future;
 use itertools::Itertools;
 use leon::Template;
@@ -95,11 +95,11 @@ async fn resolve_inner(
     let host_glibc = future::join_all(targets.iter().map(|target| {
         let host_glibc_versions = &host_glibc_versions;
         async move {
-            let versions = glibc_versions(target, host_glibc_versions).await;
-            if !host_glibc_versions.is_empty() {
-                debug!("glibc versions of {target} here: {versions:?} of {host_glibc_versions:?}");
-            }
-            versions.into_iter().map(host_glibc_has).collect::<Vec<_>>()
+            available_glibc_versions(target, host_glibc_versions)
+                .await
+                .into_iter()
+                .map(host_glibc_has)
+                .collect::<Vec<_>>()
         }
     }))
     .await;

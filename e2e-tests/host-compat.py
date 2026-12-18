@@ -102,7 +102,7 @@ with HttpsServer(serve_dir) as server:
         assert not os.path.exists(os.path.join(root, "bin", "signing-test"))
 
     # `cfg(binstall_host_glibc_has = "VERSION")` overrides pick the package
-    # by the host's glibc.
+    # by the host's glibc, the default one if none matches.
     have = re.search(rb"GLIBC_(2\.[0-9.]+)\0", true_data)[1].decode()
     with open("manifests/signing-Cargo.toml") as f:
         manifest = f.read().split("[package.metadata.binstall.signing]")[0]
@@ -110,19 +110,25 @@ with HttpsServer(serve_dir) as server:
 
 [package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "9.99")']
 pkg-url = "{server.url}/future-{{ target }}.tar"
+"""
+    for name, data in ("default", b"default"), ("future", b"future"), ("have", b"have"):
+        write_tar(os.path.join(serve_dir, f"{name}-{gnu}.tar"), {"signing-test": data})
 
+    def install_by_glibc(manifest):
+        manifest_path = os.path.join(tempfile.mkdtemp(), "Cargo.toml")
+        with open(manifest_path, "w") as f:
+            f.write(manifest)
+        root = tempfile.mkdtemp()
+        binstall(
+            "--force", "--manifest-path", manifest_path, "--no-confirm",
+            "--strategies", "crate-meta-data", "--skip-signatures", "--targets", gnu,
+            "--bin-dir", "{ bin }", "--root", root, "signing-test",
+        )
+        return installed_data(root)
+
+    assert install_by_glibc(manifest) == b"default"
+    manifest += f"""
 [package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "{have}")']
 pkg-url = "{server.url}/have-{{ target }}.tar"
 """
-    manifest_path = os.path.join(tempfile.mkdtemp(), "Cargo.toml")
-    with open(manifest_path, "w") as f:
-        f.write(manifest)
-    for name, data in ("default", b"default"), ("future", b"future"), ("have", true_data):
-        write_tar(os.path.join(serve_dir, f"{name}-{gnu}.tar"), {"signing-test": data})
-    root = tempfile.mkdtemp()
-    binstall(
-        "--force", "--manifest-path", manifest_path, "--no-confirm",
-        "--strategies", "crate-meta-data", "--skip-signatures", "--targets", gnu,
-        "--bin-dir", "{ bin }", "--root", root, "signing-test",
-    )
-    assert installed_data(root) == true_data, f"the package for glibc {have} wasn't picked"
+    assert install_by_glibc(manifest) == b"have", f"the package for glibc {have} wasn't picked"

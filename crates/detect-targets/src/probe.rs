@@ -283,7 +283,17 @@ static EXEC_LOCK: RwLock<()> = RwLock::const_new(());
 /// Whether glibc's loader reported a missing version, as for
 /// [`Probe::run_needing`]: then it ran the probe, wherever it was stored.
 fn reports_version(out: &Output) -> bool {
-    String::from_utf8_lossy(&out.stderr).contains("version `")
+    missing_versions(&String::from_utf8_lossy(&out.stderr))
+        .next()
+        .is_some()
+}
+
+/// The versions glibc's loader reported missing in `stderr`, see
+/// [`Probe::run_needing`].
+pub(crate) fn missing_versions(stderr: &str) -> impl Iterator<Item = &str> {
+    stderr
+        .lines()
+        .filter_map(|line| Some(line.split_once("version `")?.1.split_once("' not found")?.0))
 }
 
 /// Run the probe from a sealed memfd, or return `None` if that isn't
