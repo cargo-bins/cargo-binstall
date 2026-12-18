@@ -52,7 +52,7 @@ pub struct TrustDnsResolver(Arc<OnceCell<Resolvers>>);
 /// validation for the rest of the run, like systemd-resolved's `DNSSEC=allow-downgrade`.
 #[derive(Debug)]
 struct Resolvers {
-    /// Asks with the DNSSEC OK bit and checks the signatures of every answer up to the root.
+    /// Asks with the DNSSEC OK bit and checks each answer's DNSSEC chain of trust from the root.
     validating: TokioAsyncResolver,
     /// Asks without the DNSSEC OK bit and takes answers as they come, like before DNSSEC.
     plain: TokioAsyncResolver,
