@@ -91,7 +91,31 @@ cargo-buildstd := if no-unwind-tables != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
-cargo-env := if no-unwind-tables != "" { "env RUSTC_BOOTSTRAP=1 " } else { "" }
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
+# on x86_64-linux-gnu): nothing unwinds through them, and their
+# `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
+# of your own is replaced; CFLAGS and TARGET_CFLAGS still apply.
+# JUST_KEEP_UNWIND_TABLES keeps them.
+#
+# On armv7, also compile everything to Thumb-2 instead of A32 instructions:
+# std and our crates (-2.8 MB on the stripped binary, gzip -0.6 MB) and the C
+# dependencies (-180 KB, gzip -31 KB), -27% in all. Every ARMv7-A core runs
+# Thumb-2. `-Zllvm-target-feature` is the replacement for
+# `-C target-feature=+thumb-mode`, which rustc is phasing out (rust#162235);
+# it needs std built with it, so armv7 runs with JUST_FOR_RELEASE but without
+# build-std (check, clippy, unit-tests) fail, and so do build scripts' rustc
+# probes for the target: e.g. num-traits, rustix and thiserror take their
+# fallbacks for newer std APIs (same size). zig cc ignores `-mthumb`, so it
+# gets clang's target feature instead; that doesn't define `__thumb__` /
+# `__thumb2__`, so C code that checks those (e.g. for inline asm) sees A32.
+thumb := if (no-unwind-tables / target) =~ "^true/armv7-" { "true" } else { "" }
+rustc-thumb := if thumb != "" { " -Zllvm-target-feature=+thumb-mode" } else { "" }
+cflags-thumb := if thumb == "" { ""
+    } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
+    } else { " -mthumb" }
+cargo-env := if no-unwind-tables != "" {
+    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + "' "
+} else { "" }
 
 # which tool to use for compiling
 cargo-bin := cargo-env + (if use-auditable != "" {
@@ -232,7 +256,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (rustc-llvm-args) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (rustc-thumb) + (rustc-llvm-args) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt
@@ -480,14 +504,22 @@ lipo-prepare: package-dir
     rm -rf packages/prep/{arm64,x64}
 
 
+# The plain packages, which installs and self-upgrades download, are
+# compressed harder than `gzip -9`/`zip -9`, about 3.5% smaller: zopfli
+# (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
+# for the macOS zips. Both are still plain gzip/zip that every tool reads.
+# The .full packages, which carry the large debug files, keep -9. Locally,
+# this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
 [linux]
 package: package-prepare
-    cd packages/prep && tar cv {{output-filename}} | gzip -9 > "../cargo-binstall-{{target}}.tgz"
+    cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}.tgz"
+    tar tvzf "packages/cargo-binstall-{{target}}.tgz" | grep -q '^-rwx'
     cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}.full.tgz"
 
 [macos]
 package: package-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-{{target}}.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.full.zip" *
 
 [windows]
@@ -497,7 +529,8 @@ package: package-prepare
 
 [macos]
 package-lipo: lipo-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # assuming x64 and arm64 packages are already built, extract and lipo them
@@ -520,7 +553,8 @@ repackage-lipo: package-dir
     ./packages/prep/{{output-filename}} -vV
 
     rm -rf packages/prep/{arm64,x64}
-    cd packages/prep && zip -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # Merge the per-arch dSYM bundles of an extracted .full package into a

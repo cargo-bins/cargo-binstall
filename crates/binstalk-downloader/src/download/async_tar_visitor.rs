@@ -1,17 +1,15 @@
 use std::{borrow::Cow, fmt::Debug, io, path::Path, pin::Pin};
 
 use async_compression::tokio::bufread;
+use binstalk_types::errors::{IntoExn, Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use tokio::io::{AsyncRead, copy, sink};
 use tokio_tar::{Archive, Entry, EntryType};
-use tokio_util::io::StreamReader;
 use tracing::debug;
 
-use super::{
-    DownloadError,
-    TarBasedFmt::{self, *},
-};
+use super::TarBasedFmt::{self, *};
+use crate::utils::stream_reader;
 
 pub trait TarEntry: AsyncRead + Send + Unpin + Debug {
     /// Returns the path name for this entry.
@@ -85,20 +83,20 @@ pub enum TarEntryType {
 #[async_trait::async_trait]
 pub trait TarEntriesVisitor: Send + Sync {
     /// Will be called once per entry
-    async fn visit(&mut self, entry: &mut dyn TarEntry) -> Result<(), DownloadError>;
+    async fn visit(&mut self, entry: &mut dyn TarEntry) -> Result<()>;
 }
 
 pub(crate) async fn extract_tar_based_stream_and_visit<S>(
     stream: S,
     fmt: TarBasedFmt,
     visitor: &mut dyn TarEntriesVisitor,
-) -> Result<(), DownloadError>
+) -> Result<()>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send,
+    S: Stream<Item = Result<Bytes>> + Send,
 {
     debug!("Extracting from {fmt} archive to process it in memory");
 
-    let reader = StreamReader::new(stream);
+    let reader = stream_reader(stream);
     let decoder: Pin<Box<dyn AsyncRead + Send>> = match fmt {
         Tar => Box::pin(reader),
         Tbz2 => Box::pin(bufread::BzDecoder::new(reader)),
@@ -108,17 +106,17 @@ where
     };
 
     let mut tar = Archive::new(decoder);
-    let mut entries = tar.entries()?;
+    let mut entries = tar.entries().into_exn()?;
 
     let mut sink = sink();
 
     while let Some(res) = entries.next().await {
-        let mut entry = res?;
+        let mut entry = res.into_exn()?;
         visitor.visit(&mut entry).await?;
 
         // Consume all remaining data so that next iteration would work fine
         // instead of reading the data of previous entry.
-        copy(&mut entry, &mut sink).await?;
+        copy(&mut entry, &mut sink).await.into_exn()?;
     }
 
     Ok(())

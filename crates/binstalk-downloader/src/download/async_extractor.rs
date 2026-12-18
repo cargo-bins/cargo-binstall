@@ -3,23 +3,25 @@ use std::{future::Future, io, pin::Pin};
 use async_compression::tokio::bufread;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
+use binstalk_types::errors::{IntoExn, IntoIo, Result};
+
 use super::{
-    CompressionFmt, DownloadError, TarBasedFmt,
+    CompressionFmt, TarBasedFmt,
     extract_fs::{EntryName, ExtractFs},
     extractor::*,
 };
 use crate::{
     download::zip_extraction::do_extract_zip,
-    utils::{StreamReadable, extract_with_blocking_task},
+    utils::{StreamReadable, extract_with_blocking_task, stream_reader},
 };
 
 /// Write the download as the single file `name` in `fs`.
-pub async fn extract_bin<S, F>(stream: S, fs: F, name: EntryName) -> Result<F, DownloadError>
+pub async fn extract_bin<S, F>(stream: S, fs: F, name: EntryName) -> Result<F>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     debug!("Writing to `{}`", name.as_path().display());
@@ -37,14 +39,14 @@ pub async fn extract_compressed_bin<S, F>(
     fs: F,
     name: EntryName,
     fmt: CompressionFmt,
-) -> Result<F, DownloadError>
+) -> Result<F>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     debug!("Decompressing {fmt} stream");
 
-    let reader = StreamReader::new(stream);
+    let reader = stream_reader(stream);
 
     // A file made by concatenating compressed streams, which `cat a.gz b.gz`
     // gives and parallel compressors such as pigz and pbzip2 write, is still
@@ -64,17 +66,12 @@ where
         CompressionFmt::Zst => decoder!(ZstdDecoder),
     };
 
-    extract_bin(
-        ReaderStream::new(decoder).map(|res| res.map_err(DownloadError::from)),
-        fs,
-        name,
-    )
-    .await
+    extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name).await
 }
 
-pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F, DownloadError>
+pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Unpin + Send,
+    S: Stream<Item = Result<Bytes>> + Unpin + Send,
     F: ExtractFs + Send + 'static,
 {
     debug!("Downloading from zip archive to tempfile");
@@ -84,20 +81,16 @@ where
 
         debug!("Decompressing from zip archive");
 
-        do_extract_zip(spool, fs).map_err(io::Error::from)
+        do_extract_zip(spool, fs).map_err(IntoIo::into_io)
     })
     .await
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar
 /// archive.
-pub async fn extract_tar_based_stream<S, F>(
-    stream: S,
-    fs: F,
-    fmt: TarBasedFmt,
-) -> Result<F, DownloadError>
+pub async fn extract_tar_based_stream<S, F>(stream: S, fs: F, fmt: TarBasedFmt) -> Result<F>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     debug!("Extracting from {fmt} archive");
@@ -147,9 +140,9 @@ fn extract_with_blocking_fs<S, F>(
     stream: S,
     mut fs: F,
     f: impl FnOnce(StreamReadable, &mut F) -> io::Result<()> + Send + 'static,
-) -> impl Future<Output = Result<F, DownloadError>>
+) -> impl Future<Output = Result<F>>
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + Send + Unpin,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs + Send + 'static,
 {
     extract_with_blocking_task(stream, move |rx| {
@@ -162,7 +155,7 @@ where
 mod tests {
     use super::*;
     use crate::download::{
-        UnpackLimit,
+        TooManyFiles, UnpackLimit, UnpackLimitExceeded,
         extract_fs::{
             ExtractDir,
             mem::{MemFs, Node},
@@ -171,6 +164,7 @@ mod tests {
 
     use std::{fs, io::Write, path::Path};
 
+    use binstalk_types::errors::{Exn, FrameExt};
     use futures_util::stream;
 
     fn compress(fmt: CompressionFmt, data: &[u8]) -> Vec<u8> {
@@ -197,7 +191,7 @@ mod tests {
 
     /// Feed `data` to the extractor a few bytes at a time, so that the
     /// decoders see stream boundaries in the middle of their headers.
-    fn chunked(data: Vec<u8>) -> impl Stream<Item = Result<Bytes, DownloadError>> + Unpin {
+    fn chunked(data: Vec<u8>) -> impl Stream<Item = Result<Bytes>> + Unpin {
         let chunks: Vec<_> = data
             .chunks(7)
             .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
@@ -308,10 +302,7 @@ mod tests {
         let err = extract_tar_based_stream(chunked(tgz.clone()), dir, TarBasedFmt::Tgz)
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, DownloadError::UnpackLimitExceeded { .. }),
-            "{err:?}"
-        );
+        assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
         // `a` whole, and no more of `b` than is left.
         let written = stored(&path);
         assert!(written <= (1 << 20) + (1 << 19), "{written}");
@@ -352,7 +343,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, DownloadError::TooManyFiles { limit: 2 }),
+            matches!(err.find::<TooManyFiles>(), Some(TooManyFiles { limit: 2 })),
             "{err:?}"
         );
     }
@@ -371,7 +362,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, DownloadError::UnpackLimitExceeded { limit } if limit == 1 << 20),
+                matches!(err.find::<UnpackLimitExceeded>(), Some(UnpackLimitExceeded { limit }) if *limit == 1 << 20),
                 "{fmt}: {err:?}"
             );
             let written = stored(&failed);
@@ -484,7 +475,7 @@ mod tests {
         let chunks = stream::iter([
             Ok(Bytes::from(vec![1; 1 << 20])),
             Ok(Bytes::from(vec![2; 1 << 20])),
-            Err(DownloadError::from(io::Error::other("connection reset"))),
+            Err(Exn::from(io::Error::other("connection reset"))),
         ]);
 
         let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);

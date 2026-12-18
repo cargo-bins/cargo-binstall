@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use binstalk_types::errors::IntoIo;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 use tracing::warn;
@@ -26,8 +27,8 @@ use super::{
 /// is always inside the extraction root.
 ///
 /// The methods are called on a blocking thread. An error made with
-/// `io::Error::other(DownloadError::UnpackLimitExceeded { .. })` is returned
-/// as that [`DownloadError`](super::DownloadError).
+/// [`into_io`](binstalk_types::errors::into_io) is returned as the error it
+/// wraps, e.g. [`UnpackLimitExceeded`](super::UnpackLimitExceeded).
 pub trait ExtractFs {
     /// Create the directory `name`, with its parents.
     fn create_dir(&mut self, name: &EntryName) -> io::Result<()>;
@@ -62,7 +63,7 @@ pub trait ExtractFs {
 ///
 /// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
 /// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
-/// to extract with [`DownloadError::TooManyFiles`](super::DownloadError::TooManyFiles).
+/// to extract with [`TooManyFiles`](super::TooManyFiles).
 /// That is more than the default soft limit on open files (1024 on Linux, 256
 /// on macOS), which a caller should raise, as cargo-binstall does with
 /// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
@@ -200,9 +201,10 @@ impl ExtractFs for ExtractDir {
 
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
         if self.files_written == self.max_files.get() {
-            return Err(io::Error::other(super::DownloadError::TooManyFiles {
+            return Err(super::TooManyFiles {
                 limit: self.max_files.get(),
-            }));
+            }
+            .into_io());
         }
         if self.files_written == 0 {
             fs::create_dir_all(&self.root)?;
@@ -322,7 +324,10 @@ pub(super) mod mem {
 
 #[cfg(test)]
 mod tests {
-    use binstalk_types::{LinkKind, PackageFiles, TempDir};
+    use binstalk_types::{
+        LinkKind, PackageFiles, TempDir,
+        errors::{FrameExt, IntoExn},
+    };
 
     use super::*;
 
@@ -426,8 +431,8 @@ mod tests {
         }
         let err = dir.write_file(&name("3"), &mut &b""[..]).unwrap_err();
         assert!(matches!(
-            err.downcast::<crate::download::DownloadError>(),
-            Ok(crate::download::DownloadError::TooManyFiles { limit: 3 })
+            err.into_exn().find::<crate::download::TooManyFiles>(),
+            Some(crate::download::TooManyFiles { limit: 3 })
         ));
     }
 
