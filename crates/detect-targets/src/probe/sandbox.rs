@@ -8,11 +8,15 @@
 use std::{
     ffi::CString,
     io,
-    os::{fd::RawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::{BorrowedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
 };
 
 use rustix::{
+    io::{FdFlags, fcntl_getfd, fcntl_setfd},
     process::{Resource, Rlimit, setrlimit, setsid},
     thread::{
         CapabilitiesSecureBits, clear_ambient_capability_set, set_capabilities_secure_bits,
@@ -59,7 +63,13 @@ impl Exec {
         // simpler, but Android before 13 kills apps calling it, and Linux
         // before 5.11 can't mark a range close-on-exec.
         for fd in 3..=self.max_fd {
-            ffi::set_cloexec(fd);
+            // SAFETY: the borrow is only passed to fcntl, which reads and
+            // changes the flags of `fd`, or fails with EBADF if it isn't
+            // open.
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            if let Ok(flags) = fcntl_getfd(fd) {
+                let _ = fcntl_setfd(fd, flags | FdFlags::CLOEXEC);
+            }
         }
 
         // Nothing the probe executes, the loader or a binfmt handler
@@ -93,30 +103,18 @@ impl Exec {
 
         // Not std's `execvp`: glibc's runs a file the kernel can't execute
         // (ENOEXEC), such as a probe for an architecture without a binfmt
-        // handler, as a shell script. This also skips what std would do
-        // after `pre_exec`, so arguments or environment variables set on
-        // the `Command` are ignored.
+        // handler, as a shell script. Nor rustix's, which isn't stable API.
+        // This also skips what std would do after `pre_exec`, so arguments
+        // or environment variables set on the `Command` are ignored.
         ffi::execve(&self.path)
     }
 }
 
 mod ffi {
-    use std::{ffi::CStr, io, os::fd::RawFd, ptr};
+    use std::{ffi::CStr, io, ptr};
 
     unsafe extern "C" {
         static environ: *const *const libc::c_char;
-    }
-
-    /// Mark `fd` close-on-exec, if it is open.
-    pub(super) fn set_cloexec(fd: RawFd) {
-        // SAFETY: fcntl only reads and changes the flags of `fd`, and fails
-        // with EBADF if it isn't open.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
     }
 
     /// Execute `path` with no arguments and our environment.
