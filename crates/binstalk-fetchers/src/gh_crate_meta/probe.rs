@@ -22,7 +22,7 @@ use std::{
 
 use binstalk_git_repo_api::{
     gh_api_client::{
-        GhApiError, GhRelease, GhReleaseArtifact, GhReleaseArtifactUrl, GhRepo, ReleaseAssets,
+        GhApiErrorExt, GhRelease, GhReleaseArtifact, GhReleaseArtifactUrl, GhRepo, ReleaseAssets,
         ReleaseAssetsPage,
     },
     git_refs::{self, ReleaseTag},
@@ -36,10 +36,7 @@ use url::Url;
 use binstalk_types::crate_info::PkgUrlHint;
 
 use super::{Resolved, hosting::RepositoryHost};
-use crate::{
-    Data, FetchError, RepoInfo, common::*, futures_resolver::FuturesResolver,
-    gh_api_rate_limit_wait,
-};
+use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver, gh_api_rate_limit_wait};
 
 /// A URL the package may be at, rendered from a `pkg-url` template.
 #[derive(Debug)]
@@ -269,10 +266,7 @@ impl Probe {
     /// So is the hint of a private GitHub repository, whose assets can't be
     /// checked without the API: ls-refs normally leaves the candidates of one
     /// release, whose assets are then all asked with one API request.
-    pub(super) async fn resolve_hint(
-        &mut self,
-        hint: &PkgUrlHint,
-    ) -> Result<Option<Resolved>, FetchError> {
+    pub(super) async fn resolve_hint(&mut self, hint: &PkgUrlHint) -> Result<Option<Resolved>> {
         let crate_name = &self.shared.data.name;
         let is_hinted = |candidate: &Candidate| {
             candidate.pkg_fmt == hint.pkg_fmt
@@ -320,7 +314,7 @@ impl Probe {
     /// 4. With a token, get the assets of the GitHub releases github.com
     ///    could not tell about in one GraphQL query.
     /// 5. Check the rest at once, stopping at a mirror's 401.
-    pub(super) async fn resolve(mut self) -> Result<Option<Resolved>, FetchError> {
+    pub(super) async fn resolve(mut self) -> Result<Option<Resolved>> {
         if let Some(resolved) = self.check_only_candidate().await? {
             return Ok(resolved);
         }
@@ -358,7 +352,7 @@ impl Probe {
             async move { shared.check(candidate).await }
         }));
         // A mirror that answers 401 refuses the rest too: stop at the first.
-        resolver.resolve(FetchError::is_mirror_unauthorized).await
+        resolver.resolve(crate::is_mirror_unauthorized).await
     }
 
     /// Check the only candidate left of a public repository with GET, e.g.
@@ -368,7 +362,7 @@ impl Probe {
     ///
     /// `None` if there are more, or its tag is known not to exist already,
     /// so that [`Probe::drop_missing_tags`] drops it without a request.
-    async fn check_only_candidate(&mut self) -> Result<Option<Option<Resolved>>, FetchError> {
+    async fn check_only_candidate(&mut self) -> Result<Option<Option<Resolved>>> {
         let Self { shared, candidates } = self;
         let [candidate] = &candidates[..] else {
             return Ok(None);
@@ -434,7 +428,10 @@ impl Probe {
                 known.add(
                     listed
                         .inspect_err(|err| {
-                            debug!("Failed to list the release tags of {repo}: {err}")
+                            debug!(
+                                "Failed to list the release tags of {repo}: {}",
+                                err.display_chain()
+                            )
                         })
                         .ok(),
                 );
@@ -466,7 +463,7 @@ impl Probe {
     /// Only for a public repository, github.com answers 404 for a private
     /// one. A release's candidates are kept to check some other way only if
     /// the page can't be read.
-    async fn check_on_web(&mut self) -> Result<Option<Resolved>, FetchError> {
+    async fn check_on_web(&mut self) -> Result<Option<Resolved>> {
         let mut unknown = Vec::new();
 
         while let Some(release) = self.candidates.iter().find_map(|candidate| {
@@ -519,7 +516,7 @@ impl Probe {
     ///
     /// The ones of a list that may not be complete, or that couldn't be
     /// fetched, are kept to check one at a time.
-    async fn check_listed(&mut self) -> Result<Option<Resolved>, FetchError> {
+    async fn check_listed(&mut self) -> Result<Option<Resolved>> {
         let mut unknown = Vec::new();
 
         while let Some(listing) = self
@@ -614,11 +611,14 @@ impl Probe {
                     }
                 }
                 // The repository doesn't exist.
-                Err(GhApiError::NotFound) => cells.iter().for_each(|cell| {
+                Err(err) if err.is_not_found() => cells.iter().for_each(|cell| {
                     let _ = cell.set(None);
                 }),
                 Err(err) => {
-                    debug!("Failed to get the assets of the releases of {gh_repo:?}: {err}")
+                    debug!(
+                        "Failed to get the assets of the releases of {gh_repo:?}: {}",
+                        err.display_chain()
+                    )
                 }
             }
         }
@@ -635,7 +635,7 @@ impl Shared {
         match RepoInfo::get(&info, Some(repo.as_str()), &self.gh_api_client).await {
             Ok(info) => CandidateRepo::new(repo, info),
             Err(err) => {
-                debug!("Failed to look up {repo}: {err}");
+                debug!("Failed to look up {repo}: {}", err.display_chain());
                 CandidateRepo::default()
             }
         }
@@ -646,7 +646,7 @@ impl Shared {
     ///
     /// A candidate sent to a mirror is checked with GET: the API may not be
     /// mirrored, and the GitHub token is not sent to a mirror.
-    async fn check(&self, candidate: Candidate) -> Result<Option<Resolved>, FetchError> {
+    async fn check(&self, candidate: Candidate) -> Result<Option<Resolved>> {
         let Some(artifact) = candidate
             .gh_artifact
             .as_ref()
@@ -668,7 +668,7 @@ impl Shared {
         }
     }
 
-    async fn check_with_get(&self, candidate: Candidate) -> Result<Option<Resolved>, FetchError> {
+    async fn check_with_get(&self, candidate: Candidate) -> Result<Option<Resolved>> {
         debug!("Checking for package at: '{}'", candidate.url);
         Ok(get_if_exists(&self.client, &candidate.url)
             .await?
@@ -708,7 +708,7 @@ impl Shared {
         &self,
         artifact: &GhReleaseArtifact,
         is_private: bool,
-    ) -> Result<GhAsset, FetchError> {
+    ) -> Result<GhAsset> {
         let cell = self.data.context.release_artifacts(&artifact.release);
         loop {
             let artifacts = cell
@@ -730,17 +730,15 @@ impl Shared {
                 }
 
                 // A public release asset can still be checked with GET.
-                Err(GhApiError::RateLimit { .. } | GhApiError::Unauthorized) if !is_private => {
+                Err(err)
+                    if !is_private && (err.rate_limit().is_some() || err.is_unauthorized()) =>
+                {
                     return Ok(GhAsset::Unknown);
                 }
-                Err(GhApiError::RateLimit { retry_after }) => {
-                    match gh_api_rate_limit_wait(retry_after) {
-                        Some(wait) => sleep(wait).await,
-                        None => return Err(GhApiError::RateLimit { retry_after }.into()),
-                    }
-                }
-
-                Err(err) => return Err(err.into()),
+                Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
+                    Some(wait) => sleep(wait).await,
+                    None => return Err(err),
+                },
             }
         }
     }

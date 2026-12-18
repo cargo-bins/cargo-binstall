@@ -8,12 +8,13 @@
 use std::fmt;
 
 use binstalk_downloader::remote;
+use binstalk_types::errors::FrameExt;
 use futures_util::FutureExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tracing::debug;
 use url::Url;
 
-use super::{GhApiError, GhRelease, GhRepo, check_http_status_and_header};
+use super::{GhApiErrorExt, GhRelease, GhRepo, check_http_status_and_header};
 
 fn release_url(
     GhRelease {
@@ -193,15 +194,15 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
     debug!("Getting release assets from: '{url}'");
 
     let response = client.get(url.clone()).send(false).await;
-    let html = match response
-        .map_err(GhApiError::from)
-        .and_then(check_http_status_and_header)
-    {
+    let html = match response.and_then(check_http_status_and_header) {
         Ok(response) => response.bytes().await,
         // A mirror may 404 a page it doesn't serve.
-        Err(GhApiError::NotFound) if !client.is_mirrored(&url) => return Page::NotFound,
+        Err(err) if err.is_not_found() && !client.is_mirrored(&url) => return Page::NotFound,
         Err(err) => {
-            debug!("Failed to get release assets from {url}: {err}");
+            debug!(
+                "Failed to get release assets from {url}: {}",
+                err.display_chain()
+            );
             return Page::Unknown;
         }
     };
@@ -209,7 +210,10 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
         // Without a copy, the response is not shared.
         Ok(html) => String::from_utf8(html.into()),
         Err(err) => {
-            debug!("Failed to get release assets from {url}: {err}");
+            debug!(
+                "Failed to get release assets from {url}: {}",
+                err.display_chain()
+            );
             return Page::Unknown;
         }
     };

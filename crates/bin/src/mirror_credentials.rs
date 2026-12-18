@@ -15,6 +15,7 @@
 use std::{cell::LazyCell, env, path::Path};
 
 use binstalk::{
+    errors::FrameExt,
     helpers::remote::{Mirror, Url, header::HeaderValue},
     registry::Registry,
 };
@@ -35,7 +36,7 @@ pub(crate) fn fill(
 ) -> Vec<Mirror> {
     fill_with(mirrors, cargo_config, cargo_home, default_registry, || {
         Netrc::load()
-            .inspect_err(|err| warn!("Not using the netrc file: {err}"))
+            .inspect_err(|err| warn!("Not using the netrc file: {}", err.display_chain()))
             .ok()
     })
 }

@@ -1,8 +1,8 @@
 use std::{borrow::Cow, path::Path};
 
+use binstalk::errors::{FrameExt, Result, ResultExt};
 use binstalk::helpers::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
-use miette::{Result, WrapErr, miette};
 use tracing::{info, warn};
 
 use crate::{
@@ -28,7 +28,7 @@ pub(crate) fn load(
         .drain(..)
         .map(|mirror| mirror.parse())
         .collect::<Result<Vec<_>, MirrorError>>()
-        .map_err(|err| miette!("invalid `--mirror` or `BINSTALL_MIRRORS`: {err}"))?;
+        .or_raise_simple_msg("invalid `--mirror` or `BINSTALL_MIRRORS`")?;
 
     let path = args
         .settings
@@ -40,7 +40,7 @@ pub(crate) fn load(
         settings?
     } else {
         settings
-            .inspect_err(|err| warn!("{err}"))
+            .inspect_err(|err| warn!("{}", err.display_chain()))
             .unwrap_or_default()
     };
 
@@ -67,7 +67,7 @@ pub(crate) fn load(
         ));
         settings
             .save_to_path(&path)
-            .wrap_err("Saving the settings failed.")?;
+            .or_raise_simple_msg("Saving the settings failed.")?;
         info!(path=?path, "Settings saved");
     }
 
@@ -146,6 +146,7 @@ mod test {
             "https://github.com/=https://u:secret-p@m.example.com/?q",
         ])
         .unwrap_err()
+        .display_chain()
         .to_string();
         assert!(
             err.contains("invalid `--mirror` or `BINSTALL_MIRRORS`: `https://<redacted>@m.example.com/?<redacted>` must be an http(s) url"),
@@ -160,7 +161,10 @@ mod test {
              \"https://github.com/\" = \"https://user:p%40ss@m.example.com/?q\"\n",
         )
         .unwrap();
-        let err = Settings::load_from_path(&path).unwrap_err().to_string();
+        let err = Settings::load_from_path(&path)
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert!(err.contains("on line 3"), "{err}");
         assert!(err.contains("without query or fragment"), "{err}");
         assert!(!err.contains("p%40ss"), "{err}");

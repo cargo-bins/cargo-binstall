@@ -3,17 +3,20 @@
 use std::{
     fmt,
     fs::{self, File},
-    io::{self, Read, Seek, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
-use binstalk_types::{SecretString, cargo_toml_binstall::Strategy};
+use binstalk_types::{
+    SecretString,
+    cargo_toml_binstall::Strategy,
+    errors::{Exn, Message, OptionExt, Result, ResultExt},
+    message,
+};
 use compact_str::CompactString;
 use fs_lock::FileLock;
-use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
-use thiserror::Error;
 use tracing::debug;
 use zeroize::Zeroizing;
 
@@ -170,36 +173,9 @@ impl Default for Telemetry {
     }
 }
 
-/// Why the settings file could not be loaded or saved.
-#[derive(Debug, Diagnostic, Error)]
-#[non_exhaustive]
-pub enum SettingsError {
-    #[error("settings file {} has no parent directory", path.display())]
-    NoParent { path: PathBuf },
-
-    #[error("I/O error on settings file {}: {source}", path.display())]
-    Io { path: PathBuf, source: io::Error },
-
-    /// Only the line, not the text there: it may hold a mirror's
-    /// credentials.
-    #[error("invalid settings file {} on line {line}: {message}", path.display())]
-    Invalid {
-        path: PathBuf,
-        line: usize,
-        message: Box<str>,
-    },
-
-    #[error("failed to write settings: {0}")]
-    Serialize(#[from] toml::ser::Error),
-}
-
-impl SettingsError {
-    fn io(path: &Path) -> impl FnOnce(io::Error) -> Self {
-        move |source| Self::Io {
-            path: path.into(),
-            source,
-        }
-    }
+/// The context of an I/O error on the settings file at `path`.
+fn io_error(path: &Path) -> Message {
+    message!("I/O error on settings file {}", path.display())
 }
 
 impl<M> Settings<M>
@@ -214,27 +190,28 @@ where
 
     /// Loads the settings at `path`, creating the file with the default
     /// settings if there is none.
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SettingsError> {
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
         Self::load(path.as_ref())
     }
 
     /// Saves the telemetry settings to the file at `path`, keeping the rest
     /// of the file's settings as they are.
-    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), SettingsError> {
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
         self.save(path.as_ref())
     }
 
-    fn load(path: &Path) -> Result<Self, SettingsError> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| SettingsError::NoParent { path: path.into() })?;
-        fs::create_dir_all(parent).map_err(SettingsError::io(path))?;
+    fn load(path: &Path) -> Result<Self> {
+        let parent = path.parent().ok_or_raise_msg(format_args!(
+            "settings file {} has no parent directory",
+            path.display()
+        ))?;
+        fs::create_dir_all(parent).or_raise_else(|| io_error(path))?;
 
         debug!(?path, "checking if settings file exists");
         if !path.exists() {
             debug!(?path, "trying to create new settings file");
 
-            let mut tempfile = NamedTempFile::new_in(parent).map_err(SettingsError::io(path))?;
+            let mut tempfile = NamedTempFile::new_in(parent).or_raise_else(|| io_error(path))?;
             let settings = Self::default();
             settings.write(tempfile.as_file_mut(), path)?;
 
@@ -246,53 +223,60 @@ where
         debug!(?path, "loading binstall settings");
         let mut file = File::open(path)
             .and_then(FileLock::new_shared)
-            .map_err(SettingsError::io(path))?;
+            .or_raise_else(|| io_error(path))?;
         let settings = Self::read_from_file(&mut file, path)?;
 
         debug!(?settings, "loaded binstall settings");
         Ok(settings)
     }
 
-    fn save(&self, path: &Path) -> Result<(), SettingsError> {
+    fn save(&self, path: &Path) -> Result<()> {
         let mut file = File::options()
             .read(true)
             .write(true)
             .append(false)
             .open(path)
             .and_then(FileLock::new_exclusive)
-            .map_err(SettingsError::io(path))?;
+            .or_raise_else(|| io_error(path))?;
         let mut settings = Self::read_from_file(&mut file, path)?;
         settings.telemetry = self.telemetry.clone();
-        file.rewind().map_err(SettingsError::io(path))?;
+        file.rewind().or_raise_else(|| io_error(path))?;
         settings.write(&mut file, path)
     }
 
-    fn write(&self, file: &mut File, path: &Path) -> Result<(), SettingsError> {
+    fn write(&self, file: &mut File, path: &Path) -> Result<()> {
         // It may hold a mirror's credentials. Best effort: toml's own
         // copies while serializing aren't zeroed.
-        let settings = Zeroizing::new(toml::to_string_pretty(self)?);
+        let settings = Zeroizing::new(
+            toml::to_string_pretty(self).or_raise_simple_msg("failed to write settings")?,
+        );
         file.write_all(settings.as_bytes())
             .and_then(|()| file.set_len(settings.len().try_into().unwrap()))
-            .map_err(SettingsError::io(path))
+            .or_raise_else(|| io_error(path))
     }
 
-    fn read_from_file(file: &mut File, path: &Path) -> Result<Self, SettingsError> {
+    fn read_from_file(file: &mut File, path: &Path) -> Result<Self> {
         // It may hold a mirror's credentials, so it's zeroed. Sized for the
         // file so that it doesn't grow, which would leave copies behind. Best
         // effort: toml's parsed values, and the whole file in its errors,
         // aren't zeroed.
-        let len = file.metadata().map_err(SettingsError::io(path))?.len();
+        let len = file.metadata().or_raise_else(|| io_error(path))?.len();
         let mut settings =
             Zeroizing::new(String::with_capacity(len.try_into().unwrap_or_default()));
         file.read_to_string(&mut settings)
-            .map_err(SettingsError::io(path))?;
+            .or_raise_else(|| io_error(path))?;
 
-        toml::from_str(&settings).map_err(|err| SettingsError::Invalid {
-            path: path.into(),
-            line: err
+        // Only the line, not the text there: it may hold a mirror's
+        // credentials.
+        toml::from_str(&settings).map_err(|err| {
+            let line = err
                 .span()
-                .map_or(1, |span| settings[..span.start].matches('\n').count() + 1),
-            message: err.message().into(),
+                .map_or(1, |span| settings[..span.start].matches('\n').count() + 1);
+            Exn::from(message!(
+                "invalid settings file {} on line {line}: {}",
+                path.display(),
+                err.message()
+            ))
         })
     }
 }

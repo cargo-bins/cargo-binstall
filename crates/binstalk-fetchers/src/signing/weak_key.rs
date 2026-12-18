@@ -47,15 +47,6 @@ impl WeakKey {
     }
 }
 
-/// The size in bits of the RSA modulus `n`, big-endian without leading
-/// zeros.
-pub(super) fn rsa_bits(n: &[u8]) -> usize {
-    match n {
-        [first, ..] => n.len() * 8 - first.leading_zeros() as usize,
-        [] => 0,
-    }
-}
-
 impl fmt::Display for WeakKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -79,14 +70,6 @@ mod tests {
         assert_eq!(WeakKey::rsa(3072), None);
         assert_eq!(WeakKey::dsa(2048), Some(WeakKey::Dsa(2048)));
         assert_eq!(WeakKey::dsa(3072), None);
-    }
-
-    #[test]
-    fn modulus_bits() {
-        assert_eq!(rsa_bits(&[]), 0);
-        assert_eq!(rsa_bits(&[1]), 1);
-        assert_eq!(rsa_bits(&[0x80, 0]), 16);
-        assert_eq!(rsa_bits(&[0x7F; 256]), 2047);
     }
 
     #[test]

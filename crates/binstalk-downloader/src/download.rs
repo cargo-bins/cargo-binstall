@@ -1,20 +1,21 @@
 use std::{
-    fmt, io,
+    fmt,
     path::Path,
     pin::{Pin, pin},
     time::SystemTime,
 };
 
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
+use binstalk_types::errors::{FrameExt, Result};
 use bytes::{Bytes, BytesMut};
-use futures_util::{Stream, StreamExt, stream::FusedStream};
+use futures_util::{Stream, StreamExt, TryFutureExt, stream::FusedStream};
 use thiserror::Error as ThisError;
-use tracing::{debug, error, instrument};
+use tracing::{Instrument, debug, error, info_span, instrument};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
 pub use rc_zip_sync::rc_zip::error::Error as ZipError;
 
-use crate::remote::{Client, Error as RemoteError, GetResponse, Response, Url};
+use crate::remote::{Client, GetResponse, Response, Url};
 
 mod async_extractor;
 use async_extractor::*;
@@ -40,52 +41,25 @@ mod unpack_limit;
 use unpack_limit::UnpackBudget;
 pub use unpack_limit::UnpackLimit;
 
+/// Extraction would have written more than the [`UnpackLimit`] of the
+/// [`ExtractDir`] allows, which is most likely a decompression bomb.
 #[derive(Debug, ThisError)]
-#[non_exhaustive]
-pub enum DownloadError {
-    #[error("Failed to extract zipfile: {0}")]
-    Unzip(#[from] ZipError),
-
-    #[error("Failed to download from remote: {0}")]
-    Remote(#[from] RemoteError),
-
-    /// Extraction would have written more than the [`UnpackLimit`] of the
-    /// [`ExtractDir`] allows, which is most likely a decompression bomb.
-    #[error(
-        "Extraction would write more than {} MiB, refusing to extract further (possible decompression bomb)",
-        *limit as f64 / (1024.0 * 1024.0)
-    )]
-    UnpackLimitExceeded { limit: u64 },
-
-    /// The archive has more files than an [`ExtractDir`] extracts, each of
-    /// which is held open, which is most likely a bomb.
-    #[error(
-        "Archive has more than {limit} files, refusing to extract further (possible decompression bomb)"
-    )]
-    TooManyFiles { limit: u32 },
-
-    /// A generic I/O error.
-    ///
-    /// - Code: `binstall::io`
-    /// - Exit: 74
-    #[error("I/O Error: {0}")]
-    Io(io::Error),
+#[error(
+    "Extraction would write more than {} MiB, refusing to extract further (possible decompression bomb)",
+    *limit as f64 / (1024.0 * 1024.0)
+)]
+pub struct UnpackLimitExceeded {
+    pub limit: u64,
 }
 
-impl From<io::Error> for DownloadError {
-    fn from(err: io::Error) -> Self {
-        err.downcast::<DownloadError>()
-            .unwrap_or_else(DownloadError::Io)
-    }
-}
-
-impl From<DownloadError> for io::Error {
-    fn from(e: DownloadError) -> io::Error {
-        match e {
-            DownloadError::Io(io_error) => io_error,
-            e => io::Error::other(e),
-        }
-    }
+/// The archive has more files than an [`ExtractDir`] extracts, each of
+/// which is held open, which is most likely a bomb.
+#[derive(Debug, ThisError)]
+#[error(
+    "Archive has more than {limit} files, refusing to extract further (possible decompression bomb)"
+)]
+pub struct TooManyFiles {
+    pub limit: u32,
 }
 
 /// Sees the data of a [`Download`] as it arrives, e.g. to hash it.
@@ -120,6 +94,9 @@ enum DownloadContent {
     Response(Response),
 }
 
+/// A response body, see [`DownloadContent::into_byte_stream`].
+type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + Sync>>;
+
 impl DownloadContent {
     /// The body to read, continuing it with `Range` requests if it breaks
     /// partway.
@@ -130,30 +107,25 @@ impl DownloadContent {
     /// as-is.
     ///
     /// Also returns the response's `Last-Modified` time, if any.
-    async fn into_byte_stream(
+    fn into_byte_stream(
         self,
         resume: bool,
-    ) -> Result<
-        (
-            Option<SystemTime>,
-            Pin<Box<dyn Stream<Item = Result<Bytes, RemoteError>> + Send + Sync>>,
-        ),
-        DownloadError,
-    > {
-        let response = self.into_response().await?;
-        let last_modified = last_modified(&response.1);
-        let stream: Pin<Box<dyn Stream<Item = _> + Send + Sync>> = match response {
-            (Some((client, url)), response) if resume => {
-                Box::pin(resumable_stream(client, url, response))
-            }
-            (_, response) => Box::pin(response.bytes_stream()),
-        };
-        Ok((last_modified, stream))
+    ) -> impl Future<Output = Result<(Option<SystemTime>, ByteStream)>> {
+        self.into_response().map_ok(move |response| {
+            let last_modified = last_modified(&response.1);
+            let stream: ByteStream = match response {
+                (Some((client, url)), response) if resume => {
+                    Box::pin(resumable_stream(client, url, response))
+                }
+                (_, response) => Box::pin(response.bytes_stream()),
+            };
+            (last_modified, stream)
+        })
     }
 
     /// The response to read the body of, with what to continue it with if it
     /// is the response to a plain `GET`.
-    async fn into_response(self) -> Result<(Option<(Client, Url)>, Response), RemoteError> {
+    async fn into_response(self) -> Result<(Option<(Client, Url)>, Response)> {
         Ok(match self {
             DownloadContent::ToIssue { client, url } => {
                 let response = client.get(url.clone()).send(true).await?;
@@ -171,7 +143,7 @@ impl DownloadContent {
     /// The whole body in memory, continuing it with `Range` requests if it
     /// breaks partway, as [`Self::into_byte_stream`] does, with its
     /// `Last-Modified` time.
-    async fn into_bytes(self, resume: bool) -> Result<(Option<SystemTime>, Bytes), RemoteError> {
+    async fn into_bytes(self, resume: bool) -> Result<(Option<SystemTime>, Bytes)> {
         let response = self.into_response().await?;
         let last_modified = last_modified(&response.1);
         let bytes = match response {
@@ -199,9 +171,7 @@ fn last_modified(response: &Response) -> Option<SystemTime> {
 ///
 /// `stream` is pinned by the caller, where it is created, since it is large:
 /// taken by value it would have to be moved here to be pinned.
-async fn collect_bytes(
-    mut stream: Pin<&mut impl Stream<Item = Result<Bytes, RemoteError>>>,
-) -> Result<Bytes, RemoteError> {
+async fn collect_bytes(mut stream: Pin<&mut impl Stream<Item = Result<Bytes>>>) -> Result<Bytes> {
     let Some(first) = stream.next().await.transpose()? else {
         return Ok(Bytes::new());
     };
@@ -317,30 +287,31 @@ impl<'a> Download<'a> {
         }
     }
 
-    async fn get_stream(
+    fn get_stream(
         self,
-    ) -> Result<
-        impl FusedStream<Item = Result<Bytes, DownloadError>> + Send + Unpin + 'a,
-        DownloadError,
-    > {
+    ) -> impl Future<Output = Result<impl FusedStream<Item = Result<Bytes>> + Send + Unpin + 'a>>
+    {
         let mut data_verifier = self.data_verifier;
-        let (last_modified, stream) = self.content.into_byte_stream(self.resume).await?;
-        if let (Some(data_verifier), Some(time)) = (&mut data_verifier, last_modified) {
-            data_verifier.last_modified(time);
-        }
-        Ok(stream
-            .map(move |res| {
-                let bytes = res?;
-
-                if let Some(data_verifier) = &mut data_verifier {
-                    data_verifier.update(&bytes);
+        self.content
+            .into_byte_stream(self.resume)
+            .map_ok(move |(last_modified, stream)| {
+                if let (Some(data_verifier), Some(time)) = (&mut data_verifier, last_modified) {
+                    data_verifier.last_modified(time);
                 }
+                stream
+                    .map(move |res| {
+                        let bytes = res?;
 
-                Ok(bytes)
+                        if let Some(data_verifier) = &mut data_verifier {
+                            data_verifier.update(&bytes);
+                        }
+
+                        Ok(bytes)
+                    })
+                    // Call `fuse` at the end to make sure `data_verifier` is only
+                    // called when the stream still has elements left.
+                    .fuse()
             })
-            // Call `fuse` at the end to make sure `data_verifier` is only
-            // called when the stream still has elements left.
-            .fuse())
     }
 }
 
@@ -350,11 +321,11 @@ impl<'a> Download<'a> {
 /// Accept `FusedStream` only since the `stream` could be already consumed.
 async fn consume_stream<S>(stream: &mut S)
 where
-    S: Stream<Item = Result<Bytes, DownloadError>> + FusedStream + Unpin,
+    S: Stream<Item = Result<Bytes>> + FusedStream + Unpin,
 {
     while let Some(res) = stream.next().await {
         if let Err(err) = res {
-            error!(?err, "failed to consume stream");
+            error!(err = %err.display_chain(), "failed to consume stream");
             break;
         }
     }
@@ -372,7 +343,7 @@ impl Download<'_> {
         self,
         fmt: TarBasedFmt,
         visitor: &mut dyn TarEntriesVisitor,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<()> {
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
 
@@ -400,7 +371,7 @@ impl Download<'_> {
     /// NOTE that this will only extract directories, regular files, symlinks
     /// and (from tar) hard links.
     #[instrument(skip(self, fs))]
-    pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F, DownloadError>
+    pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
     where
         F: ExtractFs + Send + 'static,
     {
@@ -428,16 +399,20 @@ impl Download<'_> {
         res
     }
 
-    #[instrument(skip(self))]
-    pub async fn into_bytes(self) -> Result<Bytes, DownloadError> {
-        let (last_modified, bytes) = self.content.into_bytes(self.resume).await?;
-        if let Some(verifier) = self.data_verifier {
-            if let Some(time) = last_modified {
-                verifier.last_modified(time);
-            }
-            verifier.update(&bytes);
-        }
-        Ok(bytes)
+    pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
+        let data_verifier = self.data_verifier;
+        self.content
+            .into_bytes(self.resume)
+            .map_ok(|(last_modified, bytes)| {
+                if let Some(verifier) = data_verifier {
+                    if let Some(time) = last_modified {
+                        verifier.last_modified(time);
+                    }
+                    verifier.update(&bytes);
+                }
+                bytes
+            })
+            .instrument(info_span!("into_bytes"))
     }
 }
 

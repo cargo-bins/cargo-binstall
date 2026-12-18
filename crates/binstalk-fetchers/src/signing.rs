@@ -3,9 +3,10 @@ use std::time::SystemTime;
 use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
+use binstalk_types::errors::Result;
 use bytes::Bytes;
-
-use crate::FetchError;
+#[cfg(feature = "sigstore-signing")]
+use futures_util::TryFutureExt;
 
 #[cfg(feature = "github-attestations")]
 mod github_attestations;
@@ -32,8 +33,6 @@ use ssh::{SshDataVerifier, SshVerifier};
 mod openpgp;
 #[cfg(feature = "openpgp-signing")]
 use openpgp::{OpenPgpDataVerifier, OpenPgpVerifier};
-#[cfg(any(feature = "ssh-signing", feature = "openpgp-signing"))]
-mod encoding;
 #[cfg(any(feature = "sigstore-signing", feature = "ssh-signing"))]
 mod hashing;
 #[cfg(any(feature = "ssh-signing", feature = "openpgp-signing"))]
@@ -56,7 +55,7 @@ pub enum SignatureVerifier {
 }
 
 impl SignatureVerifier {
-    pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self, FetchError> {
+    pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self> {
         match config.algorithm {
             SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)
                 .map(Box::new)
@@ -68,7 +67,7 @@ impl SignatureVerifier {
             #[cfg(not(feature = "openpgp-signing"))]
             SigningAlgorithm::OpenPgp => {
                 tracing::error!("Built without the `openpgp-signing` feature");
-                Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm))
+                Err(crate::unsupported_signing_algorithm(config.algorithm))
             }
             #[cfg(feature = "ssh-signing")]
             SigningAlgorithm::Ssh => SshVerifier::new(&config.pubkey, signature)
@@ -77,10 +76,10 @@ impl SignatureVerifier {
             #[cfg(not(feature = "ssh-signing"))]
             SigningAlgorithm::Ssh => {
                 tracing::error!("Built without the `ssh-signing` feature");
-                Err(FetchError::UnsupportedSigningAlgorithm(config.algorithm))
+                Err(crate::unsupported_signing_algorithm(config.algorithm))
             }
-            SigningAlgorithm::Unknown => Err(FetchError::UnknownSigningAlgorithm),
-            algorithm => Err(FetchError::UnsupportedSigningAlgorithm(algorithm)),
+            SigningAlgorithm::Unknown => Err(crate::unknown_signing_algorithm()),
+            algorithm => Err(crate::unsupported_signing_algorithm(algorithm)),
         }
     }
 
@@ -121,16 +120,14 @@ impl SignatureVerifier {
     /// A verifier of the Sigstore `bundle` of a package, made by `identity`
     /// as issued by `issuer`, fetching its trusted root through `client`.
     #[cfg(feature = "sigstore-signing")]
-    pub async fn sigstore(
+    pub fn sigstore(
         bundle: &[u8],
         identity: String,
         issuer: String,
         client: &binstalk_downloader::remote::Client,
-    ) -> Result<Self, FetchError> {
+    ) -> impl Future<Output = Result<Self>> {
         SigstoreVerifier::new(bundle, identity, issuer, client)
-            .await
-            .map(Box::new)
-            .map(Self::Sigstore)
+            .map_ok(|verifier| Self::Sigstore(Box::new(verifier)))
     }
 
     /// A verifier that requires both `self` and `other` to verify.
@@ -231,7 +228,7 @@ pub enum SignatureDataVerifier<'a> {
 impl SignatureDataVerifier<'_> {
     /// Check the downloaded package against the signature, returning what
     /// verified it, if anything, or why it doesn't verify.
-    pub async fn finish(self) -> Result<Option<Verified>, FetchError> {
+    pub async fn finish(self) -> Result<Option<Verified>> {
         match self {
             Self::Noop => Ok(None),
             Self::Minisign(v) => v.finish().map(Some),

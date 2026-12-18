@@ -4,11 +4,10 @@ use std::{
     path::PathBuf,
 };
 
-use binstalk::errors::BinstallError;
+use binstalk::errors::{IoResultExt, Result, ResultExt, bail, message};
 use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::Manifests};
 use binstalk_types::TempDir;
 use home::cargo_home;
-use miette::{Result, WrapErr, bail};
 use tracing::debug;
 
 use crate::{args::Args, settings::Settings, ui::TimeInPrompts};
@@ -53,7 +52,9 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         debug!(path=?p, "install root from executable dir");
         (p, false)
     } else {
-        bail!("No install root found, provide one with --root or CARGO_INSTALL_ROOT");
+        bail!(message!(
+            "No install root found, provide one with --root or CARGO_INSTALL_ROOT"
+        ));
     };
 
     let (cargo_root, cargo_config) = if let Some(config) = cargo_config {
@@ -90,11 +91,13 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         debug!(path=?p, "install path from executable dir");
         (p, true)
     } else {
-        bail!("Could not determine installation path. Provide one with --install-path");
+        bail!(message!(
+            "Could not determine installation path. Provide one with --install-path"
+        ));
     };
 
-    fs::create_dir_all(&cargo_root).map_err(BinstallError::Io)?;
-    fs::create_dir_all(&install_path).map_err(BinstallError::Io)?;
+    fs::create_dir_all(&cargo_root).or_raise_io()?;
+    fs::create_dir_all(&install_path).or_raise_io()?;
 
     let manifests = if settings.track_installs && !custom_install_path {
         Some(Manifests::open_exclusive(&cargo_root)?)
@@ -108,8 +111,8 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     // some failure modes (e.g., out of space) before touching the existing
     // binaries. This directory will get cleaned up via RAII.
     let temp_dir = TempDir::with_prefix_in("cargo-binstall", &cargo_root)
-        .map_err(BinstallError::from)
-        .wrap_err("Creating a temporary directory failed.")?;
+        .or_raise_io()
+        .or_raise_simple_msg("Creating a temporary directory failed.")?;
 
     Ok(Init {
         cargo_config,

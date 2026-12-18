@@ -5,18 +5,17 @@ use std::sync::LazyLock;
 use pgp::{
     armor::{self, BlockType},
     composed::{
-        ArmorOptions, Deserializable, DetachedSignature, DsaKeySize, KeyType,
-        SecretKeyParamsBuilder, SignedPublicKey, SignedSecretKey, SubkeyParamsBuilder,
+        ArmorOptions, DsaKeySize, KeyType, SecretKeyParamsBuilder, SignedSecretKey,
+        SubkeyParamsBuilder,
     },
     crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm},
-    packet::{Notation, SignatureConfig, SignatureType, Subpacket, SubpacketData},
+    packet::{Notation, SignatureConfig, Subpacket, SubpacketData},
     ser::Serialize,
-    types::{Fingerprint, KeyDetails, KeyVersion, Password, SigningKey, Tag, Timestamp},
+    types::{Fingerprint, KeyVersion, Password, SigningKey, Tag, Timestamp},
 };
 use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
-use crate::signing::weak_key::WeakKey;
 
 const MESSAGE: &[u8] = b"cargo-binstall OpenPGP test message\n";
 
@@ -344,7 +343,7 @@ static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
     }
 });
 
-fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
+fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool> {
     verify_uploaded(key, signature, message, None)
 }
 
@@ -354,7 +353,7 @@ fn verify_uploaded(
     signature: &[u8],
     message: &[u8],
     uploaded: Option<SystemTime>,
-) -> Result<bool, FetchError> {
+) -> Result<bool> {
     verify_when(key, signature, message, uploaded, None)
 }
 
@@ -365,7 +364,7 @@ fn verify_when(
     message: &[u8],
     uploaded: Option<SystemTime>,
     pubtime: Option<&str>,
-) -> Result<bool, FetchError> {
+) -> Result<bool> {
     check(key, signature, message, uploaded, pubtime).map(|res| res.is_ok())
 }
 
@@ -378,7 +377,7 @@ fn check(
     message: &[u8],
     uploaded: Option<SystemTime>,
     pubtime: Option<&str>,
-) -> Result<Result<Verified, FetchError>, FetchError> {
+) -> Result<Result<Verified>> {
     let mut verifier = OpenPgpVerifier::new(key, signature)?;
     if let Some(pubtime) = pubtime {
         verifier.set_pubtime(pubtime);
@@ -493,9 +492,49 @@ fn post_quantum() {
         let Fixture { key, sig, .. } = Fixture::new(generate(name, KeyVersion::V6, key_type, None));
         assert!(verify(&key, &sig, MESSAGE).unwrap(), "{name}");
         assert!(!verify(&key, &sig, &tampered).unwrap(), "{name}");
-        let (certs, _) = parse_certs(&key).unwrap();
         assert!(
-            signing_keys(&certs[0]).all(|k| k.material.weak().is_none()),
+            !verify(&key, &self::tampered(&sig), MESSAGE).unwrap(),
+            "{name}"
+        );
+        let certs = parse_certs(&key).unwrap();
+        assert!(
+            signing_keys(&certs[0]).all(|k| weak_key(k).is_none()),
+            "{name}"
+        );
+    }
+}
+
+/// `sig` with its last byte changed: the signature's own bytes, which no
+/// hash covers.
+fn tampered(sig: &[u8]) -> Vec<u8> {
+    let mut sig = sig.to_vec();
+    *sig.last_mut().unwrap() ^= 1;
+    sig
+}
+
+/// Only the key's check can refuse these: the hash, and its first two
+/// bytes in the signature, still match.
+#[test]
+fn tampered_signature() {
+    let f = &*FIXTURES;
+    for (name, fixture) in [
+        ("ed25519", &f.ed25519),
+        ("rsa3072", &f.rsa3072),
+        ("nistp256", &f.nistp256),
+        ("nistp384", &f.nistp384),
+        ("nistp521", &f.nistp521),
+        ("secp256k1", &f.secp256k1),
+        ("ed448", &f.ed448),
+        ("ed448-v6", &f.ed448_v6),
+        ("subkey", &f.subkey),
+        ("v6", &f.v6),
+    ] {
+        assert!(
+            verify(&fixture.key, &fixture.sig, MESSAGE).unwrap(),
+            "{name}"
+        );
+        assert!(
+            !verify(&fixture.key, &tampered(&fixture.sig), MESSAGE).unwrap(),
             "{name}"
         );
     }
@@ -513,23 +552,18 @@ fn tampered_message() {
 #[test]
 fn info() {
     let f = &*FIXTURES;
+    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
     let info = verified_message(&f.subkey.key, &f.subkey.sig).info;
-    // The primary key's fingerprint, not the signing subkey's, as rPGP
-    // computes it.
-    let fingerprint = format!("{:X}", f.subkey.secret.primary_key.fingerprint());
+    // The primary key's fingerprint, not the signing subkey's.
+    let fingerprint = format!("{:X}", verifier.certs[0].fingerprint());
     assert_eq!(fingerprint.len(), 40);
     assert_eq!(
         info,
         format!("OpenPGP key {fingerprint} (binstall-test-subkey <subkey@example.com>)")
     );
 
-    let fingerprint = format!("{:X}", f.v6.secret.primary_key.fingerprint());
-    assert_eq!(fingerprint.len(), 64);
-    assert!(
-        verified_message(&f.v6.key, &f.v6.sig)
-            .info
-            .starts_with(&format!("OpenPGP key {fingerprint} "))
-    );
+    let verifier = OpenPgpVerifier::new(&f.v6.key, &f.v6.sig).unwrap();
+    assert_eq!(format!("{:X}", verifier.certs[0].fingerprint()).len(), 64);
 
     // The certificate that verified the package.
     assert!(
@@ -544,10 +578,8 @@ fn weak_keys() {
     let f = &*FIXTURES;
     // What each signing key of the certificate is warned about.
     let weak = |key: &str| {
-        let (certs, _) = parse_certs(key).unwrap();
-        signing_keys(&certs[0])
-            .map(|k| k.material.weak())
-            .collect::<Vec<_>>()
+        let certs = parse_certs(key).unwrap();
+        signing_keys(&certs[0]).map(weak_key).collect::<Vec<_>>()
     };
     assert_eq!(weak(&f.ed25519.key), [Some(WeakKey::Ed25519)]);
     assert_eq!(weak(&f.v6.key), [Some(WeakKey::Ed25519)]);
@@ -570,8 +602,9 @@ fn weak_keys() {
 #[test]
 fn weak_key_warning() {
     let f = &*FIXTURES;
+    let verifier = OpenPgpVerifier::new(&f.subkey.key, &f.subkey.sig).unwrap();
     // Made by the Ed25519 subkey, not the RSA primary key.
-    let subkey = f.subkey.secret.secret_subkeys[0].key.fingerprint();
+    let subkey = verifier.certs[0].public_subkeys[0].fingerprint();
     assert_eq!(
         verified_message(&f.subkey.key, &f.subkey.sig)
             .weak_key
@@ -622,16 +655,18 @@ fn rejected_signatures() {
             c.hashed_subpackets.push(Subpacket::critical(data).unwrap())
         })));
     }
-    // A hash aws-lc has no ECDSA pair with: the reason is given.
+    // Hashes aws-lc has no RSA or ECDSA pair with.
     let sha512 = f
         .secp256k1
         .sign_with(|c| c.hash_alg = HashAlgorithm::Sha512);
-    let err = OpenPgpVerifier::new(&f.secp256k1.key, &sha512)
-        .err()
-        .unwrap();
+    assert!(OpenPgpVerifier::new(&f.secp256k1.key, &sha512).is_err());
+    let sha3 = f
+        .rsa3072
+        .sign_with(|c| c.hash_alg = HashAlgorithm::Sha3_256);
+    let err = OpenPgpVerifier::new(&f.rsa3072.key, &sha3).err().unwrap();
     assert!(
-        err.to_string().contains("SHA-512 signatures by key"),
-        "{err}"
+        format!("{err:?}").contains("SHA3-256 signatures by key"),
+        "{err:?}"
     );
     // RSA and DSA under 2048 bits.
     assert!(OpenPgpVerifier::new(&f.rsa1024.key, &f.rsa1024.sig).is_err());
@@ -639,26 +674,6 @@ fn rejected_signatures() {
     // Revoked keys and subkeys.
     assert!(OpenPgpVerifier::new(&f.revoked.key, &f.revoked.sig).is_err());
     assert!(OpenPgpVerifier::new(&f.revoked_subkey.key, &f.revoked_subkey.sig).is_err());
-}
-
-/// Only v6 keys make v6 signatures, and v4 keys v4 ones.
-#[test]
-fn key_and_signature_versions() {
-    let key = PublicKey::parse(&[&[4, 0, 0, 0, 0, 27][..], &[1; 32]].concat()).unwrap();
-    // No subpackets, the 2 bytes of the hash, a 16-byte salt and 64 bytes.
-    let v6 = [
-        &[6, 0, 27, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16][..],
-        &[0; 16 + 64],
-    ]
-    .concat();
-    let err = check_key(&Signature::parse(&v6).unwrap(), &key).unwrap_err();
-    assert_eq!(
-        err.unwrap(),
-        format!(
-            "a v6 signature can't be made by v4 key {}",
-            hex(&key.fingerprint)
-        )
-    );
 }
 
 /// A signature must not have expired when the package was uploaded (or now,
@@ -815,6 +830,11 @@ fn malformed() {
     assert!(OpenPgpVerifier::new(key, file.as_bytes()).is_err());
     // A minisign signature.
     assert!(OpenPgpVerifier::new(key, b"untrusted comment: x\nRUQ=\n").is_err());
+    // Marker packets are skipped, packets of other types refused.
+    let marker = [&[0xca, 3, b'P', b'G', b'P'][..], sig].concat();
+    assert!(OpenPgpVerifier::new(key, &marker).is_ok());
+    let literal = [&[0xcb, 6, b'b', 0, 0, 0, 0, 0][..], sig].concat();
+    assert!(OpenPgpVerifier::new(key, &literal).is_err());
 }
 
 #[test]

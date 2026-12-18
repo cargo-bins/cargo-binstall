@@ -15,7 +15,7 @@
 //! [`actions/attest`]: https://github.com/actions/attest
 
 use aws_lc_rs::digest;
-use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiError, GhRelease};
+use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiErrorExt, GhRelease};
 use serde_json::Value;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
@@ -30,7 +30,8 @@ use super::{
     hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
-use crate::{FetchError, gh_api_rate_limit_wait};
+use crate::gh_api_rate_limit_wait;
+use binstalk_types::errors::{FrameExt, Result};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
 const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -70,7 +71,7 @@ impl GithubAttestationsVerifier {
 
     /// Verify the attestations of the data with `digest`, returning what
     /// attested it, or `None` if none is required and it has none.
-    async fn verify(&self, digest: &Sha256Hash) -> Result<Option<String>, FetchError> {
+    async fn verify(&self, digest: &Sha256Hash) -> Result<Option<String>> {
         let gh_api_client = &self.gh_api_client;
         // The fetcher's own client: GhApiClient is built from it.
         let client = gh_api_client.remote_client();
@@ -81,12 +82,10 @@ impl GithubAttestationsVerifier {
                 .get_attestations::<Value>(repo, &digest.to_hex(), self.is_repo_private)
                 .await
             {
-                Err(GhApiError::RateLimit { retry_after }) => {
-                    match gh_api_rate_limit_wait(retry_after) {
-                        Some(wait) => sleep(wait).await,
-                        None => break Err(GhApiError::RateLimit { retry_after }),
-                    }
-                }
+                Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
+                    Some(wait) => sleep(wait).await,
+                    None => break Err(err),
+                },
                 res => break res,
             }
         };
@@ -94,11 +93,12 @@ impl GithubAttestationsVerifier {
             Ok(bundles) => bundles,
             Err(err) if !self.required => {
                 warn!(
-                    "Failed to look up the GitHub attestations of the package, so they are not checked: {err}"
+                    "Failed to look up the GitHub attestations of the package, so they are not checked: {}",
+                    err.display_chain()
                 );
                 return Ok(None);
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         };
         if bundles.is_empty() {
             if !self.required {
@@ -118,7 +118,7 @@ impl GithubAttestationsVerifier {
                     " (or is private: that needs a GitHub token)"
                 }
             );
-            return Err(FetchError::MissingSignature);
+            return Err(crate::missing_signature());
         }
 
         // Only reported if no bundle is accepted: a repository can have other
@@ -140,7 +140,7 @@ impl GithubAttestationsVerifier {
             }
         }
 
-        Err(FetchError::invalid_signature(format_args!(
+        Err(crate::invalid_signature(&format_args!(
             "None of the {} GitHub attestations of the package is valid and made by {}/{}: {}",
             reasons.len(),
             repo.owner,
@@ -243,7 +243,7 @@ pub type GithubAttestationsDataVerifier<'a> = Hashing<'a, GithubAttestationsVeri
 impl GithubAttestationsDataVerifier<'_> {
     /// Look up the attestations of the data and verify them.
     /// `None` if none is required and the package has none.
-    pub async fn finish(self) -> Result<Option<Verified>, FetchError> {
+    pub async fn finish(self) -> Result<Option<Verified>> {
         let (verifier, digest) = self.into_parts();
         let attested_by = verifier.verify(&sha256(digest)).await?;
         Ok(attested_by.map(|info| Verified {

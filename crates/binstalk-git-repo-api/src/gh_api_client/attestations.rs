@@ -1,7 +1,8 @@
+use binstalk_types::errors::Result;
 use compact_str::format_compact;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use super::{GhApiError, GhRepo, common::issue_restful_api, remote};
+use super::{GhRepo, common::issue_restful_api, remote};
 
 #[derive(Deserialize)]
 struct Attestations<T> {
@@ -20,7 +21,7 @@ pub(super) async fn fetch_attestations_restful_api<T: DeserializeOwned>(
     GhRepo { owner, repo }: &GhRepo,
     sha256: &str,
     auth_token: Option<&str>,
-) -> Result<Vec<T>, GhApiError> {
+) -> Result<Vec<T>> {
     let subject_digest = format_compact!("sha256:{sha256}");
     let Attestations { attestations } = issue_restful_api(
         client,
