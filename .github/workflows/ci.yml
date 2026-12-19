@@ -560,6 +560,9 @@ jobs:
       - name: Run detect-targets in an arm64 container
         run: |
           set -exuo pipefail
+          # Registers QEMU's binfmt_misc handler for arm64 binaries in the
+          # host kernel, from a pinned image of docker/setup-qemu-action's
+          # default. Containers use the host kernel, so arm64 ones then run.
           docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
           curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-aarch64-unknown-linux-gnu.tgz | tar xz
           perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
@@ -588,7 +591,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: detect-targets-aarch64
-      - run: chmod +x detect-targets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-x86_64
+          path: x86_64
+      - run: chmod +x detect-targets x86_64/detect-targets
 
       # FEX-Emu, as on Asahi Linux or Snapdragon laptops: x86 binaries go
       # through binfmt_misc to FEXInterpreter, which finds x86_64 libraries
@@ -610,6 +617,14 @@ jobs:
           ./detect-targets | grep -x x86_64-unknown-linux-gnu
           [ "$(./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
           ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
+      # cargo-binstall itself can be an x86_64 build running under FEX.
+      - name: Check x86_64 binaries from x86_64 detect-targets under FEX-Emu
+        run: |
+          set -exuo pipefail
+          x86_64/detect-targets | grep -x x86_64-unknown-linux-gnu
+          [ "$(x86_64/detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          x86_64/detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
 
   detect-targets-android-check:
     needs: changed-files

@@ -44,7 +44,7 @@ use goblin::{
     },
 };
 use scroll::{
-    Pwrite, SizeWith,
+    IOwrite, Pwrite, SizeWith,
     ctx::{IntoCtx, SizeWith as _},
 };
 
@@ -163,7 +163,6 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     let mut libc = 0;
     if !glibc_versions.is_empty() {
         let (verneed_size, vernaux_size) = (Verneed::size_with(&le), Vernaux::size_with(&le));
-        verneed.resize(verneed_size + glibc_versions.len() * vernaux_size, 0);
         libc = add_str("libc.so.6");
         let need = Verneed {
             vn_version: VER_NEED_CURRENT,
@@ -172,7 +171,8 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
             vn_aux: verneed_size as u32,
             vn_next: 0,
         };
-        verneed.pwrite_with(need, 0, le).expect(FITS);
+        // Writes to a `Vec` can't fail.
+        verneed.iowrite_with(need, le).unwrap();
         for (i, version) in glibc_versions.iter().enumerate() {
             let last = i + 1 == glibc_versions.len();
             let aux = Vernaux {
@@ -182,9 +182,7 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
                 vna_name: add_str(version),
                 vna_next: if last { 0 } else { vernaux_size as u32 },
             };
-            verneed
-                .pwrite_with(aux, verneed_size + i * vernaux_size, le)
-                .expect(FITS);
+            verneed.iowrite_with(aux, le).unwrap();
         }
     }
     let verneed_off = (strtab_off + strtab.len()).next_multiple_of(8);
@@ -290,7 +288,7 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
 
 /// `Elf32_Verneed` and `Elf64_Verneed`, which are the same: the
 /// versions needed from one library.
-#[derive(Pwrite, SizeWith)]
+#[derive(IOwrite, SizeWith)]
 struct Verneed {
     vn_version: u16,
     vn_cnt: u16,
@@ -301,7 +299,7 @@ struct Verneed {
 
 /// `Elf32_Vernaux` and `Elf64_Vernaux`, which are the same: one version
 /// needed.
-#[derive(Pwrite, SizeWith)]
+#[derive(IOwrite, SizeWith)]
 struct Vernaux {
     vna_hash: u32,
     vna_flags: u16,
@@ -447,7 +445,7 @@ mod tests {
         };
         let le = scroll::LE;
         let (verneed_size, vernaux_size) = (Verneed::size_with(&le), Vernaux::size_with(&le));
-        let mut expected = vec![0; verneed_size + 2 * vernaux_size];
+        let mut expected = Vec::new();
         let verneed = Verneed {
             vn_version: VER_NEED_CURRENT,
             vn_cnt: 2,
@@ -455,7 +453,7 @@ mod tests {
             vn_aux: verneed_size as u32,
             vn_next: 0,
         };
-        expected.pwrite_with(verneed, 0, le).unwrap();
+        expected.iowrite_with(verneed, le).unwrap();
         for (i, version) in ["GLIBC_2.3", "GLIBC_2.16"].into_iter().enumerate() {
             let vernaux = Vernaux {
                 vna_hash: elf_hash(version),
@@ -464,9 +462,7 @@ mod tests {
                 vna_name: str_off(version),
                 vna_next: if i == 0 { vernaux_size as u32 } else { 0 },
             };
-            expected
-                .pwrite_with(vernaux, verneed_size + i * vernaux_size, le)
-                .unwrap();
+            expected.iowrite_with(vernaux, le).unwrap();
         }
         assert_eq!(&bytes[verneed_off..][..expected.len()], expected);
 

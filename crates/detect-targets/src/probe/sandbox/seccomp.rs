@@ -100,6 +100,8 @@ const fn calls_len(abis: &[Calls]) -> usize {
     len
 }
 
+/// A classic BPF instruction that doesn't jump. `BPF_K` in `code` says
+/// its operand is the constant `k`, rather than the X register (`BPF_X`).
 const fn stmt(code: u32, k: u32) -> sock_filter {
     sock_filter {
         code: code as u16,
@@ -109,10 +111,12 @@ const fn stmt(code: u32, k: u32) -> sock_filter {
     }
 }
 
+/// Load the 32-bit word at `offset` in [`seccomp_data`].
 const fn load(offset: usize) -> sock_filter {
     stmt(BPF_LD | BPF_W | BPF_ABS, offset as u32)
 }
 
+/// Return the verdict `k` for the call.
 const fn ret(k: u32) -> sock_filter {
     stmt(BPF_RET | BPF_K, k)
 }
@@ -144,14 +148,32 @@ const fn socket(nr: c_long) -> [sock_filter; SOCKET_LEN] {
     ]
 }
 
-/// The filter, empty if nothing is denied on this architecture.
-pub(super) static FILTER: [sock_filter; LEN] = {
+/// The filter, empty if nothing is denied on this architecture. For each
+/// `(arch, abis)` in [`DENIED`], it runs:
+///
+/// ```text
+/// if data.arch == arch {
+///     for calls in abis {
+///         if data.nr == calls.socket {
+///             return if data.args[0] as u32 == AF_UNIX { ALLOW } else { DENY };
+///         }
+///         for nr in calls.denied {
+///             if data.nr == nr { return DENY; }
+///         }
+///     }
+///     return ALLOW;
+/// }
+/// ```
+///
+/// and then `return ALLOW` for any other architecture.
+pub(super) const FILTER: [sock_filter; LEN] = {
     let mut filter = [ALLOW; LEN];
     let mut at = 0;
     let mut i = 0;
     while i < DENIED.len() {
         let (arch, abis) = DENIED[i];
-        // Past the load, the calls and the allow.
+        // `if data.arch == arch`, else skip the rest of this block: the
+        // load of `nr`, the checks of `abis` and the `return ALLOW`.
         filter[at] = load(offset_of!(seccomp_data, arch));
         filter[at + 1] = if_eq(arch, 1 + calls_len(abis) + 1);
         filter[at + 2] = load(offset_of!(seccomp_data, nr));
@@ -175,11 +197,11 @@ pub(super) static FILTER: [sock_filter; LEN] = {
             }
             j += 1;
         }
-        // The allow, already in place.
+        // `return ALLOW`, already in place.
         at += 1;
         i += 1;
     }
-    // Then the final allow, if any.
+    // Then the final `return ALLOW`, if any.
     assert!(at + 1 == LEN || LEN == 0);
     filter
 };
@@ -189,11 +211,13 @@ pub(super) fn install() -> io::Result<()> {
     if FILTER.is_empty() {
         return Ok(());
     }
+    // A constant, so this is a reference to read-only memory.
+    let filter: &'static [sock_filter] = &FILTER;
     let program = sock_fprog {
         len: LEN as u16,
-        filter: FILTER.as_ptr().cast_mut(),
+        filter: filter.as_ptr().cast_mut(),
     };
-    // SAFETY: the kernel copies the program, which only reads `FILTER`.
+    // SAFETY: the kernel copies the program, which only reads `filter`.
     let ret = unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
