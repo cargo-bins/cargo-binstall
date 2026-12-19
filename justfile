@@ -11,7 +11,7 @@ glibc-version := env_var_or_default("GLIBC_VERSION", "")
 use-auditable := env_var_or_default("JUST_USE_AUDITABLE", "")
 timings := env_var_or_default("JUST_TIMINGS", "")
 build-std := env_var_or_default("JUST_BUILD_STD", "")
-keep-unwind-tables := env_var_or_default("JUST_KEEP_UNWIND_TABLES", "")
+prebuilt-std := env_var_or_default("JUST_PREBUILT_STD", "")
 enable-h3 := env_var_or_default("JUST_ENABLE_H3", "")
 glibc-sysroot := env_var_or_default("JUST_GLIBC_SYSROOT", "")
 cargo-nextest-additional-args := env_var_or_default("CARGO_NEXTEST_ADDITIONAL_ARGS", "")
@@ -59,37 +59,45 @@ nightly-buildstd := if build-std != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else { "" }
 
-# Linux release builds leave out unwind tables to save size: with
-# `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
-# function through LTO, so std is built here too, on stable rustc with
-# `RUSTC_BOOTSTRAP=1` for `-Z build-std`. macOS release builds build std the
-# same way: Apple targets don't default to unwind tables, but the prebuilt std
-# is built to unwind, so this saves size there too. Set
-# JUST_KEEP_UNWIND_TABLES to build as before, e.g. if a new rustc breaks
-# build-std.
+# Release builds build std here, on stable rustc with `RUSTC_BOOTSTRAP=1`
+# for `-Z build-std`, so that std gets our release profile (opt-level z,
+# `panic = "abort"`, so no landing pads) instead of the prebuilt std's.
+# Set JUST_PREBUILT_STD to build as before, with the prebuilt std (and on
+# Linux with unwind tables), e.g. if a new rustc breaks build-std.
 #
-# What it costs: after a panic, RUST_BACKTRACE shows no frames (the
-# stripped binaries show no names anyway); debuggers still unwind with the
-# `.full` packages' debug info. RUSTC_BOOTSTRAP also has two side effects:
+# Linux release builds also leave out unwind tables to save size: with
+# `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
+# function through LTO. Apple targets don't default to unwind tables, so on
+# macOS building std is what removes them. Windows keeps them: its targets
+# require them (SEH, stack walking), and rustc refuses to turn them off.
+#
+# What it costs on Linux and macOS: after a panic, RUST_BACKTRACE shows no
+# frames (the stripped binaries show no names anyway, and std is built
+# without its `backtrace` feature, see below); debuggers still unwind with
+# the `.full` packages' debug info. RUSTC_BOOTSTRAP also has two side effects:
 # crates that probe the compiler (proc-macro2, anyhow, thiserror) use
 # unstable APIs, and `cfg(target_feature)` lists unstable target features
 # (on armv7, crypto-bigint then uses 64-bit words).
-no-unwind-tables := if nightly-buildstd != "" { ""
-    } else if keep-unwind-tables != "" { ""
-    } else if (cargo-profile / target-os) =~ "^release/(linux|macos)$" { "true"
+release-buildstd := if nightly-buildstd != "" { ""
+    } else if prebuilt-std != "" { ""
+    } else if (cargo-profile / target-os) =~ "^release/(linux|macos|windows)$" { "true"
     } else { "" }
+no-unwind-tables := if target-os == "windows" { "" } else { release-buildstd }
 
 # When std is built here, also:
-# - build it with only the optimize_for_size feature: smaller, slower code
-#   for sorting and number formatting/parsing. The explicit feature list
-#   leaves out std's default `backtrace` feature, so RUST_BACKTRACE does
-#   nothing.
+# - build it with the optimize_for_size feature: smaller, slower code for
+#   sorting and number formatting/parsing. The explicit feature list leaves
+#   out std's default `backtrace` feature on Linux and macOS, so
+#   RUST_BACKTRACE does nothing there. Windows keeps it: its unwind tables
+#   stay anyway, and its symbolizer (dbghelp, which finds names in the
+#   `.full` package's pdb) is part of Windows.
 # - trim paths: std's source paths go back to `/rustc/<hash>/library`
 #   (build-std otherwise embeds the builder's rustup path) and dependencies'
 #   to `/cargo/registry/<hash>/..`, also in compiler diagnostics.
-# JUST_KEEP_UNWIND_TABLES turns these off too.
-cargo-buildstd := if no-unwind-tables != "" {
-    " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
+# JUST_PREBUILT_STD turns these off too.
+std-features := if target-os == "windows" { "backtrace,optimize_for_size" } else { "optimize_for_size" }
+cargo-buildstd := if release-buildstd != "" {
+    " -Z build-std=std,panic_abort -Z build-std-features=" + std-features + " -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
 # Linux release builds link with rustup's rust-lld (see rust-lld below)
@@ -112,7 +120,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {
-        error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_KEEP_UNWIND_TABLES and JUST_BUILD_STD (in CI, also drop the gnu sysroot step and build gnu with cargo-zigbuild again)")
+        error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_PREBUILT_STD and JUST_BUILD_STD (in CI, also drop the gnu sysroot step and build gnu with cargo-zigbuild again)")
     } else { "true" }
 musl-lld-build := if (no-unwind-tables / target-libc / use-cargo-zigbuild) =~ "^true/musl/." { "true" } else { "" }
 lld-build := if glibc-sysroot-build != "" { "true" } else { musl-lld-build }
@@ -141,7 +149,7 @@ package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
 # info. A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT,
 # CC_<target_with_underscores>) of your own is replaced; CFLAGS and
 # TARGET_CFLAGS still apply.
-# JUST_KEEP_UNWIND_TABLES keeps them.
+# JUST_PREBUILT_STD keeps them.
 #
 # On armv7, also compile everything (std, our crates and the C dependencies)
 # to Thumb-2 instead of A32 instructions, which is much smaller. Every
@@ -167,11 +175,13 @@ cflags-lld := if glibc-sysroot-build != "" { " -fno-lto --sysroot=" + glibc-sysr
     } else if musl-lld-build != "" { " -fno-lto -fno-addrsig"
     } else { "" }
 cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld
-cargo-env := if no-unwind-tables != "" {
-    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if glibc-sysroot-build != "" {
-        "CC_" + replace(target, "-", "_") + "=clang "
-    } else { "" })
-} else { "" }
+cargo-env := if release-buildstd == "" { "" } else {
+    "env RUSTC_BOOTSTRAP=1 " + (if no-unwind-tables == "" { "" } else {
+        "CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if glibc-sysroot-build != "" {
+            "CC_" + replace(target, "-", "_") + "=clang "
+        } else { "" })
+    })
+}
 
 # which tool to use for compiling
 cargo-bin := cargo-env + (if use-auditable != "" {
@@ -283,19 +293,6 @@ rust-lld := if glibc-sysroot-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
 } else { "" }
 
-# ICF: link-time identical code folding
-#
-# On windows it works out of the box.
-rustc-icf := if for-release != "" {
-    if target-os == "windows" {
-        " -C link-arg=-Wl,--icf=safe"
-     } else {
-        ""
-    }
-} else {
-    ""
-}
-
 # rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
 # more before codegen. cc-rs then builds C as bitcode too (`-flto=thin`),
 # which saves little more but needs the C compiler's LLVM to be no newer
@@ -328,7 +325,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (rustc-unwind-tables) + (rustc-thumb) + (rustc-musl-static) + (rustc-llvm-args) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-unwind-tables) + (rustc-thumb) + (rustc-musl-static) + (rustc-llvm-args) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt
