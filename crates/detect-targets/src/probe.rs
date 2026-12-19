@@ -198,6 +198,8 @@ impl Probe {
             // path that is closed once the exec is done. Real binaries
             // run from disk, so check from disk before saying no.
             Ok(out) if !Self::exited_cleanly(&out) => {
+                // CI's detect-targets-qemu-container-test greps for
+                // "retrying from disk"; keep the two in sync.
                 #[cfg(feature = "tracing")]
                 debug!(
                     "probe {}: failed from a memfd ({:?}, stderr={:?}), retrying from disk",
