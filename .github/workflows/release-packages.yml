@@ -103,19 +103,17 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          n() { while IFS= read -r l; do echo "::notice title=diag::$l"; done; }
+          n() { echo "::notice title=diag::$1: $(tr '\n' ' ' | cut -c1-3000)"; }
           T=target/$CARGO_BUILD_TARGET/release
-          ls -la $T packages/prep 2>&1 | n
-          find target -name '*.lto' -maxdepth 6 2>&1 | head -20 | n
-          find target -path '*.lto/*' 2>&1 | head -20 | xargs ls -la 2>&1 | n
-          command -v dwarfdump 2>&1 | n
-          for d in $T/cargo-binstall.dSYM packages/prep/cargo-binstall.dSYM; do
-            echo "$d" | n
-            dwarfdump --debug-line "$d" 2>&1 | grep -c 'name:' | n
-            dwarfdump --debug-line "$d" 2>&1 | grep -m8 'name:\|include_dir\|error' | n
-            dwarfdump --debug-info "$d" 2>&1 | grep -m5 'DW_AT_name' | n
-          done
-          nm -ap $T/cargo-binstall 2>&1 | grep -m10 ' OSO ' | n
+          ls -la $T/cargo-binstall.dSYM/Contents/Resources/DWARF 2>&1 | n dsym
+          find target -name '*.lto' 2>&1 | head -20 | n ltodirs
+          find target -path '*.lto/*' -exec ls -la {} + 2>&1 | head -20 | n ltofiles
+          dwarfdump --debug-line $T/cargo-binstall.dSYM 2>&1 | grep -c 'name:' | n count
+          dwarfdump --debug-line $T/cargo-binstall.dSYM 2>&1 | grep 'name:' | sort | uniq -c | sort -rn | head -30 | n names
+          dwarfdump --debug-line $T/cargo-binstall.dSYM 2>&1 | grep -i -m3 'error\|warn' | n errs
+          dwarfdump --debug-info $T/cargo-binstall.dSYM 2>&1 | grep -A3 -m10 'DW_TAG_compile_unit' | grep DW_AT_name | n cus
+          nm -ap $T/cargo-binstall 2>&1 | grep ' OSO ' | head -20 | n oso
+          nm -ap $T/cargo-binstall 2>&1 | grep -c ' SO ' | n so
       - name: Report sizes
         shell: bash
         run: |
