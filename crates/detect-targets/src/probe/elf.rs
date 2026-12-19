@@ -159,10 +159,11 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
         strtab.extend(s.bytes().chain([0]));
         off
     };
+    let (verneed_size, vernaux_size) = (Verneed::size_with(&le), Vernaux::size_with(&le));
     let mut verneed = Vec::new();
     let mut libc = 0;
     if !glibc_versions.is_empty() {
-        let (verneed_size, vernaux_size) = (Verneed::size_with(&le), Vernaux::size_with(&le));
+        verneed.reserve_exact(verneed_size + glibc_versions.len() * vernaux_size);
         libc = add_str("libc.so.6");
         let need = Verneed {
             vn_version: VER_NEED_CURRENT,
@@ -171,8 +172,7 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
             vn_aux: verneed_size as u32,
             vn_next: 0,
         };
-        // Writes to a `Vec` can't fail.
-        verneed.iowrite_with(need, le).unwrap();
+        verneed.iowrite_with(need, le).expect(FITS);
         for (i, version) in glibc_versions.iter().enumerate() {
             let last = i + 1 == glibc_versions.len();
             let aux = Vernaux {
@@ -182,7 +182,7 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
                 vna_name: add_str(version),
                 vna_next: if last { 0 } else { vernaux_size as u32 },
             };
-            verneed.iowrite_with(aux, le).unwrap();
+            verneed.iowrite_with(aux, le).expect(FITS);
         }
     }
     let verneed_off = (strtab_off + strtab.len()).next_multiple_of(8);

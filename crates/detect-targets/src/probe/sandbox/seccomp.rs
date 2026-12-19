@@ -7,6 +7,11 @@
 //!
 //! `socketcall`, which some 32-bit ABIs have, is denied outright, as its
 //! arguments are in memory: there, a probe calling it gets no socket.
+//!
+//! The probe may itself be emulated, as may we. qemu-user refuses to
+//! install a filter (EINVAL), so its probes run without one. FEX-Emu
+//! emulates seccomp with the emulated architecture's call numbers and
+//! `AUDIT_ARCH_*`, which is what [`DENIED`] is keyed by.
 
 use std::{io, mem::offset_of};
 
@@ -166,7 +171,7 @@ const fn socket(nr: c_long) -> [sock_filter; SOCKET_LEN] {
 /// ```
 ///
 /// and then `return ALLOW` for any other architecture.
-pub(super) const FILTER: [sock_filter; LEN] = {
+pub(super) const FILTER: &[sock_filter] = &{
     let mut filter = [ALLOW; LEN];
     let mut at = 0;
     let mut i = 0;
@@ -211,13 +216,11 @@ pub(super) fn install() -> io::Result<()> {
     if FILTER.is_empty() {
         return Ok(());
     }
-    // A constant, so this is a reference to read-only memory.
-    let filter: &'static [sock_filter] = &FILTER;
     let program = sock_fprog {
         len: LEN as u16,
-        filter: filter.as_ptr().cast_mut(),
+        filter: FILTER.as_ptr().cast_mut(),
     };
-    // SAFETY: the kernel copies the program, which only reads `filter`.
+    // SAFETY: the kernel copies the program, which only reads `FILTER`.
     let ret = unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
