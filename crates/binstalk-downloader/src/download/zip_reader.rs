@@ -10,6 +10,12 @@
 //! (`async_zip` also rejects zip-in-comment and a central directory not bound
 //! to the end record). Any disagreement is an error.
 //!
+//! Symlinks are only known from the central directory (unix mode), so
+//! entries small enough to be one are held in memory until then, and visited
+//! once the archive is known to be valid. Larger ones are visited as they
+//! arrive, as regular files, and an archive turning one of those into a
+//! symlink is rejected.
+//!
 //! What the visitor does not read of an entry is read here, to check it, like
 //! the tar reader does, up to [`MAX_SKIPPED`] bytes in all.
 
@@ -32,7 +38,19 @@ use binstalk_types::{
     errors::{Error, Exn, IntoExn, Result, ResultExt, bail, from_io},
     message,
 };
-use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, copy, sink};
+use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor, copy, sink};
+
+/// The longest symlink target, `PATH_MAX` on Linux (it is 1024 on macOS).
+pub(super) const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
+
+/// How much memory the entries held until the central directory may take,
+/// so that a small archive of many entries that each decompress to
+/// [`MAX_LINK_TARGET`] cannot exhaust it.
+pub(super) const MAX_HELD: usize = if cfg!(test) {
+    1 << 21 // 2 MiB, more than ExtractDir::MAX_FILES empty files take
+} else {
+    1 << 26 // 64 MiB
+};
 
 /// How much the entries, or what of them, that the visitor does not read may
 /// decompress to in all. They are only read to get past and check them.
@@ -42,31 +60,64 @@ pub(super) const MAX_SKIPPED: u64 = if cfg!(test) {
     1 << 31 // 2 GiB
 };
 
-/// One entry of a zip archive, as its local file header describes it, and
-/// its content.
+const S_IFMT: u32 = 0o170_000;
+const S_IFLNK: u32 = 0o120_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZipEntryType {
+    Regular,
+    Directory,
+    /// Its content is the target.
+    Symlink,
+}
+
+/// One entry of a zip archive, and its decompressed content.
 pub(super) struct ZipEntry<'a> {
-    raw_name: Vec<u8>,
-    name: Option<String>,
+    raw_name: &'a [u8],
+    name: Option<&'a str>,
+    entry_type: ZipEntryType,
     content: &'a mut (dyn AsyncRead + Unpin + Send),
+    /// How much of `content` the visitor read.
     read: u64,
-    limit: u64,
 }
 
 impl ZipEntry<'_> {
     /// The name, if it is UTF-8 by the archive's own account.
     pub(super) fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.name
     }
 
     /// The name, for messages.
     pub(super) fn display_name(&self) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(&self.raw_name)
+        String::from_utf8_lossy(self.raw_name)
+    }
+
+    pub(super) fn entry_type(&self) -> ZipEntryType {
+        self.entry_type
     }
 }
 
-/// The decompressed content, ending after one byte more than the local file
-/// header says, which [`read_zip`] then rejects.
 impl AsyncRead for ZipEntry<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut *self.content).poll_read(cx, buf))?;
+        self.read += n as u64;
+        Poll::Ready(Ok(n))
+    }
+}
+
+/// The decompressed content of an entry as it arrives, ending after one byte
+/// more than `limit`, which [`read_zip`] then rejects.
+struct Content<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Content<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -77,7 +128,7 @@ impl AsyncRead for ZipEntry<'_> {
         let coop = ready!(tokio::task::coop::poll_proceed(cx));
         let left = self.limit.saturating_add(1) - self.read;
         let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let n = ready!(Pin::new(&mut *self.content).poll_read(cx, &mut buf[..len]))?;
+        let n = ready!(Pin::new(&mut self.inner).poll_read(cx, &mut buf[..len]))?;
         coop.made_progress();
         self.read += n as u64;
         Poll::Ready(Ok(n))
@@ -86,8 +137,14 @@ impl AsyncRead for ZipEntry<'_> {
 
 /// What to do with each entry of [`read_zip`].
 pub(super) trait ZipVisitor: Send {
-    /// Called once per entry, in the order of the archive.
+    /// Called once per entry.
     fn visit(&mut self, entry: &mut ZipEntry<'_>) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// An entry held until the central directory.
+struct Held {
+    name: Option<String>,
+    data: Vec<u8>,
 }
 
 /// What [`read_zip`] has checked of one local entry.
@@ -97,6 +154,9 @@ struct Local {
     crc32: u32,
     compressed_size: u64,
     uncompressed_size: u64,
+    held: Option<Held>,
+    /// Visited as a regular file already.
+    visited: bool,
 }
 
 /// An error of `async_zip`, with an error of the download it read from
@@ -108,16 +168,44 @@ fn zip_error(err: ZipError) -> Error {
     }
 }
 
-/// Read the zip archive `reader` streams, handing each entry to `visitor` as
-/// it arrives, and give back the unix mode of each, from the central
-/// directory, in the order they were visited, once the whole archive is
-/// known to be valid.
+/// Read the zip archive `reader` streams, handing each entry to `visitor`:
+/// directories and larger files as they arrive, and the entries held until
+/// the central directory once the whole archive is known to be valid.
 pub(super) async fn read_zip(
     mut reader: impl AsyncBufRead + Unpin + Send,
     visitor: &mut impl ZipVisitor,
-) -> Result<Vec<Option<u32>>> {
+) -> Result<()> {
     let (locals, cd_offset) = read_local_entries(&mut reader, visitor).await?;
-    check_central_directory(&mut reader, cd_offset, locals).await
+    let modes = check_central_directory(&mut reader, cd_offset, &locals).await?;
+
+    let is_symlink = |mode: Option<u32>| mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
+    for ((_, local), mode) in locals.iter().zip(&modes) {
+        if local.visited && is_symlink(*mode) {
+            bail!(message!(
+                "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
+                String::from_utf8_lossy(&local.name)
+            ));
+        }
+    }
+    for ((_, local), mode) in locals.into_iter().zip(modes) {
+        let Some(Held { name, data }) = local.held else {
+            continue;
+        };
+        visitor
+            .visit(&mut ZipEntry {
+                raw_name: &local.name,
+                name: name.as_deref(),
+                entry_type: if is_symlink(mode) {
+                    ZipEntryType::Symlink
+                } else {
+                    ZipEntryType::Regular
+                },
+                content: &mut Cursor::new(data),
+                read: 0,
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 /// Read every entry from its local file header, verifying its CRC32 and
@@ -130,6 +218,7 @@ async fn read_local_entries(
 ) -> Result<(Vec<(u64, Local)>, u64)> {
     let mut locals = Vec::new();
     let mut skipped = 0;
+    let mut held_size = 0;
 
     let mut zip = ZipFileReader::new(reader);
     let cd_offset = loop {
@@ -159,10 +248,11 @@ async fn read_local_entries(
         let header_size = header.uncompressed_size();
         let header_compressed_size = header.compressed_size();
         let data_descriptor = header.data_descriptor();
-        let mut content = ZipEntry {
-            raw_name: header.filename().as_bytes().to_vec(),
-            name: header.filename().as_str().ok().map(str::to_owned),
-            content: entry.reader_mut(),
+        let raw_name = header.filename().as_bytes().to_vec();
+        let utf8_name = header.filename().as_str().ok().map(str::to_owned);
+        let name = String::from_utf8_lossy(&raw_name).into_owned();
+        let mut content = Content {
+            inner: entry.reader_mut(),
             read: 0,
             // What the entry may decompress to before it is known to be
             // wrong.
@@ -173,31 +263,79 @@ async fn read_local_entries(
             },
         };
 
-        visitor.visit(&mut content).await?;
-        let name = content.display_name().into_owned();
+        let mut held = None;
+        let mut visited = false;
+        // How much of the entry was used, by the visitor or to hold it.
+        let used;
+        if raw_name.ends_with(b"/") {
+            if content.read(&mut [0]).await.into_exn()? != 0 {
+                bail!(message!("zip directory {name} has content"));
+            }
+            visitor
+                .visit(&mut ZipEntry {
+                    raw_name: &raw_name,
+                    name: utf8_name.as_deref(),
+                    entry_type: ZipEntryType::Directory,
+                    content: &mut content,
+                    read: 0,
+                })
+                .await?;
+            used = 0;
+        } else {
+            let mut head = Vec::with_capacity(MAX_LINK_TARGET as usize + 1);
+            (&mut content)
+                .take(MAX_LINK_TARGET + 1)
+                .read_to_end(&mut head)
+                .await
+                .into_exn()?;
+            if head.len() as u64 <= MAX_LINK_TARGET {
+                // It may be a symlink.
+                head.shrink_to_fit();
+                held_size += size_of::<Local>()
+                    + head.capacity()
+                    + raw_name.len()
+                    + utf8_name.as_ref().map_or(0, String::len);
+                if held_size > MAX_HELD {
+                    bail!(message!(
+                        "zip archive has more small entries than can be held until its central directory"
+                    ));
+                }
+                used = head.len() as u64;
+                held = Some(Held {
+                    name: utf8_name,
+                    data: head,
+                });
+            } else {
+                visited = true;
+                let mut entry = ZipEntry {
+                    raw_name: &raw_name,
+                    name: utf8_name.as_deref(),
+                    entry_type: ZipEntryType::Regular,
+                    content: &mut Cursor::new(head).chain(&mut content),
+                    read: 0,
+                };
+                visitor.visit(&mut entry).await?;
+                used = entry.read;
+            }
+        }
 
-        let visited = content.read;
         let left = MAX_SKIPPED - skipped;
         copy((&mut content).take(left + 1), &mut sink())
             .await
             .into_exn()?;
-        let drained = content.read - visited;
-        if drained > left {
+        let unused = content.read - used;
+        if unused > left {
             bail!(message!(
                 "zip entries decompress to more than {MAX_SKIPPED} bytes that are not extracted, at {name}"
             ));
         }
-        skipped += drained;
+        skipped += unused;
         if content.read > content.limit {
             bail!(message!(
                 "zip entry {name} is larger than its local file header says"
             ));
         }
-        let ZipEntry {
-            raw_name,
-            read: size,
-            ..
-        } = content;
+        let size = content.read;
 
         let reader = entry.reader_mut();
         let compressed_size = reader.bytes_read();
@@ -249,6 +387,8 @@ async fn read_local_entries(
                 crc32,
                 compressed_size,
                 uncompressed_size: size,
+                held,
+                visited,
             },
         ));
     };
@@ -260,16 +400,15 @@ async fn read_local_entries(
 async fn check_central_directory(
     reader: &mut (impl AsyncBufRead + Unpin + Send),
     cd_offset: u64,
-    locals: Vec<(u64, Local)>,
+    locals: &[(u64, Local)],
 ) -> Result<Vec<Option<u32>>> {
-    let num_locals = locals.len();
     // The offsets only grow as the archive is read.
     let mut by_offset: HashMap<_, _> = locals
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(index, (offset, local))| (offset, (index, local)))
+        .map(|(index, (offset, local))| (*offset, (index, local)))
         .collect();
-    let mut modes = vec![None; num_locals];
+    let mut modes = vec![None; locals.len()];
 
     let mut num_entries = 0;
     let mut cd = CentralDirectoryReader::new(reader, cd_offset);

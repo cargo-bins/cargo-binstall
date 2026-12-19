@@ -2,11 +2,6 @@
 //!
 //! Since zip implementations disagree on which of two entries with the same
 //! name wins, such archives are rejected too.
-//!
-//! Symlinks are only known from the central directory (unix mode). Entries
-//! small enough to be one are held in memory until then; longer ones are
-//! extracted as they arrive, and an archive turning one of those into a
-//! symlink is rejected.
 
 use std::{
     collections::HashSet,
@@ -17,88 +12,41 @@ use binstalk_types::{
     errors::{IntoExn, Result, bail},
     message,
 };
-use futures_util::io::{AsyncBufRead, AsyncReadExt, Cursor};
+use futures_util::io::{AsyncBufRead, AsyncReadExt};
 use tracing::warn;
 
 use super::{
     TooManyFiles,
     async_fs::AsyncFs,
     extract_fs::{EntryName, ExtractDir, ExtractFs},
-    zip_reader::{ZipEntry, ZipVisitor, read_zip},
+    zip_reader::{ZipEntry, ZipEntryType, ZipVisitor, read_zip},
 };
 
-/// The longest symlink target, `PATH_MAX` on Linux (it is 1024 on macOS).
-const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
-
-/// How much of the small entries may be held in memory until the central
-/// directory is reached, so that a small archive of many entries that each
-/// decompress to [`MAX_LINK_TARGET`] cannot exhaust memory.
-/// That is still more than [`ExtractDir::MAX_FILES`](super::ExtractDir::MAX_FILES)
-/// entries of that size.
-const MAX_PENDING: usize = if cfg!(test) {
-    1 << 16 // 64 KiB
-} else {
-    1 << 26 // 64 MiB
-};
-
-const S_IFMT: u32 = 0o170_000;
-const S_IFLNK: u32 = 0o120_000;
-
-/// What became of an entry as it arrived.
-enum Output {
-    /// Skipped, or a directory.
-    Nothing,
-    /// Extracted as a regular file.
-    Written(EntryName),
-    /// Held until the central directory tells whether it is a symlink.
-    Pending(EntryName, Vec<u8>),
-}
-
-/// Extracts each entry as it arrives.
+/// Extracts each entry as it is visited.
 struct Extractor<'f, F> {
     fs: &'f mut AsyncFs<F>,
     names: HashSet<EntryName>,
     files: u32,
-    pending: usize,
-    /// One for each entry visited.
-    outputs: Vec<Output>,
 }
 
 impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
     async fn visit(&mut self, entry: &mut ZipEntry<'_>) -> Result<()> {
-        let output = self.extract(entry).await?;
-        self.outputs.push(output);
-        Ok(())
-    }
-}
-
-impl<F: ExtractFs + Send + 'static> Extractor<'_, F> {
-    async fn extract(&mut self, entry: &mut ZipEntry<'_>) -> Result<Output> {
         let Some(name) = entry.name() else {
             warn!(
                 "Skip zip entry {} with a non-UTF-8 name, report to packager please",
                 entry.display_name()
             );
-            return Ok(Output::Nothing);
+            return Ok(());
         };
-        let is_dir = name.ends_with('/');
         let Some(name) = EntryName::new(Path::new(name)) else {
-            return Ok(Output::Nothing);
+            return Ok(());
         };
 
-        if is_dir {
-            if entry.read(&mut [0]).await.into_exn()? != 0 {
-                bail!(message!(
-                    "zip directory {} has content",
-                    name.as_path().display()
-                ));
-            }
-            self.fs.create_dir(name).await?;
-            return Ok(Output::Nothing);
+        let entry_type = entry.entry_type();
+        if entry_type == ZipEntryType::Directory {
+            return self.fs.create_dir(name).await;
         }
 
-        // Checked here already, so that an archive of too many entries fails
-        // before they are all held.
         self.files += 1;
         if self.files > ExtractDir::MAX_FILES.get() {
             bail!(TooManyFiles {
@@ -112,26 +60,24 @@ impl<F: ExtractFs + Send + 'static> Extractor<'_, F> {
             ));
         }
 
-        let mut head = Vec::with_capacity(MAX_LINK_TARGET as usize + 1);
-        (&mut *entry)
-            .take(MAX_LINK_TARGET + 1)
-            .read_to_end(&mut head)
-            .await
-            .into_exn()?;
-        if head.len() as u64 <= MAX_LINK_TARGET {
-            head.shrink_to_fit();
-            self.pending += head.capacity() + name.as_path().as_os_str().len();
-            if self.pending > MAX_PENDING {
-                bail!(message!(
-                    "zip archive has more small entries than can be held until its central directory"
-                ));
+        match entry_type {
+            ZipEntryType::Symlink => {
+                let mut target = Vec::new();
+                entry.read_to_end(&mut target).await.into_exn()?;
+                match path_from_bytes(target) {
+                    Some(target) => {
+                        if let Some(target) = name.resolve(&target) {
+                            self.fs.symlink(name, target).await?;
+                        }
+                    }
+                    None => warn!(
+                        "Skip zip symlink {} with invalid target",
+                        name.as_path().display()
+                    ),
+                }
+                Ok(())
             }
-            Ok(Output::Pending(name, head))
-        } else {
-            self.fs
-                .write_file(name.clone(), Cursor::new(head).chain(entry))
-                .await?;
-            Ok(Output::Written(name))
+            _ => self.fs.write_file(name, entry).await,
         }
     }
 }
@@ -145,38 +91,8 @@ pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
         fs,
         names: HashSet::new(),
         files: 0,
-        pending: 0,
-        outputs: Vec::new(),
     };
-    let modes = read_zip(reader, &mut extractor).await?;
-    let Extractor { fs, outputs, .. } = extractor;
-    debug_assert_eq!(outputs.len(), modes.len());
-
-    // The archive is valid, now extract what had to wait for it.
-    for (output, mode) in outputs.into_iter().zip(modes) {
-        let is_symlink = mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
-        match output {
-            Output::Written(name) if is_symlink => bail!(message!(
-                "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
-                name.as_path().display()
-            )),
-            Output::Pending(name, data) if !is_symlink => fs.write_data(name, data.into()).await?,
-            Output::Pending(name, data) => match path_from_bytes(data) {
-                Some(target) => {
-                    if let Some(target) = name.resolve(&target) {
-                        fs.symlink(name, target).await?;
-                    }
-                }
-                None => warn!(
-                    "Skip zip symlink {} with invalid target",
-                    name.as_path().display()
-                ),
-            },
-            Output::Nothing | Output::Written(_) => (),
-        }
-    }
-
-    Ok(())
+    read_zip(reader, &mut extractor).await
 }
 
 #[cfg(unix)]
@@ -201,6 +117,7 @@ mod tests {
     use binstalk_types::TempDir;
 
     use super::*;
+    use crate::download::zip_reader::{MAX_HELD, MAX_LINK_TARGET, MAX_SKIPPED};
     use crate::download::{
         ExtractedFiles, UnpackLimit,
         extract_fs::{
@@ -705,15 +622,13 @@ mod tests {
     }
 
     #[test]
-    fn too_many_files_fail_while_streaming() {
+    fn too_many_files_fail() {
         use binstalk_types::errors::FrameExt;
 
         let entries: Vec<_> = (0..=ExtractDir::MAX_FILES.get())
             .map(|n| TestEntry::file(&n.to_string(), b""))
             .collect();
-        let mut zip = build_zip(&entries);
-        // Cut off before the central directory: the limit is hit first.
-        zip.truncate(field_offset(&zip, b"PK\x01\x02", 0));
+        let zip = build_zip(&entries);
 
         let err = Sandbox::new().extract_raw(&zip).unwrap_err();
         assert!(
@@ -737,7 +652,7 @@ mod tests {
 
     #[test]
     fn entries_not_extracted_are_bounded_too() {
-        let data = vec![0; super::super::zip_reader::MAX_SKIPPED as usize / 2];
+        let data = vec![0; MAX_SKIPPED as usize / 2];
         let sb = Sandbox::new();
 
         let files = sb
@@ -752,7 +667,8 @@ mod tests {
         let zip = build_zip(&[
             TestEntry::file("../a", &data),
             TestEntry::file("../b", &data),
-            TestEntry::file("../c", b"x"),
+            // Too large to be held until the central directory.
+            TestEntry::file("../c", &[0; MAX_LINK_TARGET as usize + 1]),
         ]);
         let err = extract_err(&Sandbox::new(), &zip);
         assert!(err.contains("zip entries decompress to more than"), "{err}");
@@ -761,7 +677,7 @@ mod tests {
     #[test]
     fn small_entries_held_in_memory_are_bounded() {
         let data = [0; MAX_LINK_TARGET as usize];
-        let entries: Vec<_> = (0..MAX_PENDING / data.len() + 1)
+        let entries: Vec<_> = (0..MAX_HELD / data.len() + 1)
             .map(|n| TestEntry::file(&n.to_string(), &data))
             .collect();
 
@@ -769,8 +685,10 @@ mod tests {
         assert!(sb.extract(&entries).is_err());
         sb.assert_out_is_empty();
 
-        // Just under the limit is fine.
-        let files = sb.extract(&entries[..entries.len() - 2]).unwrap();
+        // Under the limit, with what each entry takes besides, is fine.
+        let files = sb
+            .extract(&entries[..MAX_HELD / (data.len() + 256)])
+            .unwrap();
         assert_eq!(read(&files, "0"), data);
     }
 
