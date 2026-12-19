@@ -177,14 +177,16 @@ fn verify(key: &KeyData, message: &[u8], signature: &Signature) -> Option<()> {
                 EcdsaCurve::NistP384 => (&ECDSA_P384_SHA384_FIXED, 48),
                 EcdsaCurve::NistP521 => (&ECDSA_P521_SHA512_FIXED, 66),
             };
-            let mut fixed = vec![0; 2 * size];
-            let (r, s) = fixed.split_at_mut(size);
+            // Room for the largest, P-521.
+            let mut fixed = [0; 2 * 66];
+            let fixed = &mut fixed[..2 * size];
             let mut reader = Decoder::from_bytes(sig).ok()?;
-            reader.read_mpint_bytes(r).ok()?;
-            reader.read_mpint_bytes(s).ok()?;
+            for int in fixed.chunks_exact_mut(size) {
+                reader.read_mpint_bytes(int).ok()?;
+            }
             reader.finish(()).ok()?;
             UnparsedPublicKey::new(algorithm, key.as_sec1_bytes())
-                .verify(message, &fixed)
+                .verify(message, fixed)
                 .ok()
         }
         (KeyData::Rsa(key), Algorithm::Rsa { hash }) => {

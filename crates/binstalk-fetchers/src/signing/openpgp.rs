@@ -25,13 +25,11 @@ use httpdate::HttpDate;
 use itertools::Itertools;
 use pgp::{
     armor::Dearmor,
-    composed::{
-        Deserializable, DetachedSignature, PacketBodyReader, SignedPublicKey, SignedPublicSubKey,
-    },
+    composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey},
     crypto::hash::HashAlgorithm,
     errors::Error,
     packet::{
-        Packet, PacketHeader, PublicKey, PublicSubkey, Signature, SignatureType, SignatureVersion,
+        Packet, PacketParser, PublicKey, PublicSubkey, Signature, SignatureType, SignatureVersion,
         SignatureVersionSpecific, SubpacketType, Trust, UserAttribute, UserId,
     },
     ser::Serialize,
@@ -458,21 +456,15 @@ fn parse_signatures(data: &[u8]) -> Result<Vec<Signature>, String> {
 /// detached signature holds. rPGP's parses every packet type (secret keys,
 /// encrypted data, ...), and as the input picks the type, LTO has to keep
 /// them all.
-fn packets(mut data: &[u8]) -> impl Iterator<Item = pgp::errors::Result<Packet>> + '_ {
+fn packets(data: &[u8]) -> impl Iterator<Item = pgp::errors::Result<Packet>> + '_ {
+    let mut parser = PacketParser::new(data);
     std::iter::from_fn(move || {
         loop {
-            let header = match PacketHeader::try_from_reader(&mut data) {
-                Ok(header) => header,
-                Err(err) => {
-                    let eof = err.kind() == std::io::ErrorKind::UnexpectedEof;
-                    data = &[];
-                    return (!eof).then(|| Err(err.into()));
-                }
-            };
-            let mut body = match PacketBodyReader::new(header, &mut data) {
+            let mut body = match parser.next_ref()? {
                 Ok(body) => body,
-                Err(err) => return Some(Err(err.into())),
+                Err(err) => return Some(Err(err)),
             };
+            let header = body.packet_header();
             let packet = match header.tag() {
                 Tag::PublicKey => {
                     Some(PublicKey::try_from_reader(header, &mut body).map(Into::into))
