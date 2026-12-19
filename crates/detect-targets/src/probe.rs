@@ -50,7 +50,8 @@ mod memfd;
 mod sandbox;
 mod table;
 
-use elf::{Class, ElfSpec, Endian};
+pub(crate) use elf::GlibcVersions;
+use elf::{Class, ElfSpec, Endian, Linking};
 use memfd::SealedExecutable;
 
 /// A loader probe attesting one Rust target triple.
@@ -104,20 +105,20 @@ impl Probe {
         interp: &str,
     ) -> bool {
         let spec = &self.spec;
-        (spec.class == Class::Elf64) == is_64
-            && (spec.endian == Endian::Little) == little_endian
+        (spec.format.class() == Class::Elf64) == is_64
+            && (spec.format.endian() == Endian::Little) == little_endian
             && spec.e_machine == e_machine
             && spec.interp == interp
     }
 
     /// The synthesized dynamically-linked probe executable.
     pub fn synthesize(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, true, &[])
+        elf::synthesize(&self.spec, Linking::Dynamic)
     }
 
     /// The synthesized static probe executable (no `PT_INTERP`).
     pub fn synthesize_static(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, false, &[])
+        elf::synthesize(&self.spec, Linking::Static)
     }
 
     /// Run the dynamically-linked probe executable.
@@ -160,9 +161,9 @@ impl Probe {
     /// a failure caused by running from a memfd never names a version.
     pub(crate) fn run_needing(
         &self,
-        glibc_versions: &[&str],
+        glibc_versions: &GlibcVersions,
     ) -> impl Future<Output = io::Result<io::Result<Output>>> {
-        let executable = elf::synthesize(&self.spec, true, glibc_versions);
+        let executable = elf::synthesize(&self.spec, Linking::NeedingGlibc(glibc_versions));
         self.output(executable, true)
     }
 
