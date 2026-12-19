@@ -180,8 +180,8 @@ cflags-thumb := if thumb == "" { ""
 # to their symbol table, which rust-lld's `--icf=safe` warns about once per
 # object and then ignores, so musl builds leave the section out; ICF still
 # leaves C functions alone either way.
-cflags-lld := if glibc-sysroot-build != "" { " -fno-lto --sysroot=" + glibc-sysroot
-    } else if musl-lld-build != "" { " -fno-lto -fno-addrsig"
+cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
+    } else if musl-lld-build != "" { " -flto -fno-addrsig"
     } else if macos-lld-build != "" { " -fno-lto"
     } else { "" }
 cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld
