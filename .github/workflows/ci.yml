@@ -568,7 +568,11 @@ jobs:
               --mount src="$PWD",dst=/work,type=bind -w /work \
               ubuntu:24.04 "$@"
           }
-          [ "$(run ./detect-targets | head -n2)" = "$(printf 'aarch64-unknown-linux-gnu\naarch64-unknown-linux-musl')" ]
+          run ./detect-targets > targets 2> log
+          [ "$(head -n2 targets)" = "$(printf 'aarch64-unknown-linux-gnu\naarch64-unknown-linux-musl')" ]
+          # QEMU prints notes on stdout for memfd programs, which mustn't
+          # count as a failed probe.
+          if grep 'retrying from disk' log; then exit 1; fi
           [ "$(run ./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
           run ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
 

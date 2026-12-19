@@ -221,10 +221,13 @@ impl Probe {
         }
     }
 
-    /// The stub only ever calls exit_group(0); any output or unclean
-    /// exit is the loader complaining.
+    /// The stub only ever calls exit_group(0); an unclean exit or
+    /// anything on stderr is the loader complaining. Stdout isn't read:
+    /// emulators print notes there, e.g. QEMU 10.2.3 and later "Could not
+    /// resolve /proc/self/fd/N" for a memfd, while still running the
+    /// probe.
     fn exited_cleanly(out: &Output) -> bool {
-        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty()
+        out.status.success() && out.stderr.is_empty()
     }
 
     fn classify(&self, result: io::Result<Output>) -> ProbeResult {
@@ -232,10 +235,9 @@ impl Probe {
             Ok(out) => {
                 #[cfg(feature = "tracing")]
                 debug!(
-                    "probe {}: status={:?}, stdout={:?}, stderr={:?}",
+                    "probe {}: status={:?}, stderr={:?}",
                     self.target,
                     out.status,
-                    String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
                 if Self::exited_cleanly(&out) {
@@ -361,7 +363,7 @@ fn spawn(prog: &Path) -> io::Result<Child> {
     let mut command = Command::new(prog);
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         // The probe runs in a session of its own, so Ctrl-C doesn't reach
         // it.
@@ -441,6 +443,7 @@ mod tests {
 
         let script = String::from(
             "#!/bin/sh\n\
+             exec >&2\n\
              grep -E '^(NoNewPrivs|Seccomp_filters|CapInh|CapPrm|CapEff|CapAmb):' /proc/self/status\n\
              ls -l /proc/self/fd/ | grep -q inherited && echo leaked\n\
              exit 0\n",
@@ -449,8 +452,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.contains("NoNewPrivs:\t1"), "{stdout}");
+        // The probe's stdout is /dev/null, so the script reports on stderr.
+        let report = String::from_utf8(out.stderr).unwrap();
+        assert!(report.contains("NoNewPrivs:\t1"), "{report}");
         // One seccomp filter more than ours, if the kernel counts them.
         let status = std::fs::read_to_string("/proc/self/status").unwrap();
         if let Some(ours) = status
@@ -459,17 +463,17 @@ mod tests {
         {
             let theirs = ours.parse::<u32>().unwrap() + 1;
             assert!(
-                stdout.contains(&format!("Seccomp_filters:\t{theirs}\n")),
-                "{stdout}"
+                report.contains(&format!("Seccomp_filters:\t{theirs}\n")),
+                "{report}"
             );
         }
         for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
             assert!(
-                stdout.contains(&format!("{set}:\t0000000000000000")),
-                "{stdout}"
+                report.contains(&format!("{set}:\t0000000000000000")),
+                "{report}"
             );
         }
-        assert!(!stdout.contains("leaked"), "{stdout}");
+        assert!(!report.contains("leaked"), "{report}");
     }
 
     /// No system has a uClibc loader unless deeply embedded; this
