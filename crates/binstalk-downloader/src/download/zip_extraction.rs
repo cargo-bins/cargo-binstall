@@ -40,42 +40,37 @@ impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
             return Ok(());
         };
 
-        match entry.entry_type() {
-            ZipEntryType::Symlink => {
-                self.check_unique(&name)?;
-                let mut target = Vec::new();
-                entry.read_to_end(&mut target).await.into_exn()?;
-                let Some(target) = path_from_bytes(target) else {
-                    warn!(
-                        "Skip zip symlink {} with invalid target",
-                        name.as_path().display()
-                    );
-                    return Ok(());
-                };
-                let Some(target) = name.resolve(&target) else {
-                    return Ok(());
-                };
-
-                self.fs.symlink(name, target).await
-            }
-            ZipEntryType::Directory => self.fs.create_dir(name).await,
-            ZipEntryType::Regular => {
-                self.check_unique(&name)?;
-                self.fs.write_file(name, entry).await
-            }
+        let entry_type = entry.entry_type();
+        if entry_type == ZipEntryType::Directory {
+            return self.fs.create_dir(name).await;
         }
-    }
-}
 
-impl<F> Extractor<'_, F> {
-    fn check_unique(&mut self, name: &EntryName) -> Result<()> {
         if !self.names.insert(name.clone()) {
             bail!(message!(
                 "zip archive has two entries named {}",
                 name.as_path().display()
             ));
         }
-        Ok(())
+
+        match entry_type {
+            ZipEntryType::Symlink => {
+                let mut target = Vec::new();
+                entry.read_to_end(&mut target).await.into_exn()?;
+                match path_from_bytes(target) {
+                    Some(target) => {
+                        if let Some(target) = name.resolve(&target) {
+                            self.fs.symlink(name, target).await?;
+                        }
+                    }
+                    None => warn!(
+                        "Skip zip symlink {} with invalid target",
+                        name.as_path().display()
+                    ),
+                }
+                Ok(())
+            }
+            _ => self.fs.write_file(name, entry).await,
+        }
     }
 }
 
