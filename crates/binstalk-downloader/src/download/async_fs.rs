@@ -179,7 +179,7 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
     }
 
     /// Write `data` as the file `name`.
-    pub(super) async fn write_data(&mut self, name: EntryName, data: Bytes) -> Result<()> {
+    async fn write_data(&mut self, name: EntryName, data: Bytes) -> Result<()> {
         self.send(Op::File(name, data)).await
     }
 

@@ -40,6 +40,8 @@ use binstalk_types::{
 };
 use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor, copy, sink};
 
+use super::{TooManyFiles, extract_fs::ExtractDir};
+
 /// The longest symlink target, `PATH_MAX` on Linux (it is 1024 on macOS).
 pub(super) const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
 
@@ -137,7 +139,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for Content<R> {
 
 /// What to do with each entry of [`read_zip`].
 pub(super) trait ZipVisitor: Send {
-    /// Called once per entry.
+    /// Called once per entry: directories and larger files as they arrive,
+    /// then the entries held until the central directory once it checked
+    /// out, in the order of the archive.
     fn visit(&mut self, entry: &mut ZipEntry<'_>) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -155,8 +159,8 @@ struct Local {
     compressed_size: u64,
     uncompressed_size: u64,
     held: Option<Held>,
-    /// Visited as a regular file already.
-    visited: bool,
+    /// Visited as a regular file as it arrived.
+    streamed: bool,
 }
 
 /// An error of `async_zip`, with an error of the download it read from
@@ -180,7 +184,7 @@ pub(super) async fn read_zip(
 
     let is_symlink = |mode: Option<u32>| mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
     for ((_, local), mode) in locals.iter().zip(&modes) {
-        if local.visited && is_symlink(*mode) {
+        if local.streamed && is_symlink(*mode) {
             bail!(message!(
                 "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
                 String::from_utf8_lossy(&local.name)
@@ -219,6 +223,7 @@ async fn read_local_entries(
     let mut locals = Vec::new();
     let mut skipped = 0;
     let mut held_size = 0;
+    let mut num_held = 0;
 
     let mut zip = ZipFileReader::new(reader);
     let cd_offset = loop {
@@ -264,7 +269,7 @@ async fn read_local_entries(
         };
 
         let mut held = None;
-        let mut visited = false;
+        let mut streamed = false;
         // How much of the entry was used, by the visitor or to hold it.
         let used;
         if raw_name.ends_with(b"/") {
@@ -295,6 +300,14 @@ async fn read_local_entries(
                     + head.capacity()
                     + raw_name.len()
                     + utf8_name.as_ref().map_or(0, String::len);
+                // Bounded by count too, so that an archive of more files
+                // than are extracted fails right away, however small.
+                num_held += 1;
+                if num_held > ExtractDir::MAX_FILES.get() {
+                    bail!(TooManyFiles {
+                        limit: ExtractDir::MAX_FILES.get(),
+                    });
+                }
                 if held_size > MAX_HELD {
                     bail!(message!(
                         "zip archive has more small entries than can be held until its central directory"
@@ -306,7 +319,7 @@ async fn read_local_entries(
                     data: head,
                 });
             } else {
-                visited = true;
+                streamed = true;
                 let mut entry = ZipEntry {
                     raw_name: &raw_name,
                     name: utf8_name.as_deref(),
@@ -388,7 +401,7 @@ async fn read_local_entries(
                 compressed_size,
                 uncompressed_size: size,
                 held,
-                visited,
+                streamed,
             },
         ));
     };

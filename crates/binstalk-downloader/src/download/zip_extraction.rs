@@ -16,9 +16,8 @@ use futures_util::io::{AsyncBufRead, AsyncReadExt};
 use tracing::warn;
 
 use super::{
-    TooManyFiles,
     async_fs::AsyncFs,
-    extract_fs::{EntryName, ExtractDir, ExtractFs},
+    extract_fs::{EntryName, ExtractFs},
     zip_reader::{ZipEntry, ZipEntryType, ZipVisitor, read_zip},
 };
 
@@ -26,7 +25,6 @@ use super::{
 struct Extractor<'f, F> {
     fs: &'f mut AsyncFs<F>,
     names: HashSet<EntryName>,
-    files: u32,
 }
 
 impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
@@ -47,12 +45,6 @@ impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
             return self.fs.create_dir(name).await;
         }
 
-        self.files += 1;
-        if self.files > ExtractDir::MAX_FILES.get() {
-            bail!(TooManyFiles {
-                limit: ExtractDir::MAX_FILES.get(),
-            });
-        }
         if !self.names.insert(name.clone()) {
             bail!(message!(
                 "zip archive has two entries named {}",
@@ -90,7 +82,6 @@ pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
     let mut extractor = Extractor {
         fs,
         names: HashSet::new(),
-        files: 0,
     };
     read_zip(reader, &mut extractor).await
 }
@@ -117,6 +108,7 @@ mod tests {
     use binstalk_types::TempDir;
 
     use super::*;
+    use crate::download::TooManyFiles;
     use crate::download::zip_reader::{MAX_HELD, MAX_LINK_TARGET, MAX_SKIPPED};
     use crate::download::{
         ExtractedFiles, UnpackLimit,
@@ -622,19 +614,28 @@ mod tests {
     }
 
     #[test]
-    fn too_many_files_fail() {
+    fn too_many_files_fail_while_streaming() {
         use binstalk_types::errors::FrameExt;
 
         let entries: Vec<_> = (0..=ExtractDir::MAX_FILES.get())
             .map(|n| TestEntry::file(&n.to_string(), b""))
             .collect();
-        let zip = build_zip(&entries);
+        let mut zip = build_zip(&entries);
+        // Cut off before the central directory: the limit is hit first.
+        zip.truncate(field_offset(&zip, b"PK\x01\x02", 0));
 
         let err = Sandbox::new().extract_raw(&zip).unwrap_err();
         assert!(
             matches!(err.find::<TooManyFiles>(), Some(TooManyFiles { limit }) if *limit == ExtractDir::MAX_FILES.get()),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn directory_with_content_is_rejected() {
+        let zip = build_zip(&[TestEntry::file("d/", b"x")]);
+        let err = extract_err(&Sandbox::new(), &zip);
+        assert!(err.contains("zip directory d/ has content"), "{err}");
     }
 
     #[test]
