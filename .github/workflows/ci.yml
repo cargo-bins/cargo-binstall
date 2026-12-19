@@ -555,15 +555,15 @@ jobs:
           name: detect-targets-aarch64
       - run: chmod +x detect-targets
 
-      # An arm64 container on an x86_64 host, as docker/setup-qemu-action
-      # sets it up: detect-targets itself runs under qemu-user.
+      # Registers QEMU's binfmt_misc handler for arm64 binaries in the host
+      # kernel. Containers use the host kernel, so arm64 ones then run, with
+      # detect-targets itself under qemu-user.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
       - name: Run detect-targets in an arm64 container
         run: |
           set -exuo pipefail
-          # Registers QEMU's binfmt_misc handler for arm64 binaries in the
-          # host kernel, from a pinned image of docker/setup-qemu-action's
-          # default. Containers use the host kernel, so arm64 ones then run.
-          docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
           curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-aarch64-unknown-linux-gnu.tgz | tar xz
           perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
           run() {
