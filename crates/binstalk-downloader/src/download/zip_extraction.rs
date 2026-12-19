@@ -17,6 +17,9 @@
 //! extracted as they arrive, and an archive turning one of those into a
 //! symlink is rejected.
 //!
+//! Entries that are not extracted, such as ones named outside the extraction
+//! dir, are still read to check them, up to [`MAX_SKIPPED`] bytes in all.
+//!
 //! `async_zip` only has an async API; this runs on the blocking extraction
 //! thread, so it is driven with `block_on`, which never touches the tokio
 //! runtime.
@@ -49,18 +52,22 @@ const MAX_LINK_TARGET: u64 = 4096;
 
 /// How much of the small entries may be held in memory until the central
 /// directory is reached, so that a small archive of many entries that each
-/// decompress to just short of [`MAX_LINK_TARGET`] cannot exhaust memory.
+/// decompress to [`MAX_LINK_TARGET`] cannot exhaust memory.
 /// That is still more than [`ExtractDir::MAX_FILES`](super::ExtractDir::MAX_FILES)
 /// entries of that size.
 const MAX_PENDING: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+
+/// How much the entries that are not extracted may decompress to in all, the
+/// same as [`UnpackLimit::DEFAULT`](super::UnpackLimit::DEFAULT).
+const MAX_SKIPPED: u64 = if cfg!(test) { 64 << 10 } else { 2 << 30 };
 
 const S_IFMT: u32 = 0o170_000;
 const S_IFLNK: u32 = 0o120_000;
 
 /// Where the streaming pass put a local entry.
 enum Output {
-    Skipped,
-    Dir,
+    /// Skipped, or a directory.
+    Nothing,
     /// Extracted as a regular file.
     Written,
     /// Held until the central directory tells whether it is a symlink.
@@ -70,21 +77,26 @@ enum Output {
 /// What the streaming pass computed for one local file header.
 struct LocalEntry {
     name: Vec<u8>,
+    compression: u16,
     crc32: u32,
     compressed_size: u64,
     uncompressed_size: u64,
     output: Output,
 }
 
-/// Reads an async entry from the blocking thread, counting the bytes read.
+/// Reads an async entry from the blocking thread, counting the bytes read,
+/// and ending after one byte more than `limit`.
 struct Blocking<'r, R> {
     reader: &'r mut R,
     read: u64,
+    limit: u64,
 }
 
 impl<R: AsyncRead + Unpin> Read for Blocking<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = block_on(self.reader.read(buf))?;
+        let left = self.limit.saturating_add(1) - self.read;
+        let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = block_on(self.reader.read(&mut buf[..len]))?;
         self.read += n as u64;
         Ok(n)
     }
@@ -118,7 +130,12 @@ pub(super) fn do_extract_zip(reader: impl BufRead + Unpin, fs: &mut impl Extract
                         String::from_utf8_lossy(cd_name)
                     ));
                 }
-                for (what, cd, local) in [
+                for (what, in_cd, in_local) in [
+                    (
+                        "compression method",
+                        entry.compression_method().into(),
+                        local.compression.into(),
+                    ),
                     ("CRC32", entry.crc32().into(), local.crc32.into()),
                     ("size", entry.uncompressed_size(), local.uncompressed_size),
                     (
@@ -127,9 +144,9 @@ pub(super) fn do_extract_zip(reader: impl BufRead + Unpin, fs: &mut impl Extract
                         local.compressed_size,
                     ),
                 ] {
-                    if cd != local {
+                    if in_cd != in_local {
                         bail!(message!(
-                            "zip entry {name}: {what} is {cd} in the central directory but {local} in the entry"
+                            "zip entry {name}: {what} is {in_cd} in the central directory but {in_local} in the entry"
                         ));
                     }
                 }
@@ -142,7 +159,7 @@ pub(super) fn do_extract_zip(reader: impl BufRead + Unpin, fs: &mut impl Extract
                         bail!(message!("zip symlink {name} has a target that is too long"))
                     }
                     Output::Pending(name, data) => deferred.push((name, data, is_symlink)),
-                    Output::Skipped | Output::Dir | Output::Written => (),
+                    Output::Nothing | Output::Written => (),
                 }
             }
             Entry::EndOfCentralDirectoryRecord {
@@ -175,11 +192,6 @@ pub(super) fn do_extract_zip(reader: impl BufRead + Unpin, fs: &mut impl Extract
     for (name, data, is_symlink) in deferred {
         if !is_symlink {
             fs.write_file(&name, &mut data.as_slice())?;
-        } else if data.len() as u64 > MAX_LINK_TARGET {
-            warn!(
-                "Skip zip symlink {} with too long a target",
-                name.as_path().display()
-            );
         } else if let Some(target) = path_from_bytes(data) {
             if let Some(target) = name.resolve(&target) {
                 fs.symlink(&name, &target)?;
@@ -206,6 +218,7 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
     let mut locals = HashMap::new();
     let mut names = HashSet::new();
     let mut pending = 0;
+    let mut skipped = 0;
 
     let mut zip = ZipFileReader::new(reader);
     let cd_offset = loop {
@@ -219,6 +232,7 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
         let header = entry.reader().entry();
         let file_offset = header.file_offset();
         let raw_name = header.filename().as_bytes().to_vec();
+        let compression = header.compression().into();
         let header_crc32 = header.crc32();
         let header_size = header.uncompressed_size();
         let header_compressed_size = header.compressed_size();
@@ -241,11 +255,22 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
         };
 
         let reader = entry.reader_mut();
-        let mut content = Blocking { reader, read: 0 };
+        let mut content = Blocking {
+            reader,
+            read: 0,
+            limit,
+        };
         let output = match name {
             None => {
-                io::copy(&mut (&mut content).take(limit), &mut io::sink())?;
-                Output::Skipped
+                content.limit = limit.min(MAX_SKIPPED - skipped);
+                io::copy(&mut content, &mut io::sink())?;
+                if content.read > content.limit && content.limit < limit {
+                    bail!(message!(
+                        "zip entries that are not extracted decompress to more than {MAX_SKIPPED} bytes"
+                    ));
+                }
+                skipped += content.read;
+                Output::Nothing
             }
             Some((name, true)) => {
                 if content.read(&mut [0])? != 0 {
@@ -255,7 +280,7 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                     ));
                 }
                 fs.create_dir(&name)?;
-                Output::Dir
+                Output::Nothing
             }
             Some((name, false)) => {
                 if !names.insert(name.clone()) {
@@ -265,14 +290,13 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                     ));
                 }
 
-                // Up to one byte more than a symlink target may have, so too
-                // long a target is still recognised as one.
-                let mut head = Vec::new();
+                let mut head = Vec::with_capacity(MAX_LINK_TARGET as usize + 1);
                 (&mut content)
-                    .take(MAX_LINK_TARGET + 2)
+                    .take(MAX_LINK_TARGET + 1)
                     .read_to_end(&mut head)?;
-                if head.len() as u64 <= MAX_LINK_TARGET + 1 {
-                    pending += head.len() + name.as_path().as_os_str().len();
+                if head.len() as u64 <= MAX_LINK_TARGET {
+                    head.shrink_to_fit();
+                    pending += head.capacity() + name.as_path().as_os_str().len();
                     if pending > MAX_PENDING {
                         bail!(message!(
                             "zip archive has more small entries than can be held until its central directory"
@@ -280,17 +304,14 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                     }
                     Output::Pending(name, head)
                 } else {
-                    fs.write_file(
-                        &name,
-                        &mut Read::chain(head.as_slice(), (&mut content).take(limit)),
-                    )?;
+                    fs.write_file(&name, &mut Read::chain(head.as_slice(), &mut content))?;
                     Output::Written
                 }
             }
         };
 
         let size = content.read;
-        if size == limit && content.read(&mut [0])? != 0 {
+        if size > limit {
             bail!(message!(
                 "zip entry {} is larger than its local file header says",
                 String::from_utf8_lossy(&raw_name)
@@ -327,20 +348,21 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                 "zip entry {name}: data descriptor flag disagrees with the archive"
             )),
         };
-        for (what, expected, actual) in [
+        for (what, want, actual) in [
             ("CRC32", expected.0.into(), crc32.into()),
             ("size", expected.1, size),
             ("compressed size", expected.2, compressed_size),
         ] {
-            if expected != actual {
+            if want != actual {
                 bail!(message!(
-                    "zip entry {name}: {what} should be {expected}, is {actual}"
+                    "zip entry {name}: {what} should be {want}, is {actual}"
                 ));
             }
         }
 
         let local = LocalEntry {
             name: raw_name,
+            compression,
             crc32,
             compressed_size,
             uncompressed_size: size,
@@ -797,12 +819,10 @@ mod tests {
             .extract(&[
                 TestEntry::file("ok.txt", b"ok"),
                 TestEntry::symlink("empty", b""),
-                TestEntry::symlink("long", vec![b'a'; 4097]),
             ])
             .unwrap();
 
         assert!(files.get_dir(Path::new("empty")).is_none());
-        assert!(!files.has_file(Path::new("long")));
         assert_eq!(read(&files, "ok.txt"), b"ok");
     }
 
@@ -816,15 +836,69 @@ mod tests {
     }
 
     #[test]
-    fn symlink_with_a_huge_target_is_an_error() {
+    fn symlink_with_too_long_a_target_is_an_error() {
         // Its content was already streamed to disk as a file by the time
         // the central directory says it is a symlink.
+        for len in [MAX_LINK_TARGET as usize + 1, 10_000] {
+            let sb = Sandbox::new();
+            assert!(
+                sb.extract(&[TestEntry::symlink("l", vec![b'a'; len])])
+                    .is_err()
+            );
+            sb.assert_out_is_empty();
+        }
+    }
+
+    /// The offset of `field` in the first header with `signature`.
+    fn field_offset(zip: &[u8], signature: &[u8; 4], field: usize) -> usize {
+        zip.windows(4).position(|w| w == signature).unwrap() + field
+    }
+
+    #[test]
+    fn compression_method_mismatch_is_rejected() {
+        // Parsers going by the central directory would read other bytes.
+        let mut zip = build_zip(&[TestEntry::file("a.txt", b"a")]);
+        let at = field_offset(&zip, b"PK\x01\x02", 10);
+        zip[at..at + 2].copy_from_slice(&8u16.to_le_bytes()); // deflate
+
         let sb = Sandbox::new();
-        assert!(
-            sb.extract(&[TestEntry::symlink("l", vec![b'a'; 10_000])])
-                .is_err()
-        );
+        assert!(sb.extract_raw(&zip).is_err());
         sb.assert_out_is_empty();
+    }
+
+    #[test]
+    fn entry_larger_than_its_local_header_says_is_rejected() {
+        let mut zip = build_zip(&[TestEntry::file("big", &[0; 100_000])]);
+        let at = field_offset(&zip, b"PK\x03\x04", 22);
+        zip[at..at + 4].copy_from_slice(&10u32.to_le_bytes());
+
+        let sb = Sandbox::new();
+        assert!(sb.extract_raw(&zip).is_err());
+        sb.assert_out_is_empty();
+    }
+
+    #[test]
+    fn entries_not_extracted_are_bounded_too() {
+        let data = vec![0; MAX_SKIPPED as usize / 2];
+        let sb = Sandbox::new();
+
+        let files = sb
+            .extract(&[
+                TestEntry::file("../a", &data),
+                TestEntry::file("../b", &data),
+                TestEntry::file("ok", b"ok"),
+            ])
+            .unwrap();
+        assert_eq!(read(&files, "ok"), b"ok");
+
+        assert!(
+            sb.extract(&[
+                TestEntry::file("../a", &data),
+                TestEntry::file("../b", &data),
+                TestEntry::file("../c", b"x"),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

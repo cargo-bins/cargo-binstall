@@ -10,7 +10,7 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
-astral_async_zip = { version = "0.0.22", features = [
+astral_async_zip = { version = "0.0.24", features = [
     "deflate-read",
     "deflate64-read",
     "bzip2-read",
