@@ -101,20 +101,25 @@ cargo-buildstd := if release-buildstd != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=" + std-features + " -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
-# Linux release builds link with rustup's rust-lld (see rust-lld below)
-# instead of zig's linker (cargo-zigbuild), whose LLVM is older than rustc's
-# and can't read rustc's bitcode:
+# Release builds link with rustup's rust-lld (see rust-lld below) instead
+# of zig's linker (cargo-zigbuild), link.exe or Apple's ld, which can't read
+# rustc's bitcode (zig's LLVM is older than rustc's):
 # - gnu with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7 glibc 2.17 sysroot,
 #   see .github/scripts/centos7-sysroot.sh).
 # - musl with JUST_USE_CARGO_ZIGBUILD; rustup ships musl's crt objects,
 #   libc.a and libunwind.a (link-self-contained). zig cc still compiles the
 #   C dependencies.
+# - windows, as lld-link (rust-lld -flavor link). cl.exe still compiles the
+#   C dependencies, and the MSVC libraries are the same as link.exe's.
+# - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
+#   the link (SDK, libSystem) and compiles the C dependencies.
 # The binaries get smaller, mostly from:
 # - rust-lld optimising rustc's fat-LTO bitcode once more
 #   (`-C linker-plugin-lto`)
 # - LLVM knobs tuned for size for that LTO (lld-mllvm below)
-# - identical code folding (`--icf=safe`)
-# - lld's `-O2` (string tail merging)
+# - identical code folding (`--icf=safe`; on Windows rustc already passes
+#   `/OPT:REF,ICF`)
+# - on Linux, lld's `-O2` (string tail merging)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
 # Gnu needs clang (any version) on the build host.
@@ -124,7 +129,9 @@ glibc-sysroot-build := if glibc-sysroot == "" { ""
         error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_PREBUILT_STD and JUST_BUILD_STD (in CI, also drop the gnu sysroot step and build gnu with cargo-zigbuild again)")
     } else { "true" }
 musl-lld-build := if (no-unwind-tables / target-libc / use-cargo-zigbuild) =~ "^true/musl/." { "true" } else { "" }
-lld-build := if glibc-sysroot-build != "" { "true" } else { musl-lld-build }
+windows-lld-build := if (release-buildstd / target-os) == "true/windows" { "true" } else { "" }
+macos-lld-build := if (no-unwind-tables / target-os) == "true/macos" { "true" } else { "" }
+lld-build := if (glibc-sysroot-build + musl-lld-build + windows-lld-build + macos-lld-build) != "" { "true" } else { "" }
 
 # zig links x86_64, aarch64 and armv7 musl binaries as static non-PIE
 # executables (ET_EXEC) even though rustc compiles position-independent
@@ -175,6 +182,7 @@ cflags-thumb := if thumb == "" { ""
 # leaves C functions alone either way.
 cflags-lld := if glibc-sysroot-build != "" { " -fno-lto --sysroot=" + glibc-sysroot
     } else if musl-lld-build != "" { " -fno-lto -fno-addrsig"
+    } else if macos-lld-build != "" { " -fno-lto"
     } else { "" }
 cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld
 cargo-env := if release-buildstd == "" { "" } else {
@@ -266,7 +274,10 @@ llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -t
 # read rustc's bitcode (linker-plugin-lto below). Musl runs it directly, with
 # rustup's crt objects and libc (`link-self-contained=yes`). Gnu needs the
 # sysroot's glibc and crt objects, so clang drives the link there; its own
-# LLVM version doesn't matter.
+# LLVM version doesn't matter. Windows runs it as lld-link, which takes only
+# the `-mllvm` knobs below (rustc already passes `/OPT:REF,ICF`). macOS runs
+# it as ld64.lld under cc, through .github/scripts/macos-linker.sh (see
+# there), with ICF and the `-mllvm` knobs.
 #
 # The `-mllvm` knobs apply to rust-lld's LTO: llvm-size-opts (above), plus
 # a lower inline threshold and call penalty, which make rust-lld's LTO
@@ -293,6 +304,10 @@ rust-lld := if glibc-sysroot-build != "" {
         + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
 } else if musl-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
+} else if macos-lld-build != "" {
+    " -C linker=" + justfile_directory() / ".github/scripts/macos-linker.sh" + " -C link-arg=-Wl,--icf=safe" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
+} else if windows-lld-build != "" {
+    " -C linker=rust-lld -C linker-flavor=lld-link" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-mllvm:-")
 } else { "" }
 
 # rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
@@ -533,6 +548,10 @@ split-debuginfo bin:
 package-prepare: build package-dir
     just get-binary packages/prep
     just get-output cargo-binstall.dSYM packages/prep
+    # The dSYM must hold the Rust code's line tables, not only the C
+    # dependencies' (dsymutil succeeds either way, e.g. if it can't find
+    # ld64.lld's LTO objects; see .github/scripts/macos-linker.sh).
+    dwarfdump --debug-line packages/prep/cargo-binstall.dSYM | grep '\.rs"' >/dev/null
 
     just get-output detect-wasi{{output-ext}} packages/prep
     just get-output detect-wasi.dSYM packages/prep
