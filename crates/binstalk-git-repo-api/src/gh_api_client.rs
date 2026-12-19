@@ -1,38 +1,71 @@
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     future::Future,
-    ops::Deref,
+    hash::{Hash, Hasher},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
 
 use binstalk_downloader::{download::Download, remote};
-use compact_str::{format_compact, CompactString, ToCompactString};
-use tokio::sync::OnceCell;
-use tracing::{instrument, warn, Level};
+use binstalk_types::errors::{Exn, OptionExt, Result, ResultExt, bail};
+use compact_str::{CompactString, ToCompactString, format_compact};
+use futures_util::FutureExt;
+use tracing::{Instrument, debug, info_span, instrument, warn};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::{git_refs, percent_decode};
+
+mod attestations;
 mod common;
 mod error;
+mod graphql;
 mod release_artifacts;
 mod repo_info;
+mod web;
 
-use common::{check_http_status_and_header, percent_decode_http_url_path};
-pub use error::{GhApiContextError, GhApiError, GhGraphQLErrors};
+pub(crate) use common::check_http_status_and_header;
+pub use error::{GhApiError, GhApiErrorExt, GhGraphQLErrors};
+pub use release_artifacts::Artifacts as ReleaseArtifacts;
 pub use repo_info::RepoInfo;
+pub use web::{ReleaseAssets, ReleaseAssetsPage};
 
 /// default retry duration if x-ratelimit-reset is not found in response header
 const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+/// A GitHub repository.
+///
+/// GitHub ignores the case of owner and repository names, so does
+/// comparing and hashing it.
+#[derive(Clone, Debug)]
 pub struct GhRepo {
     pub owner: CompactString,
     pub repo: CompactString,
 }
+
+impl PartialEq for GhRepo {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner) && self.repo.eq_ignore_ascii_case(&other.repo)
+    }
+}
+
+impl Eq for GhRepo {}
+
+impl Hash for GhRepo {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for name in [&self.owner, &self.repo] {
+            // What `Hasher::write_length_prefix`, still unstable, does by
+            // default, so that the names are kept apart.
+            state.write_usize(name.len());
+            name.bytes()
+                .for_each(|b| state.write_u8(b.to_ascii_lowercase()));
+        }
+    }
+}
+
 impl GhRepo {
     pub fn repo_url(&self) -> Result<Url, url::ParseError> {
         Url::parse(&format_compact!(
@@ -89,45 +122,26 @@ impl GhReleaseArtifact {
         let tag = path_segments.next()?;
         let artifact_name = path_segments.next()?;
 
-        (path_segments.next().is_none() && url.fragment().is_none() && url.query().is_none()).then(
-            || Self {
-                release: GhRelease {
-                    repo: GhRepo {
-                        owner: percent_decode_http_url_path(owner),
-                        repo: percent_decode_http_url_path(repo),
-                    },
-                    tag: percent_decode_http_url_path(tag),
+        if path_segments.next().is_some() || url.fragment().is_some() || url.query().is_some() {
+            return None;
+        }
+
+        Some(Self {
+            release: GhRelease {
+                repo: GhRepo {
+                    owner: percent_decode(owner)?,
+                    repo: percent_decode(repo)?,
                 },
-                artifact_name: percent_decode_http_url_path(artifact_name),
+                tag: percent_decode(tag)?,
             },
-        )
-    }
-}
-
-#[derive(Debug)]
-struct Map<K, V>(RwLock<HashMap<K, Arc<V>>>);
-
-impl<K, V> Default for Map<K, V> {
-    fn default() -> Self {
-        Self(Default::default())
-    }
-}
-
-impl<K, V> Map<K, V>
-where
-    K: Eq + std::hash::Hash,
-    V: Default,
-{
-    fn get(&self, k: K) -> Arc<V> {
-        let optional_value = self.0.read().unwrap().deref().get(&k).cloned();
-        optional_value.unwrap_or_else(|| Arc::clone(self.0.write().unwrap().entry(k).or_default()))
+            artifact_name: percent_decode(artifact_name)?,
+        })
     }
 }
 
 #[derive(Debug)]
 struct Inner {
     client: remote::Client,
-    release_artifacts: Map<GhRelease, OnceCell<Option<release_artifacts::Artifacts>>>,
     retry_after: Mutex<Option<Instant>>,
 
     auth_token: Option<Zeroizing<Box<str>>>,
@@ -157,7 +171,6 @@ impl GhApiClient {
     pub fn new(client: remote::Client, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
         Self(Arc::new(Inner {
             client,
-            release_artifacts: Default::default(),
             retry_after: Default::default(),
 
             auth_token: auth_token.and_then(sanitize_auth_token),
@@ -178,12 +191,12 @@ impl GhApiClient {
 }
 
 impl GhApiClient {
-    fn check_retry_after(&self) -> Result<(), GhApiError> {
+    fn check_retry_after(&self) -> Result<()> {
         let mut guard = self.0.retry_after.lock().unwrap();
 
         if let Some(retry_after) = *guard {
             if retry_after.elapsed().is_zero() {
-                return Err(GhApiError::RateLimit {
+                bail!(GhApiError::RateLimit {
                     retry_after: Some(retry_after - Instant::now()),
                 });
             } else {
@@ -203,6 +216,34 @@ impl GhApiClient {
         }
     }
 
+    /// The token, [`GhApiError::Unauthorized`] if there is none.
+    #[track_caller]
+    fn require_auth_token(&self) -> Result<&str> {
+        self.get_auth_token()
+            .ok_or_raise_else(|| GhApiError::Unauthorized)
+    }
+
+    /// [`git_refs::list_tags`] for a private repository on github.com,
+    /// authenticated with the token: GitHub's git server takes it as the
+    /// password of HTTP Basic authentication.
+    ///
+    /// Fails with [`GhApiError::Unauthorized`] without a token.
+    pub async fn list_private_repo_tags(
+        &self,
+        GhRepo { owner, repo }: &GhRepo,
+        tags: HashSet<CompactString>,
+    ) -> Result<git_refs::RepoTags> {
+        let token = self.require_auth_token()?;
+
+        let mut url =
+            Url::parse("https://github.com/").expect("Literal provided must be a valid url");
+        url.path_segments_mut()
+            .expect("https url can be a base")
+            .extend([owner, repo]);
+
+        git_refs::list_tags(&self.0.client, &url, tags, Some(("x-access-token", token))).await
+    }
+
     pub fn has_gh_token(&self) -> bool {
         self.get_auth_token().is_some()
     }
@@ -212,109 +253,208 @@ impl GhApiClient {
         graphql_func: GraphQLFn,
         restful_func: RestfulFn,
         data: &T,
-    ) -> Result<U, GhApiError>
+    ) -> Result<U>
     where
         GraphQLFn: Fn(&remote::Client, &T, &str) -> GraphQLFut,
         RestfulFn: Fn(&remote::Client, &T, Option<&str>) -> RestfulFut,
-        GraphQLFut: Future<Output = Result<U, GhApiError>> + Send + 'static,
-        RestfulFut: Future<Output = Result<U, GhApiError>> + Send + 'static,
+        GraphQLFut: Future<Output = Result<U>> + Send + 'static,
+        RestfulFut: Future<Output = Result<U>> + Send + 'static,
     {
         self.check_retry_after()?;
 
-        if !self.0.only_use_restful_api.load(Relaxed) {
-            if let Some(auth_token) = self.get_auth_token() {
-                match graphql_func(&self.0.client, data, auth_token).await {
-                    Err(GhApiError::Unauthorized) => {
-                        self.0.is_auth_token_valid.store(false, Relaxed);
-                    }
-                    res => return res.map_err(|err| err.context("GraphQL API")),
+        if !self.0.only_use_restful_api.load(Relaxed)
+            && let Some(auth_token) = self.get_auth_token()
+        {
+            match graphql_func(&self.0.client, data, auth_token).await {
+                Err(err) if err.is_unauthorized() => {
+                    self.0.is_auth_token_valid.store(false, Relaxed);
                 }
+                res => return res.or_raise_simple_msg("GraphQL API"),
             }
         }
 
         restful_func(&self.0.client, data, self.get_auth_token())
             .await
-            .map_err(|err| err.context("Restful API"))
+            .or_raise_simple_msg("Restful API")
     }
 
-    #[instrument(skip(self), ret(level = Level::DEBUG))]
-    pub async fn get_repo_info(&self, repo: &GhRepo) -> Result<Option<RepoInfo>, GhApiError> {
-        match self
-            .do_fetch(
-                repo_info::fetch_repo_info_graphql_api,
-                repo_info::fetch_repo_info_restful_api,
-                repo,
-            )
-            .await
-        {
-            Ok(repo_info) => Ok(repo_info),
-            Err(GhApiError::NotFound) => Ok(None),
-            Err(err) => Err(err),
-        }
+    pub fn get_repo_info(&self, repo: &GhRepo) -> impl Future<Output = Result<Option<RepoInfo>>> {
+        self.do_fetch(
+            repo_info::fetch_repo_info_graphql_api,
+            repo_info::fetch_repo_info_restful_api,
+            repo,
+        )
+        .map(|res| {
+            let ret = match res {
+                Ok(repo_info) => Ok(repo_info),
+                Err(err) if err.is_not_found() => Ok(None),
+                Err(err) => Err(err),
+            };
+            debug!(return = ?ret);
+            ret
+        })
+        .instrument(info_span!("get_repo_info", ?repo))
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct GhReleaseArtifactUrl(Url);
 
+impl ReleaseArtifacts {
+    /// The API URL to download the asset `name` with, if the release has it.
+    pub fn artifact_url(&self, name: &str) -> Option<GhReleaseArtifactUrl> {
+        self.get_artifact_url(name).map(GhReleaseArtifactUrl)
+    }
+}
+
 impl GhApiClient {
-    /// Return `Ok(Some(api_artifact_url))` if exists.
+    /// Get the assets of `release`, `None` if there is no such release.
     ///
-    /// Caches info on all artifacts matching (repo, tag).
-    ///
-    /// The returned future is guaranteed to be pointer size.
-    #[instrument(skip(self), ret(level = Level::DEBUG))]
-    pub async fn has_release_artifact(
+    /// Nothing is cached: the caller knows how long the answer is worth
+    /// keeping.
+    pub fn get_release_artifacts(
         &self,
-        GhReleaseArtifact {
+        release: &GhRelease,
+    ) -> impl Future<Output = Result<Option<ReleaseArtifacts>>> {
+        self.do_fetch(
+            release_artifacts::fetch_release_artifacts_graphql_api,
+            release_artifacts::fetch_release_artifacts_restful_api,
             release,
-            artifact_name,
-        }: GhReleaseArtifact,
-    ) -> Result<Option<GhReleaseArtifactUrl>, GhApiError> {
-        let once_cell = self.0.release_artifacts.get(release.clone());
-        let res = once_cell
-            .get_or_try_init(|| {
-                Box::pin(async {
-                    match self
-                        .do_fetch(
-                            release_artifacts::fetch_release_artifacts_graphql_api,
-                            release_artifacts::fetch_release_artifacts_restful_api,
-                            &release,
-                        )
-                        .await
-                    {
-                        Ok(artifacts) => Ok(Some(artifacts)),
-                        Err(GhApiError::NotFound) => Ok(None),
-                        Err(err) => Err(err),
-                    }
-                })
-            })
-            .await;
+        )
+        .map(|res| match res {
+            Ok(artifacts) => Ok(Some(artifacts)),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => {
+                self.note_error(&err);
+                Err(err)
+            }
+        })
+        .instrument(info_span!("get_release_artifacts", ?release))
+    }
+
+    /// Whether [`GhApiClient::get_releases_artifacts`] can be used: it needs
+    /// a token and the GraphQL API.
+    pub fn can_batch(&self) -> bool {
+        !self.0.only_use_restful_api.load(Relaxed) && self.has_gh_token()
+    }
+
+    /// Get the assets of the releases `tags` of `repo` with one GraphQL
+    /// query, instead of one query per release with
+    /// [`GhApiClient::get_release_artifacts`]. Check
+    /// [`GhApiClient::can_batch`] first.
+    ///
+    /// Returns what [`GhApiClient::get_release_artifacts`] would for each
+    /// tag, in the order of `tags`. A release with more assets than fit in
+    /// the batch has the rest fetched on its own, so only its entry fails
+    /// if that does. [`GhApiError::NotFound`] if the repository doesn't
+    /// exist.
+    ///
+    /// Nothing is cached.
+    #[instrument(skip(self))]
+    pub async fn get_releases_artifacts(
+        &self,
+        repo: &GhRepo,
+        tags: &[CompactString],
+    ) -> Result<Vec<Result<Option<ReleaseArtifacts>>>> {
+        self.check_retry_after()?;
+        let auth_token = self.require_auth_token()?;
+
+        let releases = release_artifacts::fetch_releases_artifacts_graphql_api(
+            &self.0.client,
+            repo,
+            tags.iter().map(CompactString::as_str),
+            auth_token,
+        )
+        .await
+        .inspect_err(|err| self.note_error(err))?;
+
+        let mut results = Vec::with_capacity(tags.len());
+        for (tag, release) in tags.iter().zip(releases) {
+            results.push(match release {
+                release_artifacts::BatchedRelease::Found(artifacts) => Ok(Some(artifacts)),
+                release_artifacts::BatchedRelease::NotFound => Ok(None),
+                release_artifacts::BatchedRelease::Incomplete {
+                    artifacts,
+                    end_cursor,
+                } => release_artifacts::fetch_rest_of_release_artifacts(
+                    &self.0.client,
+                    repo,
+                    tag,
+                    auth_token,
+                    artifacts,
+                    end_cursor,
+                )
+                .await
+                .map(Some)
+                .inspect_err(|err| self.note_error(err)),
+            });
+        }
+        Ok(results)
+    }
+
+    /// Get the [sigstore bundles] of the [artifact attestations] that `repo`
+    /// has for the artifact with the hex-encoded `sha256` digest.
+    /// `is_private` says whether `repo` is private, so a rejected token isn't
+    /// retried without it when that can't work.
+    ///
+    /// Bundles GitHub only serves compressed from a separate URL are left
+    /// out.
+    ///
+    /// [sigstore bundles]: https://docs.sigstore.dev/about/bundle/
+    /// [artifact attestations]: https://docs.github.com/en/rest/repos/attestations
+    #[instrument(skip(self))]
+    pub async fn get_attestations<T: serde::de::DeserializeOwned>(
+        &self,
+        repo: &GhRepo,
+        sha256: &str,
+        is_private: bool,
+    ) -> Result<Vec<T>> {
+        self.check_retry_after()?;
+
+        let fetch = |auth_token| {
+            attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256, auth_token)
+        };
+        let auth_token = self.get_auth_token();
+        let mut res = fetch(auth_token).await;
+        // A public repository answers without the token, as in `do_fetch`.
+        if auth_token.is_some()
+            && !is_private
+            && res.as_ref().is_err_and(|err| err.is_unauthorized())
+        {
+            self.0.is_auth_token_valid.store(false, Relaxed);
+            res = fetch(None).await;
+        }
 
         match res {
-            Ok(Some(artifacts)) => Ok(artifacts
-                .get_artifact_url(&artifact_name)
-                .map(GhReleaseArtifactUrl)),
-            Ok(None) => Ok(None),
-            Err(GhApiError::RateLimit { retry_after }) => {
+            Ok(bundles) => Ok(bundles),
+            Err(err) if err.is_not_found() => Ok(Vec::new()),
+            Err(err) => {
+                self.note_error(&err);
+                Err(err).or_raise_simple_msg("Restful API")
+            }
+        }
+    }
+
+    /// Remember what an error says about the token and the rate limit.
+    fn note_error(&self, err: &Exn) {
+        match err.gh_api_error() {
+            None => (),
+            Some(GhApiError::Unauthorized) => self.0.is_auth_token_valid.store(false, Relaxed),
+            Some(GhApiError::RateLimit { retry_after }) => {
                 *self.0.retry_after.lock().unwrap() =
                     Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
-
-                Err(GhApiError::RateLimit { retry_after })
             }
-            Err(err) => Err(err),
+            Some(_) => (),
         }
     }
 
     pub async fn download_artifact(
         &self,
         artifact_url: GhReleaseArtifactUrl,
-    ) -> Result<Download<'static>, GhApiError> {
+    ) -> Result<Download<'static>> {
         self.check_retry_after()?;
 
-        let Some(auth_token) = self.get_auth_token() else {
-            return Err(GhApiError::Unauthorized);
-        };
+        let auth_token = self.require_auth_token()?;
 
         let response = self
             .0
@@ -326,9 +466,9 @@ impl GhApiClient {
             .await?;
 
         match check_http_status_and_header(response) {
-            Err(GhApiError::Unauthorized) => {
+            Err(err) if err.is_unauthorized() => {
                 self.0.is_auth_token_valid.store(false, Relaxed);
-                Err(GhApiError::Unauthorized)
+                Err(err)
             }
             res => res.map(Download::from_response),
         }
@@ -345,6 +485,27 @@ mod test {
     use tracing_subscriber::{filter::LevelFilter, fmt::fmt};
 
     static DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn test_gh_repo_ignores_case() {
+        use std::hash::BuildHasher;
+
+        let repo = |owner: &str, repo: &str| GhRepo {
+            owner: owner.into(),
+            repo: repo.into(),
+        };
+        let a = repo("cargo-bins", "cargo-binstall");
+        let b = repo("Cargo-Bins", "Cargo-Binstall");
+        assert_eq!(a, b);
+        let hasher = std::collections::hash_map::RandomState::new();
+        assert_eq!(hasher.hash_one(&a), hasher.hash_one(&b));
+        assert_ne!(a, repo("cargo-bins", "cargo-quickinstall"));
+        // The names are kept apart.
+        assert_ne!(
+            hasher.hash_one(repo("ab", "c")),
+            hasher.hash_one(repo("a", "bc"))
+        );
+    }
 
     #[test]
     fn test_sanitize_auth_token() {
@@ -587,11 +748,12 @@ mod test {
                 let client = client.clone();
                 tokio::spawn(async move {
                     loop {
-                        match client.get_repo_info(&repo).await {
-                            Err(GhApiError::RateLimit { retry_after }) => {
+                        let res = client.get_repo_info(&repo).await;
+                        match res.as_ref().err().and_then(|err| err.rate_limit()) {
+                            Some(retry_after) => {
                                 sleep(retry_after.unwrap_or(DEFAULT_RETRY_AFTER)).await
                             }
-                            res => break res,
+                            None => break res,
                         }
                     }
                 })
@@ -624,8 +786,288 @@ mod test {
     }
 
     #[tokio::test]
+    async fn rate_limited_test_get_releases_artifacts() {
+        init_logger();
+
+        for client in create_client() {
+            // Only with a token and the GraphQL API.
+            assert_eq!(
+                client.can_batch(),
+                client.has_gh_token() && !client.0.only_use_restful_api.load(Relaxed)
+            );
+            if !client.can_batch() {
+                continue;
+            }
+
+            let release = cargo_binstall_v0_20_1::RELEASE;
+            let releases = loop {
+                let res = client
+                    .get_releases_artifacts(
+                        &release.repo,
+                        &[release.tag.clone(), CompactString::const_new("v0.18.2")],
+                    )
+                    .await;
+                match res.as_ref().err().and_then(|err| err.rate_limit()) {
+                    Some(retry_after) => sleep(retry_after.unwrap_or(DEFAULT_RETRY_AFTER)).await,
+                    None => break res.unwrap(),
+                }
+            };
+            let [artifacts, non_existent] = <[_; 2]>::try_from(releases).unwrap();
+
+            let artifacts = artifacts.unwrap().unwrap();
+            for artifact in cargo_binstall_v0_20_1::ARTIFACTS {
+                assert!(artifacts.artifact_url(artifact).is_some(), "{artifact}");
+            }
+            assert!(artifacts.artifact_url("123z").is_none());
+            assert!(non_existent.unwrap().is_none());
+        }
+    }
+
+    /// Compare the GraphQL rate limit cost of a query per candidate tag with
+    /// one batched query, as reported by GitHub. Prints the costs.
+    #[tokio::test]
+    async fn rate_limited_test_graphql_cost() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Cost {
+            #[serde(rename = "rateLimit")]
+            rate_limit: RateLimit,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct RateLimit {
+            cost: u32,
+        }
+
+        init_logger();
+
+        let Some(auth_token) = env::var("CI_UNIT_TEST_GITHUB_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+        else {
+            return;
+        };
+        let client = create_remote_client();
+
+        let cost = |query: String| {
+            // Ask for the cost of the query itself in the same query.
+            let query = format!(
+                "{} rateLimit {{ cost }} }}",
+                query.trim_end().strip_suffix('}').unwrap()
+            );
+            let future = common::issue_graphql_query::<Cost>(&client, query, &auth_token);
+            async move { future.await.unwrap().rate_limit.cost }
+        };
+
+        // The tags GhCrateMeta tries for cargo-binstall 0.20.1 on the
+        // default pkg-url templates.
+        let repo = cargo_binstall_v0_20_1::RELEASE.repo;
+        let tags = [
+            "0.20.1",
+            "v0.20.1",
+            "cargo-binstall-v0.20.1",
+            "cargo-binstall-0.20.1",
+        ]
+        .map(CompactString::const_new);
+
+        let mut per_tag = Vec::new();
+        for tag in &tags {
+            let release = GhRelease {
+                repo: repo.clone(),
+                tag: tag.clone(),
+            };
+            per_tag.push(cost(release_artifacts::first_release_query(&release)).await);
+        }
+        let batched = cost(release_artifacts::batch_query(
+            &repo,
+            tags.iter().map(CompactString::as_str),
+        ))
+        .await;
+
+        let per_tag_total: u32 = per_tag.iter().sum();
+        println!(
+            "GraphQL cost for {} tags: one query per tag {per_tag:?} = {per_tag_total}, batched = {batched}",
+            tags.len()
+        );
+        assert!(batched < per_tag_total);
+    }
+
+    #[tokio::test]
+    async fn test_list_private_repo_tags_needs_token() {
+        // No token: nothing is sent.
+        let client = GhApiClient::new(create_remote_client(), None);
+        assert!(matches!(
+            client
+                .list_private_repo_tags(
+                    &cargo_binstall_v0_20_1::RELEASE.repo,
+                    HashSet::from([CompactString::const_new("v0.20.1")])
+                )
+                .await,
+            Err(err) if err.is_unauthorized()
+        ));
+    }
+
+    /// Needs `CI_UNIT_TEST_GITHUB_TOKEN` with access to the private repository.
+    #[tokio::test]
+    async fn test_list_private_repo_tags() {
+        init_logger();
+
+        let Some(auth_token) = env::var("CI_UNIT_TEST_GITHUB_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+        else {
+            return;
+        };
+
+        let repo = GhRepo {
+            owner: CompactString::const_new("cargo-bins"),
+            repo: CompactString::const_new("private-repo-for-testing"),
+        };
+        let tags = || HashSet::from(["0.12.0".into(), "v0.12.0".into()]);
+
+        // Without the token, the git server asks for credentials as if the
+        // repository did not exist.
+        let url = Url::parse("https://github.com/cargo-bins/private-repo-for-testing").unwrap();
+        let err = git_refs::list_tags(&create_remote_client(), &url, tags(), None)
+            .await
+            .unwrap_err();
+        assert!(err.is_unauthorized(), "{err:?}");
+
+        let client = GhApiClient::new(
+            create_remote_client(),
+            Some(Zeroizing::new(auth_token.into())),
+        );
+        let tags = client.list_private_repo_tags(&repo, tags()).await.unwrap();
+        assert_eq!(tags.exists("0.12.0"), Some(true));
+        assert_eq!(tags.exists("v0.12.0"), Some(false));
+    }
+
+    #[tokio::test]
+    async fn test_release_assets_on_web() {
+        init_logger();
+
+        let client = create_remote_client();
+        let lists = async |release: &GhRelease, names: &[&str]| {
+            ReleaseAssetsPage::fetch(&client, release)
+                .await
+                .lists(names.iter().copied())
+        };
+        let release = cargo_binstall_v0_20_1::RELEASE;
+
+        let names = cargo_binstall_v0_20_1::ARTIFACTS;
+        assert_eq!(
+            lists(&release, names).await,
+            ReleaseAssets::Listed((0..names.len()).collect())
+        );
+        assert_eq!(
+            lists(
+                &release,
+                &["cargo-binstall-x86_64-unknown-linux-musl.tgz.sig", "a.tgz"]
+            )
+            .await,
+            ReleaseAssets::Listed(vec![])
+        );
+
+        // The owner and repository name are case insensitive.
+        let other_case = GhRelease {
+            repo: GhRepo {
+                owner: CompactString::const_new("Cargo-Bins"),
+                repo: CompactString::const_new("Cargo-Binstall"),
+            },
+            tag: release.tag.clone(),
+        };
+        assert_eq!(
+            lists(
+                &other_case,
+                &["a.tgz", "cargo-binstall-x86_64-unknown-linux-musl.tgz"]
+            )
+            .await,
+            ReleaseAssets::Listed(vec![1])
+        );
+
+        // The latest release, with `.full` builds, signatures and a key.
+        let latest = GhRelease {
+            repo: release.repo.clone(),
+            tag: CompactString::const_new("v1.28.0"),
+        };
+        assert_eq!(
+            lists(
+                &latest,
+                &[
+                    "cargo-binstall-x86_64-unknown-linux-musl.tgz",
+                    "cargo-binstall-x86_64-unknown-linux-musl.full.tgz",
+                    "cargo-binstall-x86_64-unknown-linux-musl.tgz.sig",
+                    "cargo-binstall-x86_64-unknown-linux-musl.tar.gz",
+                    "cargo-binstall-universal-apple-darwin.zip",
+                    "minisign.pub",
+                ]
+            )
+            .await,
+            ReleaseAssets::Listed(vec![0, 1, 2, 4, 5])
+        );
+
+        // cargo-quickinstall: a release per crate version, a tag with `+`.
+        let quickinstall = GhRepo {
+            owner: CompactString::const_new("cargo-bins"),
+            repo: CompactString::const_new("cargo-quickinstall"),
+        };
+        let with_plus = GhRelease {
+            repo: quickinstall.clone(),
+            tag: CompactString::const_new("cargo-c-0.10.26+cargo-0.100.0"),
+        };
+        assert_eq!(
+            lists(
+                &with_plus,
+                &[
+                    "cargo-c-0.10.26+cargo-0.100.0-aarch64-unknown-linux-gnu.tar.gz",
+                    "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz",
+                    "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz.sig",
+                ]
+            )
+            .await,
+            ReleaseAssets::Listed(vec![1, 2])
+        );
+        let ripgrep = GhRelease {
+            repo: quickinstall,
+            tag: CompactString::const_new("ripgrep-14.1.1"),
+        };
+        assert_eq!(
+            lists(
+                &ripgrep,
+                &[
+                    "ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz",
+                    "ripgrep-14.1.1-x86_64-unknown-linux-gnu.tgz",
+                ]
+            )
+            .await,
+            ReleaseAssets::Listed(vec![0])
+        );
+
+        // A tag without a release.
+        let tag_only = GhRelease {
+            repo: release.repo.clone(),
+            tag: CompactString::const_new("detect-targets-v0.1.0"),
+        };
+        assert_eq!(lists(&tag_only, &["a.tgz"]).await, ReleaseAssets::NoAssets);
+
+        // A private repository is not found without the user's cookies.
+        let private = GhRelease {
+            repo: GhRepo {
+                owner: CompactString::const_new("cargo-bins"),
+                repo: CompactString::const_new("private-repo-for-testing"),
+            },
+            tag: CompactString::const_new("0.12.0"),
+        };
+        assert_eq!(lists(&private, &["a.tgz"]).await, ReleaseAssets::NotFound);
+
+        let release = GhRelease {
+            repo: release.repo,
+            tag: CompactString::const_new("v0.18.2"),
+        };
+        assert_eq!(lists(&release, &["a.tgz"]).await, ReleaseAssets::NotFound);
+    }
+
+    #[tokio::test]
     #[ignore]
-    async fn rate_limited_test_has_release_artifact_and_download_artifacts() {
+    async fn rate_limited_test_get_release_artifacts_and_download_artifacts() {
         const RELEASES: [(GhRelease, &[&str]); 1] = [(
             cargo_binstall_v0_20_1::RELEASE,
             cargo_binstall_v0_20_1::ARTIFACTS,
@@ -648,13 +1090,16 @@ mod test {
             async fn has_release_artifact(
                 client: &GhApiClient,
                 artifact: &GhReleaseArtifact,
-            ) -> Result<Option<GhReleaseArtifactUrl>, GhApiError> {
+            ) -> Result<Option<GhReleaseArtifactUrl>> {
                 loop {
-                    match client.has_release_artifact(artifact.clone()).await {
-                        Err(GhApiError::RateLimit { retry_after }) => {
-                            sleep(retry_after.unwrap_or(DEFAULT_RETRY_AFTER)).await
+                    match client.get_release_artifacts(&artifact.release).await {
+                        Err(err) if err.rate_limit().is_some() => {
+                            sleep(err.rate_limit().flatten().unwrap_or(DEFAULT_RETRY_AFTER)).await
                         }
-                        res => break res,
+                        res => {
+                            break res
+                                .map(|artifacts| artifacts?.artifact_url(&artifact.artifact_name));
+                        }
                     }
                 }
             }
@@ -693,8 +1138,13 @@ mod test {
                         if let Some(browser_download_task) = browser_download_task {
                             let artifact_download_data = loop {
                                 match client.download_artifact(artifact_url.clone()).await {
-                                    Err(GhApiError::RateLimit { retry_after }) => {
-                                        sleep(retry_after.unwrap_or(DEFAULT_RETRY_AFTER)).await
+                                    Err(err) if err.rate_limit().is_some() => {
+                                        sleep(
+                                            err.rate_limit()
+                                                .flatten()
+                                                .unwrap_or(DEFAULT_RETRY_AFTER),
+                                        )
+                                        .await
                                     }
                                     res => break res.unwrap(),
                                 }

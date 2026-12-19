@@ -1,5 +1,10 @@
 # Cargo B(inary)Install
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/assets/cargo-binstall-logo.svg"
+       alt="cargo-binstall logo" width="400">
+</p>
+
 Binstall provides a low-complexity mechanism for installing Rust binaries as an
 alternative to building from source (via `cargo install`) or manually
 downloading packages. This is intended to work with existing CI artifacts and
@@ -65,6 +70,8 @@ Here are one-liners for downloading and installing a pre-compiled
 curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
 ```
 
+The script prints each command it runs when `CI` or `BINSTALL_DEBUG` is set, which helps when an install fails.
+
 or if you have [homebrew](https://brew.sh/) installed:
 
 ```
@@ -74,7 +81,7 @@ brew install cargo-binstall
 #### Windows
 
 ```
-Set-ExecutionPolicy Unrestricted -Scope Process; iex (iwr "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.ps1").Content
+Set-ExecutionPolicy Unrestricted -Scope Process; iex (iwr -UseBasicParsing "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.ps1").Content
 ```
 
 ### Manually
@@ -82,16 +89,25 @@ Set-ExecutionPolicy Unrestricted -Scope Process; iex (iwr "https://raw.githubuse
 Download the relevant package for your system below, unpack it, and move the
 `cargo-binstall` executable into `$HOME/.cargo/bin`:
 
-| OS      | Arch                      | URL                                                                                                                     |
-| ------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Linux   | x86\_64                   | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz      |
-| Linux   | armv7                     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-musleabihf.tgz |
-| Linux   | arm64                     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-musl.tgz     |
-| Mac     | Intel                     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-apple-darwin.zip            |
-| Mac     | Apple Silicon             | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-apple-darwin.zip           |
-| Mac     | Universal<br>(both archs) | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-universal-apple-darwin.zip         |
-| Windows | Intel/AMD                 | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-pc-windows-msvc.zip         |
-| Windows | ARM 64                    | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-pc-windows-msvc.zip        |
+<!-- BEGIN generated:download-table from .github/workflows/release-packages.yml, run `just update-docs` to update -->
+| OS      | Arch                      | URL                                                                                                                              |
+| ------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | x86\_64 (musl)            | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz               |
+| Linux   | x86\_64 (glibc 2.17+)     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-gnu.tgz                |
+| Linux   | x86\_64 (glibc 2.36+)     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-gnu-glibc2.36.tgz      |
+| Linux   | armv7 (musl)              | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-musleabihf.tgz          |
+| Linux   | armv7 (glibc 2.17+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-gnueabihf.tgz           |
+| Linux   | armv7 (glibc 2.36+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-gnueabihf-glibc2.36.tgz |
+| Linux   | arm64 (musl)              | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-musl.tgz              |
+| Linux   | arm64 (glibc 2.17+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-gnu.tgz               |
+| Linux   | arm64 (glibc 2.36+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-gnu-glibc2.36.tgz     |
+| Linux   | riscv64 (musl)            | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-riscv64gc-unknown-linux-musl.tgz            |
+| Mac     | Intel                     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-apple-darwin.zip                     |
+| Mac     | Apple Silicon             | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-apple-darwin.zip                    |
+| Mac     | Universal<br>(both archs) | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-universal-apple-darwin.zip                  |
+| Windows | Intel/AMD                 | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-pc-windows-msvc.zip                  |
+| Windows | ARM 64                    | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-pc-windows-msvc.zip                 |
+<!-- END generated:download-table -->
 
 ### From source
 
@@ -108,8 +124,13 @@ We provide a first-party, minimal action that installs Binstall:
 ```yml
 - uses: cargo-bins/cargo-binstall@main
   with:
-      version: "1.2.3" # optional; defaults to latest
+      version: "1.2.3" # optional, or "latest"; defaults to the action's own version
+      verify-attestation: "true" # optional; defaults to "auto"
 ```
+
+Before running the downloaded Binstall, the action checks it with [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) against the provenance attested by Binstall's release workflow, so a tampered release asset is caught without trusting Binstall to check itself.
+With the default `auto`, the check is skipped with a warning when `gh` isn't installed (it is on GitHub-hosted runners), the job runs on GitHub Enterprise Server or GHE.com (its token is not for github.com), or the version predates attestations (before 1.19.0); `true` fails instead, and `false` turns the check off.
+Only `gh` gets the job's token, not the installed Binstall.
 
 For more features, we recommend the excellent
 [taiki-e/install-action](https://github.com/marketplace/actions/install-development-tools),
@@ -150,6 +171,10 @@ $ cargo-binstall \
   --pkg-fmt="txz" \
   crate_name
 ```
+
+A project that is not on crates.io, or not written in Rust, can be installed too,
+from a `Cargo.toml` you write for it, see
+[Installing a project that is not on crates.io](https://github.com/cargo-bins/cargo-binstall/blob/main/SUPPORT.md#installing-a-project-that-is-not-on-cratesio).
 
 Maintainers wanting to make their users' life easier can add
 [explicit Binstall metadata](https://github.com/cargo-bins/cargo-binstall/blob/main/SUPPORT.md)
@@ -202,16 +227,96 @@ Compared to something like a `curl ... | sh` script, we're not running arbitrary
 code, but of course the crate you're downloading a package for might itself be
 malicious!
 
+### Does it work behind a proxy?
+
+Yes, the proxy is read from the `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY`
+environment variables (or their lowercase forms), with hosts to reach directly
+in `NO_PROXY`. A proxy that needs a login takes it in the URL, like
+`HTTPS_PROXY=http://user:password@proxy.example.com:8080`, with special
+characters in the user or password percent-encoded. `socks5://` and
+`socks5h://` proxies work too. On macOS and Windows, the system proxy settings
+are used when none of these are set.
+
+As with Cargo, Cargo's `http.proxy` setting (or the `CARGO_HTTP_PROXY`
+environment variable) takes precedence over all of these, and is used for every
+request except to hosts in `NO_PROXY`. It takes libcurl's format, like
+`proxy.example.com:8080` or `http://user:password@proxy.example.com:8080`.
+Cargo also reads `http.proxy` from your git configuration, which binstall does
+not.
+
+If the proxy or network re-signs HTTPS traffic with its own certificate
+authority, pass its certificate with `--root-certificates` (or
+`BINSTALL_HTTPS_ROOT_CERTS`), or set Cargo's `http.cainfo` to it.
+
+To install from a private registry instead of crates.io, pass `--registry` or
+`--index`, as with `cargo install`.
+
+### Can I use it without access to GitHub?
+
+Yes, with a mirror of it, such as an Artifactory remote repository:
+`--mirror FROM=TO` sends the requests for urls under `FROM` to `TO` instead.
+
+```sh
+cargo binstall \
+  --mirror https://github.com/=https://artifactory.example.com/artifactory/github/ \
+  ripgrep
+```
+
+`BINSTALL_MIRRORS` takes space separated mirrors, and binstall.toml (in
+`$CARGO_HOME`) a `[mirrors]` table:
+
+```toml
+[mirrors]
+"https://github.com/" = "https://user:token@artifactory.example.com/artifactory/github/"
+```
+
+Tokens for GitHub are not sent to a mirror, and its API is not used for
+packages behind one: credentials in the mirror's url, percent-encoded, are sent
+to it instead. A mirror whose url has none gets them from where they already
+are, so they need not be written into binstall.toml:
+
+- the token of a cargo registry on the same host (scheme, host and port), found
+  as cargo finds it (`CARGO_REGISTRIES_<NAME>_TOKEN`, `credentials.toml` or
+  `cargo:token-from-stdout`), e.g. when Artifactory serves both the registry
+  and the mirror; the `--registry` or default one first, if several share it;
+- otherwise the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
+  (`~/_netrc` on Windows), as basic auth.
+
+The mirror must follow the redirects of the host it mirrors, e.g. of a renamed
+repository, and serve the content itself rather than redirect to that host. A
+mirror's 404 for a release's asset list, on GitHub or
+another forge, is not taken to mean that the release is missing, since the
+mirror may not serve it, so more possible package names may be tried. Any other
+host works the same way, e.g.
+`https://raw.githubusercontent.com/` for QuickInstall, and crates.io itself can
+be replaced with `--registry`.
+The [Sigstore trusted roots](./SIGNING.md#sigstore) are not updated through a
+mirror: without their hosts, the roots built into binstall are used.
+
+### What if a server stops answering?
+
+As with Cargo, a request is given up on when connecting, or waiting for more of
+the response, takes longer than the timeout. It is read from `--http-timeout`
+(or `CARGO_HTTP_TIMEOUT`), then Cargo's `http.timeout`, in seconds, and is 30
+seconds by default. `0` turns it off. A request that timed
+out is retried a few times, and a download is continued from where it stopped.
+
 ### What do the error codes mean?
 
 You can find a full description of errors including exit codes here:
-<https://docs.rs/binstalk/latest/binstalk/errors/enum.BinstallError.html>
+<https://docs.rs/binstalk/latest/binstalk/errors/enum.Exit.html>
 
 ### Are debug symbols available?
 
 Yes! Extra pre-built packages with a `.full` suffix are available and contain
-split debuginfo, documentation files, and extra binaries like the `detect-wasi`
-utility.
+debug symbols (line tables), documentation files, and extra binaries like the
+`detect-wasi` and `detect-targets` utilities. The binaries in them are the same
+stripped ones as in the plain packages, with the debug symbols next to them:
+
+- Linux: `<binary>.debug`, found by gdb and lldb through the binary's
+  `.gnu_debuglink` when it sits in the same directory.
+- macOS: `<binary>.dSYM` bundles.
+- Windows: `<binary>.pdb` files (with underscores, like `cargo_binstall.pdb`).
 
 ## Telemetry collection
 

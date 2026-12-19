@@ -1,7 +1,12 @@
-use binstalk_downloader::remote::{Client, StatusCode};
-use binstalk_types::cargo_toml_binstall::Meta;
-use cargo_toml_workspace::cargo_toml::Manifest;
+use std::time::Duration;
+
+use binstalk_downloader::remote::{Client, StatusCode, parse_url};
+use binstalk_types::{
+    errors::{Result, bail},
+    redact_url,
+};
 use compact_str::CompactString;
+use jiff::Timestamp;
 use semver::VersionReq;
 use serde_json::Deserializer as JsonDeserializer;
 use tokio::sync::OnceCell;
@@ -9,8 +14,8 @@ use tracing::instrument;
 use url::Url;
 
 use crate::{
-    apply_auth, crate_prefix_components, parse_manifest, render_dl_template, MatchedVersion,
-    RegistryAuth, RegistryConfig, RegistryError,
+    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, apply_auth, auth_required,
+    crate_prefix_components, not_found, publish_age::publish_cutoff, render_dl_template,
 };
 
 #[derive(Debug)]
@@ -36,7 +41,7 @@ impl SparseRegistry {
         &self,
         client: &Client,
         auth: Option<&RegistryAuth>,
-    ) -> Result<&RegistryConfig, RegistryError> {
+    ) -> Result<&RegistryConfig> {
         self.config
             .get_or_try_init(|| {
                 Box::pin(async {
@@ -47,7 +52,7 @@ impl SparseRegistry {
                     let response = match response.status() {
                         StatusCode::UNAUTHORIZED => {
                             let Some(auth) = auth else {
-                                return Err(RegistryError::AuthenticationRequired(Box::new(url)));
+                                bail!(auth_required(&url));
                             };
 
                             apply_auth(client.get(url), Some(auth)).send(true).await?
@@ -55,7 +60,7 @@ impl SparseRegistry {
                         _ => response.error_for_status()?,
                     };
 
-                    response.json().await.map_err(RegistryError::from)
+                    response.json().await
                 })
             })
             .await
@@ -69,7 +74,8 @@ impl SparseRegistry {
         crate_name: &str,
         (c1, c2): &(CompactString, Option<CompactString>),
         version_req: &VersionReq,
-    ) -> Result<MatchedVersion, RegistryError> {
+        cutoff: Option<Timestamp>,
+    ) -> Result<MatchedVersion> {
         {
             let mut path = url.path_segments_mut().unwrap();
 
@@ -85,48 +91,46 @@ impl SparseRegistry {
             .send(false)
             .await?;
         let body = match response.status() {
-            StatusCode::OK => response.bytes().await.map_err(RegistryError::from)?,
+            StatusCode::OK => response.bytes().await?,
             StatusCode::NOT_FOUND
             | StatusCode::GONE
             | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
-                return Err(RegistryError::NotFound(crate_name.into()));
+                bail!(not_found(crate_name));
             }
             StatusCode::UNAUTHORIZED => {
-                return Err(RegistryError::AuthenticationRequired(Box::new(url)));
+                bail!(auth_required(&url));
             }
-            _ => response
-                .error_for_status()?
-                .bytes()
-                .await
-                .map_err(RegistryError::from)?,
+            _ => response.error_for_status()?.bytes().await?,
         };
         MatchedVersion::find(
             &mut JsonDeserializer::from_slice(&body).into_iter(),
+            crate_name,
             version_req,
+            cutoff,
         )
     }
 
     #[instrument(
         skip(self, client, version_req),
         fields(
-            registry_url = format_args!("{}", self.url),
+            registry_url = format_args!("{}", redact_url(self.url.as_str())),
             version_req = format_args!("{version_req}"),
         )
     )]
-    pub async fn fetch_crate_matched(
+    pub async fn find_crate_matched(
         &self,
         client: Client,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,
-    ) -> Result<Manifest<Meta>, RegistryError> {
+        min_publish_age: Option<Duration>,
+    ) -> Result<MatchedCrate> {
+        let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(crate_name)?;
         let registry_config = self.get_config(&client, auth).await?;
         let auth = if registry_config.auth_required {
             let Some(auth) = auth else {
-                return Err(RegistryError::AuthenticationRequired(Box::new(
-                    self.url.clone(),
-                )));
+                bail!(auth_required(&self.url));
             };
 
             Some(auth)
@@ -140,15 +144,22 @@ impl SparseRegistry {
             crate_name,
             &crate_prefix,
             version_req,
+            cutoff,
         )
         .await?;
-        let dl_url = Url::parse(&render_dl_template(
+        let dl_url = parse_url(&render_dl_template(
             &registry_config.dl,
             crate_name,
             &crate_prefix,
             &matched_version,
         )?)?;
 
-        parse_manifest(client, crate_name, dl_url, matched_version, auth).await
+        Ok(MatchedCrate::new(
+            client,
+            crate_name,
+            dl_url,
+            matched_version,
+            auth,
+        ))
     }
 }

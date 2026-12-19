@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.100](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.99...detect-targets-v0.1.100) - 2026-12-12
+
+### Added
+
+- Cap how much a download may write to disk, against decompression bombs ([#2801](https://github.com/cargo-bins/cargo-binstall/pull/2801))
+
+### Other
+
+- *(deps)* bump the deps group with 3 updates ([#2925](https://github.com/cargo-bins/cargo-binstall/pull/2925))
+
+## [0.1.99](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.98...detect-targets-v0.1.99) - 2026-11-28
+
+### Added
+
+- skip downloaded binaries that can't run on this host (glibc version, dynamic musl) ([#2845](https://github.com/cargo-bins/cargo-binstall/pull/2845))
+
+### Other
+
+- Detect arm64ec-pc-windows-msvc on Windows ARM64 ([#2842](https://github.com/cargo-bins/cargo-binstall/pull/2842))
+- Don't panic when the runtime shuts down during macOS target detection ([#2848](https://github.com/cargo-bins/cargo-binstall/pull/2848))
+
+## [0.1.98](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.97...detect-targets-v0.1.98) - 2026-11-21
+
+### Added
+
+- *(libc)* replace version string matching with ELF exec probes ([#2582](https://github.com/cargo-bins/cargo-binstall/pull/2582))
+
+### Other
+
+- run probes from a sealed memfd ([#2772](https://github.com/cargo-bins/cargo-binstall/pull/2772))
+- Migrate to edition 2024 and raise library MSRVs ([#2756](https://github.com/cargo-bins/cargo-binstall/pull/2756))
+
+## [0.1.97](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.96...detect-targets-v0.1.97) - 2026-11-09
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.1.96](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.95...detect-targets-v0.1.96) - 2026-10-23
 
 ### Other

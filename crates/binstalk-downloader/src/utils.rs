@@ -3,32 +3,28 @@ use std::{
     io::{self, BufRead, Read},
 };
 
+use binstalk_types::errors::{Exn, IntoExn, IntoIo, Result};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, Stream, StreamExt};
 use tokio::{sync::mpsc, task};
+use tokio_util::io::StreamReader;
 
-pub(super) fn extract_with_blocking_task<E, StreamError, S, F, T>(
+/// Errors returned by `f` are recovered with [`IntoExn`], so `f`
+/// may use [`IntoIo`] to propagate an [`Exn`].
+pub(super) fn extract_with_blocking_task<S, F, T>(
     stream: S,
     f: F,
-) -> impl Future<Output = Result<T, E>>
+) -> impl Future<Output = Result<T>>
 where
     T: Send + 'static,
-    E: From<io::Error>,
-    E: From<StreamError>,
-    S: Stream<Item = Result<Bytes, StreamError>> + Send + Sync + Unpin,
-    F: FnOnce(mpsc::Receiver<Bytes>) -> io::Result<T> + Send + Sync + 'static,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin,
+    F: FnOnce(mpsc::Receiver<Bytes>) -> io::Result<T> + Send + 'static,
 {
-    async fn inner<S, StreamError, Fut, T, E>(
-        mut stream: S,
-        task: Fut,
-        tx: mpsc::Sender<Bytes>,
-    ) -> Result<T, E>
+    async fn inner<S, Fut, T>(mut stream: S, task: Fut, tx: mpsc::Sender<Bytes>) -> Result<T>
     where
-        E: From<io::Error>,
-        E: From<StreamError>,
         // We do not use trait object for S since there will only be one
         // S used with this function.
-        S: Stream<Item = Result<Bytes, StreamError>> + Send + Sync + Unpin,
+        S: Stream<Item = Result<Bytes>> + Send + Unpin,
         // asyncify would always return the same future, so no need to
         // use trait object here.
         Fut: Future<Output = io::Result<T>> + Send + Sync,
@@ -54,22 +50,23 @@ where
                 }
             }
 
-            Ok::<_, E>(())
+            Ok::<_, Exn>(())
         };
         tokio::pin!(read_fut);
 
-        let task_fut = async move { task.await.map_err(E::from) };
+        let task_fut = task.map(IntoExn::into_exn);
         tokio::pin!(task_fut);
 
         tokio::select! {
             biased;
 
             res = &mut read_fut => {
-                // The stream reaches eof, propagate error and wait for
-                // read task to be done.
+                // The stream ends or fails, or the task stopped reading: wait
+                // for the task either way, so that nothing writes to the
+                // destination any more. A stream error wins over the task's.
+                let task_res = task_fut.await;
                 res?;
-
-                task_fut.await
+                task_res
             },
             res = &mut task_fut => {
                 // The task finishes before the read task, return early
@@ -97,14 +94,10 @@ where
     F: FnOnce() -> io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    async fn inner<T: Send + 'static>(handle: task::JoinHandle<io::Result<T>>) -> io::Result<T> {
-        match handle.await {
-            Ok(res) => res,
-            Err(err) => Err(io::Error::other(format!("background task failed: {err}"))),
-        }
-    }
-
-    inner(task::spawn_blocking(f))
+    task::spawn_blocking(f).map(|res| match res {
+        Ok(res) => res,
+        Err(err) => Err(io::Error::other(format!("background task failed: {err}"))),
+    })
 }
 
 /// This wraps an AsyncIterator as a `Read`able.
@@ -153,11 +146,11 @@ impl BufRead for StreamReadable {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         let bytes = &mut self.bytes;
 
-        if !bytes.has_remaining() {
-            if let Some(new_bytes) = self.rx.blocking_recv() {
-                // new_bytes are guaranteed to be non-empty.
-                *bytes = new_bytes;
-            }
+        if !bytes.has_remaining()
+            && let Some(new_bytes) = self.rx.blocking_recv()
+        {
+            // new_bytes are guaranteed to be non-empty.
+            *bytes = new_bytes;
         }
 
         Ok(&*bytes)
@@ -166,4 +159,16 @@ impl BufRead for StreamReadable {
     fn consume(&mut self, amt: usize) {
         self.bytes.advance(amt);
     }
+}
+
+/// Read `stream` as an [`AsyncRead`](tokio::io::AsyncRead), its errors
+/// carried through [`io::Error`] by [`IntoIo`], to be recovered by
+/// [`IntoExn`].
+pub(super) fn stream_reader<S>(
+    stream: S,
+) -> StreamReader<impl Stream<Item = io::Result<Bytes>>, Bytes>
+where
+    S: Stream<Item = Result<Bytes>>,
+{
+    StreamReader::new(stream.map(|res| res.map_err(IntoIo::into_io)))
 }

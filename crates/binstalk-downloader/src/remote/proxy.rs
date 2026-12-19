@@ -1,0 +1,68 @@
+use url::Url;
+
+/// Port libcurl uses for a proxy with no port given, unless it is an
+/// `https://` proxy, which uses 443 as URLs do.
+const LIBCURL_DEFAULT_PROXY_PORT: u16 = 1080;
+
+/// Parses a proxy in libcurl's format: libcurl assumes `http://` without a
+/// scheme, and port 1080 without a port, while reqwest would use port 80.
+pub(super) fn libcurl_proxy_url(proxy: &str) -> Result<Url, url::ParseError> {
+    let proxy = if proxy.contains("://") {
+        proxy.into()
+    } else {
+        format!("http://{proxy}")
+    };
+    let mut url = Url::parse(&proxy)?;
+
+    // `Url` drops a port that is the scheme's default, so `http://host:80`
+    // and `http://host` both have no port. Parse it again with a scheme
+    // `Url` knows no default port for, to see whether one was given.
+    if url.scheme() == "http" && Url::parse(&format!("libcurl+{proxy}"))?.port().is_none() {
+        url.set_port(Some(LIBCURL_DEFAULT_PROXY_PORT))
+            .expect("an http URL has a host, so it can have a port");
+    }
+
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libcurl_proxy_url_matches_libcurl_defaults() {
+        for (proxy, expected) in [
+            ("proxy.example", "http://proxy.example:1080/"),
+            ("proxy.example:3128", "http://proxy.example:3128/"),
+            ("http://proxy.example", "http://proxy.example:1080/"),
+            ("HTTP://proxy.example/", "http://proxy.example:1080/"),
+            ("http://proxy.example:80", "http://proxy.example/"),
+            (
+                "user:pass@proxy.example",
+                "http://user:pass@proxy.example:1080/",
+            ),
+            (
+                "http://user:p%40ss@proxy.example:8080",
+                "http://user:p%40ss@proxy.example:8080/",
+            ),
+            ("[::1]", "http://[::1]:1080/"),
+            ("[::1]:3128", "http://[::1]:3128/"),
+            ("https://proxy.example", "https://proxy.example/"),
+            ("socks5h://proxy.example", "socks5h://proxy.example"),
+        ] {
+            assert_eq!(
+                libcurl_proxy_url(proxy).unwrap().as_str(),
+                expected,
+                "{proxy}"
+            );
+        }
+
+        // `http://proxy.example:80` keeps port 80, `Url` just doesn't print it.
+        assert_eq!(
+            libcurl_proxy_url("http://proxy.example:80")
+                .unwrap()
+                .port_or_known_default(),
+            Some(80)
+        );
+    }
+}

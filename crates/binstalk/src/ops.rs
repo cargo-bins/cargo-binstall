@@ -3,28 +3,68 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use compact_str::CompactString;
+use semver::Version;
 
 use crate::{
-    fetchers::{Data, Fetcher, SignaturePolicy, TargetDataErased},
+    DesiredTargets,
+    fetchers::{Data, FetchContext, Fetcher, SignaturePolicy, TargetDataErased},
     helpers::{
         gh_api_client::GhApiClient, jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient, remote::Client,
     },
     manifests::cargo_toml_binstall::PkgOverride,
     registry::ResolvedRegistry,
-    DesiredTargets,
 };
 
 pub mod resolve;
 
-pub type Resolver =
-    fn(Client, GhApiClient, Arc<Data>, Arc<TargetDataErased>, SignaturePolicy) -> Arc<dyn Fetcher>;
+/// Which commit `--git` checks out: the owned version of
+/// [`simple_git::GitReference`], so it can be kept in [`Options`].
+#[cfg(feature = "git")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GitReference {
+    /// The commit the remote `HEAD` points to.
+    #[default]
+    DefaultBranch,
+    /// `--branch`
+    Branch(CompactString),
+    /// `--tag`
+    Tag(CompactString),
+    /// `--rev`
+    Rev(CompactString),
+}
+
+#[cfg(feature = "git")]
+impl GitReference {
+    pub(crate) fn as_borrowed(&self) -> crate::helpers::git::GitReference<'_> {
+        use crate::helpers::git::GitReference as Borrowed;
+
+        match self {
+            Self::DefaultBranch => Borrowed::DefaultBranch,
+            Self::Branch(branch) => Borrowed::Branch(branch),
+            Self::Tag(tag) => Borrowed::Tag(tag),
+            Self::Rev(rev) => Borrowed::Rev(rev),
+        }
+    }
+}
+
+/// [`Fetcher::new`]
+pub type Resolver = fn(
+    Client,
+    GhApiClient,
+    Arc<Data>,
+    Arc<TargetDataErased>,
+    SignaturePolicy,
+    bool,
+) -> Arc<dyn Fetcher>;
 
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CargoTomlFetchOverride {
+    /// Clone the repository at the url and check out the reference.
     #[cfg(feature = "git")]
-    Git(crate::helpers::git::GitUrl),
+    Git(crate::helpers::git::GitUrl, GitReference),
     Path(PathBuf),
 }
 
@@ -39,6 +79,9 @@ pub struct Options {
 
     pub cargo_toml_fetch_override: Option<CargoTomlFetchOverride>,
     pub cli_overrides: PkgOverride,
+    /// Version of cargo-binstall, for overrides using
+    /// `cfg(binstall_version_at_least = "MAJOR.MINOR")`.
+    pub binstall_version: Version,
 
     pub desired_targets: DesiredTargets,
     pub resolvers: Vec<Resolver>,
@@ -49,6 +92,12 @@ pub struct Options {
 
     /// Features to pass to `cargo install` when falling back to installing from source.
     pub features: Option<Vec<CompactString>>,
+    /// Pass `--no-default-features` to `cargo install` when falling back to
+    /// installing from source.
+    pub no_default_features: bool,
+    /// Pass `--all-features` to `cargo install` when falling back to
+    /// installing from source.
+    pub all_features: bool,
 
     pub temp_dir: PathBuf,
     pub install_path: PathBuf,
@@ -66,4 +115,8 @@ pub struct Options {
     pub disable_telemetry: bool,
 
     pub maximum_resolution_timeout: Duration,
+
+    /// Shared by the fetchers of all crates, so that crates in the same
+    /// repository look it up once.
+    pub fetch_context: Arc<FetchContext>,
 }

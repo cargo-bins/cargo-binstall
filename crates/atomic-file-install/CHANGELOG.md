@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.17](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v1.0.16...atomic-file-install-v1.0.17) - 2026-12-12
+
+### Other
+
+- *(deps)* bump the deps group with 3 updates ([#2925](https://github.com/cargo-bins/cargo-binstall/pull/2925))
+
+## [1.0.16](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v1.0.15...atomic-file-install-v1.0.16) - 2026-11-28
+
+### Other
+
+- Share repository lookups and downloads between crates installed together ([#2839](https://github.com/cargo-bins/cargo-binstall/pull/2839))
+
+## [1.0.15](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v1.0.14...atomic-file-install-v1.0.15) - 2026-11-21
+
+### Fixed
+
+- *(atomic-file-install)* copy instead of moving the target in the Windows symlink fallback ([#2746](https://github.com/cargo-bins/cargo-binstall/pull/2746))
+
+### Other
+
+- use windows-sys instead of windows ([#2764](https://github.com/cargo-bins/cargo-binstall/pull/2764))
+- Migrate to edition 2024 and raise library MSRVs ([#2756](https://github.com/cargo-bins/cargo-binstall/pull/2756))
+
 ## [1.0.14](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v1.0.13...atomic-file-install-v1.0.14) - 2025-12-05
 
 ### Other

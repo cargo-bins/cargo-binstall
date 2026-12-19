@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.12.0...binstalk-types-v0.13.0) - 2026-12-12
+
+### Added
+
+- verify GitHub artifact attestations of release assets ([#2826](https://github.com/cargo-bins/cargo-binstall/pull/2826))
+- verify SSH signatures (sshsig) of packages ([#2822](https://github.com/cargo-bins/cargo-binstall/pull/2822))
+- Cap how much a download may write to disk, against decompression bombs ([#2801](https://github.com/cargo-bins/cargo-binstall/pull/2801))
+- `--mirror FROM=TO` to send requests for a url prefix to a mirror ([#2894](https://github.com/cargo-bins/cargo-binstall/pull/2894))
+- Add `cfg(binstall_version_at_least = "MAJOR.MINOR")` for overrides ([#2889](https://github.com/cargo-bins/cargo-binstall/pull/2889))
+
+### Fixed
+
+- keep mirror credentials out of errors ([#2906](https://github.com/cargo-bins/cargo-binstall/pull/2906))
+
+### Other
+
+- Store extracted files flat, keep the tree in ExtractedFiles ([#2921](https://github.com/cargo-bins/cargo-binstall/pull/2921))
+- TempDir nits from #2912 ([#2919](https://github.com/cargo-bins/cargo-binstall/pull/2919))
+- Remove a TempDir only after the ones created inside it ([#2912](https://github.com/cargo-bins/cargo-binstall/pull/2912))
+
+## [0.12.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.11.0...binstalk-types-v0.12.0) - 2026-11-28
+
+### Fixed
+
+- keep credentials out of the install records ([#2884](https://github.com/cargo-bins/cargo-binstall/pull/2884))
+- keep tokens out of logs, error messages and --help ([#2872](https://github.com/cargo-bins/cargo-binstall/pull/2872))
+
+### Other
+
+- Detect arm64ec-pc-windows-msvc on Windows ARM64 ([#2842](https://github.com/cargo-bins/cargo-binstall/pull/2842))
+- Share repository lookups and downloads between crates installed together ([#2839](https://github.com/cargo-bins/cargo-binstall/pull/2839))
+- Hint the exact pkg-url, for a crate's own pkg-url too ([#2814](https://github.com/cargo-bins/cargo-binstall/pull/2814))
+
+## [0.11.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.10.8...binstalk-types-v0.11.0) - 2026-11-21
+
+### Added
+
+- try the pkg-url of the last install first when updating ([#2800](https://github.com/cargo-bins/cargo-binstall/pull/2800))
+- Support single binaries compressed without a tar (gz/bz2/xz/zst) ([#2785](https://github.com/cargo-bins/cargo-binstall/pull/2785))
+- Let `bin-dir` name the dir holding the binaries ([#2783](https://github.com/cargo-bins/cargo-binstall/pull/2783))
+- symlink aliases for installed binaries ([#2767](https://github.com/cargo-bins/cargo-binstall/pull/2767))
+
+### Other
+
+- Migrate to edition 2024 and raise library MSRVs ([#2756](https://github.com/cargo-bins/cargo-binstall/pull/2756))
+
 ## [0.10.8](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.10.7...binstalk-types-v0.10.8) - 2026-07-24
 
 ### Other

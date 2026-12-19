@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.15](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.14...binstalk-manifests-v0.19.15) - 2026-12-12
+
+### Added
+
+- Cap how much a download may write to disk, against decompression bombs ([#2801](https://github.com/cargo-bins/cargo-binstall/pull/2801))
+- `--mirror FROM=TO` to send requests for a url prefix to a mirror ([#2894](https://github.com/cargo-bins/cargo-binstall/pull/2894))
+
+### Fixed
+
+- netrc skips tokens it doesn't know, as curl does ([#2903](https://github.com/cargo-bins/cargo-binstall/pull/2903))
+
+### Other
+
+- move Settings into binstalk-manifests ([#2905](https://github.com/cargo-bins/cargo-binstall/pull/2905))
+
+## [0.19.14](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.13...binstalk-manifests-v0.19.14) - 2026-11-28
+
+### Fixed
+
+- resolve relative paths in Cargo's config like Cargo does ([#2882](https://github.com/cargo-bins/cargo-binstall/pull/2882))
+- *(binstalk-manifests)* keep trailing `)` in .crates.toml source urls ([#2850](https://github.com/cargo-bins/cargo-binstall/pull/2850))
+
+## [0.19.13](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.12...binstalk-manifests-v0.19.13) - 2026-11-21
+
+### Added
+
+- try the pkg-url of the last install first when updating ([#2800](https://github.com/cargo-bins/cargo-binstall/pull/2800))
+- *(manifests)* keep .crates2.json in sync with .crates.toml ([#2786](https://github.com/cargo-bins/cargo-binstall/pull/2786))
+
+### Fixed
+
+- only hold the manifest lock while installing ([#2799](https://github.com/cargo-bins/cargo-binstall/pull/2799))
+
+### Other
+
+- Replace beef::Cow with std::borrow::Cow ([#2763](https://github.com/cargo-bins/cargo-binstall/pull/2763))
+- Replace merge derive with hand-written impls ([#2754](https://github.com/cargo-bins/cargo-binstall/pull/2754))
+- Migrate to edition 2024 and raise library MSRVs ([#2756](https://github.com/cargo-bins/cargo-binstall/pull/2756))
+
+## [0.19.12](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.11...binstalk-manifests-v0.19.12) - 2026-11-09
+
+### Other
+
+- updated the following local packages: detect-targets
+
 ## [0.19.11](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.10...binstalk-manifests-v0.19.11) - 2026-10-23
 
 ### Other

@@ -1,14 +1,15 @@
 use std::{process::Termination, time::Instant};
 
-use binstalk::{helpers::jobserver_client::LazyJobserverClient, TARGET};
+use binstalk::{TARGET, helpers::jobserver_client::LazyJobserverClient};
 use log::LevelFilter;
 use tracing::debug;
 
 use crate::{
     args,
-    bin_util::{run_tokio_main, MainExit},
+    bin_util::{MainExit, run_tokio_main},
     entry,
     logging::logging,
+    ui::TimeInPrompts,
 };
 
 pub fn do_main() -> impl Termination {
@@ -57,13 +58,34 @@ rustc-llvm-version: {rustc_llvm_version}"#
 
         let start = Instant::now();
 
+        // Each file extracted is held open until installed, so the soft limit
+        // is raised to the hard limit (on macOS and the BSDs, at most
+        // `kern.maxfilesperproc`, as more fails there).
+        #[cfg(unix)]
+        match rlimit::increase_nofile_limit(u64::MAX) {
+            Ok(limit) => debug!("open files limit: {limit}"),
+            Err(err) => debug!("failed to raise the open files limit: {err}"),
+        }
+
         let jobserver_client = LazyJobserverClient::new();
 
-        let result =
-            run_tokio_main(|| entry::install_crates(args, cli_overrides, jobserver_client));
+        let time_in_prompts = TimeInPrompts::default();
 
-        let done = start.elapsed();
-        debug!("run time: {done:?}");
+        let result = run_tokio_main(|| {
+            entry::install_crates(
+                args,
+                cli_overrides,
+                jobserver_client,
+                time_in_prompts.clone(),
+            )
+        });
+
+        let elapsed = start.elapsed();
+        let in_prompts = time_in_prompts.get();
+        debug!("run time: {elapsed:?}, waiting for user input: {in_prompts:?}");
+
+        // Don't count the time the user took to answer the prompts.
+        let done = elapsed.saturating_sub(in_prompts);
 
         MainExit::new(result, Some(done))
     }

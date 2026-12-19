@@ -1,4 +1,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/assets/cargo-binstall-logo.svg"
+)]
 
 pub mod errors;
 pub mod helpers;
@@ -8,6 +11,6 @@ use binstalk_bins as bins;
 pub use binstalk_fetchers as fetchers;
 pub use binstalk_registry as registry;
 pub use binstalk_types as manifests;
-pub use detect_targets::{get_desired_targets, DesiredTargets, TARGET};
+pub use detect_targets::{DesiredTargets, TARGET, get_desired_targets};
 
 pub use fetchers::QUICKINSTALL_STATS_URL;

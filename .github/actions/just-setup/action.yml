@@ -4,16 +4,16 @@ inputs:
     description: Extra tools
     required: false
     default: ""
+  # Composite action inputs are always strings, so these must be compared
+  # against 'true' explicitly: the string 'false' is truthy in expressions.
   indexcache:
-    description: Enable index cache
-    required: true
-    default: true
-    type: boolean
+    description: Enable index cache ('true' or 'false')
+    required: false
+    default: 'true'
   buildcache:
-    description: Enable build cache
-    required: true
-    default: true
-    type: boolean
+    description: Enable build cache ('true' or 'false')
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -39,15 +39,11 @@ runs:
       Add-MpPreference -ExclusionPath '${{ github.workspace }}'
     shell: pwsh
     
-  - name: Add just to tools to install
-    run: echo "tools=just" >>"$GITHUB_ENV"
-    shell: bash
-
-  - name: Add inputs.tools to tools to install
-    if: inputs.tools != ''
+  - name: Determine tools to install
+    id: tools
     env:
       inputs_tools: ${{ inputs.tools }}
-    run: echo "tools=$tools,$inputs_tools" >>"$GITHUB_ENV"
+    run: echo "tools=just${inputs_tools:+,$inputs_tools}" >>"$GITHUB_OUTPUT"
     shell: bash
 
   - name: Upgrade toolchain
@@ -58,20 +54,38 @@ runs:
     shell: bash
 
   - name: Determine native target
+    id: native-target
     run: |
       set -euxo pipefail
       DEFAULT_TOOLCHAIN="$(rustup default)"
       RUNNER_TARGET="${DEFAULT_TOOLCHAIN#"stable-"}"
       RUNNER_TARGET="${RUNNER_TARGET%" (default)"}"
-      echo "RUNNER_TARGET=$RUNNER_TARGET" >>"$GITHUB_ENV"
+      echo "target=$RUNNER_TARGET" >>"$GITHUB_OUTPUT"
     shell: bash
-    
+
+  # Windows runner images since 20261207 have no unzip, which
+  # taiki-e/install-action needs for .zip releases such as just's.
+  # Windows' own tar.exe (bsdtar) extracts zip files, so it stands in.
+  - name: Provide unzip on Windows
+    if: runner.os == 'Windows'
+    # GITHUB_PATH only gets a fixed directory under RUNNER_TEMP.
+    run: | # zizmor: ignore[github-env]
+      set -euxo pipefail
+      if ! command -v unzip >/dev/null; then
+        dir="$(cygpath -u "$RUNNER_TEMP")/unzip"
+        mkdir -p "$dir"
+        # install-action only runs `unzip -q FILE`: refuse anything else.
+        printf '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -q ] || { echo "unzip stand-in: only -q FILE is supported" >&2; exit 2; }\nexec %s -xf "$2"\n' "$(cygpath -S)/tar.exe" >"$dir/unzip"
+        cygpath -w "$dir" >>"$GITHUB_PATH"
+      fi
+    shell: bash
+
   - name: Install tools
-    uses: taiki-e/install-action@v2
+    uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
     with:
-      tool: ${{ env.tools }}
+      tool: ${{ steps.tools.outputs.tools }}
     env:
-      CARGO_BUILD_TARGET: ${{ env.RUNNER_TARGET }}
+      CARGO_BUILD_TARGET: ${{ steps.native-target.outputs.target }}
   
   - name: Install rust toolchains
     run: just toolchain
@@ -81,11 +95,26 @@ runs:
     run: rustc -vV
     shell: bash
 
-  - name: Retrieve RUSTFLAGS for caching
-    if: inputs.indexcache || inputs.buildcache
-    id: retrieve-rustflags
+  # Cargo.toml builds dependencies at opt-level 3 in dev builds, which also
+  # applies to proc-macros and build scripts. CI spends far more time
+  # compiling them than running them, and opt-level 1 makes a cold dev build
+  # ~25% faster (208 s -> 155 s on 4 cores).
+  # Profiles in cargo config take precedence over Cargo.toml.
+  - name: Build dependencies at opt-level 1 in dev builds
     run: |
-      if [ -n "${{ inputs.buildcache }}" ]; then
+      # macOS runners don't create the default CARGO_HOME up front.
+      cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+      mkdir -p "$cargo_home"
+      printf '[profile.dev.package."*"]\nopt-level = 1\n' >> "$cargo_home/config.toml"
+    shell: bash
+
+  - name: Retrieve RUSTFLAGS for caching
+    if: inputs.indexcache == 'true' || inputs.buildcache == 'true'
+    id: retrieve-rustflags
+    env:
+      BUILDCACHE: ${{ inputs.buildcache }}
+    run: |
+      if [ "$BUILDCACHE" = true ]; then
           echo RUSTFLAGS="$(just print-rustflags)" >> "$GITHUB_OUTPUT"
       else
           echo RUSTFLAGS= >> "$GITHUB_OUTPUT"
@@ -95,11 +124,18 @@ runs:
   - run: just ci-install-deps
     shell: bash
 
-  - if: inputs.indexcache || inputs.buildcache
-    uses: Swatinem/rust-cache@v2
+  - if: inputs.indexcache == 'true' || inputs.buildcache == 'true'
+    uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
     with:
       env-vars: "CARGO CC CFLAGS CXX CMAKE RUST JUST"
+      # Bump when changing the cargo config written above: it isn't part of
+      # the automatic key, and an exact key hit is never saved again.
+      key: dev-deps-opt-level-1
       cache-workspace-crates: true
+      # A merge queue ref is never checked out again, so a cache saved
+      # there can't be restored by any later run, and it pushes the
+      # caches of main out of the 10 GB quota.
+      save-if: ${{ github.event_name != 'merge_group' }}
     env:
       RUSTFLAGS: ${{ steps.retrieve-rustflags.outputs.RUSTFLAGS }}
 
@@ -111,9 +147,9 @@ runs:
     shell: bash
 
   - name: Cache make compiled
-    if: runner.os == 'macOS'
+    if: runner.os == 'macOS' && inputs.buildcache == 'true'
     id: cache-make
-    uses: actions/cache@v4
+    uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
     with:
       path: /usr/local/bin/make
       key: ${{ runner.os }}-make-4.4.1
