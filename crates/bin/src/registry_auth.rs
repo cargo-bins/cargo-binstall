@@ -161,8 +161,8 @@ fn resolve_cargo_token(
     // token.
     let credentials = Credentials::load_from_home(cargo_home).map_err(|_| {
         format!(
-            "failed to load cargo credentials from `{}`",
-            cargo_home.join("credentials.toml").display()
+            "failed to load cargo credentials (`credentials.toml` or `credentials`) in `{}`",
+            cargo_home.display()
         )
     })?;
     Ok(credentials.get_registry_token(registry_name).cloned())
@@ -355,7 +355,7 @@ fn talk_to_credential_process(
     if stdout.read_line(&mut line)? == 0 {
         return Err(protocol_error("exited without sending its hello"));
     }
-    if !line.ends_with('\n') {
+    if stdout.limit() == 0 {
         return Err(protocol_error("its hello is too long"));
     }
     let hello: Value = serde_json::from_str(&line)
@@ -385,7 +385,7 @@ fn talk_to_credential_process(
     if stdout.read_line(&mut line)? == 0 {
         return Err(protocol_error("exited without sending a response"));
     }
-    if !line.ends_with('\n') {
+    if stdout.limit() == 0 {
         return Err(protocol_error("its response is too long"));
     }
     let outcome = parse_credential_response(&line)?;
@@ -447,7 +447,11 @@ fn run_credential_process(
 #[derive(Debug)]
 struct CargoCredentialProviders {
     providers: Vec<Provider>,
+    /// The name of the registry in cargo's config, to look up its token.
     registry_name: Option<CompactString>,
+    /// Whether to tell the providers `registry_name`. Like cargo, not for a
+    /// registry reached through `--index`.
+    send_name: bool,
     index_url: String,
     cargo_home: PathBuf,
     result: OnceLock<Result<Option<SecretString>, SharedError>>,
@@ -485,6 +489,7 @@ impl CredentialProvider for CargoCredentialProviders {
 impl CargoCredentialProviders {
     fn run(&self, headers: &[String]) -> Result<Option<SecretString>, CredentialProviderError> {
         let registry_name = self.registry_name.as_deref();
+        let sent_name = registry_name.filter(|_| self.send_name);
         let mut any_not_found = false;
         let mut unsupported = Vec::new();
 
@@ -502,14 +507,14 @@ impl CargoCredentialProviders {
                 Provider::CargoTokenFromStdout(args) => {
                     return Ok(Some(resolve_cargo_token_from_stdout(
                         args,
-                        registry_name,
+                        sent_name,
                         &self.index_url,
                     )?));
                 }
                 Provider::Process(provider) => {
                     let registry = RegistryInfo {
                         index_url: &self.index_url,
-                        name: registry_name,
+                        name: sent_name,
                         headers,
                     };
                     match run_credential_process(provider, registry)? {
@@ -519,18 +524,21 @@ impl CargoCredentialProviders {
                     }
                 }
                 Provider::Unsupported(name) => {
-                    // A warning: if a later provider has no token either,
-                    // "requires authentication" alone would not say why.
-                    warn!(
-                        registry_name,
-                        "Skipping credential provider `{name}`, which cargo-binstall does not support"
-                    );
+                    debug!("cargo-binstall does not support credential provider `{name}`");
                     unsupported.push(name.as_str());
                 }
             }
         }
 
         if any_not_found {
+            if !unsupported.is_empty() {
+                // "requires authentication" alone would not say why.
+                warn!(
+                    registry_name,
+                    "Skipped credential providers that cargo-binstall does not support: {}",
+                    unsupported.join(", ")
+                );
+            }
             Ok(None)
         } else if unsupported.is_empty() {
             Err("no credential provider could handle the request".into())
@@ -551,6 +559,7 @@ impl CargoCredentialProviders {
         cargo_config: &CargoConfig,
         cargo_home: &Path,
         registry_name: Option<&str>,
+        send_name: bool,
         registry: &Registry,
     ) -> Self {
         let providers = resolve_registry_credential_providers(cargo_config, registry_name);
@@ -562,6 +571,7 @@ impl CargoCredentialProviders {
         Self {
             providers,
             registry_name: registry_name.map(CompactString::from),
+            send_name,
             index_url: registry.cargo_install_index_arg(),
             cargo_home: cargo_home.to_owned(),
             result: OnceLock::new(),
@@ -572,6 +582,7 @@ impl CargoCredentialProviders {
         self.providers == other.providers
             && self.registry_name.as_deref().map(normalize_registry_name)
                 == other.registry_name.as_deref().map(normalize_registry_name)
+            && self.send_name == other.send_name
             && self.index_url == other.index_url
             && self.cargo_home == other.cargo_home
     }
@@ -582,11 +593,12 @@ impl CargoCredentialProviders {
         cargo_config: &CargoConfig,
         cargo_home: &Path,
         registry_name: Option<&str>,
+        send_name: bool,
         registry: &Registry,
     ) -> Arc<Self> {
         static SHARED: Mutex<Vec<Arc<CargoCredentialProviders>>> = Mutex::new(Vec::new());
 
-        let providers = Self::new(cargo_config, cargo_home, registry_name, registry);
+        let providers = Self::new(cargo_config, cargo_home, registry_name, send_name, registry);
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(providers) = shared.iter().find(|shared| shared.same_as(&providers)) {
             return providers.clone();
@@ -598,37 +610,50 @@ impl CargoCredentialProviders {
     }
 }
 
-/// The name of the registry whose index is `index`, from cargo's config or
-/// `CARGO_REGISTRIES_<NAME>_INDEX`, like cargo finds it for `--index`, so
-/// that the registry's own credential provider is used.
-pub(crate) fn registry_name_for_index(
-    cargo_config: &CargoConfig,
-    index: &Registry,
-) -> Option<CompactString> {
+/// The name of the registry whose index is `index`, found like cargo does
+/// for `--index`: from `CARGO_REGISTRIES_<NAME>_INDEX`, else from
+/// `registries.<name>.index` (not `replace-with`). `None` if no registry has
+/// it, or several do.
+fn registry_name_for_index(cargo_config: &CargoConfig, index: &Registry) -> Option<CompactString> {
     let index = index.cargo_install_index_arg();
     let same_index = |url: &str| {
         url.parse::<Registry>()
             .is_ok_and(|registry| registry.cargo_install_index_arg() == index)
     };
 
-    if let Some(name) = cargo_config.registries.keys().find(|name| {
-        cargo_config
-            .get_registry_index(name)
-            .is_some_and(same_index)
-    }) {
-        return Some(name.clone());
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    let mut names: Vec<CompactString> = env::vars_os()
+        .filter_map(|(key, value)| {
+            let name = key
+                .to_str()?
+                .strip_prefix("CARGO_REGISTRIES_")?
+                .strip_suffix("_INDEX")?;
+            same_index(value.to_str()?).then(|| name.to_ascii_lowercase().into())
+        })
+        .collect();
+
+    if names.is_empty() {
+        names = cargo_config
+            .registries
+            .iter()
+            .filter(|(_, registry)| registry.index.as_deref().is_some_and(same_index))
+            .map(|(name, _)| name.clone())
+            .collect();
     }
 
-    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
-    env::vars_os().find_map(|(key, value)| {
-        let name = key
-            .to_str()?
-            .strip_prefix("CARGO_REGISTRIES_")?
-            .strip_suffix("_INDEX")?;
-        // As cargo names it in the environment.
-        same_index(value.to_str()?)
-            .then(|| CompactString::from(name.to_ascii_lowercase().replace('_', "-")))
-    })
+    match &names[..] {
+        [] => None,
+        [name] => Some(name.clone()),
+        _ => {
+            // Cargo refuses to guess here too.
+            warn!(
+                "Multiple registries are configured with index {}: {}; using none of their credential providers",
+                redact_url(&index),
+                names.join(", ")
+            );
+            None
+        }
+    }
 }
 
 /// Return the auth for the registry. Its credential providers only run
@@ -641,7 +666,28 @@ pub(crate) fn resolve_registry_auth(
 ) -> RegistryAuth {
     RegistryAuth::with_provider(
         registry_name.map(CompactString::from),
-        CargoCredentialProviders::shared(cargo_config, cargo_home, registry_name, registry),
+        CargoCredentialProviders::shared(cargo_config, cargo_home, registry_name, true, registry),
+    )
+}
+
+/// Return the auth for `--index`: like cargo, the credential providers of
+/// the registry configured with that index, else the global ones, without
+/// telling them the registry's name.
+pub(crate) fn resolve_index_auth(
+    cargo_config: &CargoConfig,
+    cargo_home: &Path,
+    index: &Registry,
+) -> RegistryAuth {
+    let registry_name = registry_name_for_index(cargo_config, index);
+    RegistryAuth::with_provider(
+        registry_name.clone(),
+        CargoCredentialProviders::shared(
+            cargo_config,
+            cargo_home,
+            registry_name.as_deref(),
+            false,
+            index,
+        ),
     )
 }
 
@@ -654,12 +700,18 @@ pub(crate) fn get_registry_token(
     registry_name: &str,
     registry: &Registry,
 ) -> Option<SecretString> {
-    CargoCredentialProviders::shared(cargo_config, cargo_home, Some(registry_name), registry)
-        .get_token(&[])
-        .inspect_err(|err| debug!(registry_name, "Failed to get the registry token: {err}"))
-        .ok()
-        .flatten()
-        .filter(|token| !token.is_empty())
+    CargoCredentialProviders::shared(
+        cargo_config,
+        cargo_home,
+        Some(registry_name),
+        true,
+        registry,
+    )
+    .get_token(&[])
+    .inspect_err(|err| debug!(registry_name, "Failed to get the registry token: {err}"))
+    .ok()
+    .flatten()
+    .filter(|token| !token.is_empty())
 }
 
 #[cfg(test)]
@@ -692,6 +744,7 @@ mod tests {
         CargoCredentialProviders {
             providers: providers(toml),
             registry_name: Some("private-registry".into()),
+            send_name: true,
             index_url: INDEX.into(),
             cargo_home: cargo_home.to_owned(),
             result: OnceLock::new(),
@@ -1103,17 +1156,20 @@ credential-provider = "does-not-exist"
     #[test]
     fn test_registry_name_for_index() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let _env = EnvVar::set(
-            "CARGO_REGISTRIES_FROM_ENV_INDEX",
-            "sparse+https://env.example.com/index/",
-        );
         let config = config(
             r#"
+# Sorts first, but only replaces the registry: cargo does not match it.
+[registries.aaa]
+replace-with = "private-registry"
+
 [registries.private-registry]
 index = "sparse+https://registry.example.com/index/"
 
-[registries.replaced]
-replace-with = "private-registry"
+[registries.twin-a]
+index = "sparse+https://twin.example.com/index/"
+
+[registries.twin-b]
+index = "sparse+https://twin.example.com/index/"
             "#,
         );
         let name = |index: &str| registry_name_for_index(&config, &index.parse().unwrap());
@@ -1123,11 +1179,38 @@ replace-with = "private-registry"
             name("sparse+https://registry.example.com/index").as_deref(),
             Some("private-registry")
         );
-        assert_eq!(
-            name("sparse+https://env.example.com/index/").as_deref(),
-            Some("from-env")
-        );
         assert_eq!(name("sparse+https://other.example.com/index/"), None);
+        // Cargo refuses to pick one.
+        assert_eq!(name("sparse+https://twin.example.com/index/"), None);
+
+        // The environment comes first.
+        let _env = EnvVar::set(
+            "CARGO_REGISTRIES_FROM_ENV_INDEX",
+            "sparse+https://registry.example.com/index/",
+        );
+        assert_eq!(
+            name("sparse+https://registry.example.com/index/").as_deref(),
+            Some("from_env")
+        );
+    }
+
+    #[test]
+    fn test_unsupported_provider_skipped_when_a_token_is_found() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
+        let tempdir = TempDir::new().unwrap();
+
+        let token = get_token(
+            r#"
+[registry]
+global-credential-providers = ["cargo:token", "cargo:libsecret"]
+            "#,
+            tempdir.path(),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(&token[..], "secret-token");
     }
 
     /// Tests with a fake provider speaking cargo's credential provider
@@ -1249,6 +1332,7 @@ credential-provider = ["{}", "--account", "test"]
                         &config,
                         tempdir.path(),
                         Some("shared-run"),
+                        true,
                         &registry,
                     )
                     .get_token(&[])
@@ -1259,6 +1343,64 @@ credential-provider = ["{}", "--account", "test"]
             assert_eq!(auth.registry_name(), Some("shared-run"));
 
             assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
+        }
+
+        #[test]
+        fn test_get_token_accepts_last_line_without_newline() {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let tempdir = TempDir::new().unwrap();
+            let provider = tempdir.path().join("provider");
+            fs::write(
+                &provider,
+                format!(
+                    "#!/bin/sh\necho '{{\"v\":[1]}}'\nread -r _\nprintf '%s' '{TOKEN_RESPONSE}'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let token = get_token(
+                &format!(
+                    "[registries.private-registry]\ncredential-provider = '{}'",
+                    provider.display()
+                ),
+                tempdir.path(),
+            )
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(&token[..], "process-token");
+        }
+
+        #[test]
+        fn test_index_auth_uses_registry_provider_without_its_name() {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let tempdir = TempDir::new().unwrap();
+            let provider = fake_provider(tempdir.path(), "provider", TOKEN_RESPONSE);
+            let config = config(&format!(
+                "[registries.by-index]\nindex = '{INDEX}'\ncredential-provider = '{}'",
+                provider.display()
+            ));
+            let index: Registry = INDEX.parse().unwrap();
+
+            let auth = resolve_index_auth(&config, tempdir.path(), &index);
+            assert_eq!(auth.registry_name(), Some("by-index"));
+
+            let token = CargoCredentialProviders::shared(
+                &config,
+                tempdir.path(),
+                Some("by-index"),
+                false,
+                &index,
+            )
+            .get_token(&[])
+            .unwrap()
+            .unwrap();
+            assert_eq!(&token[..], "process-token");
+            assert_eq!(
+                read_request(tempdir.path(), "provider")["registry"],
+                serde_json::json!({ "index-url": INDEX })
+            );
         }
 
         #[test]
@@ -1290,6 +1432,7 @@ credential-provider = ["{}", "--account", "test"]
             let token = CargoCredentialProviders {
                 providers: vec![process(&[provider.to_str().unwrap()])],
                 registry_name: None,
+                send_name: true,
                 index_url: INDEX.into(),
                 cargo_home: tempdir.path().to_owned(),
                 result: OnceLock::new(),

@@ -44,7 +44,7 @@ use crate::{
     gh_token, git_credentials,
     initialise::Init,
     mirror_credentials,
-    registry_auth::{get_registry_env_var, registry_name_for_index, resolve_registry_auth},
+    registry_auth::{get_registry_env_var, resolve_index_auth, resolve_registry_auth},
     ui::{TimeInPrompts, confirm},
 };
 
@@ -198,11 +198,7 @@ pub fn install_crates(
 
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
         if let Some(index) = args.index.clone() {
-            // Like cargo: the providers of the registry with this index, if
-            // one is configured, else the global ones.
-            let registry_name = registry_name_for_index(&cargo_config, &index);
-            let registry_auth =
-                resolve_registry_auth(&cargo_config, cargo_home, registry_name.as_deref(), &index);
+            let registry_auth = resolve_index_auth(&cargo_config, cargo_home, &index);
             let resolved_registry = binstalk::registry::ResolvedRegistry::new(
                 index.with_cargo_home(cargo_home),
                 Some(registry_auth),

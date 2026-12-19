@@ -179,8 +179,16 @@ e2e-provider = [{json.dumps(provider)}, "--some-arg"]""")
     assert "vault is locked" in result.stdout, result.stdout
     provider_requests()
 
-    # `--index` with the private registry's index: the provider is asked for
-    # the token of the registry configured with it, by name, like in cargo.
+    # `--index` with the private registry's index: like cargo, the provider
+    # of the registry configured with that index is asked, without being told
+    # the registry's name. Configured for that registry only, so that the
+    # global providers can't give the token.
+    # Not write_config: two registries with that index would be ambiguous.
+    with open(os.path.join(CARGO_HOME, "config.toml"), "w") as f:
+        f.write(f"""[registries.private-by-index]
+index = "sparse+{server.url}/private/index/"
+credential-provider = [{json.dumps(provider)}, "--some-arg"]
+""")
     server.clear()
     binstall(
         "--force", "--no-confirm", "--index", f"sparse+{server.url}/private/index/",
@@ -190,4 +198,4 @@ e2e-provider = [{json.dumps(provider)}, "--some-arg"]""")
     )
     assert authorized("/private/dl/signing-test-0.1.0.crate")
     (request,) = provider_requests()
-    assert request["registry"]["name"] == "private", request
+    assert "name" not in request["registry"], request
