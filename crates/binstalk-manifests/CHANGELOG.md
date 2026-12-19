@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.15...binstalk-manifests-v0.20.0) - 2026-12-19
+
+### Other
+
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+- *(manifests)* [**breaking**] read and write TOML with toml instead of toml_edit ([#2949](https://github.com/cargo-bins/cargo-binstall/pull/2949))
+
 ## [0.19.15](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.14...binstalk-manifests-v0.19.15) - 2026-12-12
 
 ### Added

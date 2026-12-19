@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.12.0...binstalk-fetchers-v0.13.0) - 2026-12-19
+
+### Added
+
+- *(sigstore)* reuse the TUF caches of cosign and gh attestation ([#2943](https://github.com/cargo-bins/cargo-binstall/pull/2943))
+- *(openpgp)* check expiry against the package's upload time ([#2940](https://github.com/cargo-bins/cargo-binstall/pull/2940))
+- *(signing)* let a signature require GitHub attestations too ([#2929](https://github.com/cargo-bins/cargo-binstall/pull/2929))
+- *(sigstore)* keep the trusted roots up to date with TUF ([#2928](https://github.com/cargo-bins/cargo-binstall/pull/2928))
+- *(openpgp)* support RFC 9980 post-quantum keys ([#2927](https://github.com/cargo-bins/cargo-binstall/pull/2927))
+- *(ssh)* support post-quantum ssh-mldsa44-ed25519 keys ([#2926](https://github.com/cargo-bins/cargo-binstall/pull/2926))
+- verify OpenPGP (GnuPG) signatures of packages ([#2827](https://github.com/cargo-bins/cargo-binstall/pull/2827))
+
+### Fixed
+
+- *(openpgp)* read RSA key size without depending on rsa ([#2947](https://github.com/cargo-bins/cargo-binstall/pull/2947))
+
+### Other
+
+- *(signing)* verify SSH and OpenPGP signatures with aws-lc, parse with ssh-key and rPGP ([#2961](https://github.com/cargo-bins/cargo-binstall/pull/2961))
+- return futures directly from async fns that wrap one await ([#2964](https://github.com/cargo-bins/cargo-binstall/pull/2964))
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+- *(openpgp)* compile rPGP's packet parser once ([#2954](https://github.com/cargo-bins/cargo-binstall/pull/2954))
+- *(signing)* move Minisign into its own module ([#2948](https://github.com/cargo-bins/cargo-binstall/pull/2948))
+- *(signing)* share the SSH/OpenPGP weak-key check and the aws-lc hashing ([#2946](https://github.com/cargo-bins/cargo-binstall/pull/2946))
+- [**breaking**] DataVerifier only takes the data in; signatures verify in one extract_verified() ([#2944](https://github.com/cargo-bins/cargo-binstall/pull/2944))
+- Extract each file to a NamedTempFile, held open until installed ([#2934](https://github.com/cargo-bins/cargo-binstall/pull/2934))
+
 ## [0.12.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.11.0...binstalk-fetchers-v0.12.0) - 2026-12-12
 
 ### Added
