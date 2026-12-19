@@ -16,6 +16,7 @@ use compact_str::{CompactString, ToCompactString};
 use either::Either;
 use futures_util::TryFutureExt;
 use itertools::Itertools;
+use jobslot::{CommandExt as _, JobserverConfig};
 use semver::Version;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
@@ -368,10 +369,9 @@ impl ResolutionSource {
         debug!("Running `{}`", format_cmd(&cmd));
 
         if !opts.dry_run {
-            let child = opts
-                .jobserver_client
-                .get()?
-                .configure_and_run(&mut cmd, |cmd| cmd.group_spawn())
+            let child = cmd
+                .configure_jobserver(opts.jobserver_client.get()?, &JobserverConfig::new())
+                .group_spawn()
                 .or_raise_io()?;
 
             debug!("Spawned command pid={:?}", child.id());
