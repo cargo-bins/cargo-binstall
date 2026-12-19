@@ -105,6 +105,24 @@ jobs:
           for f in target/$CARGO_BUILD_TARGET/release/cargo-binstall target/$CARGO_BUILD_TARGET/release/cargo-binstall.exe packages/cargo-binstall-*; do
             if [ -f "$f" ]; then echo "::notice title=size $CARGO_BUILD_TARGET::$(wc -c < "$f") $f"; fi
           done
+      - name: Diagnostics
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set +e
+          echo "::notice title=diag cc::$(cc --version | head -1) / $(rustc -vV | grep LLVM)"
+          b=target/$CARGO_BUILD_TARGET/release/cargo-binstall
+          echo "::notice title=diag sections::$(size -m -x "$b" | grep -E 'Section (__text|__eh_frame|__unwind_info|__const|__cstring|__gcc_except_tab):' | tr -s ' ' | tr '\n' ';')"
+          for a in $(find target/$CARGO_BUILD_TARGET/release/build -name '*.a' | grep -E 'aws_lc|zstd|lzma'); do
+            d=$(mktemp -d); (cd "$d" && ar x "$OLDPWD/$a" 2>/dev/null)
+            bc=0; mo=0
+            for o in "$d"/*; do
+              m=$(head -c 4 "$o" | xxd -p)
+              case "$m" in 4243c0de|dec0170b) bc=$((bc+1));; *) mo=$((mo+1));; esac
+            done
+            echo "::notice title=diag lib::$(basename "$a") bitcode=$bc other=$mo"
+            rm -rf "$d"
+          done
       - if: runner.os == 'Windows'
         run: Get-ChildItem packages/
       - if: runner.os != 'Windows'
