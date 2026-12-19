@@ -28,10 +28,9 @@ mod extractor;
 mod extracted_files;
 pub use extracted_files::ExtractedFiles;
 
+mod async_fs;
 mod zip_extraction;
 mod zip_reader;
-
-mod async_fs;
 
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};

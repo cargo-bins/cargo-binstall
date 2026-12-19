@@ -1,53 +1,76 @@
 //! Drive an [`ExtractFs`] from async code.
 
-use std::io::{self, Read};
+use std::io;
 
-use binstalk_types::errors::{IntoExn, Result};
-use futures_util::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
+use binstalk_types::{
+    errors::{IntoExn, Result, bail},
+    message,
+};
+use bytes::{Bytes, BytesMut};
+use futures_util::{
+    Stream, StreamExt,
+    io::{AsyncRead, AsyncReadExt},
+};
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::extract_fs::{EntryName, ExtractFs};
-use crate::utils::asyncify;
+use crate::utils::StreamReadable;
 
-/// How much of a file is handed to the blocking thread at a time.
+/// How much of a file is sent to the blocking task at a time.
 const CHUNK: usize = 1 << 16; // 64 KiB
 
-/// How much memory queued operations may take before they are run.
-const MAX_QUEUED: usize = 1 << 20; // 1 MiB
+/// The buffer the chunks are read into and split off, so that a new one is
+/// only allocated once all of it is used.
+const BUF: usize = 1 << 20; // 1 MiB
 
-/// An [`ExtractFs`] whose operations run on a blocking thread, so that an
+/// How much memory the operations sent to the blocking task at once may
+/// take. They are sent in batches, since waking the task up for each of the
+/// many directories and small files of an archive takes longer than running
+/// them.
+const BATCH: usize = 1 << 18; // 256 KiB
+
+/// How many batches may wait for the blocking task.
+const BATCHES: usize = 4;
+
+/// How many chunks of a file may wait for the blocking task.
+const CHUNKS: usize = 4;
+
+/// An [`ExtractFs`] owned by a blocking task for as long as an archive is
+/// extracted, which runs the operations sent to it in order, so that the
 /// archive can be parsed and decompressed in async code, right as it is
 /// downloaded.
 ///
-/// Operations that need no more than what is in memory are queued, and run
-/// together with the next file that is streamed in, once they take more
-/// than [`MAX_QUEUED`], or by [`into_inner`](Self::into_inner), so that an
-/// archive of many small entries does not take a blocking task each.
+/// [`finish`](Self::finish) must be called, also on an error, to wait for the
+/// task.
 pub(super) struct AsyncFs<F> {
-    /// Taken while an operation runs.
-    fs: Option<F>,
-    queue: Vec<Queued>,
-    /// The memory taken by the operations queued.
-    queued: usize,
-    /// Buffers handed back by the blocking thread, for the next file.
-    bufs: Vec<Box<[u8]>>,
+    tx: mpsc::Sender<Vec<Op>>,
+    batch: Vec<Op>,
+    /// The memory taken by `batch`.
+    batched: usize,
+    task: JoinHandle<io::Result<F>>,
+    /// Whether the task stopped, which it only does on an error.
+    stopped: bool,
+    /// Split into the chunks sent.
+    buf: BytesMut,
 }
 
-enum Queued {
+enum Op {
     Dir(EntryName),
     Symlink(EntryName, EntryName),
-    File(EntryName, Vec<u8>),
+    File(EntryName, Bytes),
+    /// A file sent in chunks, ending when the sender is dropped.
+    Stream(EntryName, mpsc::Receiver<Bytes>),
 }
 
-impl Queued {
+impl Op {
     /// The memory taken by this operation.
     fn size(&self) -> usize {
         let len = |name: &EntryName| name.as_path().as_os_str().len();
         size_of::<Self>()
             + match self {
-                Self::Dir(name) => len(name),
+                Self::Dir(name) | Self::Stream(name, _) => len(name),
                 Self::Symlink(name, target) => len(name) + len(target),
-                Self::File(name, data) => len(name) + data.capacity(),
+                Self::File(name, data) => len(name) + data.len(),
             }
     }
 
@@ -55,201 +78,167 @@ impl Queued {
         match self {
             Self::Dir(name) => fs.create_dir(&name),
             Self::Symlink(name, target) => fs.symlink(&name, &target),
-            Self::File(name, data) => fs.write_file(&name, &mut data.as_slice()),
+            Self::File(name, data) => fs.write_file(&name, &mut &*data),
+            Self::Stream(name, rx) => fs.write_file(&name, &mut StreamReadable::new(rx)),
         }
     }
 }
 
 impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
-    pub(super) fn new(fs: F) -> Self {
+    pub(super) fn new(mut fs: F) -> Self {
+        let (tx, mut rx) = mpsc::channel::<Vec<Op>>(BATCHES);
+        let task = tokio::task::spawn_blocking(move || {
+            while let Some(batch) = rx.blocking_recv() {
+                batch.into_iter().try_for_each(|op| op.run(&mut fs))?;
+            }
+            Ok(fs)
+        });
         Self {
-            fs: Some(fs),
-            queue: Vec::new(),
-            queued: 0,
-            bufs: Vec::new(),
+            tx,
+            batch: Vec::new(),
+            batched: 0,
+            task,
+            stopped: false,
+            buf: BytesMut::new(),
         }
     }
 
-    /// Run what is queued, and give the fs back.
-    pub(super) async fn into_inner(mut self) -> Result<F> {
-        if !self.queue.is_empty() {
-            self.run(|_| Ok(())).await?;
+    /// Wait for the blocking task to run what was sent, and give the fs back.
+    ///
+    /// `res` is what came of sending to it, and wins over an error of the fs
+    /// unless that is what stopped the sending.
+    pub(super) async fn finish(mut self, res: Result<()>) -> Result<F> {
+        let res = match res {
+            Ok(()) => self.flush().await,
+            Err(err) => Err(err),
+        };
+        let Self {
+            tx, task, stopped, ..
+        } = self;
+        drop(tx);
+        let fs = match task.await {
+            Ok(fs) => fs.into_exn(),
+            Err(err) => Err(io::Error::other(format!("background task failed: {err}")).into_exn()),
+        };
+        if !stopped {
+            res?;
         }
-        Ok(self.fs.expect("no operation is running"))
+        fs
     }
 
-    /// Run what is queued, then `f`.
-    async fn run<T: Send + 'static>(
-        &mut self,
-        f: impl FnOnce(&mut F) -> io::Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let mut fs = self.fs.take().expect("no operation is running");
-        let queue = std::mem::take(&mut self.queue);
-        self.queued = 0;
-        let (fs, res) = asyncify(move || {
-            let res = queue
-                .into_iter()
-                .try_for_each(|op| op.run(&mut fs))
-                .and_then(|()| f(&mut fs));
-            Ok((fs, res))
-        })
-        .await
-        .into_exn()?;
-        self.fs = Some(fs);
-        res.into_exn()
+    /// The error returned once the task stopped, which
+    /// [`finish`](Self::finish) replaces by the task's own.
+    fn stopped(&mut self) -> Result<()> {
+        self.stopped = true;
+        bail!(message!("extraction stopped"))
     }
 
-    /// Queue `op`, and run the queue once it takes more than [`MAX_QUEUED`].
-    async fn queue(&mut self, op: Queued) -> Result<()> {
-        self.queued += op.size();
-        self.queue.push(op);
-        if self.queued > MAX_QUEUED {
-            self.run(|_| Ok(())).await?;
+    async fn send(&mut self, op: Op) -> Result<()> {
+        self.batched += op.size();
+        self.batch.push(op);
+        if self.batched > BATCH {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        self.batched = 0;
+        let batch = std::mem::take(&mut self.batch);
+        if self.tx.send(batch).await.is_err() {
+            return self.stopped();
         }
         Ok(())
     }
 
     pub(super) async fn create_dir(&mut self, name: EntryName) -> Result<()> {
-        self.queue(Queued::Dir(name)).await
+        self.send(Op::Dir(name)).await
     }
 
     pub(super) async fn symlink(&mut self, name: EntryName, target: EntryName) -> Result<()> {
-        self.queue(Queued::Symlink(name, target)).await
+        self.send(Op::Symlink(name, target)).await
     }
 
     /// Write `data` as the file `name`.
-    pub(super) async fn write_data(&mut self, name: EntryName, data: Vec<u8>) -> Result<()> {
-        self.queue(Queued::File(name, data)).await
+    pub(super) async fn write_data(&mut self, name: EntryName, data: Bytes) -> Result<()> {
+        self.send(Op::File(name, data)).await
     }
 
-    /// Write `content` as the file `name`, after what is queued.
-    ///
-    /// It is read in chunks of [`CHUNK`] bytes, which are written on the
-    /// blocking thread while the next one is read, and then handed back to
-    /// be filled again.
+    /// Write `content` as the file `name`, sent in chunks of [`CHUNK`] bytes
+    /// that are written while the next one is read.
     pub(super) async fn write_file(
         &mut self,
         name: EntryName,
         mut content: impl AsyncRead + Unpin,
     ) -> Result<()> {
-        // Two buffers: one being written while the other is filled.
-        let (full_tx, full_rx) = mpsc::channel(1);
-        let (empty_tx, mut empty_rx) = mpsc::channel(2);
-        let mut spare = Vec::with_capacity(2);
-        while spare.len() < 2 {
-            spare.push(
-                self.bufs
-                    .pop()
-                    .unwrap_or_else(|| vec![0; CHUNK].into_boxed_slice()),
-            );
+        let mut chunk = self.read_chunk(&mut content).await?;
+        if chunk.len() < CHUNK {
+            return self.write_data(name, chunk).await;
         }
-
-        let mut chunks = Chunks {
-            full: full_rx,
-            empty: empty_tx,
-            buf: None,
-            pos: 0,
-        };
-        let writer = self.run(move |fs| fs.write_file(&name, &mut chunks));
-
-        let reader = async {
-            // Dropped at the end, which ends the file.
-            let full_tx = full_tx;
-            loop {
-                let buf = match spare.pop() {
-                    Some(buf) => Some(buf),
-                    None => empty_rx.recv().await,
-                };
-                let Some(mut buf) = buf else {
-                    // The writer is done, failing.
-                    return Ok::<_, io::Error>(());
-                };
-                let len = content.read(&mut buf).await?;
-                if len == 0 {
-                    spare.push(buf);
-                    return Ok(());
-                }
-                if full_tx.send((buf, len)).await.is_err() {
-                    return Ok(());
-                }
+        let tx = self.write_chunks(name).await?;
+        while !chunk.is_empty() {
+            if tx.send(chunk).await.is_err() {
+                return self.stopped();
             }
-        };
-
-        {
-            tokio::pin!(writer, reader);
-            tokio::select! {
-                read = &mut reader => {
-                    // The writer still has the fs, so it has to finish before
-                    // returning, which it does since the reading stopped.
-                    let written = writer.await;
-                    // Whatever stopped the reading is what failed, rather
-                    // than the file it cut short.
-                    read.into_exn()?;
-                    written?;
-                }
-                // Without waiting for more of a download that may be stalled.
-                written = &mut writer => {
-                    written?;
-                    reader.await.into_exn()?;
-                }
-            }
-        }
-
-        self.bufs.append(&mut spare);
-        while let Ok(buf) = empty_rx.try_recv() {
-            self.bufs.push(buf);
+            chunk = self.read_chunk(&mut content).await?;
         }
         Ok(())
     }
-}
 
-/// The content of a file, as handed over by [`AsyncFs::write_file`].
-struct Chunks {
-    full: mpsc::Receiver<(Box<[u8]>, usize)>,
-    empty: mpsc::Sender<Box<[u8]>>,
-    buf: Option<(Box<[u8]>, usize)>,
-    pos: usize,
-}
-
-impl Chunks {
-    fn give_back(&mut self) {
-        if let Some((buf, _)) = self.buf.take() {
-            // Never full: there are only two buffers.
-            let _ = self.empty.try_send(buf);
-        }
-    }
-}
-
-impl Read for Chunks {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if let Some((buf, len)) = &self.buf
-                && self.pos < *len
-            {
-                let n = out.len().min(len - self.pos);
-                out[..n].copy_from_slice(&buf[self.pos..self.pos + n]);
-                self.pos += n;
-                return Ok(n);
+    /// Write `stream` as the file `name`.
+    pub(super) async fn write_stream(
+        &mut self,
+        name: EntryName,
+        mut stream: impl Stream<Item = Result<Bytes>> + Unpin,
+    ) -> Result<()> {
+        let tx = self.write_chunks(name).await?;
+        while let Some(bytes) = stream.next().await.transpose()? {
+            if bytes.is_empty() {
+                continue;
             }
-
-            self.give_back();
-            match self.full.blocking_recv() {
-                Some(chunk) => {
-                    self.buf = Some(chunk);
-                    self.pos = 0;
-                }
-                None => return Ok(0),
+            if tx.send(bytes).await.is_err() {
+                return self.stopped();
             }
         }
+        Ok(())
     }
-}
 
-impl Drop for Chunks {
-    fn drop(&mut self) {
-        self.give_back();
+    /// Start writing the file `name`, from the chunks sent through what this
+    /// returns, until it is dropped.
+    async fn write_chunks(&mut self, name: EntryName) -> Result<mpsc::Sender<Bytes>> {
+        let (tx, rx) = mpsc::channel(CHUNKS);
+        self.send(Op::Stream(name, rx)).await?;
+        // Or the chunks would wait for the batch.
+        self.flush().await?;
+        Ok(tx)
+    }
+
+    /// Read up to [`CHUNK`] bytes of `content`, fewer only at its end.
+    async fn read_chunk(&mut self, content: &mut (impl AsyncRead + Unpin)) -> Result<Bytes> {
+        let buf = &mut self.buf;
+        if buf.capacity() < CHUNK {
+            // The old buffer is reused if all that was split off it is
+            // dropped by now.
+            buf.reserve(BUF);
+        }
+        let mut len = 0;
+        while len < CHUNK {
+            if len == buf.len() {
+                // Zero no more than is likely read, rather than a whole
+                // CHUNK for each small file.
+                buf.resize((2 * len).clamp(1 << 12, CHUNK), 0);
+            }
+            let n = content.read(&mut buf[len..]).await.into_exn()?;
+            if n == 0 {
+                break;
+            }
+            len += n;
+        }
+        buf.truncate(len);
+        Ok(buf.split().freeze())
     }
 }
 
@@ -258,28 +247,39 @@ mod tests {
     use std::{
         path::Path,
         pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         task::{Context, Poll},
         thread::sleep,
         time::Duration,
     };
 
+    use futures_util::TryStreamExt;
+
     use super::*;
+    use crate::download::extract_fs::mem::{MemFs, Node};
+
+    fn name(name: &str) -> EntryName {
+        EntryName::new(Path::new(name)).unwrap()
+    }
 
     /// Counts what it did, slowly.
-    #[derive(Default)]
-    struct SlowFs(usize);
+    #[derive(Debug)]
+    struct SlowFs(Arc<AtomicUsize>);
 
     impl ExtractFs for SlowFs {
         fn create_dir(&mut self, _: &EntryName) -> io::Result<()> {
             sleep(Duration::from_millis(1));
-            self.0 += 1;
+            self.0.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
-        fn write_file(&mut self, _: &EntryName, content: &mut dyn Read) -> io::Result<()> {
+        fn write_file(&mut self, _: &EntryName, content: &mut dyn io::Read) -> io::Result<()> {
             io::copy(content, &mut io::sink())?;
             sleep(Duration::from_millis(100));
-            self.0 += 1;
+            self.0.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -292,8 +292,8 @@ mod tests {
         }
     }
 
-    /// Gives one chunk, then fails.
-    struct Failing(bool);
+    /// Gives `self.0` bytes, then fails.
+    struct Failing(usize);
 
     impl AsyncRead for Failing {
         fn poll_read(
@@ -301,25 +301,60 @@ mod tests {
             _: &mut Context<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
-            if std::mem::replace(&mut self.0, true) {
-                Poll::Ready(Err(io::Error::other("download failed")))
-            } else {
-                buf.fill(0);
-                Poll::Ready(Ok(buf.len()))
+            if self.0 == 0 {
+                return Poll::Ready(Err(io::Error::other("download failed")));
             }
+            let n = buf.len().min(self.0);
+            buf[..n].fill(0);
+            self.0 -= n;
+            Poll::Ready(Ok(n))
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_download_waits_for_the_fs() {
-        let name = |n: &str| EntryName::new(Path::new(n)).unwrap();
-        let mut fs = AsyncFs::new(SlowFs::default());
+        let done = Arc::default();
+        let mut fs = AsyncFs::new(SlowFs(Arc::clone(&done)));
         for i in 0..100 {
             fs.create_dir(name(&format!("d{i}"))).await.unwrap();
         }
-        let err = fs.write_file(name("f"), Failing(false)).await.unwrap_err();
+        let res = fs.write_file(name("f"), Failing(3 * CHUNK)).await;
+        let err = fs.finish(res).await.unwrap_err();
         assert!(err.to_string().contains("download failed"), "{err}");
-        // The fs is back, with everything before the file done.
-        assert_eq!(fs.into_inner().await.unwrap().0, 101);
+
+        // Everything before the file, and the file cut short, is done by
+        // now, and nothing more is done later.
+        assert_eq!(done.load(Ordering::Relaxed), 101);
+        sleep(Duration::from_millis(200));
+        assert_eq!(done.load(Ordering::Relaxed), 101);
+    }
+
+    fn data(size: usize) -> Vec<u8> {
+        (0..size).map(|n| (n % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn files_are_written_whole() {
+        let sizes = [0, 1, 4095, 4096, CHUNK - 1, CHUNK, CHUNK + 1, 5 * CHUNK + 7];
+        let mut fs = AsyncFs::new(MemFs::default());
+        for (i, size) in sizes.into_iter().enumerate() {
+            let data = data(size);
+            // A little at a time.
+            let content = futures_util::stream::iter(
+                data.chunks(1000)
+                    .map(|chunk| Ok::<_, io::Error>(chunk.to_vec()))
+                    .collect::<Vec<_>>(),
+            )
+            .into_async_read();
+            fs.write_file(name(&i.to_string()), content).await.unwrap();
+        }
+        let mem = fs.finish(Ok(())).await.unwrap();
+        for (i, size) in sizes.into_iter().enumerate() {
+            assert_eq!(
+                mem.0[Path::new(&i.to_string())],
+                Node::File(data(size)),
+                "{size}"
+            );
+        }
     }
 }

@@ -9,6 +9,9 @@
 //! versa, the entry count must match, and nothing may follow the archive
 //! (`async_zip` also rejects zip-in-comment and a central directory not bound
 //! to the end record). Any disagreement is an error.
+//!
+//! What the visitor does not read of an entry is read here, to check it, like
+//! the tar reader does, up to [`MAX_SKIPPED`] bytes in all.
 
 use std::{
     collections::HashMap,
@@ -29,7 +32,15 @@ use binstalk_types::{
     errors::{Error, Exn, IntoExn, Result, ResultExt, bail, from_io},
     message,
 };
-use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt};
+use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, copy, sink};
+
+/// How much the entries, or what of them, that the visitor does not read may
+/// decompress to in all. They are only read to get past and check them.
+pub(super) const MAX_SKIPPED: u64 = if cfg!(test) {
+    1 << 16 // 64 KiB
+} else {
+    1 << 31 // 2 GiB
+};
 
 /// One entry of a zip archive, as its local file header describes it, and
 /// its content.
@@ -50,11 +61,6 @@ impl ZipEntry<'_> {
     /// The name, for messages.
     pub(super) fn display_name(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.raw_name)
-    }
-
-    /// How much of the content was read.
-    pub(super) fn bytes_read(&self) -> u64 {
-        self.read
     }
 }
 
@@ -80,31 +86,17 @@ impl AsyncRead for ZipEntry<'_> {
 
 /// What to do with each entry of [`read_zip`].
 pub(super) trait ZipVisitor: Send {
-    type Output: Send;
-
-    /// Read `entry` to its end.
-    fn visit(
-        &mut self,
-        entry: &mut ZipEntry<'_>,
-    ) -> impl Future<Output = Result<Self::Output>> + Send;
-}
-
-/// One entry of a [`read_zip`] archive, once the central directory agrees.
-pub(super) struct Visited<T> {
-    /// What [`ZipVisitor::visit`] returned for it.
-    pub(super) output: T,
-    /// The unix mode, from the central directory.
-    pub(super) unix_mode: Option<u32>,
+    /// Called once per entry, in the order of the archive.
+    fn visit(&mut self, entry: &mut ZipEntry<'_>) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// What [`read_zip`] has checked of one local entry.
-struct Local<T> {
+struct Local {
     name: Vec<u8>,
     compression: u16,
     crc32: u32,
     compressed_size: u64,
     uncompressed_size: u64,
-    output: T,
 }
 
 /// An error of `async_zip`, with an error of the download it read from
@@ -117,12 +109,13 @@ fn zip_error(err: ZipError) -> Error {
 }
 
 /// Read the zip archive `reader` streams, handing each entry to `visitor` as
-/// it arrives, and give back what it made of them in the order of the
-/// archive, once the whole archive is known to be valid.
-pub(super) async fn read_zip<V: ZipVisitor>(
+/// it arrives, and give back the unix mode of each, from the central
+/// directory, in the order they were visited, once the whole archive is
+/// known to be valid.
+pub(super) async fn read_zip(
     mut reader: impl AsyncBufRead + Unpin + Send,
-    visitor: &mut V,
-) -> Result<Vec<Visited<V::Output>>> {
+    visitor: &mut impl ZipVisitor,
+) -> Result<Vec<Option<u32>>> {
     let (locals, cd_offset) = read_local_entries(&mut reader, visitor).await?;
     check_central_directory(&mut reader, cd_offset, locals).await
 }
@@ -131,11 +124,12 @@ pub(super) async fn read_zip<V: ZipVisitor>(
 /// sizes against the header or its data descriptor.
 ///
 /// Returns the entries by offset, and the offset of the central directory.
-async fn read_local_entries<V: ZipVisitor>(
+async fn read_local_entries(
     reader: &mut (impl AsyncBufRead + Unpin + Send),
-    visitor: &mut V,
-) -> Result<(Vec<(u64, Local<V::Output>)>, u64)> {
+    visitor: &mut impl ZipVisitor,
+) -> Result<(Vec<(u64, Local)>, u64)> {
     let mut locals = Vec::new();
+    let mut skipped = 0;
 
     let mut zip = ZipFileReader::new(reader);
     let cd_offset = loop {
@@ -179,15 +173,25 @@ async fn read_local_entries<V: ZipVisitor>(
             },
         };
 
-        let output = visitor.visit(&mut content).await?;
+        visitor.visit(&mut content).await?;
         let name = content.display_name().into_owned();
+
+        let visited = content.read;
+        let left = MAX_SKIPPED - skipped;
+        copy((&mut content).take(left + 1), &mut sink())
+            .await
+            .into_exn()?;
+        let drained = content.read - visited;
+        if drained > left {
+            bail!(message!(
+                "zip entries decompress to more than {MAX_SKIPPED} bytes that are not extracted, at {name}"
+            ));
+        }
+        skipped += drained;
         if content.read > content.limit {
             bail!(message!(
                 "zip entry {name} is larger than its local file header says"
             ));
-        }
-        if content.read(&mut [0]).await.into_exn()? != 0 {
-            bail!(message!("zip entry {name} was not read to its end"));
         }
         let ZipEntry {
             raw_name,
@@ -245,7 +249,6 @@ async fn read_local_entries<V: ZipVisitor>(
                 crc32,
                 compressed_size,
                 uncompressed_size: size,
-                output,
             },
         ));
     };
@@ -254,11 +257,11 @@ async fn read_local_entries<V: ZipVisitor>(
 }
 
 /// Check the local entries against the central directory at `cd_offset`.
-async fn check_central_directory<T>(
+async fn check_central_directory(
     reader: &mut (impl AsyncBufRead + Unpin + Send),
     cd_offset: u64,
-    locals: Vec<(u64, Local<T>)>,
-) -> Result<Vec<Visited<T>>> {
+    locals: Vec<(u64, Local)>,
+) -> Result<Vec<Option<u32>>> {
     let num_locals = locals.len();
     // The offsets only grow as the archive is read.
     let mut by_offset: HashMap<_, _> = locals
@@ -266,7 +269,7 @@ async fn check_central_directory<T>(
         .enumerate()
         .map(|(index, (offset, local))| (offset, (index, local)))
         .collect();
-    let mut visited = Vec::with_capacity(num_locals);
+    let mut modes = vec![None; num_locals];
 
     let mut num_entries = 0;
     let mut cd = CentralDirectoryReader::new(reader, cd_offset);
@@ -310,13 +313,7 @@ async fn check_central_directory<T>(
                     }
                 }
 
-                visited.push((
-                    index,
-                    Visited {
-                        output: local.output,
-                        unix_mode: entry.unix_permissions(),
-                    },
-                ));
+                modes[index] = entry.unix_permissions();
             }
             Entry::EndOfCentralDirectoryRecord {
                 record, extensible, ..
@@ -344,6 +341,5 @@ async fn check_central_directory<T>(
         ));
     }
 
-    visited.sort_unstable_by_key(|(index, _)| *index);
-    Ok(visited.into_iter().map(|(_, visited)| visited).collect())
+    Ok(modes)
 }
