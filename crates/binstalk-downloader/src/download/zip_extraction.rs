@@ -632,6 +632,24 @@ mod tests {
     }
 
     #[test]
+    fn entries_kept_until_the_central_directory_are_bounded() {
+        // Directories, which hold nothing, count too.
+        let entries: Vec<_> = (0..MAX_HELD / 64)
+            .map(|n| TestEntry::dir(&format!("{n}/")))
+            .collect();
+        let mut zip = build_zip(&entries);
+        zip.truncate(field_offset(&zip, b"PK\x01\x02", 0));
+
+        let err = extract_err(&Sandbox::new(), &zip);
+        assert!(
+            err.contains(
+                "zip archive has more entries than can be kept until its central directory"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn directory_with_content_is_rejected() {
         let zip = build_zip(&[TestEntry::file("d/", b"x")]);
         let err = extract_err(&Sandbox::new(), &zip);

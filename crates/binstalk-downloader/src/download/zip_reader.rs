@@ -45,9 +45,9 @@ use super::{TooManyFiles, extract_fs::ExtractDir};
 /// The longest symlink target, `PATH_MAX` on Linux (it is 1024 on macOS).
 pub(super) const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
 
-/// How much memory the entries held until the central directory may take,
-/// so that a small archive of many entries that each decompress to
-/// [`MAX_LINK_TARGET`] cannot exhaust it.
+/// How much memory what is kept of the entries until the central directory
+/// may take, with the entries held, so that a small archive of many entries,
+/// each up to [`MAX_LINK_TARGET`], cannot exhaust it.
 pub(super) const MAX_HELD: usize = if cfg!(test) {
     1 << 21 // 2 MiB, more than ExtractDir::MAX_FILES empty files take
 } else {
@@ -296,10 +296,7 @@ async fn read_local_entries(
             if head.len() as u64 <= MAX_LINK_TARGET {
                 // It may be a symlink.
                 head.shrink_to_fit();
-                held_size += size_of::<Local>()
-                    + head.capacity()
-                    + raw_name.len()
-                    + utf8_name.as_ref().map_or(0, String::len);
+                held_size += head.capacity() + utf8_name.as_ref().map_or(0, String::len);
                 // Bounded by count too, so that an archive of more files
                 // than are extracted fails right away, however small.
                 num_held += 1;
@@ -307,11 +304,6 @@ async fn read_local_entries(
                     bail!(TooManyFiles {
                         limit: ExtractDir::MAX_FILES.get(),
                     });
-                }
-                if held_size > MAX_HELD {
-                    bail!(message!(
-                        "zip archive has more small entries than can be held until its central directory"
-                    ));
                 }
                 used = head.len() as u64;
                 held = Some(Held {
@@ -392,6 +384,12 @@ async fn read_local_entries(
             }
         }
 
+        held_size += size_of::<(u64, Local)>() + raw_name.len();
+        if held_size > MAX_HELD {
+            bail!(message!(
+                "zip archive has more entries than can be kept until its central directory"
+            ));
+        }
         locals.push((
             file_offset,
             Local {
