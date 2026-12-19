@@ -1,7 +1,7 @@
 use std::{num::NonZeroUsize, thread::available_parallelism};
 
 use jobslot::Client;
-use tokio::sync::OnceCell;
+use once_cell::sync::OnceCell;
 
 use crate::errors::{IoResultExt, Result};
 
@@ -19,15 +19,15 @@ impl LazyJobserverClient {
         // It doesn't do anything that is actually unsafe, like
         // dereferencing pointer.
         let opt = unsafe { Client::from_env() };
-        Self(OnceCell::new_with(opt))
+        Self(opt.map_or_else(OnceCell::new, OnceCell::with_value))
     }
 
-    pub async fn get(&self) -> Result<&Client> {
-        self.0
-            .get_or_try_init(|| async {
-                let ncore = available_parallelism().map(NonZeroUsize::get).unwrap_or(1);
-                Client::new(ncore).or_raise_io()
-            })
-            .await
+    /// Creating the client only makes a pipe (a semaphore on Windows), so it
+    /// doesn't block.
+    pub fn get(&self) -> Result<&Client> {
+        self.0.get_or_try_init(|| {
+            let ncore = available_parallelism().map(NonZeroUsize::get).unwrap_or(1);
+            Client::new(ncore).or_raise_io()
+        })
     }
 }

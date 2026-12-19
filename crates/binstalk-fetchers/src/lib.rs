@@ -12,8 +12,10 @@ use binstalk_types::{
     errors::{Exn, FrameExt, Result},
     message,
 };
+use futures_util::TryFutureExt;
 use thiserror::Error as ThisError;
 use tokio::{sync::OnceCell, time::sleep};
+use tracing::{Instrument, info_span};
 pub use url::ParseError as UrlParseError;
 
 mod gh_crate_meta;
@@ -322,8 +324,10 @@ impl Data {
     /// It is kept in `context` by the repository without the path of the
     /// subcrate, so that crates in subdirectories of the same repository,
     /// e.g. nushell's plugins, ask about it once.
-    #[instrument(skip(client))]
-    async fn get_repo_info(&self, client: &GhApiClient) -> Result<Option<&RepoInfo>> {
+    fn get_repo_info(
+        &self,
+        client: &GhApiClient,
+    ) -> impl Future<Output = Result<Option<&RepoInfo>>> {
         self.repo_info
             .get_or_try_init(|| async {
                 let Some(repo) = self.repo.as_deref() else {
@@ -338,8 +342,8 @@ impl Data {
                         ..info.clone()
                     }))
             })
-            .await
-            .map(Option::as_ref)
+            .map_ok(Option::as_ref)
+            .instrument(info_span!("get_repo_info", self = ?self))
     }
 }
 

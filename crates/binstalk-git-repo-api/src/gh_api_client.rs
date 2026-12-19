@@ -12,7 +12,8 @@ use std::{
 use binstalk_downloader::{download::Download, remote};
 use binstalk_types::errors::{Exn, OptionExt, Result, ResultExt, bail};
 use compact_str::{CompactString, ToCompactString, format_compact};
-use tracing::{Level, instrument, warn};
+use futures_util::FutureExt;
+use tracing::{Instrument, debug, info_span, instrument, warn};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -277,20 +278,22 @@ impl GhApiClient {
             .or_raise_simple_msg("Restful API")
     }
 
-    #[instrument(skip(self), ret(level = Level::DEBUG))]
-    pub async fn get_repo_info(&self, repo: &GhRepo) -> Result<Option<RepoInfo>> {
-        match self
-            .do_fetch(
-                repo_info::fetch_repo_info_graphql_api,
-                repo_info::fetch_repo_info_restful_api,
-                repo,
-            )
-            .await
-        {
-            Ok(repo_info) => Ok(repo_info),
-            Err(err) if err.is_not_found() => Ok(None),
-            Err(err) => Err(err),
-        }
+    pub fn get_repo_info(&self, repo: &GhRepo) -> impl Future<Output = Result<Option<RepoInfo>>> {
+        self.do_fetch(
+            repo_info::fetch_repo_info_graphql_api,
+            repo_info::fetch_repo_info_restful_api,
+            repo,
+        )
+        .map(|res| {
+            let ret = match res {
+                Ok(repo_info) => Ok(repo_info),
+                Err(err) if err.is_not_found() => Ok(None),
+                Err(err) => Err(err),
+            };
+            debug!(return = ?ret);
+            ret
+        })
+        .instrument(info_span!("get_repo_info", ?repo))
     }
 }
 
@@ -309,26 +312,24 @@ impl GhApiClient {
     ///
     /// Nothing is cached: the caller knows how long the answer is worth
     /// keeping.
-    #[instrument(skip(self))]
-    pub async fn get_release_artifacts(
+    pub fn get_release_artifacts(
         &self,
         release: &GhRelease,
-    ) -> Result<Option<ReleaseArtifacts>> {
-        match self
-            .do_fetch(
-                release_artifacts::fetch_release_artifacts_graphql_api,
-                release_artifacts::fetch_release_artifacts_restful_api,
-                release,
-            )
-            .await
-        {
+    ) -> impl Future<Output = Result<Option<ReleaseArtifacts>>> {
+        self.do_fetch(
+            release_artifacts::fetch_release_artifacts_graphql_api,
+            release_artifacts::fetch_release_artifacts_restful_api,
+            release,
+        )
+        .map(|res| match res {
             Ok(artifacts) => Ok(Some(artifacts)),
             Err(err) if err.is_not_found() => Ok(None),
             Err(err) => {
                 self.note_error(&err);
                 Err(err)
             }
-        }
+        })
+        .instrument(info_span!("get_release_artifacts", ?release))
     }
 
     /// Whether [`GhApiClient::get_releases_artifacts`] can be used: it needs

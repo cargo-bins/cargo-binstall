@@ -111,8 +111,8 @@ impl Probe {
     /// execute this architecture and that the dynamic loader of this
     /// target's libc is present and working — i.e. dynamically-linked
     /// binaries for this target run here.
-    pub async fn run(&self) -> ProbeResult {
-        self.exec(self.synthesize()).await
+    pub fn run(&self) -> impl Future<Output = ProbeResult> {
+        self.exec(self.synthesize())
     }
 
     /// Run the static probe executable.
@@ -127,8 +127,8 @@ impl Probe {
     /// mode (e.g. ia32 on x86_64, aarch32 on arm64), or through a
     /// binfmt handler. That is the requirement for *statically*
     /// linked binaries, which Rust musl artifacts typically are.
-    pub async fn run_static(&self) -> ProbeResult {
-        self.exec(self.synthesize_static()).await
+    pub fn run_static(&self) -> impl Future<Output = ProbeResult> {
+        self.exec(self.synthesize_static())
     }
 
     async fn exec(&self, executable: Vec<u8>) -> ProbeResult {

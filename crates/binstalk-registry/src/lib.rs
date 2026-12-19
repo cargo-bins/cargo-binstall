@@ -159,14 +159,13 @@ impl Registry {
     ///
     /// Returns the manifest along with the publish time (RFC 3339) of the
     /// matched version, if the registry index records it.
-    pub async fn fetch_crate_matched(
+    pub fn fetch_crate_matched(
         &self,
         client: Client,
         crate_name: &str,
         version_req: &VersionReq,
-    ) -> Result<(Manifest<Meta>, Option<CompactString>)> {
+    ) -> impl Future<Output = Result<(Manifest<Meta>, Option<CompactString>)>> {
         self.fetch_crate_matched_with_auth(client, None, crate_name, version_req, None)
-            .await
     }
 
     pub(crate) async fn fetch_crate_matched_with_auth(

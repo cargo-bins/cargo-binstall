@@ -6,10 +6,6 @@ on:
         description: "The release metadata JSON"
         required: true
         type: string
-      CARGO_PROFILE_RELEASE_LTO:
-        description: "Used to speed up CI"
-        required: false
-        type: string
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS:
         description: "Used to speed up CI"
         required: false
@@ -38,7 +34,6 @@ jobs:
       CI_TEST_GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
     with:
       e2e-tests: ${{ inputs.e2e-tests }}
-      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.CARGO_PROFILE_RELEASE_LTO }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.CARGO_PROFILE_RELEASE_CODEGEN_UNITS }}
       # Never restore caches when building binaries that get published:
       # anything that can write to the Actions cache on main could otherwise

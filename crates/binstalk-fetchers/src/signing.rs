@@ -5,6 +5,8 @@ use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
 use binstalk_types::errors::Result;
 use bytes::Bytes;
+#[cfg(feature = "sigstore-signing")]
+use futures_util::TryFutureExt;
 
 #[cfg(feature = "github-attestations")]
 mod github_attestations;
@@ -118,16 +120,14 @@ impl SignatureVerifier {
     /// A verifier of the Sigstore `bundle` of a package, made by `identity`
     /// as issued by `issuer`, fetching its trusted root through `client`.
     #[cfg(feature = "sigstore-signing")]
-    pub async fn sigstore(
+    pub fn sigstore(
         bundle: &[u8],
         identity: String,
         issuer: String,
         client: &binstalk_downloader::remote::Client,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         SigstoreVerifier::new(bundle, identity, issuer, client)
-            .await
-            .map(Box::new)
-            .map(Self::Sigstore)
+            .map_ok(|verifier| Self::Sigstore(Box::new(verifier)))
     }
 
     /// A verifier that requires both `self` and `other` to verify.

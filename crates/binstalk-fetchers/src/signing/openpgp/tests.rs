@@ -419,7 +419,12 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         ed25519_sig(|c| {
             c.hashed_subpackets.push(
                 Subpacket::critical(SubpacketData::SignatureExpirationTime(
-                    expires.try_into().unwrap(),
+                    // Zero is `NoExpiration`, written as 0.
+                    if expires.is_zero() {
+                        ExpirationDuration::NoExpiration
+                    } else {
+                        expires.try_into().unwrap()
+                    },
                 ))
                 .unwrap(),
             )
@@ -492,9 +497,49 @@ fn post_quantum() {
         let Fixture { key, sig, .. } = Fixture::new(generate(name, KeyVersion::V6, key_type, None));
         assert!(verify(&key, &sig, MESSAGE).unwrap(), "{name}");
         assert!(!verify(&key, &sig, &tampered).unwrap(), "{name}");
+        assert!(
+            !verify(&key, &self::tampered(&sig), MESSAGE).unwrap(),
+            "{name}"
+        );
         let certs = parse_certs(&key).unwrap();
         assert!(
             signing_keys(&certs[0]).all(|k| weak_key(k).is_none()),
+            "{name}"
+        );
+    }
+}
+
+/// `sig` with its last byte changed: the signature's own bytes, which no
+/// hash covers.
+fn tampered(sig: &[u8]) -> Vec<u8> {
+    let mut sig = sig.to_vec();
+    *sig.last_mut().unwrap() ^= 1;
+    sig
+}
+
+/// Only the key's check can refuse these: the hash, and its first two
+/// bytes in the signature, still match.
+#[test]
+fn tampered_signature() {
+    let f = &*FIXTURES;
+    for (name, fixture) in [
+        ("ed25519", &f.ed25519),
+        ("rsa3072", &f.rsa3072),
+        ("nistp256", &f.nistp256),
+        ("nistp384", &f.nistp384),
+        ("nistp521", &f.nistp521),
+        ("secp256k1", &f.secp256k1),
+        ("ed448", &f.ed448),
+        ("ed448-v6", &f.ed448_v6),
+        ("subkey", &f.subkey),
+        ("v6", &f.v6),
+    ] {
+        assert!(
+            verify(&fixture.key, &fixture.sig, MESSAGE).unwrap(),
+            "{name}"
+        );
+        assert!(
+            !verify(&fixture.key, &tampered(&fixture.sig), MESSAGE).unwrap(),
             "{name}"
         );
     }
@@ -615,6 +660,19 @@ fn rejected_signatures() {
             c.hashed_subpackets.push(Subpacket::critical(data).unwrap())
         })));
     }
+    // Hashes aws-lc has no RSA or ECDSA pair with.
+    let sha512 = f
+        .secp256k1
+        .sign_with(|c| c.hash_alg = HashAlgorithm::Sha512);
+    assert!(OpenPgpVerifier::new(&f.secp256k1.key, &sha512).is_err());
+    let sha3 = f
+        .rsa3072
+        .sign_with(|c| c.hash_alg = HashAlgorithm::Sha3_256);
+    let err = OpenPgpVerifier::new(&f.rsa3072.key, &sha3).err().unwrap();
+    assert!(
+        format!("{err:?}").contains("SHA3-256 signatures by key"),
+        "{err:?}"
+    );
     // RSA and DSA under 2048 bits.
     assert!(OpenPgpVerifier::new(&f.rsa1024.key, &f.rsa1024.sig).is_err());
     assert!(OpenPgpVerifier::new(&f.dsa1024.key, &f.dsa1024.sig).is_err());
@@ -777,6 +835,11 @@ fn malformed() {
     assert!(OpenPgpVerifier::new(key, file.as_bytes()).is_err());
     // A minisign signature.
     assert!(OpenPgpVerifier::new(key, b"untrusted comment: x\nRUQ=\n").is_err());
+    // Marker packets are skipped, packets of other types refused.
+    let marker = [&[0xca, 3, b'P', b'G', b'P'][..], sig].concat();
+    assert!(OpenPgpVerifier::new(key, &marker).is_ok());
+    let literal = [&[0xcb, 6, b'b', 0, 0, 0, 0, 0][..], sig].concat();
+    assert!(OpenPgpVerifier::new(key, &literal).is_err());
 }
 
 #[test]

@@ -16,6 +16,7 @@ use std::{
 use aws_lc_rs::digest;
 use binstalk_downloader::remote;
 use directories::ProjectDirs;
+use futures_util::TryFutureExt;
 use sigstore_tuf::{FileStore, Repository, Updater, transport::FetchFuture};
 use sigstore_verify::{
     VerificationPolicy, VerificationResult,
@@ -35,10 +36,10 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The trusted root `bundle` is verified against, loaded once per process
 /// with the client of its first caller.
-pub(super) async fn trusted_root(
+pub(super) fn trusted_root(
     bundle: &Bundle,
     client: &remote::Client,
-) -> Result<&'static TrustedRoot, String> {
+) -> impl Future<Output = Result<&'static TrustedRoot, String>> {
     static PUBLIC_GOOD: OnceCell<TrustedRoot> = OnceCell::const_new();
     static GITHUB: OnceCell<TrustedRoot> = OnceCell::const_new();
 
@@ -47,9 +48,8 @@ pub(super) async fn trusted_root(
         SigstoreInstance::GitHub => &GITHUB,
         _ => &PUBLIC_GOOD,
     };
-    cell.get_or_try_init(|| load(instance, client))
-        .await
-        .map_err(|err| format!("{instance:?} instance: {err}"))
+    cell.get_or_try_init(move || load(instance, client))
+        .map_err(move |err| format!("{instance:?} instance: {err}"))
 }
 
 /// The instance's trusted root, kept up to date with [TUF] in the cache
