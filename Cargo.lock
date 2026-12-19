@@ -447,7 +447,6 @@ dependencies = [
  "bzip2",
  "compact_str",
  "flate2",
- "futures-lite",
  "futures-util",
  "hickory-resolver",
  "httpdate",

@@ -3,7 +3,7 @@
 //! Entries are extracted from their local file headers while the archive is
 //! still being downloaded. Once the central directory is reached, every entry
 //! is reconciled against it, the way uv does since CVE-2025-54368: names,
-//! CRC32 and sizes must agree, every local file header must have a central
+//! compression method, CRC32 and sizes must agree, every local file header must have a central
 //! directory entry and vice versa, the entry count must match, and nothing may
 //! follow the archive (`async_zip` also rejects zip-in-comment and a central
 //! directory not bound to the end record). Any disagreement is an error, and
@@ -20,14 +20,15 @@
 //! Entries that are not extracted, such as ones named outside the extraction
 //! dir, are still read to check them, up to [`MAX_SKIPPED`] bytes in all.
 //!
-//! `async_zip` only has an async API; this runs on the blocking extraction
-//! thread, so it is driven with `block_on`, which never touches the tokio
-//! runtime.
+//! The archive is parsed and decompressed in async code as it is downloaded,
+//! and written by an [`AsyncFs`] on a blocking thread.
 
 use std::{
     collections::{HashMap, HashSet},
-    io::{self, BufRead, Read},
+    io,
     path::{Path, PathBuf},
+    pin::Pin,
+    task::{Context, Poll},
 };
 
 use async_zip::{
@@ -38,19 +39,15 @@ use async_zip::{
     error::ZipError,
 };
 use binstalk_types::{
-    errors::{Result, ResultExt, bail},
+    errors::{Error, Exn, IntoExn, Result, ResultExt, bail, from_io},
     message,
 };
-use futures_lite::{
-    AsyncReadExt as _,
-    future::block_on,
-    io::{AsyncBufRead, AsyncRead},
-};
-use futures_util::io::AllowStdIo;
+use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor};
 use tracing::warn;
 
 use super::{
     TooManyFiles,
+    async_fs::AsyncFs,
     extract_fs::{EntryName, ExtractDir, ExtractFs},
 };
 
@@ -98,35 +95,49 @@ struct LocalEntry {
     output: Output,
 }
 
-/// Reads an async entry from the blocking thread, counting the bytes read,
-/// and ending after one byte more than `limit`.
-struct Blocking<'r, R> {
-    reader: &'r mut R,
+/// Reads an entry, counting the bytes read, and ending after one byte more
+/// than `limit`.
+struct Counted<R> {
+    reader: R,
     read: u64,
     limit: u64,
 }
 
-impl<R: AsyncRead + Unpin> Read for Blocking<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
         let left = self.limit.saturating_add(1) - self.read;
         let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let n = block_on(self.reader.read(&mut buf[..len]))?;
+        let n = std::task::ready!(Pin::new(&mut self.reader).poll_read(cx, &mut buf[..len]))?;
         self.read += n as u64;
-        Ok(n)
+        Poll::Ready(Ok(n))
+    }
+}
+
+/// An error of `async_zip`, with an error of the download it read from
+/// recovered.
+fn zip_error(err: ZipError) -> Error {
+    match err {
+        ZipError::UpstreamReadError(err) => from_io(err),
+        err => Exn::new(err).into(),
     }
 }
 
 /// Extract the zip archive `reader` streams into `fs`.
-pub(super) fn do_extract_zip(reader: impl BufRead + Unpin, fs: &mut impl ExtractFs) -> Result<()> {
-    let mut reader = AllowStdIo::new(reader);
-
-    let (mut locals, cd_offset) = extract_local_entries(&mut reader, fs)?;
+pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
+    mut reader: impl AsyncBufRead + Unpin,
+    fs: &mut AsyncFs<F>,
+) -> Result<()> {
+    let (mut locals, cd_offset) = extract_local_entries(&mut reader, fs).await?;
 
     let mut num_entries = 0;
     let mut deferred = Vec::new();
     let mut cd = CentralDirectoryReader::new(&mut reader, cd_offset);
     loop {
-        match block_on(cd.next())? {
+        match cd.next().await.map_err(zip_error)? {
             Entry::CentralDirectoryEntry(entry) => {
                 num_entries += 1;
                 let cd_name = entry.filename().as_bytes();
@@ -205,10 +216,10 @@ pub(super) fn do_extract_zip(reader: impl BufRead + Unpin, fs: &mut impl Extract
     // The archive is valid, now extract what had to wait for it.
     for (name, data, is_symlink) in deferred {
         if !is_symlink {
-            fs.write_file(&name, &mut data.as_slice())?;
+            fs.write_file(name, Cursor::new(data)).await?;
         } else if let Some(target) = path_from_bytes(data) {
             if let Some(target) = name.resolve(&target) {
-                fs.symlink(&name, &target)?;
+                fs.symlink(name, target).await?;
             }
         } else {
             warn!(
@@ -225,9 +236,9 @@ pub(super) fn do_extract_zip(reader: impl BufRead + Unpin, fs: &mut impl Extract
 /// sizes against the header or its data descriptor.
 ///
 /// Returns the entries by offset, and the offset of the central directory.
-fn extract_local_entries<R: AsyncBufRead + Unpin>(
+async fn extract_local_entries<R: AsyncBufRead + Unpin, F: ExtractFs + Send + 'static>(
     reader: &mut R,
-    fs: &mut impl ExtractFs,
+    fs: &mut AsyncFs<F>,
 ) -> Result<(HashMap<u64, LocalEntry>, u64)> {
     let mut locals = HashMap::new();
     let mut names = HashSet::new();
@@ -240,12 +251,12 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
         // Reaching the central directory consumes the reader, so keep where
         // it starts.
         let offset = zip.offset();
-        let next = block_on(zip.next_with_entry());
+        let next = zip.next_with_entry().await;
         let unsupported = matches!(
             next,
             Err(ZipError::CompressionNotSupported(_) | ZipError::FeatureNotSupported(_))
         );
-        let next = next.or_raise_else(|| {
+        let next = next.map_err(zip_error).or_raise_else(|| {
             if unsupported {
                 message!("the zip entry at offset {offset} uses a format not supported yet")
             } else {
@@ -282,16 +293,17 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
             header_size
         };
 
-        let reader = entry.reader_mut();
-        let mut content = Blocking {
-            reader,
+        let mut content = Counted {
+            reader: entry.reader_mut(),
             read: 0,
             limit,
         };
         let output = match name {
             None => {
                 content.limit = limit.min(MAX_SKIPPED - skipped);
-                io::copy(&mut content, &mut io::sink())?;
+                futures_util::io::copy(&mut content, &mut futures_util::io::sink())
+                    .await
+                    .into_exn()?;
                 if content.read > content.limit && content.limit < limit {
                     bail!(message!(
                         "zip entries that are not extracted decompress to more than {MAX_SKIPPED} bytes, at {}",
@@ -302,13 +314,13 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                 Output::Nothing
             }
             Some((name, true)) => {
-                if content.read(&mut [0])? != 0 {
+                if content.read(&mut [0]).await.into_exn()? != 0 {
                     bail!(message!(
                         "zip directory {} has content",
                         name.as_path().display()
                     ));
                 }
-                fs.create_dir(&name)?;
+                fs.create_dir(name).await?;
                 Output::Nothing
             }
             Some((name, false)) => {
@@ -330,7 +342,9 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                 let mut head = Vec::with_capacity(MAX_LINK_TARGET as usize + 1);
                 (&mut content)
                     .take(MAX_LINK_TARGET + 1)
-                    .read_to_end(&mut head)?;
+                    .read_to_end(&mut head)
+                    .await
+                    .into_exn()?;
                 if head.len() as u64 <= MAX_LINK_TARGET {
                     head.shrink_to_fit();
                     pending += head.capacity() + name.as_path().as_os_str().len();
@@ -341,7 +355,8 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                     }
                     Output::Pending(name, head)
                 } else {
-                    fs.write_file(&name, &mut Read::chain(head.as_slice(), &mut content))?;
+                    fs.write_file(name, Cursor::new(head).chain(&mut content))
+                        .await?;
                     Output::Written
                 }
             }
@@ -358,7 +373,7 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
         let compressed_size = reader.bytes_read();
         let crc32 = reader.compute_hash();
 
-        let (descriptor, next) = block_on(entry.skip())?;
+        let (descriptor, next) = entry.skip().await.map_err(zip_error)?;
         zip = next;
 
         let name = String::from_utf8_lossy(&raw_name);
@@ -573,6 +588,21 @@ mod tests {
         out
     }
 
+    /// Extract `zip` to `fs` the way it is downloaded, in small chunks.
+    fn extract_to<F: ExtractFs + Send + 'static>(zip: &[u8], fs: F) -> Result<F> {
+        let chunks: Vec<_> = zip
+            .chunks(1000)
+            .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+            .collect();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(super::super::extract_zip(
+                futures_util::stream::iter(chunks),
+                fs,
+            ))
+    }
+
     /// `<root>/out` is the extraction dir; anything else under `<root>` means
     /// the extraction escaped.
     struct Sandbox {
@@ -597,9 +627,8 @@ mod tests {
         fn extract_raw(&self, zip: &[u8]) -> Result<ExtractedFiles> {
             let out = self.out();
             fs::create_dir_all(&out).unwrap();
-            let mut dir = ExtractDir::new(&out, UnpackLimit::DEFAULT);
-            do_extract_zip(zip, &mut dir)?;
-            Ok(dir.into_extracted_files())
+            let dir = ExtractDir::new(&out, UnpackLimit::DEFAULT);
+            Ok(extract_to(zip, dir)?.into_extracted_files())
         }
 
         fn assert_out_is_empty(&self) {
@@ -794,8 +823,7 @@ mod tests {
             TestEntry::file("../x", b"x"),
         ]);
 
-        let mut mem = MemFs::default();
-        do_extract_zip(zip.as_slice(), &mut mem).unwrap();
+        let mem = extract_to(&zip, MemFs::default()).unwrap();
 
         assert_eq!(
             mem.0.into_iter().collect::<Vec<_>>(),
@@ -1000,6 +1028,38 @@ mod tests {
         assert_eq!(read(&files, "0"), data);
     }
 
+    #[test]
+    fn errors_of_the_fs_and_the_download_are_kept() {
+        use binstalk_types::errors::FrameExt;
+
+        use crate::download::UnpackLimitExceeded;
+
+        let zip = build_zip(&[TestEntry::file("big", &[0; 100_000])]);
+
+        let sb = Sandbox::new();
+        let dir = ExtractDir::new(&sb.out(), UnpackLimit::new(50_000));
+        let err = extract_to(&zip, dir).unwrap_err();
+        assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
+
+        // The download fails halfway through the file.
+        let chunks = [
+            Ok(bytes::Bytes::copy_from_slice(&zip[..50_000])),
+            Err(Exn::new(message!("connection reset")).into()),
+        ];
+        let err = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(super::super::extract_zip(
+                futures_util::stream::iter(chunks),
+                MemFs::default(),
+            ))
+            .unwrap_err();
+        assert!(
+            err.display_chain().to_string().contains("connection reset"),
+            "{err:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_target_is_supported() {
@@ -1008,8 +1068,7 @@ mod tests {
         let target = [0xff, b'x'];
         let zip = build_zip(&[TestEntry::symlink("l", target)]);
 
-        let mut mem = MemFs::default();
-        do_extract_zip(zip.as_slice(), &mut mem).unwrap();
+        let mem = extract_to(&zip, MemFs::default()).unwrap();
 
         assert_eq!(
             mem.0[Path::new("l")],

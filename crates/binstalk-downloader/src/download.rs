@@ -30,6 +30,8 @@ pub use extracted_files::ExtractedFiles;
 
 mod zip_extraction;
 
+mod async_fs;
+
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
 

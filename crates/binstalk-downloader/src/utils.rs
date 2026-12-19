@@ -172,3 +172,16 @@ where
 {
     StreamReader::new(stream.map(|res| res.map_err(IntoIo::into_io)))
 }
+
+/// Read `stream` as a futures [`AsyncBufRead`](futures_util::io::AsyncBufRead),
+/// like [`stream_reader`].
+pub(super) fn async_stream_reader<S>(stream: S) -> impl futures_util::io::AsyncBufRead + Unpin
+where
+    S: Stream<Item = Result<Bytes>> + Unpin,
+{
+    use futures_util::TryStreamExt;
+
+    stream
+        .map(|res| res.map_err(IntoIo::into_io))
+        .into_async_read()
+}
