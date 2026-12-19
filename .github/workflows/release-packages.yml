@@ -38,7 +38,7 @@ permissions:
   contents: read
 
 env:
-  C_MODE: ""
+  C_MODE: "clang"
   CARGO_TERM_COLOR: always
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   JUST_TIMINGS: true
