@@ -52,8 +52,8 @@ before pushing.
 - Before opening a PR: have the branch reviewed hard by a separate reviewer
   session (bar in [.claude/docs/review.md](.claude/docs/review.md)) and fix
   the findings. Then show the person you're working for the diff locally in
-  a PR-like view (e.g. `plannotator review`) and address their comments. Open the PR only
-  after that.
+  a PR-like view (e.g. `plannotator review`) and address their comments.
+  Open the PR only after that.
 
 Code style: [.claude/docs/code-style.md](.claude/docs/code-style.md).
 Reviews (quality bar, tone, GitHub workflow): [.claude/docs/review.md](.claude/docs/review.md).
