@@ -491,6 +491,15 @@ jobs:
       - detect-targets-build
       - changed-files
     if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Where qemu-user finds the aarch64 glibc: in a cross sysroot named
+        # by QEMU_LD_PREFIX, or installed next to the host's by Debian
+        # multiarch.
+        libc:
+          - sysroot
+          - multiarch
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -498,19 +507,95 @@ jobs:
           name: detect-targets-x86_64
       - run: chmod +x detect-targets
 
-      # An aarch64 glibc binary on an x86_64 host, run by qemu-user through
-      # binfmt_misc with an aarch64 glibc of its own: only aarch64's loader
-      # can tell whether it has the glibc versions the binary needs.
-      - name: Check aarch64 binaries under qemu-user
+      - name: Install qemu-user and an aarch64 glibc
         env:
-          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+          LIBC: ${{ matrix.libc }}
         run: |
           set -exuo pipefail
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-binfmt libc6-arm64-cross
+          if [ "$LIBC" = sysroot ]; then
+            sudo apt-get update
+            sudo apt-get install -y qemu-user-binfmt libc6-arm64-cross
+            echo QEMU_LD_PREFIX=/usr/aarch64-linux-gnu >> "$GITHUB_ENV"
+          else
+            sudo dpkg --add-architecture arm64
+            sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: noble noble-updates\nComponents: main\nArchitectures: arm64\n' |
+              sudo tee /etc/apt/sources.list.d/arm64.sources
+            sudo apt-get update
+            sudo apt-get install -y qemu-user-binfmt libc6:arm64
+          fi
+
+      # An aarch64 glibc binary on an x86_64 host, run by qemu-user through
+      # binfmt_misc: only aarch64's loader can tell whether it has the
+      # glibc versions the binary needs.
+      - name: Check aarch64 binaries under qemu-user
+        run: |
+          set -exuo pipefail
           curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-aarch64-unknown-linux-gnu.tgz | tar xz
           perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
           ./detect-targets --probe-all | grep -x 'aarch64-unknown-linux-gnu: runnable, static: runnable'
+          [ "$(./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
+  detect-targets-qemu-container-test:
+    needs:
+      - detect-targets-build
+      - changed-files
+    if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-aarch64
+      - run: chmod +x detect-targets
+
+      # An arm64 container on an x86_64 host, as docker/setup-qemu-action
+      # sets it up: detect-targets itself runs under qemu-user.
+      - name: Run detect-targets in an arm64 container
+        run: |
+          set -exuo pipefail
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-aarch64-unknown-linux-gnu.tgz | tar xz
+          perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
+          chmod +x from-the-future
+          run() {
+            docker run --rm --platform linux/arm64 \
+              --mount src="$PWD",dst=/work,type=bind -w /work \
+              ubuntu:24.04 "$@"
+          }
+          [ "$(run ./detect-targets | head -n2)" = "$(printf 'aarch64-unknown-linux-gnu\naarch64-unknown-linux-musl')" ]
+          [ "$(run ./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          run ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
+  detect-targets-fex-test:
+    needs:
+      - detect-targets-build
+      - changed-files
+    if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-aarch64
+      - run: chmod +x detect-targets
+
+      # FEX-Emu, as on Asahi Linux or Snapdragon laptops: x86 binaries go
+      # through binfmt_misc to FEXInterpreter, which finds x86_64 libraries
+      # in a rootfs of its own and talks to FEXServer over a Unix socket.
+      - name: Install FEX-Emu and an x86_64 rootfs
+        run: |
+          set -exuo pipefail
+          sudo add-apt-repository -y ppa:fex-emu/fex
+          sudo apt-get update
+          sudo apt-get install -y fex-emu-armv8.2 fex-emu-binfmt32 fex-emu-binfmt64 squashfs-tools
+          FEXRootFSFetcher --assume-yes --extract --distro-name=ubuntu --distro-version=24.04 --distro-list-first
+
+      - name: Check x86_64 binaries under FEX-Emu
+        run: |
+          set -exuo pipefail
+          curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-x86_64-unknown-linux-gnu.tgz | tar xz
+          perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
+          ./detect-targets --probe-all | grep -x 'x86_64-unknown-linux-gnu: runnable, static: runnable'
           [ "$(./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
           ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
 
@@ -666,6 +751,8 @@ jobs:
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
       - detect-targets-qemu-test
+      - detect-targets-qemu-container-test
+      - detect-targets-fex-test
       - detect-targets-android-check
       - atomic-file-install-windows-test
       - artifactory-mirror
