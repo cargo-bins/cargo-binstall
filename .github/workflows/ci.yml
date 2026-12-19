@@ -519,8 +519,9 @@ jobs:
           else
             sudo dpkg --add-architecture arm64
             sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
-            printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: noble noble-updates\nComponents: main\nArchitectures: arm64\n' |
-              sudo tee /etc/apt/sources.list.d/arm64.sources
+            . /etc/os-release
+            printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates\nComponents: main\nArchitectures: arm64\n' \
+              "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/arm64.sources
             sudo apt-get update
             sudo apt-get install -y qemu-user-binfmt libc6:arm64
           fi
