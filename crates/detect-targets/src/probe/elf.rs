@@ -30,13 +30,11 @@
 //! `PT_LOAD` maps the dynamic section again at [`RW_BIAS`] above the
 //! read+execute one, and `PT_DYNAMIC` points there.
 //!
-//! All probes of one class and byte order share one layout, with room
-//! for the longest stub and interpreter path of the table, so most of
-//! the file is a template built at compile time. [`synthesize`] copies
-//! it and writes what differs, as whole structures with the same
-//! `const fn`s that build the template: the ELF and program headers, the
-//! dynamic section, the stub, the interpreter path, and the glibc
-//! versions, which go after the template.
+//! All probes of one class share one [`Layout`], computed at compile
+//! time, with room for the longest stub and interpreter path of the
+//! table. [`synthesize`] writes the ELF and program headers, the tables
+//! and the dynamic section as whole structures, then the stub, the
+//! interpreter path, and the glibc versions, which go after the layout.
 
 use goblin::elf::{
     dynamic::{
@@ -79,8 +77,8 @@ pub(crate) enum Endian {
     Big = 2,
 }
 
-/// The ELF class and data encoding of a probe. No probe is 32-bit
-/// big-endian, so there is no such format, nor a template for it.
+/// The ELF class and data encoding of a probe: those of the table's
+/// probes (none is 32-bit big-endian).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Format {
     Elf32Le,
@@ -107,7 +105,7 @@ impl Format {
 /// Everything needed to synthesize one probe executable.
 ///
 /// Only the probe table makes these (see [`InTable`]), and its longest
-/// stub and interpreter path size the templates, so every spec fits.
+/// stub and interpreter path size the [`Layout`], so every spec fits.
 pub(crate) struct ElfSpec {
     pub(crate) format: Format,
     pub(crate) e_machine: u16,
@@ -158,12 +156,12 @@ impl GlibcVersions {
 // their indices fit in 15 bits.
 const _: () = {
     let (max, max_len) = (GlibcVersions::MAX, GlibcVersions::MAX_LEN);
-    let template = Layout::of(Class::Elf64).total;
-    assert!(Layout::of(Class::Elf32).total <= template);
+    let layout = Layout::of(Class::Elf64).total;
+    assert!(Layout::of(Class::Elf32).total <= layout);
     let strtab = 1 + (LIBC.len() + 1) + max * (max_len + 1);
     let padding = align_of::<Verneed>() - 1;
     let verneed = size_of::<Verneed>() + max * size_of::<Vernaux>();
-    assert!(template + strtab + padding + verneed <= RW_BIAS);
+    assert!(layout + strtab + padding + verneed <= RW_BIAS);
     assert!(max < (VERSYM_VERSION - VER_NDX_GLOBAL) as usize);
 };
 
@@ -172,9 +170,9 @@ const _: () = {
 pub(crate) fn synthesize(spec: &ElfSpec, linking: Linking<'_>) -> Vec<u8> {
     let (class, endian) = (spec.format.class(), spec.format.endian());
     let l = Layout::of(class);
-    let mut buf = template(spec.format).to_vec();
+    let mut buf = vec![0; l.total];
     let dynamic = match linking {
-        Linking::Static | Linking::Dynamic => Dynamic::template(l),
+        Linking::Static | Linking::Dynamic => Dynamic::without_versions(l),
         Linking::NeedingGlibc(versions) => need_glibc(&mut buf, endian, versions),
     };
     let total = buf.len();
@@ -187,6 +185,7 @@ pub(crate) fn synthesize(spec: &ElfSpec, linking: Linking<'_>) -> Vec<u8> {
         interp: with_interp.then_some(spec.interp.len() + 1), // including NUL
         total,
     });
+    w.tables();
     w.dynamic(&dynamic);
     w.at(l.stub).bytes(spec.stub);
     if with_interp {
@@ -265,8 +264,8 @@ struct Dynamic {
 }
 
 impl Dynamic {
-    /// The template's: just the initial NUL as the string table.
-    const fn template(l: &Layout) -> Self {
+    /// Without glibc versions: just the initial NUL as the string table.
+    const fn without_versions(l: &Layout) -> Self {
         Self {
             strtab: l.strtab,
             strsz: 1,
@@ -302,7 +301,7 @@ const PHNUM: usize = 6;
 /// versions, then `DT_NULL`.
 const DYNNUM: usize = 10;
 
-/// The file offsets of a template's parts. Since it is `ET_DYN`, virtual
+/// The file offsets of a probe's parts. Since it is `ET_DYN`, virtual
 /// addresses equal file offsets (the read+execute `PT_LOAD` maps the
 /// whole file at base 0), except for the dynamic section, see
 /// [`RW_BIAS`].
@@ -372,38 +371,6 @@ impl Layout {
             total,
         }
     }
-}
-
-/// The template of `format`, built at compile time.
-const fn template(format: Format) -> &'static [u8] {
-    use Format::*;
-    const ELF32: usize = Layout::of(Class::Elf32).total;
-    const ELF64: usize = Layout::of(Class::Elf64).total;
-    match format {
-        Elf32Le => const { &build_template::<ELF32>(Elf32Le) },
-        Elf64Le => const { &build_template::<ELF64>(Elf64Le) },
-        Elf64Be => const { &build_template::<ELF64>(Elf64Be) },
-    }
-}
-
-/// A static probe of `format` with `e_machine`, `e_flags` and the stub
-/// left zero. The `PT_INTERP` program header is `PT_NULL`.
-const fn build_template<const N: usize>(format: Format) -> [u8; N] {
-    let l = Layout::of(format.class());
-    let mut buf = [0; N];
-    let mut w = Writer::new(&mut buf, format.class(), format.endian());
-
-    w.headers(&Headers {
-        e_machine: 0,
-        e_flags: 0,
-        interp: None,
-        total: l.total,
-    });
-    // Hash table: nbucket = nchain = 1.
-    w.at(l.hash).u32(1).u32(1);
-    w.at(l.versym).u16(VER_NDX_LOCAL);
-    w.dynamic(&Dynamic::template(l));
-    buf
 }
 
 /// Writes ELF data of a class and byte order at `pos`, advancing it.
@@ -493,6 +460,14 @@ impl<'a> Writer<'a> {
         self.phdr(PT_LOAD, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 0x1000);
         self.phdr(PT_DYNAMIC, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 8);
         self.phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0x10);
+    }
+
+    /// `DT_HASH`, empty (`nbucket = nchain = 1`), and `DT_VERSYM`. The
+    /// symbol and string tables are zero.
+    const fn tables(&mut self) {
+        let l = Layout::of(self.class);
+        self.at(l.hash).u32(1).u32(1);
+        self.at(l.versym).u16(VER_NDX_LOCAL);
     }
 
     /// The dynamic section. Entries left out stay zero, that is `DT_NULL`.

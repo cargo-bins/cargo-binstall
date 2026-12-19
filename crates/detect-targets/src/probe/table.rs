@@ -143,7 +143,7 @@ pub(super) const PROBES: &[Probe] = &[
 /// make one.
 pub(super) struct InTable(());
 
-// The longest interpreter path and stub, which every probe's template
+// The longest interpreter path and stub, which every probe's layout
 // has room for.
 pub(super) const MAX_INTERP: usize = longest().0;
 pub(super) const MAX_STUB: usize = longest().1;
