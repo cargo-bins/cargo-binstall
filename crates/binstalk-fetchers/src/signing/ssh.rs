@@ -1,12 +1,19 @@
 //! [sshsig] signatures, as made by `ssh-keygen -Y sign -n file`, verified
-//! with [`ssh_key`].
+//! with aws-lc; [`ssh_key`] only parses them.
 //!
 //! [sshsig]: https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig
 
-use aws_lc_rs::digest;
-use signature::Verifier;
+use aws_lc_rs::{
+    digest,
+    signature::{
+        ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, ECDSA_P521_SHA512_FIXED, ED25519,
+        ML_DSA_44, ParsedPublicKey, PqdsaVerifier, RSA_PKCS1_2048_8192_SHA256,
+        RSA_PKCS1_2048_8192_SHA512, RsaPublicKeyComponents, UnparsedPublicKey,
+    },
+};
 use ssh_key::{
-    EcdsaCurve, HashAlg, PublicKey, Signature, SshSig,
+    Algorithm, EcdsaCurve, HashAlg, PublicKey, Signature, SshSig,
+    encoding::Decoder,
     public::{KeyData, RsaPublicKey},
 };
 use tracing::trace;
@@ -66,11 +73,16 @@ impl SshVerifier {
             KeyData::Ed25519(_) | KeyData::Ecdsa(_) | KeyData::MlDsa44Ed25519(_) => (),
             KeyData::Rsa(rsa) => {
                 let bits = rsa_bits(rsa);
-                // The `rsa` crate verifies keys of at most 8192 bits.
+                // aws-lc verifies keys of 2048 to 8192 bits.
                 if !(2048..=8192).contains(&bits) {
                     return Err(crate::invalid_signature(&format_args!(
                         "RSA key has {bits} bits, only 2048 to 8192 are supported"
                     )));
+                }
+                if sig.algorithm() == (Algorithm::Rsa { hash: None }) {
+                    return Err(crate::invalid_signature(
+                        &"ssh-rsa (SHA-1) signatures are not supported",
+                    ));
                 }
                 // Like OpenSSH, left-pad a signature shorter than the modulus.
                 let (len, data) = (bits.div_ceil(8), sig.as_bytes());
@@ -142,15 +154,93 @@ impl SshVerifier {
             signed.extend_from_slice(field);
         }
 
-        self.key
-            .key_data()
-            .verify(&signed, &self.signature)
-            .map_err(|err| {
-                crate::invalid_signature(&format_args!(
-                    "SSH signature does not match the package: {err}"
-                ))
-            })
+        verify(self.key.key_data(), &signed, &self.signature)
+            .ok_or_else(|| crate::invalid_signature(&"SSH signature does not match the package"))
     }
+}
+
+/// Verifies with aws-lc: `ssh-key` only parses, so that LTO drops its
+/// RustCrypto verifiers.
+fn verify(key: &KeyData, message: &[u8], signature: &Signature) -> Option<()> {
+    let sig = signature.as_bytes();
+    match (key, signature.algorithm()) {
+        (KeyData::Ed25519(key), Algorithm::Ed25519) => {
+            UnparsedPublicKey::new(&ED25519, key.as_ref())
+                .verify(message, sig)
+                .ok()
+        }
+        (KeyData::Ecdsa(key), Algorithm::Ecdsa { curve }) if curve == key.curve() => {
+            // `r` and `s` as mpints, which aws-lc takes padded to the
+            // curve's size.
+            let (algorithm, size) = match curve {
+                EcdsaCurve::NistP256 => (&ECDSA_P256_SHA256_FIXED, 32),
+                EcdsaCurve::NistP384 => (&ECDSA_P384_SHA384_FIXED, 48),
+                EcdsaCurve::NistP521 => (&ECDSA_P521_SHA512_FIXED, 66),
+            };
+            // Room for the largest, P-521.
+            let mut fixed = [0; 2 * 66];
+            let fixed = &mut fixed[..2 * size];
+            let mut reader = Decoder::from_bytes(sig).ok()?;
+            for int in fixed.chunks_exact_mut(size) {
+                reader.read_mpint_bytes(int).ok()?;
+            }
+            reader.finish(()).ok()?;
+            UnparsedPublicKey::new(algorithm, key.as_sec1_bytes())
+                .verify(message, fixed)
+                .ok()
+        }
+        (KeyData::Rsa(key), Algorithm::Rsa { hash }) => {
+            let params = match hash? {
+                HashAlg::Sha256 => &RSA_PKCS1_2048_8192_SHA256,
+                HashAlg::Sha512 => &RSA_PKCS1_2048_8192_SHA512,
+                _ => return None,
+            };
+            let (n, e) = (key.n().as_bytes(), key.e().as_bytes());
+            RsaPublicKeyComponents { n, e }
+                .verify(params, message, sig)
+                .ok()
+        }
+        (KeyData::MlDsa44Ed25519(key), Algorithm::MlDsa44Ed25519) => {
+            verify_mldsa44_ed25519(&key.to_bytes(), message, sig)
+        }
+        _ => None,
+    }
+}
+
+/// ML-DSA-44 key and signature sizes, from FIPS 204.
+const MLDSA44_KEY: usize = 1312;
+const MLDSA44_SIGNATURE: usize = 2420;
+
+/// Both halves of the hybrid must verify, each over the same message
+/// representative `M'`, as [draft-ietf-sshm-composite-sigs] specifies:
+///
+/// ```text
+/// M' = "CompositeAlgorithmSignatures2025" || label || 0 || SHA-512(message)
+/// ```
+///
+/// where the 0 is the length of the empty context SSH uses. ML-DSA-44 also
+/// takes the label as its FIPS 204 context.
+///
+/// [draft-ietf-sshm-composite-sigs]: https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-01.html
+fn verify_mldsa44_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> Option<()> {
+    const LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+    let representative = [
+        &b"CompositeAlgorithmSignatures2025"[..],
+        LABEL,
+        &[0],
+        digest::digest(&digest::SHA512, message).as_ref(),
+    ]
+    .concat();
+    let (mldsa_key, ed25519_key) = key.split_at_checked(MLDSA44_KEY)?;
+    let (mldsa_sig, ed25519_sig) = signature.split_at_checked(MLDSA44_SIGNATURE)?;
+    let mldsa_key = ParsedPublicKey::new(&ML_DSA_44, mldsa_key).ok()?;
+    PqdsaVerifier::new(&mldsa_key)
+        .ok()?
+        .verify_with_context(&representative, LABEL, mldsa_sig)
+        .ok()?;
+    UnparsedPublicKey::new(&ED25519, ed25519_key)
+        .verify(&representative, ed25519_sig)
+        .ok()
 }
 
 /// OpenSSH reads any line wrapping, `ssh-key` only the 70 columns that

@@ -47,9 +47,10 @@ use tracing::debug;
 
 mod elf;
 mod memfd;
+mod sandbox;
 mod table;
 
-use elf::ElfSpec;
+use elf::{Class, ElfSpec, Endian};
 use memfd::SealedExecutable;
 
 /// A loader probe attesting one Rust target triple.
@@ -93,14 +94,30 @@ impl Probe {
         self.spec.e_machine
     }
 
+    /// Whether binaries with this ELF class, endianness and machine, and
+    /// this `PT_INTERP`, are of this probe's kind.
+    pub(crate) fn matches(
+        &self,
+        is_64: bool,
+        little_endian: bool,
+        e_machine: u16,
+        interp: &str,
+    ) -> bool {
+        let spec = &self.spec;
+        (spec.class == Class::Elf64) == is_64
+            && (spec.endian == Endian::Little) == little_endian
+            && spec.e_machine == e_machine
+            && spec.interp == interp
+    }
+
     /// The synthesized dynamically-linked probe executable.
     pub fn synthesize(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, true)
+        elf::synthesize(&self.spec, true, &[])
     }
 
     /// The synthesized static probe executable (no `PT_INTERP`).
     pub fn synthesize_static(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, false)
+        elf::synthesize(&self.spec, false, &[])
     }
 
     /// Run the dynamically-linked probe executable.
@@ -131,12 +148,45 @@ impl Probe {
         self.exec(self.synthesize_static())
     }
 
+    /// Run the dynamically-linked probe executable, needing `libc.so.6`
+    /// with all of `glibc_versions`, such as `GLIBC_2.39`.
+    ///
+    /// The outer error means nothing was tested, as for
+    /// [`ProbeResult::Inconclusive`]. Otherwise glibc's loader reports
+    /// each missing version on stderr: ``version `GLIBC_2.39' not found``.
+    ///
+    /// If the probe fails from a memfd and then can't be run from disk at
+    /// all, e.g. as `/tmp` is `noexec`, the memfd's output is returned:
+    /// a failure caused by running from a memfd never names a version.
+    pub(crate) fn run_needing(
+        &self,
+        glibc_versions: &[&str],
+    ) -> impl Future<Output = io::Result<io::Result<Output>>> {
+        let executable = elf::synthesize(&self.spec, true, glibc_versions);
+        self.output(executable, true)
+    }
+
     async fn exec(&self, executable: Vec<u8>) -> ProbeResult {
+        match self.output(executable, false).await {
+            Ok(result) => self.classify(result),
+            Err(err) => ProbeResult::Inconclusive(err),
+        }
+    }
+
+    /// Run `executable`, see [`Self::run_static`] for where it is stored.
+    /// The outer error means it could not be written anywhere, and so
+    /// nothing was tested.
+    ///
+    /// With `keep_memfd_output`, a run that fails from a memfd and can't
+    /// be retried from disk returns the memfd's output, see
+    /// [`Self::run_needing`].
+    async fn output(
+        &self,
+        executable: Vec<u8>,
+        keep_memfd_output: bool,
+    ) -> io::Result<io::Result<Output>> {
         let Some(result) = exec_from_memfd(self.target, &executable).await else {
-            return match exec_from_tempdir(self.target, executable).await {
-                Ok(result) => self.classify(result),
-                Err(err) => ProbeResult::Inconclusive(err),
-            };
+            return exec_from_tempdir(self.target, executable).await;
         };
 
         match result {
@@ -148,6 +198,8 @@ impl Probe {
             // path that is closed once the exec is done. Real binaries
             // run from disk, so check from disk before saying no.
             Ok(out) if !Self::exited_cleanly(&out) => {
+                // CI's detect-targets-qemu-container-test greps for
+                // "retrying from disk"; keep the two in sync.
                 #[cfg(feature = "tracing")]
                 debug!(
                     "probe {}: failed from a memfd ({:?}, stderr={:?}), retrying from disk",
@@ -156,24 +208,28 @@ impl Probe {
                     String::from_utf8_lossy(&out.stderr),
                 );
                 match exec_from_tempdir(self.target, executable).await {
-                    Ok(result) => self.classify(result),
+                    Ok(Err(_)) if keep_memfd_output => Ok(Ok(out)),
+                    Ok(result) => Ok(result),
                     // Nothing could be written to disk, so the memfd's
                     // answer is the best there is.
                     Err(_err) => {
                         #[cfg(feature = "tracing")]
                         debug!("probe {}: can't retry from disk: {_err}", self.target);
-                        self.classify(Ok(out))
+                        Ok(Ok(out))
                     }
                 }
             }
-            result => self.classify(result),
+            result => Ok(result),
         }
     }
 
-    /// The stub only ever calls exit_group(0); any output or unclean
-    /// exit is the loader complaining.
+    /// The stub only ever calls exit_group(0); an unclean exit or
+    /// anything on stderr is the loader complaining. Stdout isn't read:
+    /// emulators print notes there, e.g. QEMU 10.2.3 and later "Could not
+    /// resolve /proc/self/fd/N" for a memfd, while still running the
+    /// probe.
     fn exited_cleanly(out: &Output) -> bool {
-        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty()
+        out.status.success() && out.stderr.is_empty()
     }
 
     fn classify(&self, result: io::Result<Output>) -> ProbeResult {
@@ -181,10 +237,9 @@ impl Probe {
             Ok(out) => {
                 #[cfg(feature = "tracing")]
                 debug!(
-                    "probe {}: status={:?}, stdout={:?}, stderr={:?}",
+                    "probe {}: status={:?}, stderr={:?}",
                     self.target,
                     out.status,
-                    String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
                 if Self::exited_cleanly(&out) {
@@ -307,11 +362,19 @@ async fn exec_from(prog: &Path, executable: Vec<u8>) -> io::Result<io::Result<Ou
 }
 
 fn spawn(prog: &Path) -> io::Result<Child> {
-    Command::new(prog)
+    let mut command = Command::new(prog);
+    command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        // The probe runs in a session of its own, so Ctrl-C doesn't reach
+        // it.
+        .kill_on_drop(true);
+    let exec = sandbox::Exec::new(prog)?;
+    // SAFETY: `run` only makes system calls, which are async-signal-safe,
+    // as needed between fork and exec.
+    unsafe { command.pre_exec(move || Err(exec.run())) };
+    command.spawn()
 }
 
 #[cfg(test)]
@@ -367,6 +430,52 @@ mod tests {
             ProbeResult::Runnable => (),
             res => panic!("expected Runnable, got {res:?}"),
         }
+    }
+
+    /// Probes run without inherited file descriptors, privileges to
+    /// gain, or capabilities.
+    #[tokio::test]
+    async fn probes_are_restricted() {
+        use rustix::io::{FdFlags, fcntl_setfd};
+
+        let dir = tempfile::tempdir().unwrap();
+        // A file descriptor our parent could have left without CLOEXEC.
+        let inherited = std::fs::File::create(dir.path().join("inherited")).unwrap();
+        fcntl_setfd(&inherited, FdFlags::empty()).unwrap();
+
+        let script = String::from(
+            "#!/bin/sh\n\
+             exec >&2\n\
+             grep -E '^(NoNewPrivs|Seccomp_filters|CapInh|CapPrm|CapEff|CapAmb):' /proc/self/status\n\
+             ls -l /proc/self/fd/ | grep -q inherited && echo leaked\n\
+             exit 0\n",
+        );
+        let out = exec_from(&dir.path().join("probe"), script.into_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        // The probe's stdout is /dev/null, so the script reports on stderr.
+        let report = String::from_utf8(out.stderr).unwrap();
+        assert!(report.contains("NoNewPrivs:\t1"), "{report}");
+        // One seccomp filter more than ours, if the kernel counts them.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        if let Some(ours) = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:\t"))
+        {
+            let theirs = ours.parse::<u32>().unwrap() + 1;
+            assert!(
+                report.contains(&format!("Seccomp_filters:\t{theirs}\n")),
+                "{report}"
+            );
+        }
+        for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            assert!(
+                report.contains(&format!("{set}:\t0000000000000000")),
+                "{report}"
+            );
+        }
+        assert!(!report.contains("leaked"), "{report}");
     }
 
     /// No system has a uClibc loader unless deeply embedded; this
