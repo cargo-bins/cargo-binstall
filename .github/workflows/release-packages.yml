@@ -1,6 +1,17 @@
 name: Build packages for release
 
 on:
+  workflow_dispatch:
+    inputs:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS:
+        type: string
+        default: "16"
+      cache:
+        type: boolean
+        default: false
+      e2e-tests:
+        type: boolean
+        default: true
   workflow_call:
     inputs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS:
@@ -100,6 +111,12 @@ jobs:
           echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
 
       - run: just package
+      - name: Report sizes
+        shell: bash
+        run: |
+          for f in packages/cargo-binstall-*; do
+            if [ -f "$f" ]; then echo "::notice title=size $CARGO_BUILD_TARGET::$(wc -c < "$f") $f"; fi
+          done
       - if: runner.os == 'Windows'
         run: Get-ChildItem packages/
       - if: runner.os != 'Windows'
