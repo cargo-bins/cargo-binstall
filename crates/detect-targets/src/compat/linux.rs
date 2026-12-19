@@ -7,7 +7,7 @@ use tokio::task::spawn_blocking;
 use super::Incompatible;
 use crate::{
     TARGET,
-    probe::{Probe, find, probes},
+    probe::{GlibcVersions, Probe, find, probes},
 };
 
 /// Check whether the executable at `path` can run on this system, see
@@ -26,10 +26,10 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
     };
     // The loader decides, from the same versions in a probe of our own:
     // the binary itself is never run.
-    let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
     let Ok(Ok(out)) = probe.run_needing(&versions).await else {
         return Ok(());
     };
+    let versions: Vec<&str> = versions.iter().collect();
     match missing_glibc(&String::from_utf8_lossy(&out.stderr), &versions) {
         #[allow(deprecated)]
         Some(missing) => Err(Incompatible::Glibc {
@@ -42,7 +42,7 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
 
 /// The probe for the loader of `elf` and the glibc versions it needs
 /// from `libc.so.6`, if there are any to check.
-fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, Vec<String>)>, Incompatible> {
+fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, GlibcVersions)>, Incompatible> {
     // A static binary has no loader: target detection already established
     // that the kernel runs it.
     let Some(interp) = interp(elf) else {
@@ -98,10 +98,10 @@ fn glibc_version(name: &str) -> Option<[u32; 3]> {
 /// The versions `elf` requires from libc.so.6, e.g. `GLIBC_2.39` or
 /// `GLIBC_ABI_DT_RELR`, or `None` if there are none, or if one can't be
 /// read or isn't like glibc's.
-fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
+fn glibc_needs(elf: &Elf<'_>) -> Option<GlibcVersions> {
     // A binary needs a few dozen. The bound keeps a crafted one from
     // making a huge probe.
-    const MAX_VERSIONS: usize = 256;
+    const MAX_VERSIONS: usize = GlibcVersions::MAX;
 
     let mut needs = BTreeSet::new();
     for need in elf.verneed.iter().flat_map(|section| section.iter()) {
@@ -125,7 +125,7 @@ fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
             }
         }
     }
-    (!needs.is_empty()).then(|| needs.into_iter().map(str::to_owned).collect())
+    GlibcVersions::new(needs.into_iter().map(str::to_owned).collect())
 }
 
 /// Whether `name` is like the versions glibc defines, e.g. `GLIBC_2.39`.
@@ -136,7 +136,7 @@ fn is_glibc_like(name: &str) -> bool {
     // offsets into a string table, so every suffix of a string is one too:
     // without a bound, a crafted binary's names could add up to the square
     // of its size.
-    const MAX_LEN: usize = 64;
+    const MAX_LEN: usize = GlibcVersions::MAX_LEN;
 
     let glibc_like = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     name.len() <= MAX_LEN

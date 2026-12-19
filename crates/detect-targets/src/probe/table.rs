@@ -7,7 +7,7 @@
 //! assembler and are committed as commented hex.
 
 use super::Probe;
-use super::elf::{Class, ElfSpec, Endian};
+use super::elf::{ElfSpec, Format};
 
 /// `mov eax, 231; xor edi, edi; syscall`
 const STUB_X86_64: &[u8] = &[0xb8, 0xe7, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05];
@@ -83,16 +83,16 @@ const EF_PPC64_V2: u32 = 0x2;
 const EF_LOONGARCH64: u32 = 0x43;
 
 macro_rules! probe {
-    ($target:literal, $class:ident, $endian:ident, $machine:ident, $flags:expr, $interp:literal, $stub:ident) => {
+    ($target:literal, $format:ident, $machine:ident, $flags:expr, $interp:literal, $stub:ident) => {
         Probe {
             target: $target,
             spec: ElfSpec {
-                class: Class::$class,
-                endian: Endian::$endian,
+                format: Format::$format,
                 e_machine: $machine,
                 e_flags: $flags,
                 interp: $interp,
                 stub: $stub,
+                _in_table: InTable(()),
             },
         }
     };
@@ -108,36 +108,40 @@ pub(super) const PROBES: &[Probe] = &[
     // glibc — the loader path is the per-arch ELF ABI standard one,
     // which every prebuilt gnu binary hardcodes, so distros must
     // provide it no matter where the real file lives.
-    probe!("x86_64-unknown-linux-gnu", Elf64, Little, EM_X86_64, 0, "/lib64/ld-linux-x86-64.so.2", STUB_X86_64),
-    probe!("i686-unknown-linux-gnu", Elf32, Little, EM_386, 0, "/lib/ld-linux.so.2", STUB_I686),
-    probe!("x86_64-unknown-linux-gnux32", Elf32, Little, EM_X86_64, 0, "/libx32/ld-linux-x32.so.2", STUB_X32),
-    probe!("aarch64-unknown-linux-gnu", Elf64, Little, EM_AARCH64, 0, "/lib/ld-linux-aarch64.so.1", STUB_AARCH64),
-    probe!("armv7-unknown-linux-gnueabihf", Elf32, Little, EM_ARM, EF_ARM_HF, "/lib/ld-linux-armhf.so.3", STUB_ARM),
-    probe!("armv7-unknown-linux-gnueabi", Elf32, Little, EM_ARM, EF_ARM_SF, "/lib/ld-linux.so.3", STUB_ARM),
-    probe!("riscv64gc-unknown-linux-gnu", Elf64, Little, EM_RISCV, EF_RISCV64GC, "/lib/ld-linux-riscv64-lp64d.so.1", STUB_RISCV64),
-    probe!("powerpc64le-unknown-linux-gnu", Elf64, Little, EM_PPC64, EF_PPC64_V2, "/lib64/ld64.so.2", STUB_PPC64LE),
-    probe!("s390x-unknown-linux-gnu", Elf64, Big, EM_S390, 0, "/lib/ld64.so.1", STUB_S390X),
-    probe!("loongarch64-unknown-linux-gnu", Elf64, Little, EM_LOONGARCH, EF_LOONGARCH64, "/lib64/ld-linux-loongarch-lp64d.so.1", STUB_LOONGARCH64),
+    probe!("x86_64-unknown-linux-gnu", Elf64Le, EM_X86_64, 0, "/lib64/ld-linux-x86-64.so.2", STUB_X86_64),
+    probe!("i686-unknown-linux-gnu", Elf32Le, EM_386, 0, "/lib/ld-linux.so.2", STUB_I686),
+    probe!("x86_64-unknown-linux-gnux32", Elf32Le, EM_X86_64, 0, "/libx32/ld-linux-x32.so.2", STUB_X32),
+    probe!("aarch64-unknown-linux-gnu", Elf64Le, EM_AARCH64, 0, "/lib/ld-linux-aarch64.so.1", STUB_AARCH64),
+    probe!("armv7-unknown-linux-gnueabihf", Elf32Le, EM_ARM, EF_ARM_HF, "/lib/ld-linux-armhf.so.3", STUB_ARM),
+    probe!("armv7-unknown-linux-gnueabi", Elf32Le, EM_ARM, EF_ARM_SF, "/lib/ld-linux.so.3", STUB_ARM),
+    probe!("riscv64gc-unknown-linux-gnu", Elf64Le, EM_RISCV, EF_RISCV64GC, "/lib/ld-linux-riscv64-lp64d.so.1", STUB_RISCV64),
+    probe!("powerpc64le-unknown-linux-gnu", Elf64Le, EM_PPC64, EF_PPC64_V2, "/lib64/ld64.so.2", STUB_PPC64LE),
+    probe!("s390x-unknown-linux-gnu", Elf64Be, EM_S390, 0, "/lib/ld64.so.1", STUB_S390X),
+    probe!("loongarch64-unknown-linux-gnu", Elf64Le, EM_LOONGARCH, EF_LOONGARCH64, "/lib64/ld-linux-loongarch-lp64d.so.1", STUB_LOONGARCH64),
     // musl (dynamic linking) — note musl spells the arch uname-style
     // (x86_64, i386, armhf) rather than the gnu way (x86-64, armhf.so.3).
-    probe!("x86_64-unknown-linux-musl", Elf64, Little, EM_X86_64, 0, "/lib/ld-musl-x86_64.so.1", STUB_X86_64),
-    probe!("i686-unknown-linux-musl", Elf32, Little, EM_386, 0, "/lib/ld-musl-i386.so.1", STUB_I686),
-    probe!("aarch64-unknown-linux-musl", Elf64, Little, EM_AARCH64, 0, "/lib/ld-musl-aarch64.so.1", STUB_AARCH64),
-    probe!("armv7-unknown-linux-musleabihf", Elf32, Little, EM_ARM, EF_ARM_HF, "/lib/ld-musl-armhf.so.1", STUB_ARM),
-    probe!("armv7-unknown-linux-musleabi", Elf32, Little, EM_ARM, EF_ARM_SF, "/lib/ld-musl-arm.so.1", STUB_ARM),
-    probe!("riscv64gc-unknown-linux-musl", Elf64, Little, EM_RISCV, EF_RISCV64GC, "/lib/ld-musl-riscv64.so.1", STUB_RISCV64),
-    probe!("powerpc64le-unknown-linux-musl", Elf64, Little, EM_PPC64, EF_PPC64_V2, "/lib/ld-musl-powerpc64le.so.1", STUB_PPC64LE),
-    probe!("s390x-unknown-linux-musl", Elf64, Big, EM_S390, 0, "/lib/ld-musl-s390x.so.1", STUB_S390X),
-    probe!("loongarch64-unknown-linux-musl", Elf64, Little, EM_LOONGARCH, EF_LOONGARCH64, "/lib/ld-musl-loongarch64.so.1", STUB_LOONGARCH64),
+    probe!("x86_64-unknown-linux-musl", Elf64Le, EM_X86_64, 0, "/lib/ld-musl-x86_64.so.1", STUB_X86_64),
+    probe!("i686-unknown-linux-musl", Elf32Le, EM_386, 0, "/lib/ld-musl-i386.so.1", STUB_I686),
+    probe!("aarch64-unknown-linux-musl", Elf64Le, EM_AARCH64, 0, "/lib/ld-musl-aarch64.so.1", STUB_AARCH64),
+    probe!("armv7-unknown-linux-musleabihf", Elf32Le, EM_ARM, EF_ARM_HF, "/lib/ld-musl-armhf.so.1", STUB_ARM),
+    probe!("armv7-unknown-linux-musleabi", Elf32Le, EM_ARM, EF_ARM_SF, "/lib/ld-musl-arm.so.1", STUB_ARM),
+    probe!("riscv64gc-unknown-linux-musl", Elf64Le, EM_RISCV, EF_RISCV64GC, "/lib/ld-musl-riscv64.so.1", STUB_RISCV64),
+    probe!("powerpc64le-unknown-linux-musl", Elf64Le, EM_PPC64, EF_PPC64_V2, "/lib/ld-musl-powerpc64le.so.1", STUB_PPC64LE),
+    probe!("s390x-unknown-linux-musl", Elf64Be, EM_S390, 0, "/lib/ld-musl-s390x.so.1", STUB_S390X),
+    probe!("loongarch64-unknown-linux-musl", Elf64Le, EM_LOONGARCH, EF_LOONGARCH64, "/lib/ld-musl-loongarch64.so.1", STUB_LOONGARCH64),
     // uClibc-ng
-    probe!("armv7-unknown-linux-uclibceabihf", Elf32, Little, EM_ARM, EF_ARM_HF, "/lib/ld-uClibc.so.0", STUB_ARM),
-    probe!("armv7-unknown-linux-uclibceabi", Elf32, Little, EM_ARM, EF_ARM_SF, "/lib/ld-uClibc.so.0", STUB_ARM),
+    probe!("armv7-unknown-linux-uclibceabihf", Elf32Le, EM_ARM, EF_ARM_HF, "/lib/ld-uClibc.so.0", STUB_ARM),
+    probe!("armv7-unknown-linux-uclibceabi", Elf32Le, EM_ARM, EF_ARM_SF, "/lib/ld-uClibc.so.0", STUB_ARM),
     // bionic (Android)
-    probe!("x86_64-linux-android", Elf64, Little, EM_X86_64, 0, "/system/bin/linker64", STUB_X86_64),
-    probe!("i686-linux-android", Elf32, Little, EM_386, 0, "/system/bin/linker", STUB_I686),
-    probe!("aarch64-linux-android", Elf64, Little, EM_AARCH64, 0, "/system/bin/linker64", STUB_AARCH64),
-    probe!("armv7-linux-androideabi", Elf32, Little, EM_ARM, EF_ARM_SF, "/system/bin/linker", STUB_ARM),
+    probe!("x86_64-linux-android", Elf64Le, EM_X86_64, 0, "/system/bin/linker64", STUB_X86_64),
+    probe!("i686-linux-android", Elf32Le, EM_386, 0, "/system/bin/linker", STUB_I686),
+    probe!("aarch64-linux-android", Elf64Le, EM_AARCH64, 0, "/system/bin/linker64", STUB_AARCH64),
+    probe!("armv7-linux-androideabi", Elf32Le, EM_ARM, EF_ARM_SF, "/system/bin/linker", STUB_ARM),
 ];
+
+/// Proof that an [`ElfSpec`] is one of [`PROBES`]: only this module can
+/// make one.
+pub(super) struct InTable(());
 
 // The longest interpreter path and stub, which every probe's template
 // has room for.
@@ -155,11 +159,6 @@ const fn longest() -> (usize, usize) {
         if spec.stub.len() > stub {
             stub = spec.stub.len();
         }
-        // `elf::template` has none for these.
-        assert!(
-            !matches!((spec.class, spec.endian), (Class::Elf32, Endian::Big)),
-            "no template for 32-bit big-endian probes"
-        );
         i += 1;
     }
     (interp, stub)

@@ -51,10 +51,10 @@ use goblin::elf::{
         program_header32, program_header64,
     },
     sym::{sym32, sym64},
-    symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL},
+    symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL, VERSYM_VERSION},
 };
 
-use super::table::{MAX_INTERP, MAX_STUB};
+use super::table::{InTable, MAX_INTERP, MAX_STUB};
 
 /// How far above its file offset the dynamic section is mapped
 /// read+write. Its page must not overlap the read+execute mapping's, so
@@ -79,55 +79,108 @@ pub(crate) enum Endian {
     Big = 2,
 }
 
+/// The ELF class and data encoding of a probe. No probe is 32-bit
+/// big-endian, so there is no such format, nor a template for it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Format {
+    Elf32Le,
+    Elf64Le,
+    Elf64Be,
+}
+
+impl Format {
+    pub(crate) const fn class(self) -> Class {
+        match self {
+            Self::Elf32Le => Class::Elf32,
+            Self::Elf64Le | Self::Elf64Be => Class::Elf64,
+        }
+    }
+
+    pub(crate) const fn endian(self) -> Endian {
+        match self {
+            Self::Elf32Le | Self::Elf64Le => Endian::Little,
+            Self::Elf64Be => Endian::Big,
+        }
+    }
+}
+
 /// Everything needed to synthesize one probe executable.
+///
+/// Only the probe table makes these (see [`InTable`]), and its longest
+/// stub and interpreter path size the templates, so every spec fits.
 pub(crate) struct ElfSpec {
-    pub(crate) class: Class,
-    pub(crate) endian: Endian,
+    pub(crate) format: Format,
     pub(crate) e_machine: u16,
     pub(crate) e_flags: u32,
     /// Absolute path of the dynamic loader to put in `PT_INTERP`.
     pub(crate) interp: &'static str,
     /// Machine code performing `exit_group(0)`, used as the entry point.
     pub(crate) stub: &'static [u8],
+    pub(crate) _in_table: InTable,
 }
 
-/// Synthesize the probe executable described by `spec`.
-///
-/// With `with_interp` set, the executable carries a `PT_INTERP` and
-/// running it exercises the dynamic loader at `spec.interp`. Without
-/// it, the executable is static: the kernel jumps straight to the
-/// stub, so a clean exit only proves the kernel can execute this
-/// architecture (natively, via compat mode, or through a binfmt
-/// handler).
-///
-/// With `glibc_versions`, such as `GLIBC_2.39`, the executable also
-/// needs `libc.so.6` defining all of them. They need a loader, and so
-/// `with_interp`.
-///
-/// Panics if `spec` has a longer stub or interpreter path than the
-/// table's, or if the probe doesn't fit below [`RW_BIAS`]: keeping
-/// `glibc_versions` to a few thousand bytes is the caller's obligation,
-/// checked after the fact.
-pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
-    assert!(
-        with_interp || glibc_versions.is_empty(),
-        "versions need a loader"
-    );
-    assert!(
-        spec.stub.len() <= MAX_STUB && spec.interp.len() <= MAX_INTERP,
-        "the spec must fit the template"
-    );
+/// How a probe is linked.
+pub(crate) enum Linking<'a> {
+    /// Static, without `PT_INTERP`: the kernel jumps straight to the
+    /// stub, so a clean exit only proves the kernel can execute this
+    /// architecture (natively, via compat mode, or through a binfmt
+    /// handler).
+    Static,
+    /// With `PT_INTERP`: running it exercises the dynamic loader at
+    /// `spec.interp`.
+    Dynamic,
+    /// Dynamic, and also needing `libc.so.6` defining these versions.
+    NeedingGlibc(&'a GlibcVersions),
+}
 
-    let l = Layout::of(spec.class);
-    let mut buf = template(spec.class, spec.endian).to_vec();
-    let dynamic = if glibc_versions.is_empty() {
-        Dynamic::template(l)
-    } else {
-        need_glibc(&mut buf, spec.endian, glibc_versions)
+/// The glibc versions a probe needs, such as `GLIBC_2.39`: 1 to
+/// [`Self::MAX`] names of at most [`Self::MAX_LEN`] bytes each, so that
+/// every probe fits below [`RW_BIAS`] (checked at compile time).
+pub(crate) struct GlibcVersions(Vec<String>);
+
+impl GlibcVersions {
+    pub(crate) const MAX: usize = 256;
+    pub(crate) const MAX_LEN: usize = 64;
+
+    /// `None` if there are no `names`, too many, or too long a one.
+    pub(crate) fn new(names: Vec<String>) -> Option<Self> {
+        let bounded = (1..=Self::MAX).contains(&names.len())
+            && names.iter().all(|name| name.len() <= Self::MAX_LEN);
+        bounded.then_some(Self(names))
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+}
+
+// Every probe fits below RW_BIAS, whatever glibc versions it needs, and
+// their indices fit in 15 bits.
+const _: () = {
+    let (max, max_len) = (GlibcVersions::MAX, GlibcVersions::MAX_LEN);
+    let template = Layout::of(Class::Elf64).total;
+    assert!(Layout::of(Class::Elf32).total <= template);
+    let strtab = 1 + (LIBC.len() + 1) + max * (max_len + 1);
+    let padding = align_of::<Verneed>() - 1;
+    let verneed = size_of::<Verneed>() + max * size_of::<Vernaux>();
+    assert!(template + strtab + padding + verneed <= RW_BIAS);
+    assert!(max < (VERSYM_VERSION - VER_NDX_GLOBAL) as usize);
+};
+
+/// Synthesize the probe executable described by `spec`, linked as
+/// `linking` says.
+pub(crate) fn synthesize(spec: &ElfSpec, linking: Linking<'_>) -> Vec<u8> {
+    let (class, endian) = (spec.format.class(), spec.format.endian());
+    let l = Layout::of(class);
+    let mut buf = template(spec.format).to_vec();
+    let dynamic = match linking {
+        Linking::Static | Linking::Dynamic => Dynamic::template(l),
+        Linking::NeedingGlibc(versions) => need_glibc(&mut buf, endian, versions),
     };
     let total = buf.len();
+    let with_interp = !matches!(linking, Linking::Static);
 
-    let mut w = Writer::new(&mut buf, spec.class, spec.endian);
+    let mut w = Writer::new(&mut buf, class, endian);
     w.headers(&Headers {
         e_machine: spec.e_machine,
         e_flags: spec.e_flags,
@@ -140,17 +193,13 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
         // NUL-terminated by the zeroed byte that follows.
         w.at(l.interp).bytes(spec.interp.as_bytes());
     }
-
-    // Also bounds the version count (each takes at least 18 bytes) well
-    // below the 15-bit version indices.
-    assert!(total <= RW_BIAS, "the probe must fit below RW_BIAS");
     buf
 }
 
 /// Append to the probe `buf` a string table with `libc.so.6` and
-/// `glibc_versions`, and `DT_VERNEED` (a `Verneed` for libc.so.6 and a
+/// `versions`, and `DT_VERNEED` (a `Verneed` for libc.so.6 and a
 /// `Vernaux` per version), and return the dynamic section needing them.
-fn need_glibc(buf: &mut Vec<u8>, e: Endian, glibc_versions: &[&str]) -> Dynamic {
+fn need_glibc(buf: &mut Vec<u8>, e: Endian, versions: &GlibcVersions) -> Dynamic {
     // The initial NUL, then NUL-terminated names.
     let strtab = buf.len();
     buf.extend_from_slice(&[0]); // Not `push`, which costs more code.
@@ -161,7 +210,7 @@ fn need_glibc(buf: &mut Vec<u8>, e: Endian, glibc_versions: &[&str]) -> Dynamic 
         offset
     };
     let libc = add_name(LIBC);
-    let names: Vec<usize> = glibc_versions.iter().map(|v| add_name(v)).collect();
+    let names: Vec<usize> = versions.iter().map(add_name).collect();
     let strsz = buf.len() - strtab;
 
     // Zero padding, to align the `Verneed`.
@@ -174,7 +223,7 @@ fn need_glibc(buf: &mut Vec<u8>, e: Endian, glibc_versions: &[&str]) -> Dynamic 
         vn_aux: e.u32(const { size_of::<Verneed>() as u32 }),
         vn_next: 0,
     }));
-    for (i, (version, &name)) in glibc_versions.iter().zip(&names).enumerate() {
+    for (i, (version, &name)) in versions.iter().zip(&names).enumerate() {
         let last = i + 1 == names.len();
         buf.extend_from_slice(bytes_of(&Vernaux {
             vna_hash: e.u32(elf_hash(version.as_bytes())),
@@ -253,9 +302,10 @@ const PHNUM: usize = 6;
 /// versions, then `DT_NULL`.
 const DYNNUM: usize = 10;
 
-/// The file offsets of a template's parts. Since it is `ET_DYN`, virtual addresses equal
-/// file offsets (the read+execute `PT_LOAD` maps the whole file at base
-/// 0), except for the dynamic section, see [`RW_BIAS`].
+/// The file offsets of a template's parts. Since it is `ET_DYN`, virtual
+/// addresses equal file offsets (the read+execute `PT_LOAD` maps the
+/// whole file at base 0), except for the dynamic section, see
+/// [`RW_BIAS`].
 struct Layout {
     ehsize: usize,
     phentsize: usize,
@@ -324,28 +374,24 @@ impl Layout {
     }
 }
 
-/// The template of `class` and `endian`, built at compile time.
-///
-/// No probe of the table is 32-bit big-endian, so there is no template
-/// for it (`table.rs` checks).
-const fn template(class: Class, endian: Endian) -> &'static [u8] {
-    use {Class::*, Endian::*};
-    const ELF32: usize = Layout::of(Elf32).total;
-    const ELF64: usize = Layout::of(Elf64).total;
-    match (class, endian) {
-        (Elf32, Little) => const { &build_template::<ELF32>(Elf32, Little) },
-        (Elf32, Big) => panic!("no 32-bit big-endian probe"),
-        (Elf64, Little) => const { &build_template::<ELF64>(Elf64, Little) },
-        (Elf64, Big) => const { &build_template::<ELF64>(Elf64, Big) },
+/// The template of `format`, built at compile time.
+const fn template(format: Format) -> &'static [u8] {
+    use Format::*;
+    const ELF32: usize = Layout::of(Class::Elf32).total;
+    const ELF64: usize = Layout::of(Class::Elf64).total;
+    match format {
+        Elf32Le => const { &build_template::<ELF32>(Elf32Le) },
+        Elf64Le => const { &build_template::<ELF64>(Elf64Le) },
+        Elf64Be => const { &build_template::<ELF64>(Elf64Be) },
     }
 }
 
-/// A static probe of `class` and `endian` with `e_machine`, `e_flags` and
-/// the stub left zero. The `PT_INTERP` program header is `PT_NULL`.
-const fn build_template<const N: usize>(class: Class, endian: Endian) -> [u8; N] {
-    let l = Layout::of(class);
+/// A static probe of `format` with `e_machine`, `e_flags` and the stub
+/// left zero. The `PT_INTERP` program header is `PT_NULL`.
+const fn build_template<const N: usize>(format: Format) -> [u8; N] {
+    let l = Layout::of(format.class());
     let mut buf = [0; N];
-    let mut w = Writer::new(&mut buf, class, endian);
+    let mut w = Writer::new(&mut buf, format.class(), format.endian());
 
     w.headers(&Headers {
         e_machine: 0,
@@ -357,8 +403,6 @@ const fn build_template<const N: usize>(class: Class, endian: Endian) -> [u8; N]
     w.at(l.hash).u32(1).u32(1);
     w.at(l.versym).u16(VER_NDX_LOCAL);
     w.dynamic(&Dynamic::template(l));
-
-    assert!(l.total <= RW_BIAS, "the probe must fit below RW_BIAS");
     buf
 }
 
@@ -679,32 +723,35 @@ mod tests {
 
     /// goblin's parsing context for `spec`.
     fn ctx(spec: &ElfSpec) -> Ctx {
-        let container = match spec.class {
+        let container = match spec.format.class() {
             Class::Elf32 => Container::Little,
             Class::Elf64 => Container::Big,
         };
-        let endian = match spec.endian {
+        let endian = match spec.format.endian() {
             Endian::Little => scroll::Endian::Little,
             Endian::Big => scroll::Endian::Big,
         };
         Ctx::new(container, endian)
     }
 
-    fn x86_64_gnu_spec() -> ElfSpec {
-        ElfSpec {
-            class: Class::Elf64,
-            endian: Endian::Little,
-            e_machine: 62, // EM_X86_64
-            e_flags: 0,
-            interp: "/lib64/ld-linux-x86-64.so.2",
-            stub: &[0xb8, 0xe7, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05],
-        }
+    /// The spec of `target` in the probe table, the only place specs
+    /// come from.
+    fn spec(target: &str) -> &'static ElfSpec {
+        &crate::probe::find(target).unwrap().spec
+    }
+
+    fn x86_64_gnu_spec() -> &'static ElfSpec {
+        spec("x86_64-unknown-linux-gnu")
+    }
+
+    fn versions(names: &[&str]) -> GlibcVersions {
+        GlibcVersions::new(names.iter().map(|name| name.to_string()).collect()).unwrap()
     }
 
     #[test]
     fn elf64_layout() {
         let spec = x86_64_gnu_spec();
-        let elf = synthesize(&spec, true, &[]);
+        let elf = synthesize(spec, Linking::Dynamic);
 
         // ELF magic, class, endian
         assert_eq!(&elf[..6], &[0x7f, b'E', b'L', b'F', 2, 1]);
@@ -738,15 +785,8 @@ mod tests {
 
     #[test]
     fn elf32_layout() {
-        let spec = ElfSpec {
-            class: Class::Elf32,
-            endian: Endian::Little,
-            e_machine: 3, // EM_386
-            e_flags: 0,
-            interp: "/lib/ld-linux.so.2",
-            stub: &[0x31, 0xdb, 0xb8, 0xfc, 0, 0, 0, 0xcd, 0x80],
-        };
-        let elf = synthesize(&spec, true, &[]);
+        let spec = spec("i686-unknown-linux-gnu");
+        let elf = synthesize(spec, Linking::Dynamic);
 
         assert_eq!(&elf[..6], &[0x7f, b'E', b'L', b'F', 1, 1]);
         // e_phoff = 52
@@ -760,15 +800,8 @@ mod tests {
 
     #[test]
     fn big_endian_fields() {
-        let spec = ElfSpec {
-            class: Class::Elf64,
-            endian: Endian::Big,
-            e_machine: 22, // EM_S390
-            e_flags: 0,
-            interp: "/lib/ld64.so.1",
-            stub: &[0xa7, 0x29, 0, 0, 0x0a, 0xf8],
-        };
-        let elf = synthesize(&spec, true, &[]);
+        let spec = spec("s390x-unknown-linux-gnu");
+        let elf = synthesize(spec, Linking::Dynamic);
 
         assert_eq!(&elf[..6], &[0x7f, b'E', b'L', b'F', 2, 2]);
         assert_eq!(&elf[16..20], &[0, 3, 0, 22]);
@@ -787,7 +820,10 @@ mod tests {
     fn glibc_versions_need_libc() {
         use goblin::elf::{Elf, dynamic::DT_VERNEED};
 
-        let bytes = synthesize(&x86_64_gnu_spec(), true, &["GLIBC_2.3", "GLIBC_2.16"]);
+        let bytes = synthesize(
+            x86_64_gnu_spec(),
+            Linking::NeedingGlibc(&versions(&["GLIBC_2.3", "GLIBC_2.16"])),
+        );
         let elf = Elf::parse(&bytes).unwrap();
         assert_eq!(elf.libraries, ["libc.so.6"]);
 
@@ -833,7 +869,7 @@ mod tests {
         assert_eq!(&bytes[verneed_off..][..expected.len()], expected);
 
         // Without versions, libc.so.6 isn't needed.
-        let bytes = synthesize(&x86_64_gnu_spec(), true, &[]);
+        let bytes = synthesize(x86_64_gnu_spec(), Linking::Dynamic);
         assert!(Elf::parse(&bytes).unwrap().libraries.is_empty());
     }
 
@@ -845,7 +881,7 @@ mod tests {
         const MAX_PAGE: u64 = 0x10000;
         for probe in crate::probe::probes() {
             let target = probe.target;
-            let elf = synthesize(&probe.spec, true, &[]);
+            let elf = synthesize(&probe.spec, Linking::Dynamic);
             let ctx = ctx(&probe.spec);
             let phnum: u16 = elf
                 .pread_with(if ctx.is_big() { 56 } else { 44 }, ctx.le)
@@ -877,7 +913,7 @@ mod tests {
     #[test]
     fn static_layout() {
         let spec = x86_64_gnu_spec();
-        let elf = synthesize(&spec, false, &[]);
+        let elf = synthesize(spec, Linking::Static);
 
         // no PT_INTERP
         assert_eq!(interp_of(&elf), None);
