@@ -1,102 +1,72 @@
 use std::{
-    fs::{File, create_dir_all},
-    io,
-    path::Path,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
 };
 
-use normalize_path::NormalizePath;
+use binstalk_types::errors::{Result, ResultExt};
 use rc_zip_sync::{ReadZip, rc_zip::parse::EntryKind};
 use tracing::warn;
 
-use super::{DownloadError, ExtractedFiles};
+use super::extract_fs::{EntryName, ExtractFs};
 
-#[cfg(any(unix, target_os = "wasi"))]
 const MAX_LINK_TARGET: u64 = 4096;
 
-fn create_parent_dir(path: &Path) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .expect("all full entry paths should have parent paths");
-    create_dir_all(parent)
-}
-
-pub(super) fn do_extract_zip(f: File, dir: &Path) -> Result<ExtractedFiles, DownloadError> {
-    let mut extracted_files = ExtractedFiles::new();
-
-    for entry in f.read_zip()?.entries() {
-        let Some(name) = entry.sanitized_name() else {
-            warn!("Skip zip entry {} for suspected zip slip", entry.name);
+pub(super) fn do_extract_zip(f: File, fs: &mut impl ExtractFs) -> Result<()> {
+    for entry in f
+        .read_zip()
+        .or_raise_simple_msg("Failed to extract zipfile")?
+        .entries()
+    {
+        let Some(name) = EntryName::new(Path::new(&entry.name)) else {
             continue;
         };
-        let Some(name) = &Path::new(name).try_normalize() else {
-            warn!("Skip zip entry {name} pointing outside, report to packager please");
-            continue;
-        };
-        let path = &dir.join(name);
 
         match entry.kind() {
-            #[cfg(any(unix, target_os = "wasi"))]
             EntryKind::Symlink => {
-                use std::{ffi::OsStr, io::Read};
-
-                #[cfg(unix)]
-                use std::os::unix::{ffi::OsStrExt, fs::symlink};
-
-                #[cfg(target_os = "wasi")]
-                use std::os::wasi::{ffi::OsStrExt, fs::symlink_path as symlink};
-
-                let mut src = Vec::new();
+                let mut target = Vec::new();
                 entry
                     .reader()
                     .take(MAX_LINK_TARGET + 1)
-                    .read_to_end(&mut src)?;
-                if src.is_empty() || src.len() as u64 > MAX_LINK_TARGET || src.contains(&0) {
+                    .read_to_end(&mut target)?;
+                if target.len() as u64 > MAX_LINK_TARGET {
                     warn!(
-                        "Skip zip symlink dest={} with invalid target",
-                        path.display(),
+                        "Skip zip symlink {} with too long a target",
+                        name.as_path().display()
                     );
                     continue;
                 }
-
-                let src = Path::new(OsStr::from_bytes(&src));
-                let Some(src) = &src.try_normalize() else {
+                let Some(target) = path_from_bytes(target) else {
                     warn!(
-                        "Skip zip symlink {} => {} with target pointing outside, beware of possible malware",
-                        src.display(),
-                        path.display(),
+                        "Skip zip symlink {} with invalid target",
+                        name.as_path().display()
                     );
                     continue;
                 };
-
-                // src is relative to link_dir
-                let link_dir = name.parent().unwrap_or(Path::new(""));
-                if link_dir.join(src) == *name {
-                    warn!("Skip symlink loop {}", path.display());
+                let Some(target) = name.resolve(&target) else {
                     continue;
-                }
+                };
 
-                create_parent_dir(path)?;
-                symlink(src, path)?;
-
-                extracted_files.add_file(name);
+                fs.symlink(&name, &target)?;
             }
-            EntryKind::Directory => {
-                create_dir_all(path)?;
-            }
-            #[cfg_attr(any(unix, target_os = "wasi"), allow(unreachable_patterns))]
-            EntryKind::File | EntryKind::Symlink => {
-                create_parent_dir(path)?;
-
-                let mut entry_writer = File::create_new(path)?;
-                let mut entry_reader = entry.reader();
-                io::copy(&mut entry_reader, &mut entry_writer)?;
-
-                extracted_files.add_file(name);
-            }
+            EntryKind::Directory => fs.create_dir(&name)?,
+            EntryKind::File => fs.write_file(&name, &mut entry.reader())?,
         }
     }
 
-    Ok(extracted_files)
+    Ok(())
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    Some(OsString::from_vec(bytes).into())
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -107,9 +77,16 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use tempfile::TempDir;
+    use binstalk_types::TempDir;
 
     use super::*;
+    use crate::download::{
+        ExtractedFiles, UnpackLimit,
+        extract_fs::{
+            ExtractDir,
+            mem::{MemFs, Node},
+        },
+    };
 
     const MODE_FILE: u32 = 0o100_644;
     const MODE_DIR: u32 = 0o040_755;
@@ -235,14 +212,16 @@ mod tests {
             self.root.path().join("out")
         }
 
-        fn extract(&self, entries: &[TestEntry]) -> Result<ExtractedFiles, DownloadError> {
+        fn extract(&self, entries: &[TestEntry]) -> Result<ExtractedFiles> {
             let mut f = tempfile::tempfile().unwrap();
             f.write_all(&build_zip(entries)).unwrap();
             f.rewind().unwrap();
 
             let out = self.out();
             fs::create_dir_all(&out).unwrap();
-            do_extract_zip(f, &out)
+            let mut dir = ExtractDir::new(&out, UnpackLimit::DEFAULT);
+            do_extract_zip(f, &mut dir)?;
+            Ok(dir.into_extracted_files())
         }
 
         fn assert_root_contains_only(&self, expected: &[&str]) {
@@ -262,6 +241,10 @@ mod tests {
         }
     }
 
+    fn read(files: &ExtractedFiles, name: &str) -> Vec<u8> {
+        fs::read(files.stored_file(Path::new(name)).unwrap().path()).unwrap()
+    }
+
     #[test]
     fn extracts_regular_files_and_dirs() {
         let sb = Sandbox::new();
@@ -273,248 +256,174 @@ mod tests {
             ])
             .unwrap();
 
-        assert_eq!(fs::read(sb.out().join("d/a.txt")).unwrap(), b"a");
-        assert_eq!(fs::read(sb.out().join("b.txt")).unwrap(), b"b");
-        assert!(files.has_file(Path::new("d/a.txt")));
-        assert!(files.has_file(Path::new("b.txt")));
+        assert_eq!(read(&files, "d/a.txt"), b"a");
+        assert_eq!(read(&files, "b.txt"), b"b");
+        assert!(files.get_dir(Path::new("d")).is_some());
     }
 
     #[test]
     fn entries_escaping_the_extraction_dir_are_skipped() {
         let sb = Sandbox::new();
-        sb.extract(&[
-            TestEntry::file("../escape1.txt", b"x"),
-            TestEntry::file("a/../../escape2.txt", b"x"),
-            TestEntry::file("ok.txt", b"ok"),
-        ])
-        .unwrap();
-
-        sb.assert_root_contains_only(&["out"]);
-        assert!(sb.out().join("ok.txt").is_file());
-    }
-
-    #[test]
-    fn rooted_entry_names_stay_inside() {
-        let sb = Sandbox::new();
-        sb.extract(&[
-            TestEntry::file("/escape/rooted.txt", b"x"),
-            TestEntry::file("ok.txt", b"ok"),
-        ])
-        .unwrap();
-
-        // Depending on the platform the rooted entry is either skipped or
-        // extracted relative to the extraction dir, but it never leaves it.
-        sb.assert_root_contains_only(&["out"]);
-        assert!(sb.out().join("ok.txt").is_file());
-    }
-
-    #[test]
-    fn dotdot_inside_entry_name_never_escapes() {
-        let sb = Sandbox::new();
-        // rc-zip's `sanitized_name()` drops names containing `..`, so this
-        // entry is skipped before our own normalization sees it.
-        sb.extract(&[TestEntry::file("a/../b.txt", b"b")]).unwrap();
-
-        sb.assert_root_contains_only(&["out"]);
-    }
-
-    #[test]
-    fn duplicate_file_entries_are_an_error() {
-        let sb = Sandbox::new();
-        let res = sb.extract(&[TestEntry::file("x", b"1"), TestEntry::file("x", b"2")]);
-
-        assert!(res.is_err());
-        assert_eq!(fs::read(sb.out().join("x")).unwrap(), b"1");
-    }
-
-    #[cfg(unix)]
-    mod unix {
-        use std::os::unix::ffi::OsStrExt;
-
-        use super::*;
-
-        fn exists_nofollow(path: &Path) -> bool {
-            fs::symlink_metadata(path).is_ok()
-        }
-
-        #[test]
-        fn absolute_target_is_skipped_and_cannot_be_written_through() {
-            let sb = Sandbox::new();
-            let victim = sb.root.path().join("victim");
-            fs::write(&victim, b"original").unwrap();
-
-            sb.extract(&[
-                TestEntry::symlink("link", victim.as_os_str().as_bytes()),
-                TestEntry::file("link", b"PWNED"),
+        let files = sb
+            .extract(&[
+                TestEntry::file("../escape1.txt", b"x"),
+                TestEntry::file("a/../../escape2.txt", b"x"),
+                TestEntry::file("/escape/rooted.txt", b"x"),
+                TestEntry::file("ok.txt", b"ok"),
             ])
             .unwrap();
 
-            assert_eq!(fs::read(&victim).unwrap(), b"original");
-            sb.assert_root_contains_only(&["out", "victim"]);
+        sb.assert_root_contains_only(&["out"]);
+        assert_eq!(read(&files, "ok.txt"), b"ok");
+        assert!(!files.has_file(Path::new("escape1.txt")));
+        assert!(!files.has_file(Path::new("escape2.txt")));
+        // Skipped like in tar, rather than made relative.
+        assert!(!files.has_file(Path::new("escape/rooted.txt")));
+    }
 
-            // The symlink was skipped, so the file entry is just a regular file.
-            let meta = fs::symlink_metadata(sb.out().join("link")).unwrap();
-            assert!(meta.is_file());
-        }
+    #[test]
+    fn dots_in_a_file_name_are_fine() {
+        let sb = Sandbox::new();
+        let files = sb.extract(&[TestEntry::file("foo..bar", b"x")]).unwrap();
 
-        #[test]
-        fn target_pointing_outside_is_skipped() {
-            let sb = Sandbox::new();
-            sb.extract(&[
-                TestEntry::symlink("l", "../victim"),
-                TestEntry::symlink("a/l", "../../victim"),
-                TestEntry::symlink("b/l", "x/../../victim"),
+        assert_eq!(read(&files, "foo..bar"), b"x");
+    }
+
+    #[test]
+    fn dotdot_inside_entry_name_is_resolved() {
+        let sb = Sandbox::new();
+        let files = sb.extract(&[TestEntry::file("a/../b.txt", b"b")]).unwrap();
+
+        sb.assert_root_contains_only(&["out"]);
+        assert_eq!(read(&files, "b.txt"), b"b");
+    }
+
+    #[test]
+    fn later_duplicate_entry_wins() {
+        let sb = Sandbox::new();
+        let files = sb
+            .extract(&[TestEntry::file("x", b"1"), TestEntry::file("x", b"2")])
+            .unwrap();
+
+        assert_eq!(read(&files, "x"), b"2");
+    }
+
+    #[test]
+    fn entries_are_passed_on_as_named() {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&build_zip(&[
+            TestEntry::dir("d"),
+            TestEntry::file("d/a", b"a"),
+            TestEntry::symlink("l", "d/a"),
+            TestEntry::file("../x", b"x"),
+        ]))
+        .unwrap();
+
+        let mut mem = MemFs::default();
+        do_extract_zip(f, &mut mem).unwrap();
+
+        assert_eq!(
+            mem.0.into_iter().collect::<Vec<_>>(),
+            [
+                // Names leading outside are dropped.
+                ("d".into(), Node::Dir),
+                ("d/a".into(), Node::File(b"a".to_vec())),
+                ("l".into(), Node::Symlink("d/a".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn symlinks_are_followed_inside_the_package() {
+        let sb = Sandbox::new();
+        let files = sb
+            .extract(&[
+                TestEntry::file("pkg-1.0/bin/foo-1.0", b"binary"),
+                TestEntry::symlink("pkg-1.0/bin/foo", "foo-1.0"),
+                TestEntry::symlink("pkg", "pkg-1.0/"),
+                TestEntry::symlink("dangling", "missing"),
             ])
             .unwrap();
 
-            sb.assert_root_contains_only(&["out"]);
-            assert!(!exists_nofollow(&sb.out().join("l")));
-            assert!(!exists_nofollow(&sb.out().join("a/l")));
-            assert!(!exists_nofollow(&sb.out().join("b/l")));
-        }
+        assert_eq!(read(&files, "pkg/bin/foo"), b"binary");
+        assert!(files.get_dir(Path::new("pkg/bin")).is_some());
+        assert!(!files.has_file(Path::new("dangling")));
+        // Only the file is on disk.
+        assert_eq!(fs::read_dir(sb.out()).unwrap().count(), 1);
+    }
 
-        #[test]
-        fn chained_symlinks_cannot_escape() {
-            let sb = Sandbox::new();
-            sb.extract(&[
+    #[test]
+    fn symlinks_leading_outside_lead_nowhere() {
+        let sb = Sandbox::new();
+        let victim = sb.root.path().join("victim");
+        fs::write(&victim, b"original").unwrap();
+
+        let files = sb
+            .extract(&[
+                TestEntry::symlink("abs", victim.to_str().unwrap()),
+                TestEntry::symlink("up", "../victim"),
                 TestEntry::symlink("a/u", ".."),
-                TestEntry::symlink("a/u/l", "../../x"),
-                TestEntry::file("a/u/f", b"x"),
+                TestEntry::symlink("a/l", "u/../victim"),
+                TestEntry::symlink("loop", "loop"),
             ])
             .unwrap();
 
-            sb.assert_root_contains_only(&["out"]);
+        for name in ["abs", "up", "a/l", "a/u/victim", "loop"] {
+            assert!(!files.has_file(Path::new(name)), "{name}");
         }
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+    }
 
-        #[test]
-        fn valid_relative_symlink_is_created_relative_to_its_dir() {
-            let sb = Sandbox::new();
-            let files = sb
-                .extract(&[
-                    TestEntry::file("bin/foo-1.0", b"binary"),
-                    TestEntry::symlink("bin/foo", "foo-1.0"),
-                ])
-                .unwrap();
-
-            let link = sb.out().join("bin/foo");
-            assert_eq!(fs::read_link(&link).unwrap(), Path::new("foo-1.0"));
-            assert_eq!(fs::read(&link).unwrap(), b"binary");
-            assert!(files.has_file(Path::new("bin/foo")));
-        }
-
-        #[test]
-        fn dangling_symlink_is_allowed() {
-            let sb = Sandbox::new();
-            let files = sb.extract(&[TestEntry::symlink("l", "missing")]).unwrap();
-
-            let link = sb.out().join("l");
-            assert_eq!(fs::read_link(&link).unwrap(), Path::new("missing"));
-            assert!(files.has_file(Path::new("l")));
-        }
-
-        #[test]
-        fn symlink_target_is_normalized() {
-            let sb = Sandbox::new();
-            sb.extract(&[
-                TestEntry::symlink("m", "a/../b"),
-                // "." used to normalize to an empty path, which `symlink` rejects.
-                TestEntry::symlink("n", "."),
-            ])
-            .unwrap();
-
-            assert_eq!(fs::read_link(sb.out().join("m")).unwrap(), Path::new("b"));
-            assert_eq!(fs::read_link(sb.out().join("n")).unwrap(), Path::new("."));
-        }
-
-        #[test]
-        fn write_through_directory_symlink_stays_inside() {
-            let sb = Sandbox::new();
-            sb.extract(&[
-                TestEntry::dir("real"),
-                TestEntry::symlink("d", "real"),
-                TestEntry::file("d/x.txt", b"x"),
-            ])
-            .unwrap();
-
-            assert_eq!(
-                fs::read_link(sb.out().join("d")).unwrap(),
-                Path::new("real")
-            );
-            assert_eq!(fs::read(sb.out().join("real/x.txt")).unwrap(), b"x");
-            sb.assert_root_contains_only(&["out"]);
-        }
-
-        #[test]
-        fn write_through_dangling_directory_symlink_fails() {
-            let sb = Sandbox::new();
-            let res = sb.extract(&[
-                TestEntry::symlink("d", "missing"),
-                TestEntry::file("d/x.txt", b"x"),
-            ]);
-
-            assert!(res.is_err());
-            assert!(!sb.out().join("missing").exists());
-            sb.assert_root_contains_only(&["out"]);
-        }
-
-        #[test]
-        fn file_entry_cannot_overwrite_symlink_or_its_target() {
-            let sb = Sandbox::new();
-            let res = sb.extract(&[
+    #[test]
+    fn later_entry_replaces_symlink_not_its_target() {
+        let sb = Sandbox::new();
+        let files = sb
+            .extract(&[
                 TestEntry::file("target", b"A"),
                 TestEntry::symlink("l", "target"),
                 TestEntry::file("l", b"B"),
-            ]);
-
-            assert!(res.is_err());
-            assert_eq!(fs::read(sb.out().join("target")).unwrap(), b"A");
-        }
-
-        #[test]
-        fn symlink_loops_are_skipped() {
-            let sb = Sandbox::new();
-            sb.extract(&[
-                TestEntry::symlink("l", "l"),
-                TestEntry::symlink("a/l", "l"),
-                TestEntry::file("ok.txt", b"ok"),
+                TestEntry::file("x", b"1"),
+                TestEntry::symlink("x", "target"),
             ])
             .unwrap();
 
-            assert!(!exists_nofollow(&sb.out().join("l")));
-            assert!(!exists_nofollow(&sb.out().join("a/l")));
-            assert!(sb.out().join("ok.txt").is_file());
-        }
+        assert_eq!(read(&files, "target"), b"A");
+        assert_eq!(read(&files, "l"), b"B");
+        assert_eq!(read(&files, "x"), b"A");
+    }
 
-        #[test]
-        fn invalid_targets_are_skipped_without_failing_extraction() {
-            let sb = Sandbox::new();
-            sb.extract(&[
+    #[test]
+    fn invalid_targets_are_skipped_without_failing_extraction() {
+        let sb = Sandbox::new();
+        let files = sb
+            .extract(&[
+                TestEntry::file("ok.txt", b"ok"),
                 TestEntry::symlink("empty", b""),
-                TestEntry::symlink("nul", b"a\0b"),
                 TestEntry::symlink("long", vec![b'a'; 4097]),
-                TestEntry::file("ok.txt", b"ok"),
             ])
             .unwrap();
 
-            for name in ["empty", "nul", "long"] {
-                assert!(!exists_nofollow(&sb.out().join(name)), "{name}");
-            }
-            assert!(sb.out().join("ok.txt").is_file());
-        }
+        assert!(files.get_dir(Path::new("empty")).is_none());
+        assert!(!files.has_file(Path::new("long")));
+        assert_eq!(read(&files, "ok.txt"), b"ok");
+    }
 
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn non_utf8_target_is_supported() {
-            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_target_is_supported() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-            let sb = Sandbox::new();
-            let target = vec![0xff, b'x'];
-            sb.extract(&[TestEntry::symlink("l", &target)]).unwrap();
+        let target = [0xff, b'x'];
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&build_zip(&[TestEntry::symlink("l", target)]))
+            .unwrap();
 
-            assert_eq!(
-                fs::read_link(sb.out().join("l")).unwrap(),
-                PathBuf::from(OsString::from_vec(target))
-            );
-        }
+        let mut mem = MemFs::default();
+        do_extract_zip(f, &mut mem).unwrap();
+
+        assert_eq!(
+            mem.0[Path::new("l")],
+            Node::Symlink(OsStr::from_bytes(&target).into())
+        );
     }
 }

@@ -13,7 +13,7 @@ use binstalk_manifests::{
 };
 use binstalk_types::SecretString;
 use compact_str::CompactString;
-use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tracing::debug;
 use zeroize::Zeroizing;
 
@@ -41,7 +41,7 @@ enum Provider {
     Process(Vec<CompactString>),
 }
 
-fn normalize_registry_name(value: &str) -> String {
+pub(crate) fn normalize_registry_name(value: &str) -> String {
     value
         .chars()
         .map(|ch| match ch {
@@ -55,12 +55,16 @@ pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
     let normalized_name = normalize_registry_name(name);
     let suffix = format!("_{}", suffix.to_ascii_uppercase());
 
-    env::vars().find_map(|(key, value)| {
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    env::vars_os().find_map(|(key, value)| {
         let registry_name = key
+            .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix(&suffix)?;
 
-        (normalize_registry_name(registry_name) == normalized_name).then_some(value)
+        (normalize_registry_name(registry_name) == normalized_name)
+            .then(|| value.into_string().ok())
+            .flatten()
     })
 }
 
@@ -230,63 +234,13 @@ fn resolve_cargo_token_from_stdout(
 }
 
 /// Version of cargo's credential provider protocol.
-const PROTOCOL_VERSION_1: u32 = 1;
+const PROTOCOL_VERSION_1: u64 = 1;
 
-#[derive(Deserialize)]
-struct CredentialHello {
-    v: Vec<u32>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
+/// Registry information sent to an external provider.
 struct RegistryInfo<'a> {
     index_url: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<&'a str>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
     headers: &'a [String],
-}
-
-/// A `get` request for the `read` operation, the only one cargo-binstall
-/// needs.
-#[derive(Serialize)]
-struct CredentialRequest<'a> {
-    v: u32,
-    registry: RegistryInfo<'a>,
-    kind: &'static str,
-    operation: &'static str,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    args: &'a [&'a str],
-}
-
-#[derive(Deserialize)]
-enum CredentialResponse {
-    Ok(GetResponse),
-    Err(ErrorResponse),
-}
-
-/// `cache` and `operation_independent` are ignored: the token is only used
-/// for reading and is kept for the rest of the session.
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-enum GetResponse {
-    Get { token: String },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-enum ErrorResponse {
-    UrlNotSupported,
-    NotFound,
-    OperationNotSupported,
-    #[serde(rename_all = "kebab-case")]
-    Other {
-        message: String,
-        #[serde(default)]
-        caused_by: Vec<String>,
-    },
-    #[serde(other)]
-    Unknown,
 }
 
 #[derive(Debug)]
@@ -298,6 +252,81 @@ enum ProcessOutcome {
 
 fn protocol_error(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
+
+/// The `get` request for the `read` operation, the only one cargo-binstall
+/// needs, as one line of JSON.
+fn credential_request(registry: &RegistryInfo<'_>, args: &[&str]) -> String {
+    let mut registry_json = json!({ "index-url": registry.index_url });
+    if let Some(name) = registry.name {
+        registry_json["name"] = name.into();
+    }
+    if !registry.headers.is_empty() {
+        registry_json["headers"] = registry.headers.into();
+    }
+
+    let mut request = json!({
+        "v": PROTOCOL_VERSION_1,
+        "registry": registry_json,
+        "kind": "get",
+        "operation": "read",
+    });
+    if !args.is_empty() {
+        request["args"] = args.into();
+    }
+    request.to_string()
+}
+
+/// Parse the response to a `get` request.
+///
+/// `cache` and `operation_independent` are ignored: the token is only used
+/// for reading and is kept for the rest of the session.
+fn parse_credential_response(line: &str) -> io::Result<ProcessOutcome> {
+    // Do not print the error of serde_json, as it might include the token.
+    let mut response: Value =
+        serde_json::from_str(line).map_err(|_| protocol_error("failed to parse its response"))?;
+    // Take the token out rather than copy it, so that it is zeroized.
+    let token = response
+        .pointer_mut("/Ok/token")
+        .map(Value::take)
+        .and_then(|token| match token {
+            Value::String(token) => Some(SecretString::from_string(token)),
+            _ => None,
+        });
+
+    if let Some(ok) = response.get("Ok") {
+        return match (ok.get("kind").and_then(Value::as_str), token) {
+            (Some("get"), Some(token)) => Ok(ProcessOutcome::Token(token)),
+            _ => Err(protocol_error("its response has no token")),
+        };
+    }
+
+    let Some(err) = response.get("Err") else {
+        return Err(protocol_error("its response is neither `Ok` nor `Err`"));
+    };
+    match err.get("kind").and_then(Value::as_str) {
+        Some("url-not-supported") => Ok(ProcessOutcome::UrlNotSupported),
+        Some("not-found") => Ok(ProcessOutcome::NotFound),
+        Some("operation-not-supported") => Err(io::Error::other("the operation is not supported")),
+        Some("other") => {
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            let causes = err
+                .get("caused-by")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            Err(io::Error::other(
+                causes.fold(message.to_owned(), |message, cause| {
+                    format!("{message}: {cause}")
+                }),
+            ))
+        }
+        _ => Err(io::Error::other("unknown error")),
+    }
 }
 
 fn talk_to_credential_process(
@@ -313,23 +342,23 @@ fn talk_to_credential_process(
     if stdout.read_line(&mut line)? == 0 {
         return Err(protocol_error("exited without sending its hello"));
     }
-    let hello: CredentialHello = serde_json::from_str(&line)
+    let hello: Value = serde_json::from_str(&line)
         .map_err(|err| protocol_error(format_args!("failed to parse its hello: {err}")))?;
-    if !hello.v.contains(&PROTOCOL_VERSION_1) {
+    let versions = hello
+        .get("v")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("its hello has no protocol versions"))?;
+    if !versions
+        .iter()
+        .any(|v| v.as_u64() == Some(PROTOCOL_VERSION_1))
+    {
         return Err(protocol_error(format_args!(
-            "it supports protocol versions {:?}, while cargo-binstall supports [{PROTOCOL_VERSION_1}]",
-            hello.v
+            "it supports protocol versions {}, while cargo-binstall supports [{PROTOCOL_VERSION_1}]",
+            hello["v"]
         )));
     }
 
-    let request = serde_json::to_string(&CredentialRequest {
-        v: PROTOCOL_VERSION_1,
-        registry,
-        kind: "get",
-        operation: "read",
-        args,
-    })
-    .map_err(io::Error::other)?;
+    let request = credential_request(&registry, args);
     debug!("credential provider `{program}` < {request}");
     writeln!(stdin, "{request}")?;
 
@@ -337,9 +366,7 @@ fn talk_to_credential_process(
     if stdout.read_line(&mut line)? == 0 {
         return Err(protocol_error("exited without sending a response"));
     }
-    // Do not print the error of serde_json, as it might include the token.
-    let response: CredentialResponse =
-        serde_json::from_str(&line).map_err(|_| protocol_error("failed to parse its response"))?;
+    let outcome = parse_credential_response(&line)?;
 
     // Closing stdin tells the provider that we are done.
     drop(stdin);
@@ -348,25 +375,10 @@ fn talk_to_credential_process(
         return Err(io::Error::other(format!("failed with status `{status}`")));
     }
 
-    match response {
-        CredentialResponse::Ok(GetResponse::Get { token }) => {
-            debug!("credential provider `{program}` returned a token");
-            Ok(ProcessOutcome::Token(SecretString::from_string(token)))
-        }
-        CredentialResponse::Err(err) => match err {
-            ErrorResponse::UrlNotSupported => Ok(ProcessOutcome::UrlNotSupported),
-            ErrorResponse::NotFound => Ok(ProcessOutcome::NotFound),
-            ErrorResponse::OperationNotSupported => {
-                Err(io::Error::other("the operation is not supported"))
-            }
-            ErrorResponse::Other { message, caused_by } => Err(io::Error::other(
-                caused_by
-                    .iter()
-                    .fold(message, |message, cause| format!("{message}: {cause}")),
-            )),
-            ErrorResponse::Unknown => Err(io::Error::other("unknown error")),
-        },
+    if matches!(outcome, ProcessOutcome::Token(_)) {
+        debug!("credential provider `{program}` returned a token");
     }
+    Ok(outcome)
 }
 
 /// Run an external provider with cargo's credential provider protocol:
@@ -479,6 +491,28 @@ impl CredentialProvider for CargoCredentialProviders {
     }
 }
 
+impl CargoCredentialProviders {
+    fn new(
+        cargo_config: &CargoConfig,
+        cargo_home: &Path,
+        registry_name: Option<&str>,
+        registry: &Registry,
+    ) -> Self {
+        let providers = resolve_registry_credential_providers(cargo_config, registry_name);
+        debug!(
+            ?providers,
+            registry_name, "Resolved registry credential providers"
+        );
+
+        Self {
+            providers,
+            registry_name: registry_name.map(CompactString::from),
+            index_url: registry.cargo_install_index_arg(),
+            cargo_home: cargo_home.to_owned(),
+        }
+    }
+}
+
 /// Return the auth for the registry. Its credential providers only run
 /// once the registry asks for a token, like in cargo.
 pub(crate) fn resolve_registry_auth(
@@ -487,21 +521,32 @@ pub(crate) fn resolve_registry_auth(
     registry_name: Option<&str>,
     registry: &Registry,
 ) -> RegistryAuth {
-    let providers = resolve_registry_credential_providers(cargo_config, registry_name);
-    debug!(
-        ?providers,
-        registry_name, "Resolved registry credential providers"
-    );
-
     RegistryAuth::with_provider(
         registry_name.map(CompactString::from),
-        Arc::new(CargoCredentialProviders {
-            providers,
-            registry_name: registry_name.map(CompactString::from),
-            index_url: registry.cargo_install_index_arg(),
-            cargo_home: cargo_home.to_owned(),
-        }),
+        Arc::new(CargoCredentialProviders::new(
+            cargo_config,
+            cargo_home,
+            registry_name,
+            registry,
+        )),
     )
+}
+
+/// Get the token of the registry now, from its credential providers, for
+/// a use that cannot wait for the registry to ask for it. `None` if no
+/// provider has one, or they fail.
+pub(crate) fn get_registry_token(
+    cargo_config: &CargoConfig,
+    cargo_home: &Path,
+    registry_name: &str,
+    registry: &Registry,
+) -> Option<SecretString> {
+    CargoCredentialProviders::new(cargo_config, cargo_home, Some(registry_name), registry)
+        .get_token(&[])
+        .inspect_err(|err| debug!(registry_name, "Failed to get the registry token: {err}"))
+        .ok()
+        .flatten()
+        .filter(|token| !token.is_empty())
 }
 
 #[cfg(test)]
@@ -509,7 +554,7 @@ mod tests {
     use std::{env, io::Cursor, sync::Mutex};
 
     use super::*;
-    use tempfile::tempdir;
+    use binstalk_types::TempDir;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -797,7 +842,7 @@ custom = ["cargo:token-from-stdout", "rustc", "--print", "sysroot"]
     #[test]
     fn test_get_token_uses_token_from_stdout_provider() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
 
         let token = get_token(
             r#"
@@ -816,7 +861,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
     #[test]
     fn test_get_token_uses_credentials_when_cargo_token_is_enabled() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         std::fs::write(
             tempdir.path().join("credentials.toml"),
             r#"
@@ -844,7 +889,7 @@ credential-provider = "cargo:token"
     fn test_get_token_uses_env_token_when_cargo_token_is_enabled() {
         let _guard = ENV_LOCK.lock().unwrap();
         let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
 
         let token = get_token(
             r#"
@@ -863,7 +908,7 @@ credential-provider = "cargo:token"
     #[test]
     fn test_get_token_ignores_config_token() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
 
         let token = get_token(
             r#"
@@ -883,7 +928,7 @@ token = "secret-token"
     fn test_get_token_fails_when_provider_is_not_supported() {
         let _guard = ENV_LOCK.lock().unwrap();
         let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
 
         let err = get_token(
             r#"
@@ -901,7 +946,7 @@ credential-provider = "cargo:libsecret"
     #[test]
     fn test_resolve_registry_auth_does_not_run_providers() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = INDEX.parse().unwrap();
 
         let auth = resolve_registry_auth(
@@ -963,7 +1008,7 @@ exit 1
         #[test]
         fn test_get_token_from_process() {
             let _guard = ENV_LOCK.lock().unwrap();
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let provider = fake_provider(tempdir.path(), "provider", TOKEN_RESPONSE);
 
             let token = get_token(
@@ -1003,7 +1048,7 @@ credential-provider = ["{}", "--account", "test"]
         #[test]
         fn test_get_token_passes_headers_to_process() {
             let _guard = ENV_LOCK.lock().unwrap();
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let provider = fake_provider(tempdir.path(), "provider", TOKEN_RESPONSE);
 
             let token = CargoCredentialProviders {
@@ -1035,7 +1080,7 @@ credential-provider = ["{}", "--account", "test"]
         fn test_get_token_tries_next_global_provider() {
             let _guard = ENV_LOCK.lock().unwrap();
             let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let not_found = fake_provider(
                 tempdir.path(),
                 "not-found",
@@ -1069,7 +1114,7 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
         #[test]
         fn test_get_token_returns_none_when_process_has_no_token() {
             let _guard = ENV_LOCK.lock().unwrap();
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let provider = fake_provider(
                 tempdir.path(),
                 "provider",
@@ -1091,7 +1136,7 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
         #[test]
         fn test_get_token_fails_when_no_process_supports_url() {
             let _guard = ENV_LOCK.lock().unwrap();
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let provider = fake_provider(
                 tempdir.path(),
                 "provider",
@@ -1116,7 +1161,7 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
         #[test]
         fn test_get_token_reports_process_error() {
             let _guard = ENV_LOCK.lock().unwrap();
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let provider = fake_provider(
                 tempdir.path(),
                 "provider",
@@ -1140,7 +1185,7 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
         #[test]
         fn test_get_token_rejects_unsupported_protocol_version() {
             let _guard = ENV_LOCK.lock().unwrap();
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let provider = tempdir.path().join("provider");
             fs::write(&provider, "#!/bin/sh\necho '{\"v\":[2]}'\nsleep 10\n").unwrap();
             fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1160,7 +1205,7 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
         #[test]
         fn test_get_token_fails_when_process_exits_early() {
             let _guard = ENV_LOCK.lock().unwrap();
-            let tempdir = tempdir().unwrap();
+            let tempdir = TempDir::new().unwrap();
             let provider = tempdir.path().join("provider");
             fs::write(&provider, "#!/bin/sh\nexit 3\n").unwrap();
             fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();

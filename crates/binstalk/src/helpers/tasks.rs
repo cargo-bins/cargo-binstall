@@ -1,70 +1,15 @@
-use std::{
-    future::Future,
-    ops::{Deref, DerefMut},
-    pin::Pin,
-    task::{Context, Poll},
-};
+pub use binstalk_types::tasks::AutoAbortJoinHandle;
 
-use tokio::task::JoinHandle;
+use futures_util::FutureExt;
 
-use crate::errors::BinstallError;
+use crate::errors::{JoinResultExt, Result};
 
-#[derive(Debug)]
-pub struct AutoAbortJoinHandle<T>(JoinHandle<T>);
-
-impl<T> AutoAbortJoinHandle<T> {
-    pub fn new(handle: JoinHandle<T>) -> Self {
-        Self(handle)
-    }
-}
-
-impl<T> AutoAbortJoinHandle<T>
+/// [`tokio::task::spawn_blocking`] for an `f` that may fail. A join error is
+/// tagged with [`Exit::TaskJoin`](crate::errors::Exit::TaskJoin).
+pub fn spawn_blocking<T, F>(f: F) -> impl Future<Output = Result<T>>
 where
+    F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    pub fn spawn<F>(future: F) -> Self
-    where
-        F: Future<Output = T> + Send + 'static,
-    {
-        Self(tokio::spawn(future))
-    }
-}
-
-impl<T> Drop for AutoAbortJoinHandle<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> Deref for AutoAbortJoinHandle<T> {
-    type Target = JoinHandle<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T> DerefMut for AutoAbortJoinHandle<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl<T> Future for AutoAbortJoinHandle<T> {
-    type Output = Result<T, BinstallError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut Pin::into_inner(self).0)
-            .poll(cx)
-            .map_err(BinstallError::TaskJoinError)
-    }
-}
-
-impl<T, E> AutoAbortJoinHandle<Result<T, E>>
-where
-    E: Into<BinstallError>,
-{
-    pub async fn flattened_join(self) -> Result<T, BinstallError> {
-        self.await?.map_err(Into::into)
-    }
+    tokio::task::spawn_blocking(f).map(|res| res.or_raise_join().flatten())
 }

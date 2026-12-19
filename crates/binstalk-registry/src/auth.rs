@@ -1,11 +1,16 @@
 use std::{error::Error as StdError, fmt, sync::Arc, time::Duration};
 
-use binstalk_types::SecretString;
+use binstalk_downloader::remote::{header::HeaderValue, sensitive_header_value};
+use binstalk_types::{
+    SecretString,
+    errors::{Result, ResultExt, bail},
+};
 use compact_str::CompactString;
 use tokio::{sync::OnceCell, task::spawn_blocking};
+use tracing::warn;
 use url::Url;
 
-use crate::{Registry, RegistryError};
+use crate::{Registry, auth_required};
 
 /// Error returned by a [`CredentialProvider`].
 pub type CredentialProviderError = Box<dyn StdError + Send + Sync + 'static>;
@@ -27,10 +32,45 @@ pub trait CredentialProvider: Send + Sync + 'static {
     ) -> Result<Option<SecretString>, CredentialProviderError>;
 }
 
+/// What the provider gave, kept for the rest of the session.
 enum Token {
-    Found(SecretString),
+    /// The token as the `Authorization` header, built once: each request
+    /// shares it rather than copying the token.
+    Found(HeaderValue),
     NotFound,
     Failed(Arc<dyn StdError + Send + Sync + 'static>),
+}
+
+/// A provider's error, shared by every request that needs the token.
+#[derive(Debug)]
+struct ProviderFailed(Arc<dyn StdError + Send + Sync + 'static>);
+
+impl fmt::Display for ProviderFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl StdError for ProviderFailed {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0.source()
+    }
+}
+
+/// `None` if `token` is empty, or can't be sent as a header.
+fn header_value(registry_name: Option<&str>, token: SecretString) -> Option<HeaderValue> {
+    if token.is_empty() {
+        return None;
+    }
+    sensitive_header_value(token)
+        .inspect_err(|_| {
+            // Without the token, which is a secret.
+            warn!(
+                registry = registry_name,
+                "Not using the token of the registry: it isn't a valid header value"
+            )
+        })
+        .ok()
 }
 
 #[derive(Clone)]
@@ -41,22 +81,20 @@ pub struct RegistryAuth {
 }
 
 impl RegistryAuth {
+    /// `None` if `token` is empty, or can't be sent as a header.
     pub fn new(registry_name: Option<CompactString>, token: SecretString) -> Option<Self> {
-        if token.is_empty() {
-            None
-        } else {
-            Some(Self {
-                registry_name,
-                token: Arc::new(OnceCell::new_with(Some(Token::Found(token)))),
-                provider: None,
-            })
-        }
+        let header = header_value(registry_name.as_deref(), token)?;
+        Some(Self {
+            registry_name,
+            token: Arc::new(OnceCell::new_with(Some(Token::Found(header)))),
+            provider: None,
+        })
     }
 
     /// Get the token from `provider` once the registry asks for it.
     ///
-    /// The provider runs at most once, and its result (token, not found or
-    /// error) is reused for the rest of the session.
+    /// The provider runs at most once, and what it gives (a token, none or
+    /// an error) is kept for the rest of the session.
     pub fn with_provider(
         registry_name: Option<CompactString>,
         provider: Arc<dyn CredentialProvider>,
@@ -68,41 +106,42 @@ impl RegistryAuth {
         }
     }
 
-    /// Return the token, getting it from the provider on first use.
+    /// The token as the `Authorization` header, which is
+    /// [sensitive](HeaderValue::is_sensitive), getting it from the provider
+    /// on first use.
     ///
-    /// * `url` - the url that needs the token, used in errors.
+    /// * `url` - the url that needs the token, for errors.
     /// * `headers` - see [`CredentialProvider::get_token`].
-    pub(crate) async fn token(
-        &self,
-        url: &Url,
-        headers: Vec<String>,
-    ) -> Result<&str, RegistryError> {
+    pub(crate) async fn header(&self, url: &Url, headers: Vec<String>) -> Result<&HeaderValue> {
         let token = self
             .token
             .get_or_init(|| async {
                 let Some(provider) = self.provider.clone() else {
                     return Token::NotFound;
                 };
+                let registry_name = self.registry_name.clone();
 
-                match spawn_blocking(move || provider.get_token(&headers)).await {
-                    Ok(Ok(Some(token))) if !token.is_empty() => Token::Found(token),
-                    Ok(Ok(_)) => Token::NotFound,
-                    Ok(Err(err)) => Token::Failed(err.into()),
-                    Err(err) => Token::Failed(Arc::new(err)),
-                }
+                spawn_blocking(move || match provider.get_token(&headers) {
+                    Ok(Some(token)) => header_value(registry_name.as_deref(), token)
+                        .map_or(Token::NotFound, Token::Found),
+                    Ok(None) => Token::NotFound,
+                    Err(err) => Token::Failed(err.into()),
+                })
+                .await
+                .unwrap_or_else(|err| Token::Failed(Arc::new(err)))
             })
             .await;
 
         match token {
-            Token::Found(token) => Ok(&token[..]),
-            Token::NotFound => Err(RegistryError::AuthenticationRequired(Box::new(url.clone()))),
-            Token::Failed(err) => Err(RegistryError::CredentialProvider {
-                registry: match &self.registry_name {
-                    Some(name) => name.clone(),
-                    None => url.as_str().into(),
-                },
-                source: err.clone(),
-            }),
+            Token::Found(header) => Ok(header),
+            Token::NotFound => bail!(auth_required(url)),
+            Token::Failed(err) => Err(ProviderFailed(err.clone())).or_raise_msg(format_args!(
+                "Failed to get a token for registry {}",
+                self.registry_name.as_deref().map_or_else(
+                    || binstalk_types::redact_url(url.as_str()).to_string(),
+                    Into::into
+                )
+            )),
         }
     }
 
@@ -148,27 +187,41 @@ impl ResolvedRegistry {
         }
     }
 
-    pub async fn fetch_crate_matched(
+    pub fn fetch_crate_matched(
         &self,
         client: binstalk_downloader::remote::Client,
         crate_name: &str,
         version_req: &semver::VersionReq,
-    ) -> Result<
-        (
+    ) -> impl Future<
+        Output = binstalk_types::errors::Result<(
             cargo_toml_workspace::cargo_toml::Manifest<binstalk_types::cargo_toml_binstall::Meta>,
             Option<CompactString>,
-        ),
-        crate::RegistryError,
+        )>,
     > {
-        self.registry
-            .fetch_crate_matched_with_auth(
-                client,
-                self.auth.as_ref(),
-                crate_name,
-                version_req,
-                self.min_publish_age,
-            )
-            .await
+        self.registry.fetch_crate_matched_with_auth(
+            client,
+            self.auth.as_ref(),
+            crate_name,
+            version_req,
+            self.min_publish_age,
+        )
+    }
+
+    /// Find the latest version of `crate_name` matching `version_req`,
+    /// without downloading the crate.
+    pub fn find_crate_matched(
+        &self,
+        client: binstalk_downloader::remote::Client,
+        crate_name: &str,
+        version_req: &semver::VersionReq,
+    ) -> impl Future<Output = binstalk_types::errors::Result<crate::MatchedCrate>> {
+        self.registry.find_crate_matched_with_auth(
+            client,
+            self.auth.as_ref(),
+            crate_name,
+            version_req,
+            self.min_publish_age,
+        )
     }
 
     /// Return the min-publish-age set by [`ResolvedRegistry::with_min_publish_age`].
@@ -211,11 +264,15 @@ impl fmt::Display for ResolvedRegistry {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use binstalk_types::errors::FrameExt;
+
     use super::*;
+
+    type GetToken = fn() -> Result<Option<SecretString>, CredentialProviderError>;
 
     struct CountingProvider {
         calls: AtomicUsize,
-        result: fn() -> Result<Option<SecretString>, CredentialProviderError>,
+        result: GetToken,
     }
 
     impl CredentialProvider for CountingProvider {
@@ -229,9 +286,7 @@ mod tests {
         }
     }
 
-    fn auth(
-        result: fn() -> Result<Option<SecretString>, CredentialProviderError>,
-    ) -> (RegistryAuth, Arc<CountingProvider>) {
+    fn auth(result: GetToken) -> (RegistryAuth, Arc<CountingProvider>) {
         let provider = Arc::new(CountingProvider {
             calls: AtomicUsize::new(0),
             result,
@@ -249,58 +304,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_provider_runs_once_on_first_use() {
+    async fn provider_runs_once_on_first_use() {
         let (auth, provider) = auth(|| Ok(Some(SecretString::from_string("token".into()))));
         assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
 
-        assert_eq!(auth.token(&url(), headers()).await.unwrap(), "token");
+        assert_eq!(auth.header(&url(), headers()).await.unwrap(), "token");
         assert_eq!(
-            auth.clone().token(&url(), headers()).await.unwrap(),
+            auth.clone().header(&url(), headers()).await.unwrap(),
             "token"
         );
         assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
-    async fn test_provider_not_found_is_authentication_required() {
-        let (auth, provider) = auth(|| Ok(None));
-
-        for _ in 0..2 {
-            assert!(matches!(
-                auth.token(&url(), headers()).await,
-                Err(RegistryError::AuthenticationRequired(_))
-            ));
+    async fn provider_without_token_is_authentication_required() {
+        for result in [
+            (|| Ok(None)) as GetToken,
+            || Ok(Some(SecretString::default())),
+            || Ok(Some(SecretString::from_string("a\nb".into()))),
+        ] {
+            let (auth, provider) = auth(result);
+            for _ in 0..2 {
+                let err = auth.header(&url(), headers()).await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .starts_with("registry requires authentication"),
+                    "{err}"
+                );
+            }
+            assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
         }
-        assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
-
-        let (empty, _) = self::auth(|| Ok(Some(SecretString::default())));
-        assert!(matches!(
-            empty.token(&url(), headers()).await,
-            Err(RegistryError::AuthenticationRequired(_))
-        ));
     }
 
     #[tokio::test]
-    async fn test_provider_error_is_kept() {
+    async fn provider_error_is_kept() {
         let (auth, provider) = auth(|| Err("vault is locked".into()));
 
         for _ in 0..2 {
-            match auth.token(&url(), headers()).await {
-                Err(RegistryError::CredentialProvider { registry, source }) => {
-                    assert_eq!(registry, "private");
-                    assert_eq!(source.to_string(), "vault is locked");
-                }
-                res => panic!("unexpected {res:?}"),
-            }
+            let err = auth.header(&url(), headers()).await.unwrap_err();
+            let chain = err.display_chain().to_string();
+            assert!(
+                chain.contains("Failed to get a token for registry private"),
+                "{chain}"
+            );
+            assert!(chain.contains("vault is locked"), "{chain}");
         }
         assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn test_static_token() {
-        assert!(RegistryAuth::new(None, SecretString::default()).is_none());
-
-        let auth = RegistryAuth::new(None, SecretString::from_string("token".into())).unwrap();
-        assert_eq!(auth.token(&url(), Vec::new()).await.unwrap(), "token");
     }
 }

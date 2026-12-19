@@ -13,16 +13,18 @@ workflow=.github/workflows/release-packages.yml
 readme=README.md
 base_url=https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-
 
-# Prints `<target> <glibc version or ->` for each released package.
+# Prints `<target> <glibc version or -> <package name suffix>` for each
+# released package.
 released_packages() {
-    # Matrix entries look like `{ o: ubuntu-latest, t: TARGET, g: 2.17 }`,
+    # Matrix entries look like `{ o: ubuntu-latest, t: TARGET, g: 2.36, s: -glibc2.36 }`,
     # possibly spread over several lines.
     tr '\n' ' ' <"$workflow" |
         grep -oE '\{[^{}]* t: [a-z0-9_-]+[^{}]*\}' |
         while read -r entry; do
             target=$(grep -oE ' t: [a-z0-9_-]+' <<<" $entry" | awk '{ print $2 }')
             glibc=$(grep -oE ' g: [0-9.]+' <<<" $entry" | awk '{ print $2 }' || true)
-            echo "$target ${glibc:--}"
+            suffix=$(grep -oE ' s: [a-z0-9._-]+' <<<" $entry" | awk '{ print $2 }' || true)
+            echo "$target ${glibc:--} $suffix"
         done
     # The lipo job merges the macOS builds into a universal package.
     if grep -q 'name: universal-apple-darwin' "$workflow"; then
@@ -32,7 +34,7 @@ released_packages() {
 
 # Prints `<sort key>|<OS>|<Arch>|<URL>` for a package.
 row() {
-    local target=$1 glibc=$2 os arch os_key arch_key libc_key ext
+    local target=$1 glibc=$2 suffix=$3 os arch os_key arch_key libc_key ext
 
     case "$target" in
         *-linux-*) os=Linux os_key=1 ext=tgz ;;
@@ -68,12 +70,12 @@ row() {
             ;;
     esac
 
-    echo "$os_key$arch_key$libc_key|$os|$arch|${base_url}${target}.${ext}"
+    echo "$os_key$arch_key$libc_key|$os|$arch|${base_url}${target}${suffix}.${ext}"
 }
 
 packages=()
-while read -r target glibc; do
-    packages+=("$(row "$target" "$glibc")") || exit 1
+while read -r target glibc suffix; do
+    packages+=("$(row "$target" "$glibc" "$suffix")") || exit 1
 done < <(released_packages)
 
 if [ ${#packages[@]} -eq 0 ]; then

@@ -39,6 +39,8 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
    Binstall is able to look for binaries for several targets, installing the first one it finds in the order the targets were given. For example, on a 64-bit glibc Linux distribution, the default is to look first for a `x86_64-unknown-linux-gnu` binary, then for a `x86_64-unknown-linux-musl` binary. However, on a musl system, the gnu version will not be considered.
 
+   On Linux, a binary found for a detected target is skipped if it can't run on this system: if its dynamic loader is missing (e.g. a dynamically linked musl binary on a glibc system), or it needs a newer glibc than the system has. Targets given with this option are not checked.
+
    This option takes a comma-separated list of target triples, which will be tried in order. They override the default list, which is detected automatically from the current platform.
 
    If falling back to installing from source, the first target will be used.
@@ -57,6 +59,15 @@ Some crate installation strategies may collect anonymized usage statistics by de
    This skips searching crates.io and instead clones the repository specified and runs as if `--manifest-path $cloned_repo` is passed to binstall.
 
    This option cannot be used with `--manifest-path`.
+* `--branch <BRANCH>` — Branch to use when installing from git.
+
+   Requires `--git`. Only the tip of the branch is fetched.
+* `--tag <TAG>` — Tag to use when installing from git.
+
+   Requires `--git`. Only the tagged commit is fetched.
+* `--rev <SHA>` — Specific commit to use when installing from git.
+
+   Requires `--git`. A full commit hash or a full ref name such as `refs/pull/1/head` is fetched on its own; anything else, e.g. an abbreviated commit hash, needs the whole history of every branch and tag, which is much slower.
 * `--bin-dir <BIN_DIR>` — Path template for binary files in packages
 
    It is the path of the binary inside of the package, or of the dir holding it, not where it is installed: that is `--install-path`.
@@ -101,13 +112,15 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Only valid when installing a single crate.
 * `--rate-limit <LIMIT>` — Override the rate limit duration.
 
-   By default, cargo-binstall allows one request per 10 ms.
+   By default, cargo-binstall allows one request per 10 ms to each host.
+
+   The limit applies to each host separately, e.g. a host that rate-limits cargo-binstall (and makes it back off) does not slow down requests to other hosts.
 
    Example:
 
-   - `6`: Set the duration to 6ms, allows one request per 6 ms.
+   - `6`: Set the duration to 6ms, allows one request per 6 ms to each host.
 
-   - `6/2`: Set the duration to 6ms and request_count to 2, allows 2 requests per 6ms.
+   - `6/2`: Set the duration to 6ms and request_count to 2, allows 2 requests per 6ms to each host.
 
    Both duration and request count must not be 0.
 
@@ -132,6 +145,9 @@ Some crate installation strategies may collect anonymized usage statistics by de
 * `--maximum-resolution-timeout <TIMEOUT>` — Maximum time each resolution (one for each possible target and each strategy), in seconds
 
   Default value: `15`
+* `--http-timeout <SECS>` — How long to wait for a connection, and for a response or a download to make progress, before giving up on a request, in seconds. `0` turns it off.
+
+   Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable. Defaults to Cargo's `http.timeout`, then 30 seconds.
 * `--no-symlinks` — This flag is now enabled by default thus a no-op.
 
    By default, Binstall will install a binary as-is in the install path.
@@ -186,6 +202,11 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Disabled by default, since `cargo install` does not honor Cargo's `min-publish-age` config for the installed crate either. It does not apply to `--manifest-path` or `--git`.
 
    It is forwarded to the `cargo install` fallback via `--config`, but cargo 1.100 ignores it there, so the dependencies built by the fallback are not filtered.
+* `--max-unpack-size <SIZE>` — The most extracting a package may write to disk, plus what it keeps in memory of the package's layout, against decompression bombs.
+
+   A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB` (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.
+
+  Default value: `2GiB`
 * `--locked` — This option will be passed through to all `cargo-install` invocations.
 
    It will require `Cargo.lock` to be up to date.
@@ -220,7 +241,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Note that this is insecure and not recommended outside of testing.
 * `--dns <RESOLVER>` — Select the DNS resolver used for all network requests.
 
-   `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself and falls back to public DNS. `system` uses the operating system's resolver (`getaddrinfo`) instead, which helps on hosts where hickory-dns cannot resolve names, for example behind some VPNs or in containers that rely on NSS. The value can also be set with the `BINSTALL_DNS` environment variable.
+   `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself and falls back to public DNS. It also validates each name with DNSSEC in the background, without delaying the lookup, and may warn about answers that fail validation; validation is skipped when the nameservers serve no DNSSEC records or it times out. It does not protect against forged answers (HTTPS certificate checks do). `system` uses the operating system's resolver (`getaddrinfo`) instead, which helps on hosts where hickory-dns cannot resolve names, for example behind some VPNs or in containers that rely on NSS. The value can also be set with the `BINSTALL_DNS` environment variable.
 
    `hickory` is only available when cargo-binstall was built with the `trust-dns` feature (enabled by default); without it `system` is the only resolver.
 
@@ -229,15 +250,28 @@ Some crate installation strategies may collect anonymized usage statistics by de
   Possible values: `system`, `hickory`
 
 * `--root-certificates <PATH>` — Specify the root certificates to use for https connections, in addition to default system-wide ones
+* `--mirror <FROM=TO>` — Send requests for urls under `FROM` to `TO` instead, e.g. a mirror or an Artifactory remote repository in a network that cannot reach GitHub. Can be given multiple times.
+
+   For example `--mirror https://github.com/=https://artifactory.example.com/artifactory/github/` downloads `https://github.com/o/r/releases/download/v1/a.tgz` from `https://artifactory.example.com/artifactory/github/o/r/releases/download/v1/a.tgz`. QuickInstall also needs `https://raw.githubusercontent.com/`.
+
+   `FROM` matches whole path segments, and the mirror with the longest `FROM` wins. The mirror must follow the redirects of the host it mirrors, e.g. of a renamed repository, and serve the content itself rather than redirect to that host.
+
+   Tokens for `FROM`, such as the GitHub token, are not sent to the mirror, and the GitHub API is not used for packages behind one; credentials in `TO` (`https://user:password@host/`) are sent to it as basic auth instead. Without them, the token of a cargo registry on the same host is sent, as cargo would, or else the login and password of the host in netrc (`$NETRC` or `~/.netrc`) as basic auth. A 401 from the mirror is an error, rather than a missing package.
+
+   Only requests binstall makes itself are mirrored, not those of `git` for a git registry nor those of `cargo install` when falling back to it.
+
+   `BINSTALL_MIRRORS` takes space separated mirrors. They can also be set in binstall.toml, as a `[mirrors]` table of `"FROM" = "TO"`, which mirrors given here replace.
 * `--json-output` — Print logs in json format to be parsable
 * `--github-token <TOKEN>` — Provide the github token for accessing the restful API of api.github.com
 
-   Fallback to environment variable `GITHUB_TOKEN` if this option is not specified (which is also shown by clap's auto generated doc below), or try environment variable `GH_TOKEN`, which is also used by `gh` cli.
+   Fallback to environment variable `GITHUB_TOKEN` if this option is not specified (which is also shown by clap's auto generated doc below), or try environment variable `GH_TOKEN`, which is also used by `gh` cli, if that is not specified or is empty.
 
    If none of them are present, then binstall will try to extract github token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml` unless `--no-discover-github-token` is specified.
 * `--only-signed` — Only install packages that are signed
 
    The default is to verify signatures if they are available, but to allow unsigned packages as well.
+
+   Packages of crates without signing information are accepted if they were downloaded from a GitHub release and have a valid GitHub artifact attestation from the repository.
 * `--skip-signatures` — Don't check any signatures
 
    The default is to verify signatures if they are available. This option disables that behaviour entirely, which will also stop downloading signature files in the first place.

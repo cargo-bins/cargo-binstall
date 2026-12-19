@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     env,
     ffi::OsString,
     fmt, mem,
@@ -16,12 +17,12 @@ use binstalk::{
     registry::Registry,
 };
 use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgOverride, Strategy};
+use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use clap_complete::Shell;
 use compact_str::CompactString;
 use log::LevelFilter;
 use semver::VersionReq;
-use serde::{Deserialize, Serialize};
 use strum::EnumCount;
 use zeroize::Zeroizing;
 
@@ -84,6 +85,11 @@ pub struct Args {
     /// `x86_64-unknown-linux-musl` binary. However, on a musl system, the gnu version will not be
     /// considered.
     ///
+    /// On Linux, a binary found for a detected target is skipped if it can't run on this system:
+    /// if its dynamic loader is missing (e.g. a dynamically linked musl binary on a glibc system),
+    /// or it needs a newer glibc than the system has. Targets given with this option are not
+    /// checked.
+    ///
     /// This option takes a comma-separated list of target triples, which will be tried in order.
     /// They override the default list, which is detected automatically from the current platform.
     ///
@@ -93,6 +99,7 @@ pub struct Args {
         alias = "target",
         long,
         value_name = "TRIPLE",
+        value_delimiter = ',',
         env = "CARGO_BUILD_TARGET"
     )]
     pub(crate) targets: Option<Vec<String>>,
@@ -135,6 +142,48 @@ pub struct Args {
         value_name = "URL"
     )]
     pub(crate) git: Option<binstalk::registry::GitUrl>,
+
+    #[cfg(feature = "git")]
+    /// Branch to use when installing from git.
+    ///
+    /// Requires `--git`. Only the tip of the branch is fetched.
+    #[clap(
+        help_heading = "Overrides",
+        long,
+        requires("git"),
+        conflicts_with_all = ["tag", "rev"],
+        value_name = "BRANCH"
+    )]
+    pub(crate) branch: Option<CompactString>,
+
+    #[cfg(feature = "git")]
+    /// Tag to use when installing from git.
+    ///
+    /// Requires `--git`. Only the tagged commit is fetched.
+    #[clap(
+        help_heading = "Overrides",
+        long,
+        requires("git"),
+        conflicts_with_all = ["branch", "rev"],
+        value_name = "TAG"
+    )]
+    pub(crate) tag: Option<CompactString>,
+
+    #[cfg(feature = "git")]
+    /// Specific commit to use when installing from git.
+    ///
+    /// Requires `--git`. A full commit hash or a full ref name such as
+    /// `refs/pull/1/head` is fetched on its own; anything else, e.g. an
+    /// abbreviated commit hash, needs the whole history of every branch and
+    /// tag, which is much slower.
+    #[clap(
+        help_heading = "Overrides",
+        long,
+        requires("git"),
+        conflicts_with_all = ["branch", "tag"],
+        value_name = "SHA"
+    )]
+    pub(crate) rev: Option<CompactString>,
 
     /// Path template for binary files in packages
     ///
@@ -201,14 +250,19 @@ pub struct Args {
 
     /// Override the rate limit duration.
     ///
-    /// By default, cargo-binstall allows one request per 10 ms.
+    /// By default, cargo-binstall allows one request per 10 ms to each host.
+    ///
+    /// The limit applies to each host separately, e.g. a host that
+    /// rate-limits cargo-binstall (and makes it back off) does not slow
+    /// down requests to other hosts.
     ///
     /// Example:
     ///
-    ///  - `6`: Set the duration to 6ms, allows one request per 6 ms.
+    ///  - `6`: Set the duration to 6ms, allows one request per 6 ms to each
+    ///    host.
     ///
     ///  - `6/2`: Set the duration to 6ms and request_count to 2,
-    ///    allows 2 requests per 6ms.
+    ///    allows 2 requests per 6ms to each host.
     ///
     /// Both duration and request count must not be 0.
     #[clap(
@@ -273,6 +327,14 @@ pub struct Args {
         value_name = "TIMEOUT"
     )]
     pub(crate) maximum_resolution_timeout: NonZeroU16,
+
+    /// How long to wait for a connection, and for a response or a download to
+    /// make progress, before giving up on a request, in seconds. `0` turns it off.
+    ///
+    /// Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable.
+    /// Defaults to Cargo's `http.timeout`, then 30 seconds.
+    #[clap(help_heading = "Overrides", long, value_name = "SECS")]
+    pub(crate) http_timeout: Option<u64>,
 
     /// This flag is now enabled by default thus a no-op.
     ///
@@ -409,6 +471,21 @@ pub struct Args {
     )]
     pub(crate) min_publish_age: Option<Duration>,
 
+    /// The most extracting a package may write to disk, plus what it keeps
+    /// in memory of the package's layout, against decompression bombs.
+    ///
+    /// A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB`
+    /// (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.
+    #[clap(
+        help_heading = "Overrides",
+        long,
+        env = "BINSTALL_MAX_UNPACK_SIZE",
+        value_name = "SIZE",
+        default_value = "2GiB",
+        value_parser = parse_unpack_size,
+    )]
+    pub(crate) max_unpack_size: u64,
+
     /// This option will be passed through to all `cargo-install` invocations.
     ///
     /// It will require `Cargo.lock` to be up to date.
@@ -479,7 +556,11 @@ pub struct Args {
     /// Select the DNS resolver used for all network requests.
     ///
     /// `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself
-    /// and falls back to public DNS. `system` uses the operating system's resolver (`getaddrinfo`)
+    /// and falls back to public DNS. It also validates each name with DNSSEC in the
+    /// background, without delaying the lookup, and may warn about answers that fail validation;
+    /// validation is skipped when the nameservers serve no DNSSEC records or it times out. It
+    /// does not protect against forged answers (HTTPS certificate checks do). `system` uses the
+    /// operating system's resolver (`getaddrinfo`)
     /// instead, which helps on hosts where hickory-dns cannot resolve names, for example behind
     /// some VPNs or in containers that rely on NSS. The value can also be set with the
     /// `BINSTALL_DNS` environment variable.
@@ -506,6 +587,48 @@ pub struct Args {
     )]
     pub(crate) root_certificates: Vec<PathBuf>,
 
+    /// Send requests for urls under `FROM` to `TO` instead, e.g. a mirror or
+    /// an Artifactory remote repository in a network that cannot reach
+    /// GitHub. Can be given multiple times.
+    ///
+    /// For example `--mirror https://github.com/=https://artifactory.example.com/artifactory/github/`
+    /// downloads `https://github.com/o/r/releases/download/v1/a.tgz` from
+    /// `https://artifactory.example.com/artifactory/github/o/r/releases/download/v1/a.tgz`.
+    /// QuickInstall also needs `https://raw.githubusercontent.com/`.
+    ///
+    /// `FROM` matches whole path segments, and the mirror with the longest
+    /// `FROM` wins. The mirror must follow the redirects of the host it
+    /// mirrors, e.g. of a renamed repository, and serve the content itself
+    /// rather than redirect to that host.
+    ///
+    /// Tokens for `FROM`, such as the GitHub token, are not sent to the mirror,
+    /// and the GitHub API is not used for packages behind one; credentials in
+    /// `TO` (`https://user:password@host/`) are sent to it as basic auth instead.
+    /// Without them, the token of a cargo registry on the same host is sent,
+    /// as cargo would, or else the login and password of the host in netrc
+    /// (`$NETRC` or `~/.netrc`) as basic auth. A 401 from the mirror is an
+    /// error, rather than a missing package.
+    ///
+    /// Only requests binstall makes itself are mirrored, not those of `git` for
+    /// a git registry nor those of `cargo install` when falling back to it.
+    ///
+    /// `BINSTALL_MIRRORS` takes space separated mirrors. They can also be set in
+    /// binstall.toml, as a `[mirrors]` table of `"FROM" = "TO"`, which mirrors
+    /// given here replace.
+    #[clap(
+        help_heading = "Options",
+        long = "mirror",
+        env = "BINSTALL_MIRRORS",
+        // Otherwise `--help` prints the credentials in `TO`.
+        hide_env_values = true,
+        value_name = "FROM=TO",
+        value_delimiter = ' ',
+        // Parsed by `settings::load`: clap's error would print the value, and
+        // `TO` may hold credentials.
+        value_parser = secret_string
+    )]
+    pub(crate) mirrors: Vec<SecretString>,
+
     /// Print logs in json format to be parsable.
     #[clap(help_heading = "Options", long)]
     pub json_output: bool,
@@ -514,7 +637,8 @@ pub struct Args {
     ///
     /// Fallback to environment variable `GITHUB_TOKEN` if this option is not
     /// specified (which is also shown by clap's auto generated doc below), or
-    /// try environment variable `GH_TOKEN`, which is also used by `gh` cli.
+    /// try environment variable `GH_TOKEN`, which is also used by `gh` cli, if
+    /// that is not specified or is empty.
     ///
     /// If none of them are present, then binstall will try to extract github
     /// token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml`
@@ -523,6 +647,8 @@ pub struct Args {
         help_heading = "Options",
         long,
         env = "GITHUB_TOKEN",
+        // Otherwise `--help` prints the token.
+        hide_env_values = true,
         value_name = "TOKEN"
     )]
     pub(crate) github_token: Option<GithubToken>,
@@ -531,6 +657,10 @@ pub struct Args {
     ///
     /// The default is to verify signatures if they are available, but to allow
     /// unsigned packages as well.
+    ///
+    /// Packages of crates without signing information are accepted if they
+    /// were downloaded from a GitHub release and have a valid GitHub artifact
+    /// attestation from the repository.
     #[clap(help_heading = "Options", long)]
     pub(crate) only_signed: bool,
 
@@ -622,6 +752,37 @@ pub struct Args {
     pub(crate) markdown_help: bool,
 }
 
+/// Parse `--max-unpack-size`: bytes with an optional binary unit, or
+/// `unlimited`.
+fn parse_unpack_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("unlimited") {
+        return Ok(u64::MAX);
+    }
+
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kib" => 10,
+        "m" | "mib" => 20,
+        "g" | "gib" => 30,
+        "t" | "tib" => 40,
+        unit => {
+            return Err(format!(
+                "unknown unit `{unit}`, expected KiB, MiB, GiB or TiB"
+            ));
+        }
+    };
+    let num: u64 = num
+        .parse()
+        .map_err(|_| format!("`{s}` is not a size, such as `512MiB`"))?;
+
+    num.checked_mul(1 << shift)
+        .ok_or_else(|| format!("`{s}` is too large"))
+}
+
+/// `Debug` does not print the token: `Zeroizing`'s does not since 1.9.1.
 #[derive(Debug, Clone)]
 pub(crate) struct GithubToken(pub(crate) Zeroizing<Box<str>>);
 
@@ -727,9 +888,12 @@ impl Default for RateLimit {
     }
 }
 
+fn secret_string(value: &str) -> Result<SecretString, Infallible> {
+    Ok(SecretString::from_string(value.to_owned()))
+}
+
 /// Strategy for installing the package
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct StrategyWrapped(pub(crate) Strategy);
 
 impl StrategyWrapped {
@@ -930,15 +1094,13 @@ You cannot use --{feature_option} and specify multiple packages at the same time
             .exit()
     }
 
-    if opts.github_token.is_none()
-        && let Ok(github_token) = env::var("GH_TOKEN")
-    {
-        opts.github_token = Some(GithubToken(Zeroizing::new(github_token.into())));
-    }
-    match opts.github_token.as_ref() {
-        Some(token) if token.0.len() < 10 => opts.github_token = None,
-        _ => (),
-    }
+    opts.github_token = github_token(opts.github_token.take(), env::var("GH_TOKEN").ok());
+
+    // Not clap's `env`, so an empty or invalid value is ignored instead of
+    // failing every run (Cargo rejects it).
+    opts.http_timeout = opts
+        .http_timeout
+        .or_else(|| env::var("CARGO_HTTP_TIMEOUT").ok()?.parse().ok());
 
     let cli_overrides = PkgOverride {
         pkg_url: opts.pkg_url.take(),
@@ -965,6 +1127,16 @@ You cannot use --{feature_option} and specify multiple packages at the same time
     (opts, cli_overrides)
 }
 
+/// The first of `--github-token`/`GITHUB_TOKEN` and `GH_TOKEN` that can be a
+/// token: a `GITHUB_TOKEN` that is set but empty, as CI often does when the
+/// secret is missing, does not hide `GH_TOKEN`.
+fn github_token(token: Option<GithubToken>, gh_token: Option<String>) -> Option<GithubToken> {
+    token
+        .into_iter()
+        .chain(gh_token.map(|token| GithubToken(Zeroizing::new(token.into()))))
+        .find(|token| token.0.len() >= 10)
+}
+
 #[cfg(test)]
 mod test {
     use clap::FromArgMatches;
@@ -973,8 +1145,58 @@ mod test {
     use super::*;
 
     #[test]
+    fn mirror_value_is_not_printed() {
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "mirrors")
+            .unwrap();
+        assert!(arg.is_hide_env_values_set());
+        assert!(
+            !format!(
+                "{:?}",
+                Args::parse_from([
+                    "cargo-binstall",
+                    "--mirror",
+                    "a=https://u:secret-p@m/",
+                    "ripgrep"
+                ])
+            )
+            .contains("secret-p")
+        );
+    }
+
+    #[test]
     fn verify_cli() {
         Args::command().debug_assert()
+    }
+
+    #[test]
+    fn github_token_is_not_printed() {
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "github_token")
+            .unwrap();
+        assert!(arg.is_hide_env_values_set());
+
+        let token = GithubToken::from("ghp_secret-token");
+        assert!(!format!("{token:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn test_parse_unpack_size() {
+        assert_eq!(parse_unpack_size("0"), Ok(0));
+        assert_eq!(parse_unpack_size("1234"), Ok(1234));
+        assert_eq!(parse_unpack_size("512MiB"), Ok(512 << 20));
+        assert_eq!(parse_unpack_size("2 GiB"), Ok(2 << 30));
+        assert_eq!(parse_unpack_size("3g"), Ok(3 << 30));
+        assert_eq!(parse_unpack_size("1T"), Ok(1 << 40));
+        assert_eq!(parse_unpack_size("Unlimited"), Ok(u64::MAX));
+
+        for bad in ["", "MiB", "1.5GiB", "-1", "1PiB", "99999999999TiB"] {
+            assert!(parse_unpack_size(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1010,6 +1232,48 @@ mod test {
         .unwrap();
         assert!(args.no_default_features);
         assert!(args.all_features);
+    }
+
+    #[test]
+    fn gh_token_is_used_if_github_token_cannot_be_a_token() {
+        let token = |token: Option<&str>, gh_token: Option<&str>| {
+            github_token(token.map(GithubToken::from), gh_token.map(String::from))
+                .map(|token| token.0.to_string())
+        };
+        let (a, b) = ("ghp_aaaaaaaaaaaa", "ghp_bbbbbbbbbbbb");
+
+        assert_eq!(token(None, None), None);
+        assert_eq!(token(Some(a), None).as_deref(), Some(a));
+        assert_eq!(token(None, Some(b)).as_deref(), Some(b));
+        assert_eq!(token(Some(a), Some(b)).as_deref(), Some(a));
+
+        // Too short to be a token, e.g. `GITHUB_TOKEN=""`
+        assert_eq!(token(Some(""), Some(b)).as_deref(), Some(b));
+        assert_eq!(token(Some("x"), Some(b)).as_deref(), Some(b));
+        assert_eq!(token(Some(""), None), None);
+        assert_eq!(token(Some(a), Some("")).as_deref(), Some(a));
+        assert_eq!(token(None, Some("")), None);
+    }
+
+    #[test]
+    fn targets_are_comma_separated() {
+        let args = Args::try_parse_from([
+            "cargo-binstall",
+            "--targets",
+            "x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl",
+            "--target",
+            "aarch64-apple-darwin",
+            "ripgrep",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.targets.unwrap(),
+            [
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-musl",
+                "aarch64-apple-darwin"
+            ]
+        );
     }
 
     #[test]

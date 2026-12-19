@@ -1,15 +1,47 @@
-use std::fmt;
+use std::{
+    fmt, mem,
+    ops::{Deref, DerefMut},
+};
 
+#[cfg(feature = "json")]
+use binstalk_types::errors::ResultExt;
+use binstalk_types::{
+    SecretString,
+    errors::{Exn, Result},
+};
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
-use reqwest::Method;
+use futures_util::{Stream, StreamExt, TryFutureExt};
+use reqwest::{
+    Method,
+    header::{HeaderValue, InvalidHeaderValue},
+};
+use zeroize::Zeroizing;
 
-use super::{Client, Error, HttpError, StatusCode, Url, header};
+use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
 
 pub use reqwest::Body;
 
 #[cfg(feature = "json")]
 pub use serde_json::Error as JsonError;
+
+/// A header value for a secret, such as a token, to pass to
+/// [`RequestBuilder::sensitive_header`] for each request.
+///
+/// It isn't copied: its clones share the buffer of `value`, which is zeroed
+/// once the last one is dropped. It is also left out of `Debug` output.
+pub fn sensitive_header_value(mut value: SecretString) -> Result<HeaderValue, InvalidHeaderValue> {
+    sensitive_header(Zeroizing::new(mem::take(&mut **value).into_bytes()))
+}
+
+/// A sensitive header value, which keeps `value` without copying it and
+/// zeroes it once its last clone is dropped.
+pub(super) fn sensitive_header(
+    value: Zeroizing<Vec<u8>>,
+) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(value))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
 
 #[derive(Debug)]
 pub struct RequestBuilder {
@@ -39,6 +71,21 @@ impl RequestBuilder {
         }
     }
 
+    /// Set a header whose value is a secret, such as a token, best made
+    /// with [`sensitive_header_value`].
+    ///
+    /// Unlike with [`RequestBuilder::header`], the value is marked
+    /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
+    /// `Debug` output of the request and does not end up in logs, and it
+    /// isn't copied.
+    pub fn sensitive_header(self, key: impl AsRef<str>, mut value: HeaderValue) -> Self {
+        value.set_sensitive(true);
+        Self {
+            client: self.client,
+            inner: self.inner.header(key.as_ref(), value),
+        }
+    }
+
     pub fn body(self, body: impl Into<Body>) -> Self {
         Self {
             client: self.client,
@@ -46,13 +93,20 @@ impl RequestBuilder {
         }
     }
 
-    pub async fn send(self, error_for_status: bool) -> Result<Response, Error> {
-        let request = self.inner.build()?;
-        let method = request.method().clone();
-        Ok(Response {
-            inner: self.client.send_request(request, error_for_status).await?,
-            method,
-        })
+    pub fn send(self, error_for_status: bool) -> impl Future<Output = Result<Response>> {
+        let Self { client, inner } = self;
+        // Built here, so that the future holds the request and nothing of
+        // the builder it was built from.
+        let request = inner.build();
+
+        async move {
+            match request {
+                // Borrowed where it is: moving it out would keep room for
+                // it in the future twice.
+                Ok(ref request) => client.send_request(request, error_for_status).await,
+                Err(err) => Err(Exn::from(err)),
+            }
+        }
     }
 }
 
@@ -60,63 +114,61 @@ impl RequestBuilder {
 pub struct Response {
     inner: reqwest::Response,
     method: Method,
+    /// The url asked for, if the request was sent to a mirror instead: the
+    /// url of `inner` is then the mirror's.
+    asked_url: Option<Box<Url>>,
 }
 
 impl Response {
-    pub async fn bytes(self) -> Result<Bytes, Error> {
-        self.inner.bytes().await.map_err(Error::from)
+    pub(super) fn new(inner: reqwest::Response, method: Method, asked_url: Option<Url>) -> Self {
+        Self {
+            inner,
+            method,
+            asked_url: asked_url.map(Box::new),
+        }
+    }
+
+    pub fn bytes(self) -> impl Future<Output = Result<Bytes>> {
+        self.inner.bytes().map_err(Exn::from)
     }
 
     /// The next chunk of the body, or `None` once it has all been read.
-    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
-        self.inner.chunk().await.map_err(|err| {
-            Error::Http(Box::new(HttpError {
-                method: self.method.clone(),
-                url: self.inner.url().clone(),
-                err,
-            }))
-        })
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        match self.inner.chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(err) => Err(err.raise_http(&self.method, self.url())),
+        }
     }
 
-    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes, Error>> {
-        let url = Box::new(self.inner.url().clone());
+    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes>> {
+        let url = Box::new(self.url().clone());
         let method = self.method;
 
-        self.inner.bytes_stream().map(move |res| {
-            res.map_err(|err| {
-                Error::Http(Box::new(HttpError {
-                    method: method.clone(),
-                    url: Url::clone(&*url),
-                    err,
-                }))
-            })
-        })
+        self.inner
+            .bytes_stream()
+            .map(move |res| res.map_err(|err| err.raise_http(&method, &url)))
     }
 
     pub fn status(&self) -> StatusCode {
         self.inner.status()
     }
 
+    /// The url asked for, after the redirects followed, or as it was asked
+    /// for if it was sent to a mirror, whatever redirects it passed on.
     pub fn url(&self) -> &Url {
-        self.inner.url()
+        self.asked_url.as_deref().unwrap_or(self.inner.url())
     }
 
     pub fn method(&self) -> &Method {
         &self.method
     }
 
-    pub fn error_for_status_ref(&self) -> Result<&Self, Error> {
-        match self.inner.error_for_status_ref() {
-            Ok(_) => Ok(self),
-            Err(err) => Err(Error::Http(Box::new(HttpError {
-                method: self.method().clone(),
-                url: self.url().clone(),
-                err,
-            }))),
-        }
+    pub fn error_for_status_ref(&self) -> Result<&Self> {
+        HttpError::check_status(self.method(), self.url(), &self.inner)?;
+        Ok(self)
     }
 
-    pub fn error_for_status(self) -> Result<Self, Error> {
+    pub fn error_for_status(self) -> Result<Self> {
         match self.error_for_status_ref() {
             Ok(_) => Ok(self),
             Err(err) => Err(err),
@@ -128,11 +180,54 @@ impl Response {
     }
 
     #[cfg(feature = "json")]
-    pub async fn json<T>(self) -> Result<T, Error>
+    pub fn json<T>(self) -> impl Future<Output = Result<T>>
     where
         T: serde::de::DeserializeOwned,
     {
-        let bytes = self.error_for_status()?.bytes().await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        use futures_util::{FutureExt, future};
+
+        /// Not generic, so that reading the body is compiled once for
+        /// every `T`.
+        fn bytes_of_success(response: Response) -> impl Future<Output = Result<Bytes>> {
+            future::ready(response.error_for_status()).and_then(Response::bytes)
+        }
+
+        bytes_of_success(self).map(|bytes| {
+            serde_json::from_slice(&bytes?)
+                .or_raise_simple_msg("Failed to parse http response body as Json")
+        })
+    }
+}
+
+/// The response to a plain `GET` of a URL, with the [`Client`] that sent it,
+/// so that the request can be repeated.
+///
+/// Converts into a [`Download`](crate::download::Download) of its body,
+/// continued with `Range` requests to the URL if it breaks partway, like
+/// [`Download::new`](crate::download::Download::new).
+#[derive(Debug)]
+pub struct GetResponse {
+    pub(crate) client: Client,
+    pub(crate) url: Url,
+    pub(crate) response: Response,
+}
+
+impl GetResponse {
+    pub fn into_response(self) -> Response {
+        self.response
+    }
+}
+
+impl Deref for GetResponse {
+    type Target = Response;
+
+    fn deref(&self) -> &Response {
+        &self.response
+    }
+}
+
+impl DerefMut for GetResponse {
+    fn deref_mut(&mut self) -> &mut Response {
+        &mut self.response
     }
 }

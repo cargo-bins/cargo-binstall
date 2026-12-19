@@ -8,11 +8,13 @@
 use std::fmt;
 
 use binstalk_downloader::remote;
+use binstalk_types::errors::FrameExt;
+use futures_util::FutureExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tracing::debug;
 use url::Url;
 
-use super::{GhApiError, GhRelease, GhRepo, check_http_status_and_header};
+use super::{GhApiErrorExt, GhRelease, GhRepo, check_http_status_and_header};
 
 fn release_url(
     GhRelease {
@@ -36,8 +38,8 @@ pub enum ReleaseAssets {
     NotFound,
     /// The release has no assets, or it is a tag without a release.
     NoAssets,
-    /// The indices of the names that are listed. The list comes from a page
-    /// meant for people, not from an API, so it may not have every asset.
+    /// The indices of the names that are listed. github.com lists every
+    /// asset of the release on the page, so the others don't exist.
     Listed(Vec<usize>),
     /// The request failed, or the page doesn't look like an asset list:
     /// github.com may have changed it.
@@ -63,15 +65,15 @@ impl ReleaseAssetsPage {
     /// Only use it for a public repository, github.com answers 404 for a
     /// private one. The page is not documented, so anything unexpected
     /// gives [`ReleaseAssets::Unknown`] instead of hiding an asset.
-    pub async fn fetch(client: &remote::Client, release: &GhRelease) -> Self {
-        Self(fetch_release_assets(client, release).await)
+    pub fn fetch(client: &remote::Client, release: &GhRelease) -> impl Future<Output = Self> {
+        fetch_release_assets(client, release).map(Self)
     }
 
     /// Which of the asset `names` it lists.
     ///
-    /// The list comes from a page meant for people, so an asset missing from
-    /// it may still exist, and a listed one should be checked before it is
-    /// used.
+    /// github.com lists every asset of the release on the page, so one
+    /// missing from it doesn't exist. The page is meant for people, so a
+    /// listed one should still be checked before it is used.
     pub fn lists<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> ReleaseAssets {
         match &self.0 {
             Page::NotFound => ReleaseAssets::NotFound,
@@ -192,14 +194,15 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
     debug!("Getting release assets from: '{url}'");
 
     let response = client.get(url.clone()).send(false).await;
-    let html = match response
-        .map_err(GhApiError::from)
-        .and_then(check_http_status_and_header)
-    {
+    let html = match response.and_then(check_http_status_and_header) {
         Ok(response) => response.bytes().await,
-        Err(GhApiError::NotFound) => return Page::NotFound,
+        // A mirror may 404 a page it doesn't serve.
+        Err(err) if err.is_not_found() && !client.is_mirrored(&url) => return Page::NotFound,
         Err(err) => {
-            debug!("Failed to get release assets from {url}: {err}");
+            debug!(
+                "Failed to get release assets from {url}: {}",
+                err.display_chain()
+            );
             return Page::Unknown;
         }
     };
@@ -207,7 +210,10 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
         // Without a copy, the response is not shared.
         Ok(html) => String::from_utf8(html.into()),
         Err(err) => {
-            debug!("Failed to get release assets from {url}: {err}");
+            debug!(
+                "Failed to get release assets from {url}: {}",
+                err.display_chain()
+            );
             return Page::Unknown;
         }
     };
@@ -226,6 +232,7 @@ async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> P
 
 #[cfg(test)]
 mod test {
+    use binstalk_downloader::test_server::client_with_404_mirror;
     use compact_str::CompactString;
 
     use super::*;
@@ -503,5 +510,23 @@ mod test {
             )
             .is_none()
         );
+    }
+
+    /// A 404 from a mirror doesn't mean the release is missing.
+    #[tokio::test]
+    async fn test_mirror_404_is_unknown() {
+        let release = GhRelease {
+            repo: GhRepo {
+                owner: CompactString::const_new("o"),
+                repo: CompactString::const_new("r"),
+            },
+            tag: CompactString::const_new("v1"),
+        };
+        let page = ReleaseAssetsPage::fetch(
+            &client_with_404_mirror(&["https://github.com/"]).await,
+            &release,
+        )
+        .await;
+        assert_eq!(page.lists(["a.tgz"]), ReleaseAssets::Unknown);
     }
 }

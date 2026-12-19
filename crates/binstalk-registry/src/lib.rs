@@ -1,25 +1,19 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::{fmt, io, str::FromStr, sync::Arc, time::Duration};
+use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 
-use base16::DecodeError as Base16DecodeError;
-use binstalk_downloader::{
-    download::DownloadError,
-    remote::{Client, Error as RemoteError},
-};
+use binstalk_downloader::remote::Client;
 use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
+    errors::{Message, Result},
     maybe_owned::MaybeOwned,
+    message, redact_url,
 };
-use cargo_toml_workspace::cargo_toml::{Error as CargoTomlError, Manifest};
+use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::CompactString;
-use leon::{ParseError, RenderError};
-use miette::Diagnostic;
 use semver::VersionReq;
-use serde_json::Error as JsonError;
 use thiserror::Error as ThisError;
-use tokio::task;
 use url::{ParseError as UrlParseError, Url};
 
 mod auth;
@@ -33,6 +27,7 @@ mod vfs;
 mod visitor;
 
 mod common;
+pub use common::MatchedCrate;
 use common::*;
 
 mod publish_age;
@@ -51,88 +46,27 @@ pub use crates_io_registry::fetch_crate_cratesio_api;
 mod sparse_registry;
 pub use sparse_registry::SparseRegistry;
 
-#[derive(Debug, ThisError, Diagnostic)]
-#[diagnostic(severity(error), code(binstall::cargo_registry))]
-#[non_exhaustive]
-pub enum RegistryError {
-    #[error(transparent)]
-    Remote(#[from] RemoteError),
-
-    #[error("{0} is not found")]
-    #[diagnostic(help(
-        "Check that the crate name you provided is correct.\nYou can also search for a matching crate at: https://lib.rs/search?q={0}"
-    ))]
-    NotFound(CompactString),
-
-    #[error(transparent)]
-    Json(#[from] JsonError),
-
-    #[error("Failed to parse dl config: {0}")]
-    ParseDlConfig(#[from] ParseError),
-
-    #[error("Failed to render dl config: {0}")]
-    RenderDlConfig(#[from] RenderError),
-
-    #[error("Failed to parse checksum encoded in hex: {0}")]
-    InvalidHex(#[from] Base16DecodeError),
-
-    #[error("Expected checksum `{expected}`, actual checksum `{actual}`")]
-    UnmatchedChecksum {
-        expected: Box<str>,
-        actual: Box<str>,
-    },
-
-    #[error("no version matching requirement '{req}'")]
-    VersionMismatch { req: semver::VersionReq },
-
-    #[error(
-        "every version matching requirement '{req}' is newer than min-publish-age, the latest one {version} was published at {pubtime}"
-    )]
-    #[diagnostic(help("Wait until the version is old enough, or lower the min-publish-age."))]
-    TooNew {
-        req: semver::VersionReq,
-        version: CompactString,
-        pubtime: CompactString,
-    },
-
-    #[error("Failed to parse cargo manifest: {0}")]
-    #[diagnostic(help("If you used --manifest-path, check the Cargo.toml syntax."))]
-    CargoManifest(#[from] Box<CargoTomlError>),
-
-    #[error("Failed to parse url: {0}")]
-    UrlParse(#[from] UrlParseError),
-
-    #[error(transparent)]
-    Download(#[from] DownloadError),
-
-    #[error("I/O Error: {0}")]
-    Io(#[from] io::Error),
-
-    #[error(transparent)]
-    TaskJoinError(#[from] task::JoinError),
-
-    #[cfg(feature = "git")]
-    #[error("Failed to shallow clone git repository: {0}")]
-    GitError(#[from] GitError),
-
-    #[error("registry requires authentication: {0}")]
-    #[diagnostic(help(
-        "Configure Cargo credentials for this registry, for example with `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN` when `cargo:token` is active."
-    ))]
-    AuthenticationRequired(Box<Url>),
-
-    #[error("failed to get a token for registry {registry}")]
-    CredentialProvider {
-        registry: CompactString,
-        #[source]
-        source: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>,
-    },
+fn not_found(crate_name: &str) -> Message {
+    message!("{crate_name} is not found").with_help(format!(
+        "Check that the crate name you provided is correct.
+You can also search for a matching crate at: https://lib.rs/search?q={crate_name}"
+    ))
 }
 
-impl From<CargoTomlError> for RegistryError {
-    fn from(e: CargoTomlError) -> Self {
-        Self::from(Box::new(e))
-    }
+/// Without the credentials `url` may have.
+fn auth_required(url: &Url) -> Message {
+    message!(
+        "registry requires authentication: {}",
+        redact_url(url.as_str())
+    )
+    .with_help(
+        "Configure Cargo credentials for this registry, for example with `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN` when `cargo:token` is active.",
+    )
+}
+
+fn cargo_manifest_error() -> Message {
+    message!("Failed to parse cargo manifest")
+        .with_help("If you used --manifest-path, check the Cargo.toml syntax.")
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +117,20 @@ impl Registry {
         )))
     }
 
+    /// Share cargo's clones of git indexes in `cargo_home` instead of
+    /// cloning the index again on every run, see
+    /// [`GitRegistry::with_cargo_home`].
+    ///
+    /// Does nothing for a sparse registry.
+    #[cfg_attr(not(feature = "git"), allow(unused_variables))]
+    pub fn with_cargo_home(self, cargo_home: impl Into<std::path::PathBuf>) -> Self {
+        match self {
+            #[cfg(feature = "git")]
+            Self::Git(registry) => Self::Git(registry.with_cargo_home(cargo_home)),
+            registry => registry,
+        }
+    }
+
     fn from_str_inner(s: &str) -> Result<Self, InvalidRegistryErrorInner> {
         if let Some(s) = s.strip_prefix("sparse+") {
             let url = Url::parse(s.trim_end_matches('/'))?;
@@ -201,7 +149,7 @@ impl Registry {
             #[cfg(feature = "git")]
             {
                 let url = GitUrl::from_str(s).map_err(Box::new)?;
-                Ok(Self::Git(GitRegistry::new(url)))
+                Ok(Self::Git(GitRegistry::from_index_str(url, s)))
             }
         }
     }
@@ -211,14 +159,13 @@ impl Registry {
     ///
     /// Returns the manifest along with the publish time (RFC 3339) of the
     /// matched version, if the registry index records it.
-    pub async fn fetch_crate_matched(
+    pub fn fetch_crate_matched(
         &self,
         client: Client,
         crate_name: &str,
         version_req: &VersionReq,
-    ) -> Result<(Manifest<Meta>, Option<CompactString>), RegistryError> {
+    ) -> impl Future<Output = Result<(Manifest<Meta>, Option<CompactString>)>> {
         self.fetch_crate_matched_with_auth(client, None, crate_name, version_req, None)
-            .await
     }
 
     pub(crate) async fn fetch_crate_matched_with_auth(
@@ -228,17 +175,44 @@ impl Registry {
         crate_name: &str,
         version_req: &VersionReq,
         min_publish_age: Option<Duration>,
-    ) -> Result<(Manifest<Meta>, Option<CompactString>), RegistryError> {
+    ) -> Result<(Manifest<Meta>, Option<CompactString>)> {
+        let matched = self
+            .find_crate_matched_with_auth(client, auth, crate_name, version_req, min_publish_age)
+            .await?;
+        let pubtime = matched.pubtime().map(CompactString::from);
+
+        Ok((matched.fetch_manifest().await?, pubtime))
+    }
+
+    /// Find the latest version of `crate_name` matching `version_req`,
+    /// without downloading the crate.
+    pub fn find_crate_matched(
+        &self,
+        client: Client,
+        crate_name: &str,
+        version_req: &VersionReq,
+    ) -> impl Future<Output = Result<MatchedCrate>> {
+        self.find_crate_matched_with_auth(client, None, crate_name, version_req, None)
+    }
+
+    pub(crate) async fn find_crate_matched_with_auth(
+        &self,
+        client: Client,
+        auth: Option<&RegistryAuth>,
+        crate_name: &str,
+        version_req: &VersionReq,
+        min_publish_age: Option<Duration>,
+    ) -> Result<MatchedCrate> {
         match self {
             Self::Sparse(sparse_registry) => {
                 sparse_registry
-                    .fetch_crate_matched(client, auth, crate_name, version_req, min_publish_age)
+                    .find_crate_matched(client, auth, crate_name, version_req, min_publish_age)
                     .await
             }
             #[cfg(feature = "git")]
             Self::Git(git_registry) => {
                 git_registry
-                    .fetch_crate_matched(client, auth, crate_name, version_req, min_publish_age)
+                    .find_crate_matched(client, auth, crate_name, version_req, min_publish_age)
                     .await
             }
         }
@@ -249,7 +223,7 @@ impl Registry {
         match self {
             #[cfg(feature = "git")]
             Registry::Git(registry) => {
-                Url::parse(&registry.url().to_string()).map(MaybeOwned::Owned)
+                Url::parse(&registry.url().unredacted().to_string()).map(MaybeOwned::Owned)
             }
             Registry::Sparse(registry) => Ok(MaybeOwned::Borrowed(registry.url())),
         }
@@ -271,17 +245,14 @@ impl Registry {
             | ("https://github.com/rust-lang/crates.io-index", SourceType::Registry) => {
                 CrateSource::cratesio_registry()
             }
-            _ => CrateSource {
-                source_type,
-                url: MaybeOwned::Owned(registry.into_owned()),
-            },
+            _ => CrateSource::new(source_type, registry.into_owned()),
         })
     }
 
     pub fn cargo_install_index_arg(&self) -> String {
         match self {
             #[cfg(feature = "git")]
-            Registry::Git(registry) => registry.url().to_string(),
+            Registry::Git(registry) => registry.url().unredacted().to_string(),
             // Cargo requires a sparse index url to end with `/`, and passes
             // it so to credential providers.
             Registry::Sparse(registry) => {
@@ -318,12 +289,56 @@ impl FromStr for Registry {
 mod test {
     use std::num::NonZeroU16;
 
-    use toml_edit::ser::to_string;
+    use toml::to_string;
+
+    use binstalk_types::SecretString;
 
     use super::*;
 
-    /// Mark this as an async fn so that you won't accidentally use it in
-    /// sync context.
+    /// The token must not show up in the `Debug` of the request, which is
+    /// what logs print.
+    #[tokio::test]
+    async fn apply_auth_hides_token() {
+        let auth =
+            RegistryAuth::new(None, SecretString::from_string("fake-secret".into())).unwrap();
+        let url = Url::parse("https://example.com/").unwrap();
+        let request = apply_auth(
+            create_client().get(url.clone()),
+            Some(&auth),
+            &url,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!format!("{request:?}").contains("fake-secret"));
+    }
+
+    #[tokio::test]
+    async fn registry_auth_needs_a_valid_header() {
+        let auth = |token: &str| RegistryAuth::new(None, SecretString::from_string(token.into()));
+        let url = Url::parse("https://example.com/").unwrap();
+        assert_eq!(
+            auth("Bearer t")
+                .unwrap()
+                .header(&url, Vec::new())
+                .await
+                .unwrap(),
+            "Bearer t"
+        );
+        assert!(auth("").is_none());
+        assert!(auth("a\nb").is_none());
+    }
+
+    #[test]
+    fn authentication_required_hides_credentials() {
+        let url = Url::parse("https://user:fake-secret@example.com/index/config.json").unwrap();
+        let err = auth_required(&url);
+        assert_eq!(
+            err.to_string(),
+            "registry requires authentication: https://<redacted>@example.com/index/config.json"
+        );
+    }
+
     fn create_client() -> Client {
         Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
@@ -387,10 +402,10 @@ mod test {
     /// in CI, nearly all of the unit tests' time, and is a network flake
     /// risk; the git registry code path is the same for a local index.
     #[cfg(feature = "git")]
-    fn create_local_git_index() -> tempfile::TempDir {
+    fn create_local_git_index() -> binstalk_types::TempDir {
         use std::{fs, process::Command};
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path();
 
         fs::write(
@@ -476,6 +491,19 @@ mod test {
 
     #[cfg(feature = "git")]
     #[test]
+    fn test_git_registry_cargo_install_index_arg_keeps_password() {
+        for index in [
+            "https://user:secret@example.com/index.git",
+            "https://token@example.com/index.git",
+            "https://github.com/rust-lang/crates.io-index",
+        ] {
+            let registry: Registry = index.parse().unwrap();
+            assert_eq!(registry.cargo_install_index_arg(), index);
+        }
+    }
+
+    #[cfg(feature = "git")]
+    #[test]
     fn test_git_registry_crate_source() {
         let registry: Registry = "file:///tmp/index".parse().unwrap();
         let source = registry.crate_source().unwrap();
@@ -497,5 +525,24 @@ mod test {
             source.url.as_str(),
             CrateSource::cratesio_registry().url.as_str()
         );
+
+        let registry: Registry = "https://ghp_token:secret@example.com/index.git"
+            .parse()
+            .unwrap();
+        let source = registry.crate_source().unwrap();
+        assert_eq!(source.url.as_str(), "https://example.com/index.git");
+    }
+
+    #[test]
+    fn test_sparse_registry_crate_source_has_no_credentials() {
+        let registry: Registry = "sparse+https://user:secret@example.com/index/"
+            .parse()
+            .unwrap();
+        let source = registry.crate_source().unwrap();
+        assert!(
+            matches!(source.source_type, SourceType::Sparse),
+            "{source:?}"
+        );
+        assert_eq!(source.url.as_str(), "https://example.com/index");
     }
 }

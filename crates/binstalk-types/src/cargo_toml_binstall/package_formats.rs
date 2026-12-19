@@ -3,7 +3,7 @@ use strum_macros::{Display, EnumIter, EnumString};
 
 /// Binary format enumeration
 #[derive(
-    Debug, Display, Copy, Clone, Eq, PartialEq, Serialize, Deserialize, EnumString, EnumIter,
+    Debug, Display, Copy, Clone, Eq, PartialEq, Hash, Serialize, Deserialize, EnumString, EnumIter,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(ascii_case_insensitive)]
@@ -66,6 +66,10 @@ impl PkgFmt {
             PkgFmtDecomposed::Bin | PkgFmtDecomposed::CompressedBin(_)
         )
     }
+
+    /// The name the binary of a [single file](Self::is_single_file) download
+    /// is extracted as, since the download holds no name.
+    pub const SINGLE_FILE_NAME: &str = "bin";
 
     /// List of possible file extensions for the format
     /// (with prefix `.`).

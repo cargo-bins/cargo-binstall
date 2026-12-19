@@ -88,6 +88,11 @@ pub fn find(target: &str) -> Option<&'static Probe> {
 }
 
 impl Probe {
+    /// The ELF machine (`e_machine`) of this target.
+    pub(crate) fn e_machine(&self) -> u16 {
+        self.spec.e_machine
+    }
+
     /// The synthesized dynamically-linked probe executable.
     pub fn synthesize(&self) -> Vec<u8> {
         elf::synthesize(&self.spec, true)
@@ -106,8 +111,8 @@ impl Probe {
     /// execute this architecture and that the dynamic loader of this
     /// target's libc is present and working — i.e. dynamically-linked
     /// binaries for this target run here.
-    pub async fn run(&self) -> ProbeResult {
-        self.exec(self.synthesize()).await
+    pub fn run(&self) -> impl Future<Output = ProbeResult> {
+        self.exec(self.synthesize())
     }
 
     /// Run the static probe executable.
@@ -122,8 +127,8 @@ impl Probe {
     /// mode (e.g. ia32 on x86_64, aarch32 on arm64), or through a
     /// binfmt handler. That is the requirement for *statically*
     /// linked binaries, which Rust musl artifacts typically are.
-    pub async fn run_static(&self) -> ProbeResult {
-        self.exec(self.synthesize_static()).await
+    pub fn run_static(&self) -> impl Future<Output = ProbeResult> {
+        self.exec(self.synthesize_static())
     }
 
     async fn exec(&self, executable: Vec<u8>) -> ProbeResult {
@@ -261,16 +266,22 @@ async fn exec_from_memfd(target: &str, executable: &[u8]) -> Option<io::Result<O
 /// was tested.
 async fn exec_from_tempdir(target: &str, executable: Vec<u8>) -> io::Result<io::Result<Output>> {
     let progdir = tempfile::tempdir()?;
-    let prog = progdir.path().join(target);
+    let res = exec_from(&progdir.path().join(target), executable).await;
+    // Removing it is blocking I/O.
+    let _ = tokio::task::spawn_blocking(move || drop(progdir)).await;
+    res
+}
 
+/// Write `executable` to `prog` and run it, see [`exec_from_tempdir`].
+async fn exec_from(prog: &Path, executable: Vec<u8>) -> io::Result<io::Result<Output>> {
     let spawned = {
         let _guard = EXEC_LOCK.write().await;
 
         // `tokio::fs` runs these on the blocking pool, and closes the
         // file before returning, so the spawn below can't race with our
         // own write fd.
-        fs::write(&prog, executable).await?;
-        fs::set_permissions(&prog, Permissions::from_mode(0o755)).await?;
+        fs::write(prog, executable).await?;
+        fs::set_permissions(prog, Permissions::from_mode(0o755)).await?;
 
         // The lock does not cover forks performed elsewhere in the
         // process, so a residual ETXTBSY is still possible; it resolves
@@ -278,7 +289,7 @@ async fn exec_from_tempdir(target: &str, executable: Vec<u8>) -> io::Result<io::
         // Memfd probes don't need this, as `EXEC_LOCK` explains.
         let mut attempts = 0;
         loop {
-            match spawn(&prog) {
+            match spawn(prog) {
                 // ETXTBSY
                 Err(err) if err.raw_os_error() == Some(26) && attempts < 10 => {
                     attempts += 1;
