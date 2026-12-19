@@ -150,6 +150,7 @@ pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
     };
     let modes = read_zip(reader, &mut extractor).await?;
     let Extractor { fs, outputs, .. } = extractor;
+    debug_assert_eq!(outputs.len(), modes.len());
 
     // The archive is valid, now extract what had to wait for it.
     for (output, mode) in outputs.into_iter().zip(modes) {

@@ -1,6 +1,6 @@
 //! Drive an [`ExtractFs`] from async code.
 
-use std::io;
+use std::io::{self, BufRead};
 
 use binstalk_types::{
     errors::{IntoExn, Result, bail},
@@ -75,12 +75,28 @@ impl Op {
     }
 
     fn run(self, fs: &mut impl ExtractFs) -> io::Result<()> {
-        match self {
-            Self::Dir(name) => fs.create_dir(&name),
-            Self::Symlink(name, target) => fs.symlink(&name, &target),
-            Self::File(name, data) => fs.write_file(&name, &mut &*data),
-            Self::Stream(name, rx) => fs.write_file(&name, &mut StreamReadable::new(rx)),
+        let (name, at_end) = match self {
+            Self::Dir(name) => return fs.create_dir(&name),
+            Self::Symlink(name, target) => return fs.symlink(&name, &target),
+            Self::File(name, data) => {
+                let mut content = &*data;
+                fs.write_file(&name, &mut content)?;
+                (name, content.is_empty())
+            }
+            Self::Stream(name, rx) => {
+                let mut content = StreamReadable::new(rx);
+                fs.write_file(&name, &mut content)?;
+                (name, content.fill_buf()?.is_empty())
+            }
+        };
+        if !at_end {
+            // Or the rest of the archive would be skipped without an error.
+            return Err(io::Error::other(format!(
+                "{} was not written to its end",
+                name.as_path().display()
+            )));
         }
+        Ok(())
     }
 }
 
@@ -220,8 +236,8 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
     async fn read_chunk(&mut self, content: &mut (impl AsyncRead + Unpin)) -> Result<Bytes> {
         let buf = &mut self.buf;
         if buf.capacity() < CHUNK {
-            // The old buffer is reused if all that was split off it is
-            // dropped by now.
+            // Reuses the old buffer only if all that was split off it is
+            // dropped by now, which is rare, so this mostly allocates.
             buf.reserve(BUF);
         }
         let mut len = 0;
@@ -289,6 +305,46 @@ mod tests {
 
         fn hard_link(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
             unreachable!()
+        }
+    }
+
+    /// Reads only the start of each file.
+    #[derive(Debug)]
+    struct HeadFs;
+
+    impl ExtractFs for HeadFs {
+        fn create_dir(&mut self, _: &EntryName) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_file(&mut self, _: &EntryName, content: &mut dyn io::Read) -> io::Result<()> {
+            content.read_exact(&mut [0; 10])?;
+            Ok(())
+        }
+
+        fn symlink(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn hard_link(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn files_not_written_to_their_end_are_an_error() {
+        for size in [100, 3 * CHUNK] {
+            let mut fs = AsyncFs::new(HeadFs);
+            let res = fs.write_file(name("f"), &*data(size)).await;
+            let res = match res {
+                Ok(()) => fs.create_dir(name("d")).await,
+                err => err,
+            };
+            let err = fs.finish(res).await.unwrap_err();
+            assert!(
+                err.to_string().contains("f was not written to its end"),
+                "{err}"
+            );
         }
     }
 
