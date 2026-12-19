@@ -633,7 +633,8 @@ mod tests {
 
     #[test]
     fn entries_kept_until_the_central_directory_are_bounded() {
-        // Directories, which hold nothing, count too.
+        // Directories, which hold nothing, count too: each takes more than
+        // 64 bytes.
         let entries: Vec<_> = (0..MAX_HELD / 64)
             .map(|n| TestEntry::dir(&format!("{n}/")))
             .collect();

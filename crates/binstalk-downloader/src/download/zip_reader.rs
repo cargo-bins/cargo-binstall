@@ -45,9 +45,9 @@ use super::{TooManyFiles, extract_fs::ExtractDir};
 /// The longest symlink target, `PATH_MAX` on Linux (it is 1024 on macOS).
 pub(super) const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
 
-/// How much memory what is kept of the entries until the central directory
-/// may take, with the entries held, so that a small archive of many entries,
-/// each up to [`MAX_LINK_TARGET`], cannot exhaust it.
+/// About how much memory the entries kept until the central directory may
+/// take, held contents included, so that a small archive of many entries
+/// cannot exhaust it.
 pub(super) const MAX_HELD: usize = if cfg!(test) {
     1 << 21 // 2 MiB, more than ExtractDir::MAX_FILES empty files take
 } else {
