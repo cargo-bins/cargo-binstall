@@ -90,7 +90,9 @@ fn registry_names(
             .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix("_INDEX")?;
-        // As cargo names it in the environment.
+        // Cargo writes `-` as `_` in the environment, so the name may have
+        // had either: the names from the config come first, and the lookups
+        // in the environment normalize both alike.
         Some(CompactString::from(
             name.to_ascii_lowercase().replace('_', "-"),
         ))

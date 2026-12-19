@@ -13,7 +13,7 @@ use binstalk_manifests::{
     cargo_config::{Config as CargoConfig, CredentialProvider as ProviderConfig},
     cargo_credentials::Credentials,
 };
-use binstalk_types::{SecretString, redact_url};
+use binstalk_types::{SecretString, errors::FrameExt, redact_url};
 use compact_str::CompactString;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -159,9 +159,14 @@ fn resolve_cargo_token(
 
     // Not the error itself: a TOML error quotes the line, which may hold a
     // token.
-    let credentials = Credentials::load_from_home(cargo_home).map_err(|_| {
+    // The kind of an IO error is safe to show.
+    let credentials = Credentials::load_from_home(cargo_home).map_err(|err| {
+        let kind = err
+            .find::<io::Error>()
+            .map(|err| format!(": {}", err.kind()))
+            .unwrap_or_default();
         format!(
-            "failed to load cargo credentials (`credentials.toml` or `credentials`) in `{}`",
+            "failed to load cargo credentials (`credentials.toml` or `credentials`) in `{}`{kind}",
             cargo_home.display()
         )
     })?;
@@ -340,6 +345,12 @@ fn parse_credential_response(line: &str) -> io::Result<ProcessOutcome> {
     }
 }
 
+/// Whether `line` was cut short by the limit of `reader`: a line of exactly
+/// the limit, newline included, is whole.
+fn is_cut_short<R>(reader: &io::Take<R>, line: &str) -> bool {
+    reader.limit() == 0 && !line.ends_with('\n')
+}
+
 fn talk_to_credential_process(
     child: &mut Child,
     program: &str,
@@ -355,7 +366,7 @@ fn talk_to_credential_process(
     if stdout.read_line(&mut line)? == 0 {
         return Err(protocol_error("exited without sending its hello"));
     }
-    if stdout.limit() == 0 {
+    if is_cut_short(&stdout, &line) {
         return Err(protocol_error("its hello is too long"));
     }
     let hello: Value = serde_json::from_str(&line)
@@ -385,7 +396,7 @@ fn talk_to_credential_process(
     if stdout.read_line(&mut line)? == 0 {
         return Err(protocol_error("exited without sending a response"));
     }
-    if stdout.limit() == 0 {
+    if is_cut_short(&stdout, &line) {
         return Err(protocol_error("its response is too long"));
     }
     let outcome = parse_credential_response(&line)?;
@@ -612,9 +623,12 @@ impl CargoCredentialProviders {
 
 /// The name of the registry whose index is `index`, found like cargo does
 /// for `--index`: from `CARGO_REGISTRIES_<NAME>_INDEX`, else from
-/// `registries.<name>.index` (not `replace-with`). `None` if no registry has
-/// it, or several do.
-fn registry_name_for_index(cargo_config: &CargoConfig, index: &Registry) -> Option<CompactString> {
+/// `registries.<name>.index` (not `replace-with`). `Ok(None)` if no registry
+/// has it, the names of the registries if several do.
+fn registry_name_for_index(
+    cargo_config: &CargoConfig,
+    index: &Registry,
+) -> Result<Option<CompactString>, Vec<CompactString>> {
     let index = index.cargo_install_index_arg();
     let same_index = |url: &str| {
         url.parse::<Registry>()
@@ -641,18 +655,28 @@ fn registry_name_for_index(cargo_config: &CargoConfig, index: &Registry) -> Opti
             .collect();
     }
 
-    match &names[..] {
-        [] => None,
-        [name] => Some(name.clone()),
-        _ => {
-            // Cargo refuses to guess here too.
-            warn!(
-                "Multiple registries are configured with index {}: {}; using none of their credential providers",
-                redact_url(&index),
-                names.join(", ")
-            );
-            None
-        }
+    match names.len() {
+        0 => Ok(None),
+        1 => Ok(names.pop()),
+        _ => Err(names),
+    }
+}
+
+/// The provider for `--index` when several registries have that index:
+/// like cargo, it refuses to pick one, once a token is needed.
+struct AmbiguousIndex {
+    index_url: String,
+    names: Vec<CompactString>,
+}
+
+impl CredentialProvider for AmbiguousIndex {
+    fn get_token(&self, _: &[String]) -> Result<Option<SecretString>, CredentialProviderError> {
+        Err(format!(
+            "multiple registries are configured with index `{}`: {}",
+            redact_url(&self.index_url),
+            self.names.join(", ")
+        )
+        .into())
     }
 }
 
@@ -678,7 +702,18 @@ pub(crate) fn resolve_index_auth(
     cargo_home: &Path,
     index: &Registry,
 ) -> RegistryAuth {
-    let registry_name = registry_name_for_index(cargo_config, index);
+    let registry_name = match registry_name_for_index(cargo_config, index) {
+        Ok(registry_name) => registry_name,
+        Err(names) => {
+            return RegistryAuth::with_provider(
+                None,
+                Arc::new(AmbiguousIndex {
+                    index_url: index.cargo_install_index_arg(),
+                    names,
+                }),
+            );
+        }
+    };
     RegistryAuth::with_provider(
         registry_name.clone(),
         CargoCredentialProviders::shared(
@@ -1172,7 +1207,10 @@ index = "sparse+https://twin.example.com/index/"
 index = "sparse+https://twin.example.com/index/"
             "#,
         );
-        let name = |index: &str| registry_name_for_index(&config, &index.parse().unwrap());
+        let name = |index: &str| {
+            registry_name_for_index(&config, &index.parse().unwrap())
+                .unwrap_or_else(|names| panic!("several registries: {names:?}"))
+        };
 
         // Also without the trailing `/`.
         assert_eq!(
@@ -1181,7 +1219,19 @@ index = "sparse+https://twin.example.com/index/"
         );
         assert_eq!(name("sparse+https://other.example.com/index/"), None);
         // Cargo refuses to pick one.
-        assert_eq!(name("sparse+https://twin.example.com/index/"), None);
+        let twin: Registry = "sparse+https://twin.example.com/index/".parse().unwrap();
+        assert_eq!(
+            registry_name_for_index(&config, &twin),
+            Err(vec!["twin-a".into(), "twin-b".into()])
+        );
+        let err = AmbiguousIndex {
+            index_url: twin.cargo_install_index_arg(),
+            names: vec!["twin-a".into(), "twin-b".into()],
+        }
+        .get_token(&[])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("twin-a, twin-b"), "{err}");
 
         // The environment comes first.
         let _env = EnvVar::set(
@@ -1421,6 +1471,35 @@ credential-provider = ["{}", "--account", "test"]
             .unwrap_err();
 
             assert!(err.to_string().contains("too long"), "{err}");
+        }
+
+        #[test]
+        fn test_get_token_accepts_line_of_max_len() {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let tempdir = TempDir::new().unwrap();
+            let provider = tempdir.path().join("provider");
+            // `{"v":[1]}`, then spaces, then a newline: exactly the limit.
+            let padding = MAX_MESSAGE_LEN - 10;
+            fs::write(
+                &provider,
+                format!(
+                    "#!/bin/sh\nprintf '{{\"v\":[1]}}'\nhead -c {padding} /dev/zero | tr '\\0' ' '\necho\nread -r request\necho '{TOKEN_RESPONSE}'\nread -r _ || exit 0\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let token = get_token(
+                &format!(
+                    "[registries.private-registry]\ncredential-provider = '{}'",
+                    provider.display()
+                ),
+                tempdir.path(),
+            )
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(&token[..], "process-token");
         }
 
         #[test]
