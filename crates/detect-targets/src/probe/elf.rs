@@ -106,14 +106,18 @@ pub(crate) struct ElfSpec {
 /// `with_interp`.
 ///
 /// Panics if `spec` has a longer stub or interpreter path than the
-/// table's, or if the probe doesn't fit below [`RW_BIAS`] (only possible
-/// with thousands of versions).
+/// table's, or if the probe doesn't fit below [`RW_BIAS`]: keeping
+/// `glibc_versions` to a few thousand bytes is the caller's obligation,
+/// checked after the fact.
 pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
     assert!(
         with_interp || glibc_versions.is_empty(),
         "versions need a loader"
     );
-    assert!(spec.stub.len() <= MAX_STUB && spec.interp.len() <= MAX_INTERP);
+    assert!(
+        spec.stub.len() <= MAX_STUB && spec.interp.len() <= MAX_INTERP,
+        "the spec must fit the template"
+    );
 
     let l = Layout::of(spec.class);
     let mut buf = template(spec.class, spec.endian).to_vec();
@@ -135,6 +139,8 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
         need_glibc(&mut buf, spec, glibc_versions);
     }
 
+    // Also bounds the version count (each takes at least 18 bytes) well
+    // below the 15-bit version indices.
     assert!(buf.len() <= RW_BIAS, "the probe must fit below RW_BIAS");
     buf
 }
@@ -148,11 +154,11 @@ fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
 
     // The initial NUL, then NUL-terminated names.
     let strtab = buf.len();
-    buf.push(0);
+    buf.extend_from_slice(&[0]); // Not `push`, which costs more code.
     let mut add_name = |name: &str| {
         let offset = buf.len() - strtab;
         buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
+        buf.extend_from_slice(&[0]);
         offset
     };
     let libc = add_name(LIBC);
