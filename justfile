@@ -182,7 +182,7 @@ cflags-thumb := if thumb == "" { ""
 # leaves C functions alone either way.
 cflags-lld := if glibc-sysroot-build != "" { " -fno-lto --sysroot=" + glibc-sysroot
     } else if musl-lld-build != "" { " -fno-lto -fno-addrsig"
-    } else if macos-lld-build != "" { " -fno-lto"
+    } else if macos-lld-build != "" { ""
     } else { "" }
 cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld
 cargo-env := if release-buildstd == "" { "" } else {
