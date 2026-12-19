@@ -512,9 +512,10 @@ jobs:
           LIBC: ${{ matrix.libc }}
         run: |
           set -exuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-binfmt
           if [ "$LIBC" = sysroot ]; then
-            sudo apt-get update
-            sudo apt-get install -y qemu-user-binfmt libc6-arm64-cross
+            sudo apt-get install -y libc6-arm64-cross
             echo QEMU_LD_PREFIX=/usr/aarch64-linux-gnu >> "$GITHUB_ENV"
           else
             sudo dpkg --add-architecture arm64
@@ -525,8 +526,9 @@ jobs:
             sudo apt-get update
             # Both architectures of a library need the same version, and the
             # runner image can have newer ones than the arm64 archive.
-            sudo apt-get install -y --allow-downgrades qemu-user-binfmt libc6:arm64
+            sudo apt-get install -y --allow-downgrades libc6:arm64
           fi
+          ls /proc/sys/fs/binfmt_misc/qemu-aarch64
 
       # An aarch64 glibc binary on an x86_64 host, run by qemu-user through
       # binfmt_misc: only aarch64's loader can tell whether it has the
