@@ -487,6 +487,146 @@ jobs:
             --mount src="$PWD/detect-targets",dst=/detect-targets,type=bind \
             nixos/nix /detect-targets | head -n1)" = x86_64-unknown-linux-musl ]
 
+  detect-targets-qemu-test:
+    needs:
+      - detect-targets-build
+      - changed-files
+    if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Where qemu-user finds the aarch64 glibc: in a cross sysroot named
+        # by QEMU_LD_PREFIX, or installed next to the host's by Debian
+        # multiarch.
+        libc:
+          - sysroot
+          - multiarch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-x86_64
+      - run: chmod +x detect-targets
+
+      - name: Install qemu-user and an aarch64 glibc
+        env:
+          LIBC: ${{ matrix.libc }}
+        run: |
+          set -exuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-binfmt
+          if [ "$LIBC" = sysroot ]; then
+            sudo apt-get install -y libc6-arm64-cross
+            echo QEMU_LD_PREFIX=/usr/aarch64-linux-gnu >> "$GITHUB_ENV"
+          else
+            sudo dpkg --add-architecture arm64
+            sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            . /etc/os-release
+            printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main\nArchitectures: arm64\n' \
+              "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/arm64.sources
+            sudo apt-get update
+            # Both architectures of a library need the same version, and the
+            # runner image can have newer ones than the arm64 archive.
+            sudo apt-get install -y --allow-downgrades libc6:arm64
+          fi
+          ls /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      # An aarch64 glibc binary on an x86_64 host, run by qemu-user through
+      # binfmt_misc: only aarch64's loader can tell whether it has the
+      # glibc versions the binary needs.
+      - name: Check aarch64 binaries under qemu-user
+        run: |
+          set -exuo pipefail
+          curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-aarch64-unknown-linux-gnu.tgz | tar xz
+          perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
+          ./detect-targets --probe-all | grep -x 'aarch64-unknown-linux-gnu: runnable, static: runnable'
+          ./detect-targets | grep -x aarch64-unknown-linux-gnu
+          [ "$(./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
+  detect-targets-qemu-container-test:
+    needs:
+      - detect-targets-build
+      - changed-files
+    if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-aarch64
+      - run: chmod +x detect-targets
+
+      # Registers QEMU's binfmt_misc handler for arm64 binaries in the host
+      # kernel. Containers use the host kernel, so arm64 ones then run, with
+      # detect-targets itself under qemu-user.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - name: Run detect-targets in an arm64 container
+        run: |
+          set -exuo pipefail
+          curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-aarch64-unknown-linux-gnu.tgz | tar xz
+          perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
+          run() {
+            docker run --rm --platform linux/arm64 \
+              --mount src="$PWD",dst=/work,type=bind -w /work \
+              ubuntu:24.04 "$@"
+          }
+          run ./detect-targets > targets 2> log
+          [ "$(head -n2 targets)" = "$(printf 'aarch64-unknown-linux-gnu\naarch64-unknown-linux-musl')" ]
+          # QEMU prints notes on stdout for memfd programs, which mustn't
+          # count as a failed probe.
+          if grep 'retrying from disk' log; then exit 1; fi
+          [ "$(run ./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          run ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
+  detect-targets-fex-test:
+    needs:
+      - detect-targets-build
+      - changed-files
+    if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    runs-on: ubuntu-24.04-arm
+    # FEXRootFSFetcher retries a failed download forever.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-aarch64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detect-targets-x86_64
+          path: x86_64
+      - run: chmod +x detect-targets x86_64/detect-targets
+
+      # FEX-Emu, as on Asahi Linux or Snapdragon laptops: x86 binaries go
+      # through binfmt_misc to FEXInterpreter, which finds x86_64 libraries
+      # in a rootfs of its own and talks to FEXServer over a Unix socket.
+      - name: Install FEX-Emu and an x86_64 rootfs
+        run: |
+          set -exuo pipefail
+          sudo add-apt-repository -y ppa:fex-emu/fex
+          sudo apt-get update
+          sudo apt-get install -y fex-emu-armv8.2 fex-emu-binfmt32 fex-emu-binfmt64 squashfs-tools erofs-utils
+          FEXRootFSFetcher --assume-yes --extract --force-ui=tty --distro-name=ubuntu --distro-version=24.04 --distro-list-first
+
+      - name: Check x86_64 binaries under FEX-Emu
+        run: |
+          set -exuo pipefail
+          curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/download/v1.30.0/cargo-binstall-x86_64-unknown-linux-gnu.tgz | tar xz
+          perl -0777 -pe 's/GLIBC_2\./GLIBC_9./g' cargo-binstall > from-the-future
+          ./detect-targets --probe-all | grep -x 'x86_64-unknown-linux-gnu: runnable, static: runnable'
+          ./detect-targets | grep -x x86_64-unknown-linux-gnu
+          [ "$(./detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          ./detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
+      # cargo-binstall itself can be an x86_64 build running under FEX.
+      - name: Check x86_64 binaries from x86_64 detect-targets under FEX-Emu
+        run: |
+          set -exuo pipefail
+          x86_64/detect-targets | grep -x x86_64-unknown-linux-gnu
+          [ "$(x86_64/detect-targets --check cargo-binstall)" = "cargo-binstall: ok" ]
+          x86_64/detect-targets --check from-the-future | grep '^from-the-future: it needs GLIBC_9\.'
+
   detect-targets-android-check:
     needs: changed-files
     if: needs.changed-files.outputs.has_detect_target_changed == 'true'
@@ -638,6 +778,9 @@ jobs:
       - detect-targets-more-glibc-test
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
+      - detect-targets-qemu-test
+      - detect-targets-qemu-container-test
+      - detect-targets-fex-test
       - detect-targets-android-check
       - atomic-file-install-windows-test
       - artifactory-mirror
