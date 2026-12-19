@@ -54,18 +54,26 @@ use super::{
     extract_fs::{EntryName, ExtractDir, ExtractFs},
 };
 
-const MAX_LINK_TARGET: u64 = 4096;
+const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
 
 /// How much of the small entries may be held in memory until the central
 /// directory is reached, so that a small archive of many entries that each
 /// decompress to [`MAX_LINK_TARGET`] cannot exhaust memory.
 /// That is still more than [`ExtractDir::MAX_FILES`](super::ExtractDir::MAX_FILES)
 /// entries of that size.
-const MAX_PENDING: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+const MAX_PENDING: usize = if cfg!(test) {
+    1 << 16 // 64 KiB
+} else {
+    1 << 26 // 64 MiB
+};
 
 /// How much the entries that are not extracted may decompress to in all. They
 /// are only read to get past them, their content is never needed.
-const MAX_SKIPPED: u64 = 1 << 20;
+const MAX_SKIPPED: u64 = if cfg!(test) {
+    1 << 16 // 64 KiB
+} else {
+    1 << 31 // 2 GiB
+};
 
 const S_IFMT: u32 = 0o170_000;
 const S_IFLNK: u32 = 0o120_000;
