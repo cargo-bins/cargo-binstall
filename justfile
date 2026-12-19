@@ -224,13 +224,39 @@ cargo-debuginfo := if for-release == "" { ""
 # **DISABLED because it's buggy**
 rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 
+# LLVM options that make release binaries smaller, tuned with full
+# x86_64-unknown-linux-gnu builds (-225 KB, gzip -107 KB):
+# - apply-ext-tsp-for-size: size-aware basic block layout
+# - disable-machine-licm: don't hoist loop-invariant machine code
+# - disable-lsr: no loop strength reduction
+# - tail-merge-size=2: merge shorter common tails
+# - min-jump-table-entries=6: no jump tables for small switches. AArch64
+#   and RISC-V ignore it and read their own option.
+# All of them are codegen options, so they go wherever codegen runs. With
+# linker-plugin-lto (the rust-lld builds), rustc only emits bitcode and
+# rust-lld's LTO does the codegen, so they go to rust-lld through lld-mllvm
+# and not to rustc. Otherwise they go to rustc. Each rustc process applies
+# them to every crate, including those built at opt-level 3 for speed
+# (zlib-rs, miniz_oxide); their inflate speed on x86_64 stayed the same.
+# In rustc's own LTO, lowering the inliner thresholds made the binary bigger.
+# Re-check the options on LLVM upgrades: an unknown option fails the build at
+# cargo's first rustc call, and an option can also silently stop doing
+# anything.
+llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2 " + (if target =~ "^aarch64" {
+    "-aarch64-min-jump-table-entries=6"
+} else if target =~ "^riscv" {
+    "-riscv-min-jump-table-entries=6"
+} else {
+    "-min-jump-table-entries=6"
+})
+
 # Link with rustup's rust-lld (see lld-build): its LLVM is rustc's, so it can
 # read rustc's bitcode (linker-plugin-lto below). Musl runs it directly, with
 # rustup's crt objects and libc (`link-self-contained=yes`). Gnu needs the
 # sysroot's glibc and crt objects, so clang drives the link there; its own
 # LLVM version doesn't matter.
 #
-# The `-mllvm` knobs apply to rust-lld's LTO: llvm-size-opts (below), plus
+# The `-mllvm` knobs apply to rust-lld's LTO: llvm-size-opts (above), plus
 # a lower inline threshold and call penalty, which make rust-lld's LTO
 # smaller (unlike rustc's own), and less loop alignment.
 lld-mllvm := llvm-size-opts + " -inline-call-penalty=10 -inline-threshold=5 -align-loops=1"
@@ -277,31 +303,8 @@ rustc-icf := if for-release != "" {
 # that `cross-lang-fat-lto` gives zstd).
 linker-plugin-lto := if lld-build != "" { " -C linker-plugin-lto" } else { "" }
 
-# LLVM options that make release binaries smaller, tuned with full
-# x86_64-unknown-linux-gnu builds (-225 KB, gzip -107 KB):
-# - apply-ext-tsp-for-size: size-aware basic block layout
-# - disable-machine-licm: don't hoist loop-invariant machine code
-# - disable-lsr: no loop strength reduction
-# - tail-merge-size=2: merge shorter common tails
-# - min-jump-table-entries=6: no jump tables for small switches. AArch64
-#   and RISC-V ignore it and read their own option.
-# All of them are codegen options, so they go wherever codegen runs. With
-# linker-plugin-lto (the rust-lld builds), rustc only emits bitcode and
-# rust-lld's LTO does the codegen, so they go to rust-lld through lld-mllvm
-# and not to rustc. Otherwise they go to rustc. Each rustc process applies
-# them to every crate, including those built at opt-level 3 for speed
-# (zlib-rs, miniz_oxide); their inflate speed on x86_64 stayed the same.
-# In rustc's own LTO, lowering the inliner thresholds made the binary bigger.
-# Re-check the options on LLVM upgrades: an unknown option fails the build at
-# cargo's first rustc call, and an option can also silently stop doing
-# anything.
-llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2 " + (if target =~ "^aarch64" {
-    "-aarch64-min-jump-table-entries=6"
-} else if target =~ "^riscv" {
-    "-riscv-min-jump-table-entries=6"
-} else {
-    "-min-jump-table-entries=6"
-})
+# llvm-size-opts for rustc's codegen; with linker-plugin-lto rust-lld does
+# the codegen and gets them through lld-mllvm instead.
 rustc-llvm-args := if for-release == "" { ""
     } else if linker-plugin-lto != "" { ""
     } else { replace_regex(" " + llvm-size-opts, " -", " -C llvm-args=-") }
