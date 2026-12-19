@@ -59,12 +59,12 @@ nightly-buildstd := if build-std != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else { "" }
 
-# Linux release builds leave out unwind tables (about -1.9 MB): with
+# Linux release builds leave out unwind tables to save size: with
 # `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
 # function through LTO, so std is built here too, on stable rustc with
 # `RUSTC_BOOTSTRAP=1` for `-Z build-std`. macOS release builds build std the
 # same way: Apple targets don't default to unwind tables, but the prebuilt std
-# is built to unwind, so this saves 0.3-0.4 MB there. Set
+# is built to unwind, so this saves size there too. Set
 # JUST_KEEP_UNWIND_TABLES to build as before, e.g. if a new rustc breaks
 # build-std.
 #
@@ -100,19 +100,14 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - musl with JUST_USE_CARGO_ZIGBUILD; rustup ships musl's crt objects,
 #   libc.a and libunwind.a (link-self-contained). zig cc still compiles the
 #   C dependencies.
-# On x86_64-linux-gnu that saves 733 KB / 267 KB gzip (stripped), mostly from:
+# The binaries get smaller, mostly from:
 # - rust-lld optimising rustc's fat-LTO bitcode once more
-#   (`-C linker-plugin-lto`): -191 KB / -55 KB
-# - LLVM knobs tuned for size for that LTO (lld-mllvm below): -259 KB / -116 KB
-# - identical code folding (`--icf=safe`): -182 KB / -76 KB
-# - lld's `-O2` (string tail merging): -1 KB / -15 KB
+#   (`-C linker-plugin-lto`)
+# - LLVM knobs tuned for size for that LTO (lld-mllvm below)
+# - identical code folding (`--icf=safe`)
+# - lld's `-O2` (string tail merging)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
-# Musl, stripped / gzip -9, compared with the zig link:
-# - x86_64:  11,220,336 / 5,464,107 -> 10,645,584 / 5,170,959
-# - aarch64:  8,971,176 / 5,242,019 ->  8,735,112 / 5,096,362
-# - armv7:    7,694,720 / 4,924,630 ->  7,398,196 / 4,723,623 (no ICF)
-# - riscv64:  9,889,448 / 5,389,743 ->  8,851,608 / 5,124,282
 # Gnu needs clang (any version) on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
@@ -125,33 +120,32 @@ lld-build := if glibc-sysroot-build != "" { "true" } else { musl-lld-build }
 # zig links x86_64, aarch64 and armv7 musl binaries as static non-PIE
 # executables (ET_EXEC) even though rustc compiles position-independent
 # code, so they never had ASLR. Compile them for that directly: pointers in
-# constant data then need no relocations, and `.data.rel.ro` (525 KB on
-# x86_64) becomes plain `.rodata`; on x86_64, rust-lld would otherwise link
-# a static PIE. zig links riscv64 as a static PIE, but rustc can't (its
-# riscv64gc musl target has no static-PIE support) and defaults it to
-# dynamic linking, so riscv64 now loses ASLR like the others.
+# constant data then need no relocations, and `.data.rel.ro` becomes plain
+# `.rodata`; on x86_64, rust-lld would otherwise link a static PIE. zig
+# links riscv64 as a static PIE, but rustc can't (its riscv64gc musl target
+# has no static-PIE support) and defaults it to dynamic linking, so riscv64
+# now loses ASLR like the others.
 rustc-musl-static := if musl-lld-build != "" { " -C relocation-model=static -C target-feature=+crt-static" } else { "" }
 
 # JUST_GLIBC_RELR, with a glibc 2.36 sysroot (CI: .github/scripts/debian-sysroot.sh),
-# packs relative relocations as RELR (`-z pack-relative-relocs`): -620 KB /
-# -59 KB gzip on x86_64-linux-gnu (stripped), against the glibc 2.17 build.
+# packs relative relocations as RELR (`-z pack-relative-relocs`), which is
+# smaller than the glibc 2.17 build.
 # lld then makes the binary need GLIBC_ABI_DT_RELR, i.e. glibc 2.36, so it
 # ships as a separate `-glibc2.36` package that only binstall versions
 # checking for that pick (see the overrides in crates/bin/Cargo.toml).
 glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
 package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
 
-# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
-# on x86_64-linux-gnu): nothing unwinds through them, and their
-# `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
-# (and with JUST_GLIBC_SYSROOT, CC_<target_with_underscores>) of your own is
-# replaced; CFLAGS and TARGET_CFLAGS still apply.
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too:
+# nothing unwinds through them, and their `.debug_frame` stays in the debug
+# info. A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT,
+# CC_<target_with_underscores>) of your own is replaced; CFLAGS and
+# TARGET_CFLAGS still apply.
 # JUST_KEEP_UNWIND_TABLES keeps them.
 #
-# On armv7, also compile everything to Thumb-2 instead of A32 instructions:
-# std and our crates (-2.8 MB on the stripped binary, gzip -0.6 MB) and the C
-# dependencies (-180 KB, gzip -31 KB), -27% in all. Every ARMv7-A core runs
-# Thumb-2. `-Zllvm-target-feature` is the replacement for
+# On armv7, also compile everything (std, our crates and the C dependencies)
+# to Thumb-2 instead of A32 instructions, which is much smaller. Every
+# ARMv7-A core runs Thumb-2. `-Zllvm-target-feature` is the replacement for
 # `-C target-feature=+thumb-mode`, which rustc is phasing out (rust#162235);
 # it needs std built with it, so armv7 runs with JUST_FOR_RELEASE but without
 # build-std (check, clippy, unit-tests) fail, and so do build scripts' rustc
@@ -237,9 +231,9 @@ rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 # LLVM version doesn't matter.
 #
 # The `-mllvm` knobs apply to rust-lld's LTO and were found by tuning for
-# size on x86_64-linux-gnu with LLVM 23 (-262 KB / -117 KB gzip there,
-# -64 KB / -84 KB on aarch64). Most of it is size-aware block placement
-# (ext-tsp) and no machine LICM. Re-check them on LLVM upgrades.
+# size on x86_64-linux-gnu with LLVM 23. Most of the gain is size-aware
+# block placement (ext-tsp) and no machine LICM. Re-check them on LLVM
+# upgrades.
 lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -disable-lsr -disable-machine-licm"
 # rustc tells rust-lld's LTO the CPU but not the target's features; on
 # riscv64gc that prints a "Hard-float 'd' ABI" warning, and functions LTO
@@ -278,11 +272,10 @@ rustc-icf := if for-release != "" {
 }
 
 # rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
-# more before codegen (-191 KB / -55 KB gzip on x86_64-linux-gnu without
-# the knobs). cc-rs then builds C as bitcode too (`-flto=thin`), which
-# saves only 11 KB more (41 KB on x86_64-linux-musl) but needs the C
-# compiler's LLVM to be no newer than rustc's, so cflags has `-fno-lto` (it
-# also overrides the `-flto` that `cross-lang-fat-lto` gives zstd).
+# more before codegen. cc-rs then builds C as bitcode too (`-flto=thin`),
+# which saves little more but needs the C compiler's LLVM to be no newer
+# than rustc's, so cflags has `-fno-lto` (it also overrides the `-flto`
+# that `cross-lang-fat-lto` gives zstd).
 linker-plugin-lto := if lld-build != "" { " -C linker-plugin-lto" } else { "" }
 
 target-glibc-ver-postfix := if glibc-version != "" {
@@ -563,7 +556,7 @@ lipo-prepare: package-dir
 
 
 # The plain packages, which installs and self-upgrades download, are
-# compressed harder than `gzip -9`/`zip -9`, about 3.5% smaller: zopfli
+# compressed harder than `gzip -9`/`zip -9`, for smaller downloads: zopfli
 # (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
 # for the macOS zips. Both are still plain gzip/zip that every tool reads.
 # The .full packages, which carry the large debug files, keep -9. Locally,
