@@ -1,42 +1,17 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Seek},
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, io::Seek, path::Path};
 
+use binstalk_types::errors::{Exn, Result, ResultExt};
 use fs_lock::FileLock;
-use miette::Diagnostic;
-use thiserror::Error as ThisError;
 use tracing::warn;
 
 use crate::{
     CompactString, Version,
-    binstall_crates_v1::{Error as BinstallCratesV1Error, Records as BinstallCratesV1Records},
-    cargo_crates_v1::{CratesDetailsMap, CratesToml, CratesTomlParseError, Source},
+    binstall_crates_v1::Records as BinstallCratesV1Records,
+    cargo_crates_v1::{CratesDetailsMap, CratesToml, Source},
     cargo_crates_v2::{CratesV2, CratesV2ParseError},
     crate_info::CrateInfo,
     helpers::create_if_not_exist,
 };
-
-#[derive(Debug, Diagnostic, ThisError)]
-#[non_exhaustive]
-pub enum ManifestsError {
-    #[error("failed to parse binstall crates-v1 manifest: {0}")]
-    #[diagnostic(transparent)]
-    BinstallCratesV1(#[from] BinstallCratesV1Error),
-
-    #[error("failed to parse cargo v1 manifest: {0}")]
-    #[diagnostic(transparent)]
-    CargoManifestV1(#[from] CratesTomlParseError),
-
-    #[error("failed to write cargo v2 manifest: {0}")]
-    #[diagnostic(transparent)]
-    CargoManifestV2(#[from] CratesV2ParseError),
-
-    #[error("I/O error: {0}")]
-    Io(#[from] io::Error),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InstalledMethod {
@@ -70,14 +45,15 @@ pub struct Manifests {
 }
 
 impl Manifests {
-    pub fn open_exclusive(cargo_roots: &Path) -> Result<Self, ManifestsError> {
+    pub fn open_exclusive(cargo_roots: &Path) -> Result<Self> {
         // Read cargo_binstall_metadata
         let binstall_dir = cargo_roots.join("binstall");
         fs::create_dir_all(&binstall_dir)?;
 
         let metadata_path = binstall_dir.join("crates-v1.json");
 
-        let binstall = BinstallCratesV1Records::load_from_path(&metadata_path)?;
+        let binstall = BinstallCratesV1Records::load_from_path(&metadata_path)
+            .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
 
         // Read cargo_install_v1_metadata
         let manifest_path = cargo_roots.join(".crates.toml");
@@ -86,7 +62,8 @@ impl Manifests {
 
         let (installed_crates, installed_crates_details) =
             CratesToml::load_from_reader(&mut cargo_crates_v1)
-                .and_then(CratesToml::collect_into_crates_details)?;
+                .and_then(CratesToml::collect_into_crates_details)
+                .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         // Read cargo_install_v2_metadata.
         //
@@ -98,7 +75,7 @@ impl Manifests {
 
         let cargo_crates_v2 = match CratesV2::load_from_reader(&mut file) {
             Ok(v2) => Some((file, v2)),
-            Err(CratesV2ParseError::Io(err)) => return Err(err.into()),
+            Err(CratesV2ParseError::Io(err)) => return Err(Exn::from(err)),
             Err(err) => {
                 warn!(
                     "Failed to parse {}, it will not be updated: {err}",
@@ -117,8 +94,8 @@ impl Manifests {
         })
     }
 
-    fn rewind_cargo_crates_v1(&mut self) -> Result<(), ManifestsError> {
-        self.cargo_crates_v1.rewind().map_err(ManifestsError::from)
+    fn rewind_cargo_crates_v1(&mut self) -> Result<()> {
+        Ok(self.cargo_crates_v1.rewind()?)
     }
 
     /// `cargo-uninstall` can be called to uninstall crates,
@@ -166,7 +143,7 @@ impl Manifests {
             .collect()
     }
 
-    pub fn prune_stale(mut self) -> Result<Vec<CompactString>, ManifestsError> {
+    pub fn prune_stale(mut self) -> Result<Vec<CompactString>> {
         let mut pruned = Vec::new();
         let installed = &self.installed_crates;
 
@@ -180,7 +157,9 @@ impl Manifests {
         });
 
         if !pruned.is_empty() {
-            self.binstall.overwrite()?;
+            self.binstall
+                .overwrite()
+                .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
         }
 
         Ok(pruned)
@@ -191,37 +170,44 @@ impl Manifests {
     ///
     /// This only updates the manifests, removing the installed binaries is
     /// up to the caller.
-    pub fn remove(mut self, names: &[&str]) -> Result<(), ManifestsError> {
+    pub fn remove(mut self, names: &[&str]) -> Result<()> {
         let mut sorted_names = names.to_vec();
         sorted_names.sort_unstable();
 
         self.rewind_cargo_crates_v1()?;
-        let mut v1 = CratesToml::load_from_reader(&mut *self.cargo_crates_v1)?;
+        let mut v1 = CratesToml::load_from_reader(&mut *self.cargo_crates_v1)
+            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
         v1.remove_all(&sorted_names);
         self.rewind_cargo_crates_v1()?;
-        v1.write_to_file(&mut self.cargo_crates_v1)?;
+        v1.write_to_file(&mut self.cargo_crates_v1)
+            .or_raise_simple_msg("failed to write cargo v1 manifest")?;
 
         if let Some((file, v2)) = &mut self.cargo_crates_v2 {
             v2.sync_v1(&v1);
-            v2.write_to_file(file)?;
+            v2.write_to_file(file)
+                .or_raise_simple_msg("failed to write cargo v2 manifest")?;
         }
 
         for name in sorted_names {
             self.binstall.remove(name);
         }
-        self.binstall.overwrite()?;
+        self.binstall
+            .overwrite()
+            .or_raise_simple_msg("failed to write binstall crates-v1 manifest")?;
 
         Ok(())
     }
 
-    pub fn update(mut self, metadata_vec: Vec<CrateInfo>) -> Result<(), ManifestsError> {
+    pub fn update(mut self, metadata_vec: Vec<CrateInfo>) -> Result<()> {
         self.rewind_cargo_crates_v1()?;
 
-        let v1 = CratesToml::append_to_file_and_get(&mut self.cargo_crates_v1, &metadata_vec)?;
+        let v1 = CratesToml::append_to_file_and_get(&mut self.cargo_crates_v1, &metadata_vec)
+            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         if let Some((file, v2)) = &mut self.cargo_crates_v2 {
             v2.update(&metadata_vec, &v1);
-            v2.write_to_file(file)?;
+            v2.write_to_file(file)
+                .or_raise_simple_msg("failed to write cargo v2 manifest")?;
         }
 
         // Automatically prune uninstalled and version-drifted records
@@ -233,7 +219,9 @@ impl Manifests {
         for metadata in metadata_vec {
             self.binstall.replace(metadata);
         }
-        self.binstall.overwrite()?;
+        self.binstall
+            .overwrite()
+            .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
 
         Ok(())
     }
@@ -243,10 +231,10 @@ impl Manifests {
 mod tests {
     use super::*;
     use crate::binstall_crates_v1::append_to_path;
+    use binstalk_types::TempDir;
     use binstalk_types::crate_info::{CrateInfo, CrateSource};
     use std::fs::File;
     use std::io::Write;
-    use tempfile::TempDir;
 
     #[test]
     fn test_list_and_prune() {

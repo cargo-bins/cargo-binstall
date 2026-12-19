@@ -1,15 +1,21 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
+use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
-use binstalk_downloader::{download::DownloadError, remote::Error as RemoteError};
-use binstalk_git_repo_api::gh_api_client::{GhApiError, GhRepo, RepoInfo as GhRepoInfo};
+use binstalk_downloader::remote::{HttpErrorExt, MirrorUnauthorized, StatusCode, parse_url};
+use binstalk_git_repo_api::gh_api_client::{
+    GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
+};
 use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
+    errors::{Exn, FrameExt, Result},
+    message,
 };
+use futures_util::TryFutureExt;
 use thiserror::Error as ThisError;
-use tokio::{task::JoinError, time::sleep};
+use tokio::{sync::OnceCell, time::sleep};
+use tracing::{Instrument, info_span};
 pub use url::ParseError as UrlParseError;
 
 mod gh_crate_meta;
@@ -28,8 +34,11 @@ use signing::*;
 
 mod futures_resolver;
 
-mod repo_cache;
-use repo_cache::RepoCache;
+mod fetch_context;
+pub use fetch_context::FetchContext;
+
+mod extracted;
+pub use extracted::{Extracted, Fetched};
 
 use gh_crate_meta::hosting::RepositoryHost;
 
@@ -60,57 +69,53 @@ pub struct InvalidPkgFmtError {
     pub reason: &'static &'static str,
 }
 
-#[derive(Debug, ThisError, miette::Diagnostic)]
-#[non_exhaustive]
-pub enum FetchError {
-    #[error(transparent)]
-    Download(#[from] DownloadError),
+/// The package failed signature verification.
+///
+/// Find it in an error tree with [`FrameExt::find`].
+#[derive(Debug, ThisError)]
+#[error("Failed to verify signature: {0}")]
+pub struct InvalidSignature(Box<str>);
 
-    #[error("Failed to parse template: {0}")]
-    #[diagnostic(transparent)]
-    TemplateParse(#[from] leon::ParseError),
-
-    #[error("Failed to render template: {0}")]
-    #[diagnostic(transparent)]
-    TemplateRender(#[from] leon::RenderError),
-
-    #[error("Failed to render template: {0}")]
-    GhApi(#[from] GhApiError),
-
-    #[error(transparent)]
-    InvalidPkgFmt(Box<InvalidPkgFmtError>),
-
-    #[error("Failed to parse url: {0}")]
-    UrlParse(#[from] UrlParseError),
-
-    #[error("Signing algorithm not supported: {0:?}")]
-    UnsupportedSigningAlgorithm(SigningAlgorithm),
-
-    #[error("No signature present")]
-    MissingSignature,
-
-    #[error("Failed to verify signature")]
-    InvalidSignature,
-
-    #[error("Failed to wait for task: {0}")]
-    TaskJoinError(#[from] JoinError),
+#[track_caller]
+fn invalid_signature(reason: &dyn fmt::Display) -> Exn {
+    Exn::from(InvalidSignature(reason.to_string().into()))
 }
 
-impl From<RemoteError> for FetchError {
-    fn from(e: RemoteError) -> Self {
-        DownloadError::from(e).into()
-    }
+#[track_caller]
+fn missing_signature() -> Exn {
+    Exn::from(message!("No signature present"))
 }
 
-impl From<InvalidPkgFmtError> for FetchError {
-    fn from(e: InvalidPkgFmtError) -> Self {
-        Self::InvalidPkgFmt(Box::new(e))
-    }
+#[track_caller]
+fn unsupported_signing_algorithm(algorithm: SigningAlgorithm) -> Exn {
+    Exn::from(message!("Signing algorithm not supported: {algorithm:?}"))
+}
+
+#[track_caller]
+fn unknown_signing_algorithm() -> Exn {
+    Exn::from(message!(
+        "Package is signed with an algorithm from a newer Binstall, please upgrade Binstall"
+    ))
+}
+
+#[track_caller]
+fn unknown_github_attestations() -> Exn {
+    Exn::from(message!(
+        "Package's `github-attestations` setting is misspelled or from a newer Binstall, please upgrade Binstall"
+    ))
+}
+
+/// Whether a mirror answered 401, as it then does for every other request.
+fn is_mirror_unauthorized(err: &Exn) -> bool {
+    err.contains::<MirrorUnauthorized>()
 }
 
 #[async_trait::async_trait]
 pub trait Fetcher: Send + Sync {
-    /// Create a new fetcher from some data
+    /// Create a new fetcher from some data.
+    ///
+    /// `telemetry`: whether the fetcher may report to its upstream how
+    /// finding and installing the package went (only QuickInstall does).
     #[allow(clippy::new_ret_no_self)]
     fn new(
         client: Client,
@@ -118,26 +123,42 @@ pub trait Fetcher: Send + Sync {
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
         signature_policy: SignaturePolicy,
+        telemetry: bool,
     ) -> Arc<dyn Fetcher>
     where
         Self: Sized;
 
-    /// Fetch a package and extract
-    async fn fetch_and_extract(&self, dst: &Path) -> Result<ExtractedFiles, FetchError>;
-
-    /// Find the package, if it is available for download
+    /// Find the package, if it is available for download.
     ///
-    /// This may look for multiple remote targets, but must write (using some form of interior
-    /// mutability) the best one to the implementing struct in some way so `fetch_and_extract` can
-    /// proceed without additional work.
+    /// This may look for multiple remote targets, and returns the best one,
+    /// which [`Found::fetch_and_extract`] downloads without additional work.
     ///
-    /// Must return `true` if a package is available, `false` if none is, and reserve errors to
+    /// Must return `None` if no package is available, and reserve errors to
     /// fatal conditions only.
-    fn find(self: Arc<Self>) -> JoinHandle<Result<bool, FetchError>>;
+    async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>>;
 
-    /// Report to upstream that cargo-binstall tries to use this fetcher.
-    /// Currently it is only overridden by [`quickinstall::QuickInstall`].
-    fn report_to_upstream(self: Arc<Self>) {}
+    /// A short human-readable name, must contains only characters
+    /// and numbers and it also must be unique.
+    ///
+    /// It is used to create a temporary dir where it is used for
+    /// [`Found::fetch_and_extract`].
+    fn fetcher_name(&self) -> &'static str;
+
+    /// The strategy used by this fetcher
+    fn strategy(&self) -> Strategy;
+}
+
+/// A package [`Fetcher::find`] found.
+#[async_trait::async_trait]
+pub trait Found: Send + Sync {
+    /// Fetch the package and extract it to a new temporary directory next
+    /// to `dst`, named after it, unless it was extracted for another crate
+    /// already, see [`FetchContext`]: then that one is returned. See
+    /// [`Extracted::dir`] for where it is.
+    ///
+    /// Returns one package, or one per binary when `pkg-url` contains
+    /// `{ bin }`, each next to `dst-BIN`.
+    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>>;
 
     /// Return the package format
     fn pkg_fmt(&self) -> PkgFmt;
@@ -148,30 +169,20 @@ pub trait Fetcher: Send + Sync {
     /// A short human-readable name or descriptor for the package source
     fn source_name(&self) -> CompactString;
 
-    /// A short human-readable name, must contains only characters
-    /// and numbers and it also must be unique.
-    ///
-    /// It is used to create a temporary dir where it is used for
-    /// [`Fetcher::fetch_and_extract`].
-    fn fetcher_name(&self) -> &'static str;
-
-    /// The strategy used by this fetcher
-    fn strategy(&self) -> Strategy;
-
     /// Should return true if the remote is from a third-party source
     fn is_third_party(&self) -> bool;
 
-    /// Return the target for this fetcher
+    /// Return the target of the package
     fn target(&self) -> &str;
 
     fn target_data(&self) -> &Arc<TargetDataErased>;
 
-    /// The name `{ target-arch }` was rendered as in the found package's
-    /// URL, if [`Fetcher::find`] picked an alias rather than the name from
+    /// The name `{ target-arch }` was rendered as in the package's URL, if
+    /// [`Fetcher::find`] picked an alias rather than the name from
     /// [`TargetData::target_related_info`].
     ///
-    /// Templates rendered for the found package, such as `bin-dir`, should
-    /// use it too, see [`TargetArchOverride`].
+    /// Templates rendered for the package, such as `bin-dir`, should use it
+    /// too, see [`TargetArchOverride`].
     fn resolved_target_arch(&self) -> Option<&str> {
         None
     }
@@ -184,7 +195,7 @@ pub trait Fetcher: Send + Sync {
 }
 
 /// [`leon::Values`] that gives `target-arch` from
-/// [`Fetcher::resolved_target_arch`] when it is set, and everything else
+/// [`Found::resolved_target_arch`] when it is set, and everything else
 /// from `values`.
 pub struct TargetArchOverride<'a> {
     pub values: &'a dyn leon::Values,
@@ -206,6 +217,10 @@ struct RepoInfo {
     repository_host: RepositoryHost,
     subcrate: Option<CompactString>,
     is_private: bool,
+    /// github.com answered its page with 404 and there is no token to ask
+    /// further: a private repository or none at all, so its release assets
+    /// can't be checked or downloaded.
+    is_hidden: bool,
 }
 
 /// What to do about package signatures
@@ -227,45 +242,73 @@ pub struct Data {
     name: CompactString,
     version: CompactString,
     repo: Option<String>,
-    /// Shared by all targets, and with [`Data::with_name`].
-    repo_cache: Arc<RepoCache>,
+    /// Shared with the other crates being resolved.
+    context: Arc<FetchContext>,
+    /// The crate's own view of what `context` keeps about its repository,
+    /// with its own subcrate, see [`Data::get_repo_info`].
+    repo_info: Arc<OnceCell<Option<RepoInfo>>>,
     /// The target the hint was found for, and the hint.
     pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
+    /// See [`Data::with_bins`].
+    bins: Vec<BinInfo>,
+    /// See [`Data::with_pubtime`].
+    pubtime: Option<CompactString>,
+}
+
+/// A binary to install, see [`Data::with_bins`].
+#[derive(Clone, Debug)]
+pub struct BinInfo {
+    pub name: CompactString,
+    /// Whether the binary may be missing, e.g. if it has `required-features`.
+    pub optional: bool,
 }
 
 impl Data {
-    pub fn new(name: CompactString, version: CompactString, repo: Option<String>) -> Self {
+    /// `context` is shared by all crates resolved together, so that what
+    /// is learnt about a repository is asked only once.
+    pub fn new(
+        context: Arc<FetchContext>,
+        name: CompactString,
+        version: CompactString,
+        repo: Option<String>,
+    ) -> Self {
         Self {
             name,
             version,
             repo,
-            repo_cache: Arc::default(),
+            context,
+            repo_info: Arc::default(),
             pkg_url_hint: None,
+            bins: Vec::new(),
+            pubtime: None,
         }
     }
 
-    /// The same crate, looked up by another name, e.g. its binary's.
+    /// When the crate version was published, as `pubtime` in the registry
+    /// index (RFC 3339). OpenPGP checks the expiry of signatures and keys
+    /// then when the package's server doesn't say when it was uploaded.
+    pub fn with_pubtime(mut self, pubtime: Option<CompactString>) -> Self {
+        self.pubtime = pubtime;
+        self
+    }
+
+    /// The binaries to install.
     ///
-    /// What is known about the repository is shared, so it is asked only
-    /// once.
-    pub fn with_name(&self, name: CompactString) -> Self {
-        Self {
-            name,
-            version: self.version.clone(),
-            repo: self.repo.clone(),
-            repo_cache: Arc::clone(&self.repo_cache),
-            pkg_url_hint: None,
-        }
+    /// Fetchers that find one package per binary, like [`GhCrateMeta`] with
+    /// `{ bin }` in `pkg-url`, need them to know which packages to look for,
+    /// and find nothing without them. [`GhCrateMeta`] also looks for a
+    /// package named after the only one.
+    pub fn with_bins(mut self, bins: Vec<BinInfo>) -> Self {
+        self.bins = bins;
+        self
     }
 
     /// Have fetchers try how a previous version was found on `target` first,
     /// before probing everything else.
     ///
-    /// It is ignored unless it was found with this [`Data`]'s name.
+    /// Only candidates rendered with the hint's name match it.
     pub fn with_pkg_url_hint(mut self, target: CompactString, hint: PkgUrlHint) -> Self {
-        if hint.name == self.name {
-            self.pkg_url_hint = Some((target, hint));
-        }
+        self.pkg_url_hint = Some((target, hint));
         self
     }
 
@@ -276,40 +319,127 @@ impl Data {
             .map(|(_, hint)| hint)
     }
 
-    #[instrument(skip(client))]
-    async fn get_repo_info(&self, client: &GhApiClient) -> Result<Option<&RepoInfo>, FetchError> {
-        async fn gh_get_repo_info(
-            client: &GhApiClient,
-            gh_repo: &GhRepo,
-        ) -> Result<GhRepoInfo, GhApiError> {
+    /// What is known about the crate's repository.
+    ///
+    /// It is kept in `context` by the repository without the path of the
+    /// subcrate, so that crates in subdirectories of the same repository,
+    /// e.g. nushell's plugins, ask about it once.
+    fn get_repo_info(
+        &self,
+        client: &GhApiClient,
+    ) -> impl Future<Output = Result<Option<&RepoInfo>>> {
+        self.repo_info
+            .get_or_try_init(|| async {
+                let Some(repo) = self.repo.as_deref() else {
+                    return Ok(None);
+                };
+                let (repo, subcrate) = RepoInfo::split_subcrate(repo);
+                let info = self.context.repo_info(&repo);
+                Ok(RepoInfo::get(&info, Some(&repo), client)
+                    .await?
+                    .map(|info| RepoInfo {
+                        subcrate: subcrate.or_else(|| info.subcrate.clone()),
+                        ..info.clone()
+                    }))
+            })
+            .map_ok(Option::as_ref)
+            .instrument(info_span!("get_repo_info", self = ?self))
+    }
+}
+
+/// Whether `url`'s server answers `HEAD` like `GET`, so a 404 to the `HEAD`
+/// needs no `GET` to confirm it.
+///
+/// github.com does: a private repository's page is 404 to both.
+fn trusts_head(url: &Url) -> bool {
+    is_github_com(url)
+}
+
+/// Whether `url` is on github.com itself.
+///
+/// The exact host match is deliberate, like `GhRepo::try_extract_from_url`
+/// and unlike `RepositoryHost::GitHub`, which also takes GitHub Enterprise
+/// hosts: they may not behave like github.com.
+fn is_github_com(url: &Url) -> bool {
+    url.domain() == Some("github.com")
+}
+
+/// Drop a trailing `.git` from a github.com repository url.
+///
+/// github.com answers `X.git` with a redirect to `X`, and a private `X.git`
+/// 404s like `X`, so asking for `X` right away saves a request either way.
+fn strip_github_dot_git(url: &mut Url) {
+    if !is_github_com(url) {
+        return;
+    }
+    let Some(name) = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .and_then(|name| name.strip_suffix(".git"))
+        .map(CompactString::from)
+    else {
+        return;
+    };
+    // github.com repository names are `[A-Za-z0-9._-]`: nothing to escape.
+    if let Ok(mut segments) = url.path_segments_mut() {
+        segments.pop().push(&name);
+    }
+}
+
+/// Where `url` redirects to, `url` itself if it is mirrored.
+///
+/// A mirror follows redirects itself, and one such as a generic remote of
+/// Artifactory stores the page of a repository asked for as a file, after
+/// which nothing under it, i.e. its releases, can be fetched through it.
+async fn redirected_final_url(client: &GhApiClient, url: Url) -> Result<Url> {
+    let client = client.remote_client();
+    if client.is_mirrored(&url) {
+        return Ok(url);
+    }
+    let get_after_404 = !trusts_head(&url);
+    client.get_redirected_final_url(url, get_after_404).await
+}
+
+impl RepoInfo {
+    /// What is known about the repository `repo`, kept in `cell`, `None` if
+    /// there is none.
+    async fn get<'a>(
+        cell: &'a OnceCell<Option<RepoInfo>>,
+        repo: Option<&str>,
+        client: &GhApiClient,
+    ) -> Result<Option<&'a RepoInfo>> {
+        async fn gh_get_repo_info(client: &GhApiClient, gh_repo: &GhRepo) -> Result<GhRepoInfo> {
             loop {
                 match client.get_repo_info(gh_repo).await {
                     Ok(Some(gh_repo_info)) => break Ok(gh_repo_info),
-                    Ok(None) => break Err(GhApiError::NotFound),
-                    Err(GhApiError::RateLimit { retry_after }) => {
-                        match gh_api_rate_limit_wait(retry_after) {
-                            Some(wait) => sleep(wait).await,
-                            None => break Err(GhApiError::RateLimit { retry_after }),
-                        }
+                    Ok(None) => break Err(Exn::from(GhApiError::NotFound)),
+                    Err(err) => {
+                        let Some(wait) = err.rate_limit().and_then(gh_api_rate_limit_wait) else {
+                            break Err(err);
+                        };
+                        sleep(wait).await
                     }
-                    Err(err) => break Err(err),
                 }
             }
         }
 
-        async fn get_repo_info_inner(
-            repo: &str,
-            client: &GhApiClient,
-        ) -> Result<RepoInfo, FetchError> {
-            let repo = Url::parse(repo)?;
-            let redirected = client
-                .remote_client()
-                .get_redirected_final_url(repo.clone())
-                .await;
+        async fn get_repo_info_inner(repo: &str, client: &GhApiClient) -> Result<RepoInfo> {
+            let mut repo = parse_url(repo)?;
+            strip_github_dot_git(&mut repo);
+            let redirected = redirected_final_url(client, repo.clone()).await;
             // github.com shows a private repository only to its members
             // signed in with a browser, so one whose page loads is public:
-            // no need to spend the API on it.
+            // no need to spend the API on it. A mirrored one is never asked
+            // for, see `redirected_final_url`: the GitHub token is not sent
+            // to a mirror, and the API may not be mirrored.
             let has_public_page = redirected.is_ok();
+            // github.com answers HEAD like GET, see `trusts_head`.
+            let is_hidden = !client.has_gh_token()
+                && is_github_com(&repo)
+                && matches!(
+                    &redirected,
+                    Err(err) if err.http_status() == Some(StatusCode::NOT_FOUND)
+                );
             let mut repo = redirected.unwrap_or(repo);
             let repository_host = RepositoryHost::guess_git_hosting_services(&repo);
 
@@ -329,18 +459,18 @@ impl Data {
                                 repository_host,
                                 repo,
                                 is_private: gh_repo_info.is_private(),
+                                is_hidden: false,
                             });
                         }
                     }
                     _ => {
-                        if let Ok(repo) =
-                            client.remote_client().get_redirected_final_url(repo).await
-                        {
+                        if let Ok(repo) = redirected_final_url(client, repo).await {
                             return Ok(RepoInfo {
                                 subcrate,
                                 repository_host: RepositoryHost::guess_git_hosting_services(&repo),
                                 repo,
                                 is_private: false,
+                                is_hidden: false,
                             });
                         }
                     }
@@ -357,30 +487,43 @@ impl Data {
                 subcrate,
                 repo,
                 repository_host,
+                is_hidden,
             })
         }
 
-        self.repo_cache
-            .info
-            .get_or_try_init(move || {
-                Box::pin(async move {
-                    let Some(repo) = self.repo.as_deref() else {
-                        return Ok(None);
-                    };
+        cell.get_or_try_init(move || {
+            Box::pin(async move {
+                let Some(repo) = repo else {
+                    return Ok(None);
+                };
 
-                    let repo_info = get_repo_info_inner(repo, client).await?;
+                let repo_info = get_repo_info_inner(repo, client).await?;
 
-                    debug!("Resolved repo_info = {repo_info:#?}");
+                debug!("Resolved repo_info = {repo_info:#?}");
 
-                    Ok(Some(repo_info))
-                })
+                Ok(Some(repo_info))
             })
-            .await
-            .map(Option::as_ref)
+        })
+        .await
+        .map(Option::as_ref)
     }
-}
 
-impl RepoInfo {
+    /// `repo` without the path of its subcrate, and the subcrate, if its
+    /// host can be told from it.
+    ///
+    /// Otherwise `repo` is kept as is: [`RepoInfo::get`] looks for the
+    /// subcrate once it has followed the redirects, which may lead to a host
+    /// it knows.
+    fn split_subcrate(repo: &str) -> (Cow<'_, str>, Option<CompactString>) {
+        if let Ok(mut url) = Url::parse(repo) {
+            let repository_host = RepositoryHost::guess_git_hosting_services(&url);
+            if let Some(subcrate) = Self::detect_subcrate(&mut url, repository_host) {
+                return (Cow::Owned(url.into()), Some(subcrate));
+            }
+        }
+        (Cow::Borrowed(repo), None)
+    }
+
     /// If `repo` contains a subcrate, then extracts and returns it.
     /// It will also remove that subcrate path from `repo` to match
     /// `scheme:/{repo_owner}/{repo_name}`
@@ -426,9 +569,11 @@ impl RepoInfo {
             //
             // scheme:/{addr}/{repo_owner}/{repo_name}
             //
-            // path_segments() succeeds, so path_segments_mut()
-            // must also succeeds.
-            let mut paths = repo.path_segments_mut().unwrap();
+            let Ok(mut paths) = repo.path_segments_mut() else {
+                // Unreachable: path_segments() succeeded above, so the url
+                // can be a base.
+                return None;
+            };
 
             paths.pop(); // pop subcrate
             if is_crate_present {
@@ -462,6 +607,8 @@ pub type TargetDataErased = TargetData<dyn leon::Values + Send + Sync + 'static>
 #[cfg(test)]
 mod test {
     use std::num::{NonZeroU16, NonZeroU64};
+
+    use binstalk_downloader::test_server::client_with_404_mirror;
 
     use super::*;
 
@@ -535,7 +682,12 @@ mod test {
         let url_without_git = "https://github.com/cargo-bins/cargo-binstall";
         let url_with_git = format!("{}.git", url_without_git);
 
-        let data = Data::new("cargo-binstall".into(), "v1.2.3".into(), Some(url_with_git));
+        let data = Data::new(
+            Default::default(),
+            "cargo-binstall".into(),
+            "v1.2.3".into(),
+            Some(url_with_git),
+        );
 
         let gh_client = GhApiClient::new(
             Client::new(
@@ -554,6 +706,168 @@ mod test {
         let repo_info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
 
         assert_eq!(url_without_git, repo_info.repo.as_str());
+    }
+
+    #[test]
+    fn test_trusts_head() {
+        for (url, trusted) in [
+            ("https://github.com/cargo-bins/cargo-binstall", true),
+            ("https://github.com/cargo-bins/cargo-binstall.git", true),
+            // GitHub Enterprise and other hosts may still need the GET.
+            ("https://github.example.com/a/b", false),
+            ("https://gitlab.com/a/b", false),
+            ("https://codeberg.org/a/b", false),
+        ] {
+            assert_eq!(trusts_head(&Url::parse(url).unwrap()), trusted, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_strip_github_dot_git() {
+        for (url, stripped) in [
+            (
+                "https://github.com/cargo-bins/cargo-binstall.git",
+                "https://github.com/cargo-bins/cargo-binstall",
+            ),
+            (
+                "https://github.com/cargo-bins/cargo-binstall",
+                "https://github.com/cargo-bins/cargo-binstall",
+            ),
+            // Other hosts may need the `.git`.
+            ("https://gitlab.com/a/b.git", "https://gitlab.com/a/b.git"),
+            (
+                "https://github.example.com/a/b.git",
+                "https://github.example.com/a/b.git",
+            ),
+        ] {
+            let mut url = Url::parse(url).unwrap();
+            strip_github_dot_git(&mut url);
+            assert_eq!(url.as_str(), stripped);
+        }
+    }
+
+    #[test]
+    fn test_split_subcrate() {
+        let split = |repo| {
+            let (repo, subcrate) = RepoInfo::split_subcrate(repo);
+            (repo.into_owned(), subcrate.map(String::from))
+        };
+        let nushell = "https://github.com/nushell/nushell";
+        assert_eq!(
+            split("https://github.com/nushell/nushell/tree/main/crates/nu_plugin_inc"),
+            (nushell.to_owned(), Some("nu_plugin_inc".to_owned()))
+        );
+        assert_eq!(split(nushell), (nushell.to_owned(), None));
+        // A host it can't tell is kept as is, the subcrate is looked for
+        // after the redirects.
+        let unknown = "https://git.example.com/a/b/tree/main/crates/c";
+        assert_eq!(split(unknown), (unknown.to_owned(), None));
+        assert_eq!(split("not a url"), ("not a url".to_owned(), None));
+    }
+
+    /// Crates in subdirectories of one repository ask about it once, and
+    /// each keeps its own subcrate.
+    #[tokio::test]
+    async fn test_repo_info_shared_by_subcrates() {
+        let repo = "https://github.com/cargo-bins/cargo-binstall";
+        let context = Arc::new(FetchContext::default());
+        let data = |subcrate: &str| {
+            Data::new(
+                Arc::clone(&context),
+                subcrate.into(),
+                "1.0.0".into(),
+                Some(format!("{repo}/tree/main/crates/{subcrate}")),
+            )
+        };
+        let (bin, detect_targets, root) = (
+            data("bin"),
+            data("detect-targets"),
+            Data::new(
+                Arc::clone(&context),
+                "cargo-binstall".into(),
+                "1.0.0".into(),
+                Some(repo.into()),
+            ),
+        );
+
+        let gh_client = GhApiClient::new(
+            Client::new(
+                "user-agent",
+                None,
+                false,
+                Default::default(),
+                NonZeroU16::new(1000).unwrap(),
+                NonZeroU64::new(1000).unwrap(),
+                [],
+            )
+            .unwrap(),
+            None,
+        );
+        for (data, subcrate) in [
+            (&bin, Some("bin")),
+            (&detect_targets, Some("detect-targets")),
+            (&root, None),
+        ] {
+            let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+            assert_eq!(info.repo.as_str(), repo);
+            assert_eq!(info.subcrate.as_deref(), subcrate);
+            assert!(!info.is_private);
+            assert!(!info.is_hidden);
+        }
+        assert_eq!(context.repo_infos_len(), 1);
+    }
+
+    /// Without a token, a private repository's page is 404, like one that
+    /// doesn't exist.
+    #[tokio::test]
+    async fn test_private_repo_hidden_without_token() {
+        let gh_client = GhApiClient::new(
+            Client::new(
+                "user-agent",
+                None,
+                false,
+                Default::default(),
+                NonZeroU16::new(1000).unwrap(),
+                NonZeroU64::new(1000).unwrap(),
+                [],
+            )
+            .unwrap(),
+            None,
+        );
+        let data = Data::new(
+            Default::default(),
+            "cargo-binstall".into(),
+            "0.12.0".into(),
+            Some("https://github.com/cargo-bins/private-repo-for-testing.git".into()),
+        );
+        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        assert!(info.is_hidden);
+        assert!(!info.is_private);
+        assert_eq!(
+            info.repo.as_str(),
+            "https://github.com/cargo-bins/private-repo-for-testing"
+        );
+    }
+
+    /// A mirrored repository's page is not asked for, and the repository is
+    /// not taken as hidden.
+    #[tokio::test]
+    async fn test_repo_behind_mirror_not_hidden() {
+        let gh_client =
+            GhApiClient::new(client_with_404_mirror(&["https://github.com/"]).await, None);
+        let data = Data::new(
+            Default::default(),
+            "cargo-binstall".into(),
+            "1.0.0".into(),
+            Some("https://github.com/cargo-bins/cargo-binstall".into()),
+        );
+        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        assert!(!info.is_hidden);
+        assert!(!info.is_private);
+        assert_eq!(
+            info.repo.as_str(),
+            "https://github.com/cargo-bins/cargo-binstall"
+        );
     }
 
     #[test]

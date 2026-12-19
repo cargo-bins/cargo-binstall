@@ -12,13 +12,21 @@ output="$(mktemp)"
 echo "::group::$1" >> "$output"
 
 cd e2e-tests
+if [ -f "$1.py" ]; then
+    # python3, or python where there is none (Windows). -B: no __pycache__
+    # in the tree. -u: so that what the test prints stays in order with the
+    # output of the commands it runs.
+    test=("$(command -v python3 || command -v python)" -B -u "$1.py")
+else
+    test=(bash "$1.sh")
+fi
 set +e
 env -u RUSTFLAGS \
     -u CARGO_BUILD_TARGET \
     -u CARGO_INSTALL_ROOT \
     CARGO_HOME="$CARGO_HOME" \
     PATH="$CARGO_HOME/bin:$PATH" \
-    bash "$1.sh" \
+    "${test[@]}" \
     "$tempdir/$(basename "$2")" \
     "${@:3}" >> "$output" 2>&1
 exit_status="$?"
@@ -29,7 +37,7 @@ echo "::endgroup::" >> "$output"
 print_output() {
     cat "$output"
     if [ "$exit_status" -ne 0 ]; then
-        echo "$1.sh failed"
+        echo "$1 failed"
     fi
 }
 

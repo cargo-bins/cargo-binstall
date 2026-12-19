@@ -1,30 +1,51 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, time::Duration};
 
+use binstalk_downloader::remote::{header::HeaderValue, sensitive_header_value};
 use binstalk_types::SecretString;
 use compact_str::CompactString;
+use tracing::warn;
 
 use crate::Registry;
 
 #[derive(Clone, Debug)]
 pub struct RegistryAuth {
     registry_name: Option<CompactString>,
-    token: Arc<SecretString>,
+    /// The token as the `Authorization` header, built once: each request
+    /// shares it rather than copying the token.
+    header: HeaderValue,
 }
 
 impl RegistryAuth {
+    /// `None` if `token` is empty, or can't be sent as a header.
     pub fn new(registry_name: Option<CompactString>, token: SecretString) -> Option<Self> {
         if token.is_empty() {
-            None
-        } else {
-            Some(Self {
+            return None;
+        }
+        match sensitive_header_value(token) {
+            Ok(header) => Some(Self {
                 registry_name,
-                token: Arc::new(token),
-            })
+                header,
+            }),
+            Err(_) => {
+                // Without the token, which is a secret.
+                warn!(
+                    registry = registry_name.as_deref(),
+                    "Not using the token of the registry: it isn't a valid header value"
+                );
+                None
+            }
         }
     }
 
-    pub fn token(&self) -> &str {
-        &self.token[..]
+    /// The token as the `Authorization` header, which is
+    /// [sensitive](HeaderValue::is_sensitive).
+    pub fn header(&self) -> &HeaderValue {
+        &self.header
+    }
+
+    /// [`RegistryAuth::header`], without cloning it.
+    pub fn into_header(self) -> HeaderValue {
+        self.header
     }
 
     pub fn registry_name(&self) -> Option<&str> {
@@ -59,27 +80,41 @@ impl ResolvedRegistry {
         }
     }
 
-    pub async fn fetch_crate_matched(
+    pub fn fetch_crate_matched(
         &self,
         client: binstalk_downloader::remote::Client,
         crate_name: &str,
         version_req: &semver::VersionReq,
-    ) -> Result<
-        (
+    ) -> impl Future<
+        Output = binstalk_types::errors::Result<(
             cargo_toml_workspace::cargo_toml::Manifest<binstalk_types::cargo_toml_binstall::Meta>,
             Option<CompactString>,
-        ),
-        crate::RegistryError,
+        )>,
     > {
-        self.registry
-            .fetch_crate_matched_with_auth(
-                client,
-                self.auth.as_ref(),
-                crate_name,
-                version_req,
-                self.min_publish_age,
-            )
-            .await
+        self.registry.fetch_crate_matched_with_auth(
+            client,
+            self.auth.as_ref(),
+            crate_name,
+            version_req,
+            self.min_publish_age,
+        )
+    }
+
+    /// Find the latest version of `crate_name` matching `version_req`,
+    /// without downloading the crate.
+    pub fn find_crate_matched(
+        &self,
+        client: binstalk_downloader::remote::Client,
+        crate_name: &str,
+        version_req: &semver::VersionReq,
+    ) -> impl Future<Output = binstalk_types::errors::Result<crate::MatchedCrate>> {
+        self.registry.find_crate_matched_with_auth(
+            client,
+            self.auth.as_ref(),
+            crate_name,
+            version_req,
+            self.min_publish_age,
+        )
     }
 
     /// Return the min-publish-age set by [`ResolvedRegistry::with_min_publish_age`].

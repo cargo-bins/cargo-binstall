@@ -18,7 +18,7 @@ enum SupportedRegistryCredentialProvider {
     CargoTokenFromStdout(Vec<CompactString>),
 }
 
-fn normalize_registry_name(value: &str) -> String {
+pub(crate) fn normalize_registry_name(value: &str) -> String {
     value
         .chars()
         .map(|ch| match ch {
@@ -85,12 +85,16 @@ pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
     let normalized_name = normalize_registry_name(name);
     let suffix = format!("_{}", suffix.to_ascii_uppercase());
 
-    env::vars().find_map(|(key, value)| {
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    env::vars_os().find_map(|(key, value)| {
         let registry_name = key
+            .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix(&suffix)?;
 
-        (normalize_registry_name(registry_name) == normalized_name).then_some(value)
+        (normalize_registry_name(registry_name) == normalized_name)
+            .then(|| value.into_string().ok())
+            .flatten()
     })
 }
 
@@ -262,7 +266,7 @@ mod tests {
     use std::{env, io::Cursor, sync::Mutex};
 
     use super::*;
-    use tempfile::tempdir;
+    use binstalk_types::TempDir;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -540,7 +544,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -549,7 +553,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert!(!auth.token().is_empty());
+        assert!(!auth.header().is_empty());
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
@@ -567,7 +571,7 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         std::fs::write(
             tempdir.path().join("credentials.toml"),
             r#"
@@ -584,7 +588,7 @@ token = "secret-token"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert_eq!(auth.token(), "secret-token");
+        assert_eq!(auth.header(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
@@ -606,7 +610,7 @@ credential-provider = "cargo:token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -615,7 +619,7 @@ credential-provider = "cargo:token"
             resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
                 .unwrap();
 
-        assert_eq!(auth.token(), "secret-token");
+        assert_eq!(auth.header(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other
@@ -642,7 +646,7 @@ token = "secret-token"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
@@ -675,7 +679,7 @@ credential-provider = "cargo:libsecret"
             std::path::Path::new("."),
         )
         .unwrap();
-        let tempdir = tempdir().unwrap();
+        let tempdir = TempDir::new().unwrap();
         let registry: Registry = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();

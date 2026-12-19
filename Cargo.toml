@@ -38,6 +38,11 @@ opt-level = 3
 [profile.release.package."miniz_oxide"]
 opt-level = 3
 
+# Git inflate with feature `git-max-perf`, faster than zlib-rs only when
+# built for speed.
+[profile.release.package."sirocco"]
+opt-level = 3
+
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"

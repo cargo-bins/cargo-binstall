@@ -17,7 +17,6 @@ use std::{
     io::{self, Seek},
 };
 
-use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -138,7 +137,7 @@ impl CratesV2 {
     }
 }
 
-#[derive(Debug, Diagnostic, Error)]
+#[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CratesV2ParseError {
     #[error("I/O Error: {0}")]

@@ -8,13 +8,16 @@ use std::{
 use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
-    errors::{BinstallError, CrateContextError},
-    fetchers::{Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
+    errors::{
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_errors,
+        message,
+    },
+    fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client},
+        remote::{Certificate, Client, UnpackLimit},
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -27,39 +30,47 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::Manifests,
 };
+use binstalk_types::TempDir;
 use compact_str::{CompactString, format_compact};
 use file_format::FileFormat;
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
-use miette::{Report, Result};
 use semver::{Version, VersionReq};
 use terminal_size::{Width, terminal_size};
 use tokio::task::block_in_place;
 use tracing::{debug, info, warn};
 
-use crate::registry_auth::{get_registry_env_var, resolve_registry_auth};
-use crate::{args::Args, gh_token, git_credentials, initialise::Init, ui::confirm};
+use crate::{
+    args::Args,
+    gh_token, git_credentials,
+    initialise::Init,
+    mirror_credentials,
+    registry_auth::{get_registry_env_var, resolve_registry_auth},
+    ui::{TimeInPrompts, confirm},
+};
 
 pub fn install_crates(
-    args: Args,
+    mut args: Args,
     cli_overrides: PkgOverride,
     jobserver_client: LazyJobserverClient,
+    time_in_prompts: TimeInPrompts,
 ) -> Result<Option<AutoAbortJoinHandle<Result<()>>>> {
     let Init {
-        mut cargo_config,
+        cargo_config,
         cargo_home,
         settings,
         cargo_root,
         install_path,
         manifests,
         temp_dir,
-    } = crate::initialise::initialise(&args)?;
+    } = crate::initialise::initialise(&mut args, &time_in_prompts)?;
+    let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
     let mut cargo_install_fallback = false;
     let resolvers: Vec<_> = settings
         .strategies
         .into_iter()
-        .filter_map(|strategy| match strategy.0 {
+        .filter_map(|strategy| match strategy {
             Strategy::CrateMetaData => Some(GhCrateMeta::new as Resolver),
             Strategy::QuickInstall => Some(QuickInstall::new as Resolver),
             Strategy::Compile => {
@@ -97,19 +108,64 @@ pub fn install_crates(
 
     let mut http = cargo_config.http.clone();
 
-    let client = Client::new(
+    let mut client_builder = Client::default_builder(
         concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
         args.min_tls_version.map(|v| v.into()),
         args.allow_insecure_http,
         args.dns.into(),
-        rate_limit.duration,
-        rate_limit.request_count,
-        read_root_certs(
+        &mut read_root_certs(
             args.root_certificates,
             http.as_mut().and_then(|http| http.cainfo.take()),
         ),
+    );
+
+    // As in Cargo, `CARGO_HTTP_PROXY` and then `http.proxy` take precedence
+    // over the proxy environment variables reqwest reads otherwise.
+    if let Some(proxy) = env::var("CARGO_HTTP_PROXY")
+        .ok()
+        .filter(|proxy| !proxy.is_empty())
+        .map(CompactString::from)
+        .or_else(|| http.as_mut().and_then(|http| http.proxy.take()))
+        .filter(|proxy| !proxy.is_empty())
+    {
+        debug!("Using the proxy from Cargo's http.proxy");
+        client_builder = client_builder
+            .cargo_http_proxy(&proxy)
+            .or_raise_err(Exit::Fetch)?;
+    }
+
+    // As in Cargo: `--http-timeout`/`CARGO_HTTP_TIMEOUT`, then `http.timeout`,
+    // 30s by default. 0 turns it off.
+    let timeout = args
+        .http_timeout
+        .or(http.as_ref().and_then(|http| http.timeout))
+        .unwrap_or(30);
+    if timeout != 0 {
+        let timeout = Duration::from_secs(timeout);
+        client_builder =
+            client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
+    }
+
+    let registry_name = args.registry.clone().or_else(|| {
+        cargo_config
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.default.clone())
+    });
+
+    let client = Client::from_builder(
+        client_builder
+            .mirrors(mirror_credentials::fill(
+                settings.mirrors,
+                &cargo_config,
+                cargo_home,
+                registry_name.as_deref(),
+            ))
+            .unpack_limit(UnpackLimit::new(args.max_unpack_size)),
+        rate_limit.duration,
+        rate_limit.request_count,
     )
-    .map_err(BinstallError::from)?;
+    .or_raise_err(Exit::Fetch)?;
 
     let gh_api_client = args
         .github_token
@@ -130,8 +186,10 @@ pub fn install_crates(
                     match gh_token::get().await {
                         Ok(token) => Some(token),
                         Err(err) => {
-                            debug!(?err, "Failed to retrieve token from `gh auth token`");
-                            debug!("Failed to read git credential file");
+                            debug!(
+                                ?err,
+                                "Failed to get a token from `gh auth token` or `git credential fill`"
+                            );
                             None
                         }
                     }
@@ -140,21 +198,13 @@ pub fn install_crates(
         });
 
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
-        let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
-
         if let Some(index) = args.index.clone() {
-            let resolved_registry = binstalk::registry::ResolvedRegistry::new(index, None);
+            let resolved_registry =
+                binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(cargo_home), None);
             let cargo_install_index = resolved_registry.cargo_install_index_arg().into();
 
             (resolved_registry, None, Some(cargo_install_index))
         } else {
-            let registry_name = args.registry.clone().or_else(|| {
-                cargo_config
-                    .registry
-                    .take()
-                    .and_then(|registry| registry.default)
-            });
-
             let registry = if let Some(registry_name) = registry_name.as_deref() {
                 let index = get_registry_env_var(registry_name, "INDEX");
 
@@ -163,25 +213,32 @@ pub fn install_crates(
                     .or_else(|| cargo_config.get_registry_index(registry_name));
 
                 if let Some(index) = index {
-                    index.parse().map_err(BinstallError::from)?
+                    index
+                        .parse::<binstalk::registry::Registry>()
+                        .or_raise_err(Exit::RegistryParse)?
                 } else if registry_name.eq_ignore_ascii_case("crates-io") {
                     Default::default()
                 } else {
-                    return Err(BinstallError::UnknownRegistryName(registry_name.into()).into());
+                    return Err(Exit::UnknownRegistryName.with(message!(
+                        "Unknown registry name {registry_name}, env `CARGO_REGISTRIES_{registry_name}_INDEX` nor is it in .cargo/config.toml"
+                    )));
                 }
             } else {
                 Default::default()
             };
 
-            let registry_auth = resolve_registry_auth(
-                &cargo_config,
-                cargo_home,
-                registry_name.as_deref(),
-                &registry,
-            );
+            // Only for a named registry, as before: a global
+            // `cargo:token-from-stdout` would otherwise run for crates.io too,
+            // whose token is never sent.
+            let registry_auth = registry_name.as_deref().and_then(|registry_name| {
+                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
+            });
 
             (
-                binstalk::registry::ResolvedRegistry::new(registry, registry_auth),
+                binstalk::registry::ResolvedRegistry::new(
+                    registry.with_cargo_home(cargo_home),
+                    registry_auth,
+                ),
                 registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),
                 None,
             )
@@ -204,7 +261,18 @@ pub fn install_crates(
         #[cfg(feature = "git")]
         cargo_toml_fetch_override: match (args.manifest_path, args.git) {
             (Some(manifest_path), None) => Some(CargoTomlFetchOverride::Path(manifest_path)),
-            (None, Some(git_url)) => Some(CargoTomlFetchOverride::Git(git_url)),
+            (None, Some(git_url)) => {
+                use binstalk::ops::GitReference;
+
+                let reference = match (args.branch, args.tag, args.rev) {
+                    (Some(branch), None, None) => GitReference::Branch(branch),
+                    (None, Some(tag), None) => GitReference::Tag(tag),
+                    (None, None, Some(rev)) => GitReference::Rev(rev),
+                    (None, None, None) => GitReference::DefaultBranch,
+                    _ => unreachable!("--branch, --tag and --rev conflict with each other"),
+                };
+                Some(CargoTomlFetchOverride::Git(git_url, reference))
+            }
             (None, None) => None,
             _ => unreachable!("manifest_path and git cannot be specified at the same time"),
         },
@@ -212,6 +280,7 @@ pub fn install_crates(
         #[cfg(not(feature = "git"))]
         cargo_toml_fetch_override: args.manifest_path.map(CargoTomlFetchOverride::Path),
         cli_overrides,
+        binstall_version: binstall_version(),
 
         desired_targets,
         resolvers,
@@ -248,6 +317,12 @@ pub fn install_crates(
         maximum_resolution_timeout: Duration::from_secs(
             args.maximum_resolution_timeout.get().into(),
         ),
+
+        fetch_context: Arc::new(
+            FetchContext::default()
+                .keep_extracted(args.no_cleanup)
+                .temp_dir(&temp_dir),
+        ),
     });
 
     // Destruct args before any async function to reduce size of the future
@@ -269,7 +344,7 @@ pub fn install_crates(
                 ))
             })
         })
-        .collect::<Result<Vec<_>, BinstallError>>()?;
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(Some(if continue_on_failure {
         AutoAbortJoinHandle::spawn(async move {
@@ -279,7 +354,7 @@ pub fn install_crates(
             let mut errors = Vec::new();
 
             for task in tasks {
-                match task.flattened_join().await {
+                match task.await.or_raise_join().flatten() {
                     Ok(Resolution::AlreadyUpToDate) => {}
                     Ok(Resolution::Fetch(fetch)) => {
                         fetch.print(&binstall_opts);
@@ -289,14 +364,13 @@ pub fn install_crates(
                         source.print();
                         resolution_sources.push(source)
                     }
-                    Err(BinstallError::CrateContext(err)) => errors.push(err),
-                    Err(e) => panic!("Expected BinstallError::CrateContext(_), got {e}"),
+                    Err(err) => errors.push(err),
                 }
             }
 
             if resolution_fetches.is_empty() && resolution_sources.is_empty() {
-                return if let Some(err) = BinstallError::crate_errors(errors) {
-                    Err(err.into())
+                return if let Some(err) = crate_errors(errors) {
+                    Err(err)
                 } else {
                     debug!("Nothing to do");
                     Ok(())
@@ -306,13 +380,10 @@ pub fn install_crates(
             // Confirm
             if !dry_run
                 && !no_confirm
-                && let Err(abort_err) = confirm().await
+                && let Err(abort_err) = confirm(&time_in_prompts).await
             {
-                return if let Some(err) = BinstallError::crate_errors(errors) {
-                    Err(Report::new(abort_err).wrap_err(err))
-                } else {
-                    Err(abort_err.into())
-                };
+                errors.push(abort_err);
+                return Err(crate_errors(errors).expect("errors is not empty"));
             }
 
             let manifest_update_res = do_install_fetches_continue_on_failure(
@@ -331,21 +402,16 @@ pub fn install_crates(
                 .collect();
 
             for task in tasks {
-                match task.flattened_join().await {
+                match task.await.or_raise_join().flatten() {
                     Ok(_) => (),
-                    Err(BinstallError::CrateContext(err)) => errors.push(err),
-                    Err(e) => panic!("Expected BinstallError::CrateContext(_), got {e}"),
+                    Err(err) => errors.push(err),
                 }
             }
 
-            match (BinstallError::crate_errors(errors), manifest_update_res) {
-                (None, Ok(())) => Ok(()),
-                (None, Err(err)) => Err(err),
-                (Some(err), Ok(())) => Err(err.into()),
-                (Some(err), Err(manifest_update_err)) => {
-                    Err(Report::new(err).wrap_err(manifest_update_err))
-                }
+            if let Err(err) = manifest_update_res {
+                errors.push(err);
             }
+            crate_errors(errors).map_or(Ok(()), Err)
         })
     } else {
         AutoAbortJoinHandle::spawn(async move {
@@ -354,7 +420,7 @@ pub fn install_crates(
             let mut resolution_sources = Vec::new();
 
             for task in tasks {
-                match task.await?? {
+                match task.await.or_raise_join()?? {
                     Resolution::AlreadyUpToDate => {}
                     Resolution::Fetch(fetch) => {
                         fetch.print(&binstall_opts);
@@ -374,7 +440,7 @@ pub fn install_crates(
 
             // Confirm
             if !dry_run && !no_confirm {
-                confirm().await?;
+                confirm(&time_in_prompts).await?;
             }
 
             do_install_fetches(
@@ -392,7 +458,7 @@ pub fn install_crates(
                 .collect();
 
             for task in tasks {
-                task.await??;
+                task.await.or_raise_join()??;
             }
 
             Ok(())
@@ -400,11 +466,11 @@ pub fn install_crates(
     }))
 }
 
-fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>, BinstallError> {
+fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
     use std::io::{Read, Seek};
 
-    let mut file = fs::File::open(path)?;
-    let file_format = FileFormat::from_reader(&mut file)?;
+    let mut file = fs::File::open(path).or_raise_io()?;
+    let file_format = FileFormat::from_reader(&mut file).or_raise_io()?;
 
     let open_cert = match file_format {
         FileFormat::PemCertificate => Certificate::from_pem,
@@ -420,12 +486,12 @@ fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>, BinstallError> 
     };
 
     // Move file back to its head
-    file.rewind()?;
+    file.rewind().or_raise_io()?;
 
     let mut buffer = Vec::with_capacity(200);
-    file.read_to_end(&mut buffer)?;
+    file.read_to_end(&mut buffer).or_raise_io()?;
 
-    open_cert(&buffer).map_err(From::from).map(Some)
+    open_cert(&buffer).or_raise_err(Exit::Fetch).map(Some)
 }
 
 fn read_root_certs(
@@ -439,8 +505,9 @@ fn read_root_certs(
             Ok(optional_cert) => optional_cert,
             Err(err) => {
                 warn!(
-                    "Failed to load root certificate at {}: {err}",
-                    path.display()
+                    "Failed to load root certificate at {}: {}",
+                    path.display(),
+                    err.display_chain()
                 );
                 None
             }
@@ -456,14 +523,11 @@ fn filter_out_installed_crates<'a>(
     manifests: Option<&'a Manifests>,
     version_req: Option<VersionReq>,
 ) -> impl Iterator<
-    Item = Result<
-        (
-            CrateName,
-            Option<semver::Version>,
-            Option<PkgUrlHintForTarget>,
-        ),
-        BinstallError,
-    >,
+    Item = Result<(
+        CrateName,
+        Option<semver::Version>,
+        Option<PkgUrlHintForTarget>,
+    )>,
 > + 'a {
     let installed_crates = manifests.map(|m| m.installed_crates());
 
@@ -480,7 +544,7 @@ fn filter_out_installed_crates<'a>(
 
         match (crate_name.version_req.is_some(), version_req.is_some()) {
             (false, true) => crate_name.version_req = version_req.clone(),
-            (true, true) => return Some(Err(BinstallError::SuperfluousVersionOption)),
+            (true, true) => return Some(Err(Exn::from(Exit::SuperfluousVersionOption))),
             _ => (),
         };
 
@@ -497,8 +561,11 @@ fn filter_out_installed_crates<'a>(
                 None
             }
 
-            // The version req is "*" thus a remote upgraded version could exist
-            (false, Some(curr_version), None) => {
+            // The installed version satisfies the version req, but a newer
+            // one might too.
+            (false, Some(curr_version), req)
+                if req.as_ref().is_none_or(|r| r.matches(curr_version)) =>
+            {
                 let pkg_url_hint = pkg_url_hint(manifests, name);
                 Some(Ok((crate_name, Some(curr_version.clone()), pkg_url_hint)))
             }
@@ -523,7 +590,7 @@ fn do_install_fetches(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
@@ -542,7 +609,7 @@ fn do_install_fetches(
         let metadata_vec = resolution_fetches
             .into_iter()
             .map(|fetch| fetch.install(binstall_opts))
-            .collect::<Result<Vec<_>, BinstallError>>()?;
+            .collect::<Result<Vec<_>>>()?;
 
         update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
     })
@@ -554,9 +621,9 @@ fn do_install_fetches_continue_on_failure(
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
     dry_run: bool,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
-    errors: &mut Vec<Box<CrateContextError>>,
+    errors: &mut Vec<Exn>,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
         return Ok(());
@@ -575,11 +642,10 @@ fn do_install_fetches_continue_on_failure(
             .into_iter()
             .filter_map(|fetch| match fetch.install(binstall_opts) {
                 Ok(crate_info) => Some(crate_info),
-                Err(BinstallError::CrateContext(err)) => {
+                Err(err) => {
                     errors.push(err);
                     None
                 }
-                Err(e) => panic!("Expected BinstallError::CrateContext(_), got {e}"),
             })
             .collect::<Vec<_>>();
 
@@ -588,12 +654,12 @@ fn do_install_fetches_continue_on_failure(
 }
 
 fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
-    Ok(manifests_root.map(Manifests::open_exclusive).transpose()?)
+    manifests_root.map(Manifests::open_exclusive).transpose()
 }
 
 fn update_manifest(
     manifests: Option<Manifests>,
-    temp_dir: tempfile::TempDir,
+    temp_dir: TempDir,
     no_cleanup: bool,
     metadata_vec: Vec<CrateInfo>,
 ) -> Result<()> {
@@ -613,30 +679,26 @@ fn update_manifest(
     Ok(())
 }
 
-pub fn self_install(args: Args) -> Result<()> {
+pub fn self_install(mut args: Args) -> Result<()> {
     let Init {
         install_path,
         manifests,
         ..
-    } = crate::initialise::initialise(&args)?;
+    } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
 
     let mut dest = install_path.join("cargo-binstall");
     if cfg!(windows) {
         assert!(dest.set_extension("exe"));
     }
 
-    atomic_install(&env::current_exe().map_err(BinstallError::from)?, &dest)
-        .map_err(BinstallError::from)?;
+    let current_exe = env::current_exe().or_raise_io()?;
+    atomic_install(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
         manifests.update(vec![CrateInfo {
             name: CompactString::const_new("cargo-binstall"),
             version_req: CompactString::const_new("*"),
-            current_version: Version::new(
-                env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap(),
-                env!("CARGO_PKG_VERSION_MINOR").parse().unwrap(),
-                env!("CARGO_PKG_VERSION_PATCH").parse().unwrap(),
-            ),
+            current_version: binstall_version(),
             source: CrateSource::cratesio_registry(),
             target: CompactString::const_new(TARGET),
             bins: vec![CompactString::const_new("cargo-binstall")],
@@ -647,12 +709,20 @@ pub fn self_install(args: Args) -> Result<()> {
     Ok(())
 }
 
+fn binstall_version() -> Version {
+    Version::new(
+        env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap(),
+        env!("CARGO_PKG_VERSION_MINOR").parse().unwrap(),
+        env!("CARGO_PKG_VERSION_PATCH").parse().unwrap(),
+    )
+}
+
 fn print_divider(width: usize) {
     println!("{}", repeat_n("-", width).format(""));
 }
 
-fn load_manifests(args: &Args) -> Result<Option<Manifests>> {
-    let Init { manifests, .. } = crate::initialise::initialise(args)?;
+fn load_manifests(args: &mut Args) -> Result<Option<Manifests>> {
+    let Init { manifests, .. } = crate::initialise::initialise(args, &TimeInPrompts::default())?;
 
     let Some(manifests) = manifests else {
         if args.json_output {
@@ -666,15 +736,15 @@ fn load_manifests(args: &Args) -> Result<Option<Manifests>> {
     Ok(Some(manifests))
 }
 
-pub fn list_crates(args: Args) -> Result<()> {
-    let Some(manifests) = load_manifests(&args)? else {
+pub fn list_crates(mut args: Args) -> Result<()> {
+    let Some(manifests) = load_manifests(&mut args)? else {
         return Ok(());
     };
 
     let crates = manifests.list_crates();
 
     if args.json_output {
-        let json_str = serde_json::to_string_pretty(&crates).map_err(|e| miette::miette!("{e}"))?;
+        let json_str = serde_json::to_string_pretty(&crates)?;
         println!("{json_str}");
         return Ok(());
     }
@@ -757,8 +827,8 @@ pub fn list_crates(args: Args) -> Result<()> {
     Ok(())
 }
 
-pub fn prune_crates(args: Args) -> Result<()> {
-    let Some(manifests) = load_manifests(&args)? else {
+pub fn prune_crates(mut args: Args) -> Result<()> {
+    let Some(manifests) = load_manifests(&mut args)? else {
         return Ok(());
     };
 
@@ -767,8 +837,7 @@ pub fn prune_crates(args: Args) -> Result<()> {
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({
             "pruned": pruned,
-        }))
-        .map_err(|e| miette::miette!("{e}"))?;
+        }))?;
         println!("{json_str}");
         return Ok(());
     }
@@ -788,18 +857,18 @@ pub fn prune_crates(args: Args) -> Result<()> {
     Ok(())
 }
 
-pub fn uninstall_crates(args: Args) -> Result<()> {
+pub fn uninstall_crates(mut args: Args) -> Result<()> {
     let Init {
         install_path,
         manifests,
         ..
-    } = crate::initialise::initialise(&args)?;
+    } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
 
     let Some(manifests) = manifests else {
-        miette::bail!(
+        bail!(message!(
             "--uninstall needs install tracking, which is disabled by --no-track, \
              --install-path or a custom install path in the settings"
-        );
+        ));
     };
 
     let installed = manifests.list_crates();
@@ -807,23 +876,23 @@ pub fn uninstall_crates(args: Args) -> Result<()> {
     let mut packages = Vec::with_capacity(args.crate_names.len());
     for crate_name in CrateName::dedup(args.crate_names) {
         let version_req = match (crate_name.version_req, &args.version_req) {
-            (Some(_), Some(_)) => return Err(BinstallError::SuperfluousVersionOption.into()),
+            (Some(_), Some(_)) => return Err(Exn::from(Exit::SuperfluousVersionOption)),
             (Some(version_req), None) => Some(version_req),
             (None, version_req) => version_req.clone(),
         };
 
         let name = &crate_name.name;
         let Some(info) = installed.iter().find(|info| info.name == *name) else {
-            miette::bail!("package `{name}` is not installed");
+            bail!(message!("package `{name}` is not installed"));
         };
 
         if let Some(version_req) = version_req
             && !version_req.matches(&info.cargo_version)
         {
-            miette::bail!(
+            bail!(message!(
                 "package `{name}@{version_req}` is not installed, v{} is",
                 info.cargo_version
-            );
+            ));
         }
 
         packages.push(info);
@@ -889,10 +958,10 @@ pub fn uninstall_crates(args: Args) -> Result<()> {
     }
 
     if !failed.is_empty() {
-        miette::bail!(
+        bail!(message!(
             "failed to uninstall {}, they are still recorded as installed",
             failed.join(", ")
-        );
+        ));
     }
 
     Ok(())
@@ -973,4 +1042,44 @@ fn remove_bin_file(path: &Path, current_exe: Option<&Path>) -> std::io::Result<(
     }
 
     fs::remove_file(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_version_is_kept_if_it_satisfies_the_version_req() {
+        let root = binstalk_types::TempDir::new().unwrap();
+        fs::write(
+            root.path().join(".crates.toml"),
+            r#"[v1]
+"foo 1.1.0 (registry+https://github.com/rust-lang/crates.io-index)" = ["foo"]
+"#,
+        )
+        .unwrap();
+        let manifests = Manifests::open_exclusive(root.path()).unwrap();
+
+        let curr_version = |name: &str, force| {
+            filter_out_installed_crates(vec![name.parse().unwrap()], force, Some(&manifests), None)
+                .next()
+                .map(|res| res.unwrap().1)
+        };
+        let installed = Some(semver::Version::new(1, 1, 0));
+
+        // The newest version these accept is not known yet: resolving it
+        // decides whether there is anything to install.
+        assert_eq!(curr_version("foo", false), Some(installed.clone()));
+        assert_eq!(curr_version("foo@^1", false), Some(installed.clone()));
+        assert_eq!(curr_version("foo@>=1.0.0", false), Some(installed));
+
+        // Nothing newer than the installed version can match.
+        assert_eq!(curr_version("foo@1.1.0", false), None);
+        assert_eq!(curr_version("foo@<=1.1.0", false), None);
+
+        // Installed, but not what is asked for.
+        assert_eq!(curr_version("foo@^2", false), Some(None));
+        assert_eq!(curr_version("foo@1.0.0", false), Some(None));
+        assert_eq!(curr_version("foo@^1", true), Some(None));
+    }
 }

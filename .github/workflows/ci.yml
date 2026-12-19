@@ -52,6 +52,7 @@ jobs:
       crates_changed: ${{ steps.list-changed-files.outputs.crates_changed }}
       has_detect_target_changed: ${{ steps.list-changed-files.outputs.has_detect_target_changed }}
       has_fs_lock_changed: ${{ steps.list-changed-files.outputs.has_fs_lock_changed }}
+      has_atomic_file_install_changed: ${{ steps.list-changed-files.outputs.has_atomic_file_install_changed }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,9 +80,11 @@ jobs:
           crates_changed="$(for file in $ALL_CHANGED_FILES; do echo $file; done | grep crates | cut -d / -f 2 | sed 's/^bin$/cargo-binstall/' || echo)"
           has_detect_target_changed="$(echo "$crates_changed" | grep -q detect-targets && echo true || echo false)"
           has_fs_lock_changed="$(echo "$crates_changed" | grep -q fs-lock && echo true || echo false)"
+          has_atomic_file_install_changed="$(echo "$crates_changed" | grep -q atomic-file-install && echo true || echo false)"
           echo "crates_changed=${crates_changed//$'\n'/ }" | tee -a "$GITHUB_OUTPUT"
           echo "has_detect_target_changed=$has_detect_target_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_fs_lock_changed=$has_fs_lock_changed" | tee -a "$GITHUB_OUTPUT"
+          echo "has_atomic_file_install_changed=$has_atomic_file_install_changed" | tee -a "$GITHUB_OUTPUT"
 
   unit-tests:
     needs: changed-files
@@ -205,11 +208,15 @@ jobs:
 
     runs-on: ubuntu-latest
     steps:
+      # release-dry-run below only runs outside pull_request events, so read
+      # the release metadata in the merge queue. release-meta only looks at
+      # pull_request.body, and the squash commit the queue tests carries the
+      # PR body (with the release-pr comment) in its message.
       - id: meta
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'merge_group'
         uses: cargo-bins/release-meta@8ac87a95dfd0aa6903e06fc40fd9a7a26b766898 # v1.0.1
         with:
-          event-data: ${{ toJSON(github.event) }}
+          event-data: ${{ format('{{"pull_request":{{"body":{0}}}}}', toJSON(github.event.merge_group.head_commit.message)) }}
           extract-notes-under: "### Release notes"
 
   release-dry-run:
@@ -309,6 +316,43 @@ jobs:
         # and build quite a few unused dependencies.
         working-directory: crates/detect-targets
 
+  detect-targets-windows-arm-test:
+    needs: changed-files
+    if: needs.changed-files.outputs.has_detect_target_changed == 'true'
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.event_name != 'merge_group' }}
+      - name: Add x64 and Arm64EC targets
+        run: rustup target add x86_64-pc-windows-msvc arm64ec-pc-windows-msvc
+      - name: Build and run detect-targets tests
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # native targets first, then Arm64EC before x64
+          expected="$(printf '%s\n' \
+              aarch64-pc-windows-msvc \
+              aarch64-pc-windows-gnu \
+              aarch64-pc-windows-gnullvm \
+              arm64ec-pc-windows-msvc \
+              x86_64-pc-windows-msvc)"
+          output="$(cargo run --features cli-logging --bin detect-targets)"
+          [ "$(echo "$output" | head -n5)" = "$expected" ]
+
+          # Without rustc, the host is the machine that Windows runs on, also
+          # for x64 (emulated) and Arm64EC builds of detect-targets.
+          for target in x86_64-pc-windows-msvc arm64ec-pc-windows-msvc; do
+              cargo build --features cli-logging --bin detect-targets --target "$target"
+              output="$(env -u CARGO PATH=/usr/bin "../../target/$target/debug/detect-targets.exe")"
+              [ "$(echo "$output" | head -n5)" = "$expected" ]
+          done
+        # Set working directory here, otherwise `cargo` would download
+        # and build quite a few unused dependencies.
+        working-directory: crates/detect-targets
+
   detect-targets-ubuntu-x86_64-test:
     needs:
       - detect-targets-build
@@ -344,6 +388,10 @@ jobs:
       matrix:
         container:
           - archlinux
+          # glibc < 2.34 writes to the probe's dynamic section
+          - centos:7
+          - debian:11
+          - ubuntu:20.04
           - fedora:37
           - fedora:38
           - fedora:39
@@ -468,6 +516,26 @@ jobs:
         # and build quite a few unused dependencies.
         working-directory: crates/detect-targets
 
+  # The unit tests only run on Linux, and installing over a running exe
+  # matters on Windows.
+  atomic-file-install-windows-test:
+    needs: changed-files
+    if: needs.changed-files.outputs.has_atomic_file_install_changed == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.event_name != 'merge_group' }}
+      - name: Test atomic-file-install
+        run: cargo test
+        # Set working directory here, otherwise `cargo` would download
+        # and build quite a few unused dependencies.
+        working-directory: crates/atomic-file-install
+
   fs-lock-cross-check:
     needs: changed-files
     if: needs.changed-files.outputs.has_fs_lock_changed == 'true'
@@ -500,6 +568,58 @@ jobs:
         working-directory: crates/fs-lock
 
 
+  # `--mirror` through a real Artifactory, with the package release-dry-run
+  # built. It needs docker and takes a few minutes to start, so it only runs
+  # where the e2e tests do.
+  artifactory-mirror:
+    needs: release-dry-run
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start Artifactory OSS
+        run: |
+          # Artifactory refuses to start on its bundled Derby since 7.191.
+          docker run -d --name postgres --network host \
+            -e POSTGRES_USER=artifactory -e POSTGRES_PASSWORD=artifactory -e POSTGRES_DB=artifactory \
+            postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+          until docker exec postgres pg_isready -U artifactory; do sleep 1; done
+          docker run -d --name artifactory --network host \
+            -e JF_SHARED_DATABASE_TYPE=postgresql \
+            -e JF_SHARED_DATABASE_DRIVER=org.postgresql.Driver \
+            -e JF_SHARED_DATABASE_URL=jdbc:postgresql://localhost:5432/artifactory \
+            -e JF_SHARED_DATABASE_USERNAME=artifactory \
+            -e JF_SHARED_DATABASE_PASSWORD=artifactory \
+            releases-docker.jfrog.io/jfrog/artifactory-oss@sha256:d103c0464d33645acdcbfbb6fc61310d7faf14c9893975cbee562487eaeac1d1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-x86_64-unknown-linux-gnu
+          path: packages/
+      - run: tar xzf packages/cargo-binstall-x86_64-unknown-linux-gnu.tgz -C packages/
+
+      - name: Wait for Artifactory
+        run: |
+          for _ in $(seq 120); do
+            curl -sf http://localhost:8082/artifactory/api/system/ping && exit 0
+            sleep 5
+          done
+          docker logs artifactory 2>&1 | tail -100
+          exit 1
+
+      # The first install of an asset waits for Artifactory to fetch it from
+      # GitHub, which can take more than the default 15 s to resolve.
+      - run: bash e2e-tests/run_tests.sh artifactory-mirror "$PWD/packages/cargo-binstall"
+        env:
+          BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
+
+      - if: failure()
+        run: docker exec artifactory tail -200 /var/opt/jfrog/artifactory/log/artifactory-request.log
+
   # Dummy job to have a stable name for the "all tests pass" requirement
   tests-pass:
     name: Tests pass
@@ -512,11 +632,14 @@ jobs:
       - detect-targets-build
       - detect-targets-alpine-test
       - detect-targets-ubuntu-arm-test
+      - detect-targets-windows-arm-test
       - detect-targets-ubuntu-x86_64-test
       - detect-targets-more-glibc-test
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
       - detect-targets-android-check
+      - atomic-file-install-windows-test
+      - artifactory-mirror
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest
     steps:

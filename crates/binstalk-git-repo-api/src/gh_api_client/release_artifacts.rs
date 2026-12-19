@@ -7,7 +7,9 @@ use std::{
 };
 
 use binstalk_downloader::remote::{self};
+use binstalk_types::errors::{Result, bail};
 use compact_str::{CompactString, ToCompactString};
+use futures_util::FutureExt;
 use serde::Deserialize;
 use url::Url;
 
@@ -76,7 +78,7 @@ pub(super) fn fetch_release_artifacts_restful_api(
         tag,
     }: &GhRelease,
     auth_token: Option<&str>,
-) -> impl Future<Output = Result<Artifacts, GhApiError>> + Send + 'static + use<> {
+) -> impl Future<Output = Result<Artifacts>> + Send + 'static + use<> {
     issue_restful_api(
         client,
         &["repos", owner, repo, "releases", "tags", tag],
@@ -171,7 +173,7 @@ pub(super) fn fetch_release_artifacts_graphql_api(
     client: &remote::Client,
     release: &GhRelease,
     auth_token: &str,
-) -> impl Future<Output = Result<Artifacts, GhApiError>> + Send + 'static + use<> {
+) -> impl Future<Output = Result<Artifacts>> + Send + 'static + use<> {
     // `GhApiClient::do_fetch` needs a future that owns its data.
     let client = client.clone();
     let release = release.clone();
@@ -199,7 +201,7 @@ async fn fetch_remaining_release_artifacts(
     auth_token: &str,
     mut artifacts: Artifacts,
     mut cond: FilterCondition,
-) -> Result<Artifacts, GhApiError> {
+) -> Result<Artifacts> {
     loop {
         let query = release_query(repo, tag, &cond);
 
@@ -210,7 +212,7 @@ async fn fetch_remaining_release_artifacts(
             .and_then(|repository| repository.release)
             .map(|release| release.assets)
         else {
-            break Err(GhApiError::NotFound);
+            bail!(GhApiError::NotFound);
         };
 
         // `extend` would re-insert, and so re-hash, every asset even into an
@@ -273,14 +275,14 @@ pub(super) enum BatchedRelease {
 /// Fetch the assets of the release `tag` of `repo` after the first page that
 /// [`fetch_releases_artifacts_graphql_api`] returned as
 /// [`BatchedRelease::Incomplete`].
-pub(super) async fn fetch_rest_of_release_artifacts(
+pub(super) fn fetch_rest_of_release_artifacts(
     client: &remote::Client,
     repo: &GhRepo,
     tag: &str,
     auth_token: &str,
     artifacts: Artifacts,
     end_cursor: CompactString,
-) -> Result<Artifacts, GhApiError> {
+) -> impl Future<Output = Result<Artifacts>> {
     fetch_remaining_release_artifacts(
         client,
         repo,
@@ -289,12 +291,11 @@ pub(super) async fn fetch_rest_of_release_artifacts(
         artifacts,
         FilterCondition::After(end_cursor),
     )
-    .await
 }
 
-fn parse_batch(data: GraphQLBatchData, count: usize) -> Result<Vec<BatchedRelease>, GhApiError> {
+fn parse_batch(data: GraphQLBatchData, count: usize) -> Result<Vec<BatchedRelease>> {
     let Some(mut releases) = data.repository else {
-        return Err(GhApiError::NotFound);
+        bail!(GhApiError::NotFound);
     };
 
     Ok((0..count)
@@ -324,20 +325,21 @@ fn parse_batch(data: GraphQLBatchData, count: usize) -> Result<Vec<BatchedReleas
 /// Fetch the assets of every release of `repo` in `tags` with one query.
 ///
 /// Returns one entry per tag, in the same order.
-pub(super) async fn fetch_releases_artifacts_graphql_api<'a>(
+pub(super) fn fetch_releases_artifacts_graphql_api<'a>(
     client: &remote::Client,
     repo: &GhRepo,
     tags: impl ExactSizeIterator<Item = &'a str>,
     auth_token: &str,
-) -> Result<Vec<BatchedRelease>, GhApiError> {
+) -> impl Future<Output = Result<Vec<BatchedRelease>>> {
     let count = tags.len();
-    let data = issue_graphql_query(client, batch_query(repo, tags), auth_token).await?;
-    parse_batch(data, count)
+    issue_graphql_query(client, batch_query(repo, tags), auth_token)
+        .map(move |data| parse_batch(data?, count))
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::gh_api_client::GhApiErrorExt;
 
     fn repo() -> GhRepo {
         GhRepo {
@@ -404,6 +406,6 @@ mod test {
         ));
 
         let data: GraphQLBatchData = serde_json::from_str(r#"{"repository": null}"#).unwrap();
-        assert!(matches!(parse_batch(data, 1), Err(GhApiError::NotFound)));
+        assert!(parse_batch(data, 1).is_err_and(|err| err.is_not_found()));
     }
 }

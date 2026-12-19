@@ -11,13 +11,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use binstalk_types::{
+    errors::{Result, bail},
+    message,
+};
 use compact_str::CompactString;
 use fs_lock::FileLock;
 use home::cargo_home;
-use miette::Diagnostic;
 use normalize_path::NormalizePath;
 use serde::Deserialize;
-use thiserror::Error;
 
 /// Merge a lower-precedence config into `self`.
 ///
@@ -272,11 +274,8 @@ fn join_if_relative(path: Option<&mut PathBuf>, dir: &Path) {
 
 fn iterate_reverse_preorder(
     mut stack: Vec<IncludedConfig>,
-    mut load_config: impl FnMut(
-        &mut dyn io::Read,
-        &Path,
-    ) -> Result<Vec<IncludedConfig>, ConfigLoadError>,
-) -> Result<(), ConfigLoadError> {
+    mut load_config: impl FnMut(&mut dyn io::Read, &Path) -> Result<Vec<IncludedConfig>>,
+) -> Result<()> {
     // stack invariant: higher precedence config is the first out
     let mut visited_path = HashSet::new();
 
@@ -286,7 +285,10 @@ fn iterate_reverse_preorder(
         };
 
         let path = file.get_file_path().unwrap(); // canonicalized path
-        let parent = config_path.path().parent().unwrap(); // original path
+        // Original path, normalized so that `parent()` of it, which relative
+        // paths in the config are relative to, is not taken lexically on a
+        // `..`, e.g. of `include = ["../extra.toml"]`.
+        let parent = config_path.path().parent().unwrap().normalize();
 
         // Use the absolute, canonicalized path (expanded symlink) to track the
         // content of the config being loaded, and use the normalized parent
@@ -295,49 +297,54 @@ fn iterate_reverse_preorder(
         //
         // Even if one config file has two symlinks, the content might be different
         // if relative path is present.
-        if !visited_path.insert((path.to_owned(), parent.normalize())) {
-            return Err(ConfigLoadError::DeadLoopInLoading {
-                path: path.into(),
-                parent: parent.into(),
-            });
+        if !visited_path.insert((path.to_owned(), parent.clone())) {
+            bail!(message!(
+                "Detect deadloop in toml at `{}` with parent `{}`",
+                path.display(),
+                parent.display()
+            ));
         }
 
-        stack.extend(load_config(&mut (&file), parent)?);
+        stack.extend(load_config(&mut (&file), &parent)?);
     }
 
     Ok(())
 }
 
 impl Config {
-    pub fn default_path() -> Result<PathBuf, ConfigLoadError> {
+    pub fn default_path() -> Result<PathBuf> {
         Ok(cargo_home()?.join("config.toml"))
     }
 
-    pub fn load() -> Result<Self, ConfigLoadError> {
+    pub fn load() -> Result<Self> {
         Self::load_from_path(Self::default_path()?)
     }
 
-    fn load_from_reader_inner(
-        reader: &mut dyn io::Read,
-        dir: &Path,
-    ) -> Result<Self, ConfigLoadError> {
+    fn load_from_reader_inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Self> {
         let mut vec = Vec::new();
         reader.read_to_end(&mut vec)?;
 
         if vec.is_empty() {
             Ok(Default::default())
         } else {
-            let mut config: Config = toml_edit::de::from_slice(&vec)?;
+            let mut config: Config = toml::from_slice(&vec)?;
+
+            // As in Cargo, paths are relative to the parent of the dir the
+            // config file is in, i.e. of `.cargo`. Only `include` is relative
+            // to the dir itself. A bare `install.root` such as `tools` is still
+            // cwd-relative in Cargo (deprecated), we follow its future behavior.
+            let base = dir.parent().unwrap_or(dir);
+
             join_if_relative(
                 config
                     .install
                     .as_mut()
                     .and_then(|install| install.root.as_mut()),
-                dir,
+                base,
             );
             join_if_relative(
                 config.http.as_mut().and_then(|http| http.cainfo.as_mut()),
-                dir,
+                base,
             );
             for env in config.env.values_mut() {
                 let Env::WithOptions {
@@ -350,7 +357,7 @@ impl Config {
                 };
                 let path = Path::new(&value);
                 if path.is_relative() {
-                    *value = dir.join(path).to_string_lossy().into();
+                    *value = base.join(path).to_string_lossy().into();
                 }
             }
 
@@ -363,14 +370,10 @@ impl Config {
     }
 
     /// * `dir` - path to the dir where the config.toml is located.
-    ///   For relative path in the config, `Config::load_from_reader`
-    ///   will join the `dir` and the relative path to form the final
-    ///   path.
-    pub fn load_from_reader<R: io::Read>(
-        mut reader: R,
-        dir: &Path,
-    ) -> Result<Self, ConfigLoadError> {
-        fn inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Config, ConfigLoadError> {
+    ///   As in Cargo, a relative path in the config is relative to the
+    ///   parent of `dir`, except for `include`, which is relative to `dir`.
+    pub fn load_from_reader<R: io::Read>(mut reader: R, dir: &Path) -> Result<Self> {
+        fn inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Config> {
             let mut root_config = Config::load_from_reader_inner(reader, dir)?;
 
             iterate_reverse_preorder(mem::take(&mut root_config.include), |file, parent| {
@@ -386,8 +389,8 @@ impl Config {
         inner(&mut reader, dir)
     }
 
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigLoadError> {
-        fn inner(path: &Path) -> Result<Config, ConfigLoadError> {
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
+        fn inner(path: &Path) -> Result<Config> {
             match File::open(path) {
                 Ok(file) => {
                     let file = FileLock::new_shared(file)?.set_file_path(path);
@@ -423,31 +426,6 @@ impl Config {
     }
 }
 
-#[derive(Debug, Diagnostic, Error)]
-#[non_exhaustive]
-pub enum ConfigLoadError {
-    #[error("I/O Error: {0}")]
-    Io(#[from] io::Error),
-
-    #[error("Failed to deserialize toml: {0}")]
-    TomlParse(Box<toml_edit::de::Error>),
-
-    #[error("Detect deadloop in toml at `{path}` with parent `{parent}`")]
-    DeadLoopInLoading { path: Box<Path>, parent: Box<Path> },
-}
-
-impl From<toml_edit::de::Error> for ConfigLoadError {
-    fn from(e: toml_edit::de::Error) -> Self {
-        ConfigLoadError::TomlParse(Box::new(e))
-    }
-}
-
-impl From<toml_edit::TomlError> for ConfigLoadError {
-    fn from(e: toml_edit::TomlError) -> Self {
-        ConfigLoadError::TomlParse(Box::new(e.into()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,7 +440,7 @@ mod tests {
 ENV_VAR_NAME = "value"
 # Set even if already present in environment
 ENV_VAR_NAME_2 = { value = "value", force = true }
-# Value is relative to .cargo directory containing `config.toml`, make absolute
+# Value is relative to the parent of the .cargo directory containing `config.toml`, make absolute
 ENV_VAR_NAME_3 = { value = "relative-path", relative = true }
 
 [http]
@@ -488,8 +466,50 @@ custom = ["cargo-credential-example", "--account", "test"]
     "#;
 
     #[test]
+    fn test_relative_install_root_and_include() {
+        let dir = binstalk_types::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let cargo_home = home.join(".cargo");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            "include = ['extra.toml', '../outside.toml']\n[install]\nroot = 'tools'\n",
+        )
+        .unwrap();
+        // `include` is relative to the dir of the config file itself.
+        std::fs::write(
+            cargo_home.join("extra.toml"),
+            "[http]\ncainfo = 'cert.pem'\n",
+        )
+        .unwrap();
+        // Paths in a file included from another dir are relative to the
+        // parent of that dir.
+        std::fs::write(
+            home.join("outside.toml"),
+            "[env]\nX = { value = 'x', relative = true }\n",
+        )
+        .unwrap();
+
+        let config = Config::load_from_path(cargo_home.join("config.toml")).unwrap();
+
+        assert_eq!(config.install.unwrap().root.unwrap(), home.join("tools"));
+        assert_eq!(config.http.unwrap().cainfo.unwrap(), home.join("cert.pem"));
+        assert_eq!(
+            config.env.get("X").unwrap(),
+            &Env::WithOptions {
+                value: dir.path().join("x").to_string_lossy().into(),
+                force: None,
+                relative: Some(true),
+            }
+        );
+    }
+
+    #[test]
     fn test_loading() {
-        let config = Config::load_from_reader(Cursor::new(&CONFIG), Path::new("root")).unwrap();
+        // Relative paths are relative to the parent of the `.cargo` dir.
+        let config =
+            Config::load_from_reader(Cursor::new(&CONFIG), &Path::new("root").join(".cargo"))
+                .unwrap();
 
         assert_eq!(
             config.install.unwrap().root.as_deref().unwrap(),
