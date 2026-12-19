@@ -30,7 +30,7 @@
 //! `PT_LOAD` maps the dynamic section again at [`RW_BIAS`] above the
 //! read+execute one, and `PT_DYNAMIC` points there.
 //!
-//! [`write`] is a `const fn`, so the table's probes without glibc
+//! [`write()`] is a `const fn`, so the table's probes without glibc
 //! versions are also synthesized at compile time (see `table.rs`). They
 //! are still synthesized at run time too: storing them would take more
 //! space than the code, which the glibc versions need anyway.
@@ -115,7 +115,7 @@ struct Layout {
     phnum: usize,
     interp: usize,
     interp_size: usize,
-    /// `DT_HASH`, empty: nbucket = 1, nchain = 1, bucket[0] = 0, chain[0] = 0.
+    /// `DT_HASH`, empty: `nbucket = 1, nchain = 1, bucket[0] = 0, chain[0] = 0`.
     hash: usize,
     /// `DT_SYMTAB` with only the mandatory null symbol.
     symtab: usize,
@@ -143,7 +143,7 @@ const VERNAUX_SIZE: usize = 16;
 const VER_NEED_CURRENT: u16 = 1;
 
 impl Layout {
-    /// The layout of [`synthesize`]'s executable, see [`write`] for the
+    /// The layout of [`synthesize`]'s executable, see [`write()`] for the
     /// panics.
     const fn new(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Self {
         let (ehsize, phentsize, dynent, syment) = match spec.class {
