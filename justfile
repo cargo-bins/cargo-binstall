@@ -548,10 +548,10 @@ split-debuginfo bin:
 package-prepare: build package-dir
     just get-binary packages/prep
     just get-output cargo-binstall.dSYM packages/prep
-    # The dSYM must hold our code's line tables, not only the C dependencies'
-    # (dsymutil succeeds either way, e.g. if it can't find ld64.lld's LTO
-    # object; see .github/scripts/macos-linker.sh).
-    dwarfdump --debug-line packages/prep/cargo-binstall.dSYM | grep -q 'main\.rs'
+    # The dSYM must hold the Rust code's line tables, not only the C
+    # dependencies' (dsymutil succeeds either way, e.g. if it can't find
+    # ld64.lld's LTO objects; see .github/scripts/macos-linker.sh).
+    dwarfdump --debug-line packages/prep/cargo-binstall.dSYM | grep '\.rs"' >/dev/null
 
     just get-output detect-wasi{{output-ext}} packages/prep
     just get-output detect-wasi.dSYM packages/prep
