@@ -238,7 +238,7 @@ pub(crate) const fn write(
         buf,
         pos: 0,
         class: spec.class,
-        e: spec.endian,
+        endian: spec.endian,
     };
 
     w.ehdr(spec, l);
@@ -266,8 +266,9 @@ pub(crate) const fn write(
 
     // Hash table: nbucket = nchain = 1.
     w.pos = l.hash;
-    let e = w.e;
-    w.bytes(&bytes_of!([e.u32(1), e.u32(1)], [u32; 2]));
+    let e = w.endian;
+    w.bytes(&e.u32(1).to_ne_bytes());
+    w.bytes(&e.u32(1).to_ne_bytes());
 
     w.pos = l.versym;
     w.bytes(&e.u16(VER_NDX_LOCAL).to_ne_bytes());
@@ -287,7 +288,7 @@ pub(crate) const fn write(
             vn_aux: e.u32(size_of::<Verneed>() as u32),
             vn_next: 0,
         };
-        w.bytes(&bytes_of!(need, Verneed));
+        w.bytes(bytes_of(&need));
 
         let mut name = libc + LIBC.len() + 1;
         let mut i = 0;
@@ -305,7 +306,7 @@ pub(crate) const fn write(
                     e.u32(size_of::<Vernaux>() as u32)
                 },
             };
-            w.bytes(&bytes_of!(aux, Vernaux));
+            w.bytes(bytes_of(&aux));
 
             let vernaux = w.pos;
             w.pos = l.strtab + name;
@@ -334,21 +335,24 @@ pub(crate) const fn write(
     w.bytes(spec.stub);
 }
 
-/// The bytes of `$value`, of type `$ty`, which must be `repr(C)` with only
-/// integer fields and no padding, and hold its fields in the byte order
-/// of the executable (see [`Endian::u16`]).
-macro_rules! bytes_of {
-    ($value:expr, $ty:ty) => {{
-        let value: $ty = $value;
-        // SAFETY: `$ty` has no padding (checked below), so all
-        // its bytes are initialized integer bytes.
-        unsafe { core::mem::transmute::<$ty, [u8; size_of::<$ty>()]>(value) }
-    }};
-}
-use bytes_of;
+/// ELF structures written with [`bytes_of`]: `repr(C)`, with only integer
+/// fields, in the byte order of the executable (see [`Endian::u16`]).
+///
+/// # Safety
+///
+/// The type must have no padding, so that all its bytes are initialized.
+unsafe trait Plain {}
 
-// The structures `bytes_of!` is used on are their on-disk sizes, the sums
-// of their fields' sizes, so they have no padding.
+// SAFETY: all `repr(C)` with integer fields, and their sizes are their
+// on-disk sizes, the sums of their fields' sizes, so no padding.
+unsafe impl Plain for header32::Header {}
+unsafe impl Plain for header64::Header {}
+unsafe impl Plain for program_header32::ProgramHeader {}
+unsafe impl Plain for program_header64::ProgramHeader {}
+unsafe impl Plain for dyn32::Dyn {}
+unsafe impl Plain for dyn64::Dyn {}
+unsafe impl Plain for Verneed {}
+unsafe impl Plain for Vernaux {}
 const _: () = {
     assert!(size_of::<header32::Header>() == header32::SIZEOF_EHDR);
     assert!(size_of::<header64::Header>() == header64::SIZEOF_EHDR);
@@ -359,6 +363,11 @@ const _: () = {
     assert!(size_of::<Verneed>() == 2 + 2 + 4 + 4 + 4);
     assert!(size_of::<Vernaux>() == 4 + 2 + 2 + 4 + 4);
 };
+
+const fn bytes_of<T: Plain>(value: &T) -> &[u8] {
+    // SAFETY: `T: Plain` has no padding, so all its bytes are initialized.
+    unsafe { core::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
+}
 
 /// `Elf32_Verneed` and `Elf64_Verneed`, which are the same: the versions
 /// needed from one library. goblin's is private.
@@ -386,35 +395,28 @@ struct Vernaux {
 const VER_NEED_CURRENT: u16 = 1;
 
 impl Endian {
-    const fn is_native(self) -> bool {
-        matches!(self, Endian::Little) == cfg!(target_endian = "little")
-    }
-
     /// `value` in this byte order, stored as a native integer: its native
     /// bytes are the bytes of the field in the executable.
     const fn u16(self, value: u16) -> u16 {
-        if self.is_native() {
-            value
-        } else {
-            value.swap_bytes()
+        match self {
+            Endian::Little => value.to_le(),
+            Endian::Big => value.to_be(),
         }
     }
 
     /// See [`Self::u16`].
     const fn u32(self, value: u32) -> u32 {
-        if self.is_native() {
-            value
-        } else {
-            value.swap_bytes()
+        match self {
+            Endian::Little => value.to_le(),
+            Endian::Big => value.to_be(),
         }
     }
 
     /// See [`Self::u16`].
     const fn u64(self, value: u64) -> u64 {
-        if self.is_native() {
-            value
-        } else {
-            value.swap_bytes()
+        match self {
+            Endian::Little => value.to_le(),
+            Endian::Big => value.to_be(),
         }
     }
 }
@@ -424,7 +426,7 @@ struct Writer<'a> {
     buf: &'a mut [u8],
     pos: usize,
     class: Class,
-    e: Endian,
+    endian: Endian,
 }
 
 impl Writer<'_> {
@@ -436,51 +438,45 @@ impl Writer<'_> {
 
     /// The `Elf_Ehdr`.
     const fn ehdr(&mut self, spec: &ElfSpec, l: &Layout) {
-        let e = self.e;
+        let e = self.endian;
         let mut e_ident = [0; SIZEOF_IDENT];
         e_ident.split_at_mut(ELFMAG.len()).0.copy_from_slice(ELFMAG);
         e_ident[EI_CLASS] = spec.class as u8;
         e_ident[EI_DATA] = spec.endian as u8;
         e_ident[EI_VERSION] = EV_CURRENT;
         match self.class {
-            Class::Elf32 => self.bytes(&bytes_of!(
-                header32::Header {
-                    e_ident,
-                    e_type: e.u16(ET_DYN),
-                    e_machine: e.u16(spec.e_machine),
-                    e_version: e.u32(EV_CURRENT as u32),
-                    e_entry: e.u32(l.stub as u32),
-                    e_phoff: e.u32(l.phoff as u32),
-                    e_shoff: 0, // no section headers
-                    e_flags: e.u32(spec.e_flags),
-                    e_ehsize: e.u16(l.ehsize as u16),
-                    e_phentsize: e.u16(l.phentsize as u16),
-                    e_phnum: e.u16(l.phnum as u16),
-                    e_shentsize: 0,
-                    e_shnum: 0,
-                    e_shstrndx: 0,
-                },
-                header32::Header
-            )),
-            Class::Elf64 => self.bytes(&bytes_of!(
-                header64::Header {
-                    e_ident,
-                    e_type: e.u16(ET_DYN),
-                    e_machine: e.u16(spec.e_machine),
-                    e_version: e.u32(EV_CURRENT as u32),
-                    e_entry: e.u64(l.stub as u64),
-                    e_phoff: e.u64(l.phoff as u64),
-                    e_shoff: 0, // no section headers
-                    e_flags: e.u32(spec.e_flags),
-                    e_ehsize: e.u16(l.ehsize as u16),
-                    e_phentsize: e.u16(l.phentsize as u16),
-                    e_phnum: e.u16(l.phnum as u16),
-                    e_shentsize: 0,
-                    e_shnum: 0,
-                    e_shstrndx: 0,
-                },
-                header64::Header
-            )),
+            Class::Elf32 => self.bytes(bytes_of(&header32::Header {
+                e_ident,
+                e_type: e.u16(ET_DYN),
+                e_machine: e.u16(spec.e_machine),
+                e_version: e.u32(EV_CURRENT as u32),
+                e_entry: e.u32(l.stub as u32),
+                e_phoff: e.u32(l.phoff as u32),
+                e_shoff: 0, // no section headers
+                e_flags: e.u32(spec.e_flags),
+                e_ehsize: e.u16(l.ehsize as u16),
+                e_phentsize: e.u16(l.phentsize as u16),
+                e_phnum: e.u16(l.phnum as u16),
+                e_shentsize: 0,
+                e_shnum: 0,
+                e_shstrndx: 0,
+            })),
+            Class::Elf64 => self.bytes(bytes_of(&header64::Header {
+                e_ident,
+                e_type: e.u16(ET_DYN),
+                e_machine: e.u16(spec.e_machine),
+                e_version: e.u32(EV_CURRENT as u32),
+                e_entry: e.u64(l.stub as u64),
+                e_phoff: e.u64(l.phoff as u64),
+                e_shoff: 0, // no section headers
+                e_flags: e.u32(spec.e_flags),
+                e_ehsize: e.u16(l.ehsize as u16),
+                e_phentsize: e.u16(l.phentsize as u16),
+                e_phnum: e.u16(l.phnum as u16),
+                e_shentsize: 0,
+                e_shnum: 0,
+                e_shstrndx: 0,
+            })),
         }
     }
 
@@ -495,56 +491,44 @@ impl Writer<'_> {
         size: usize,
         align: usize,
     ) {
-        let e = self.e;
+        let e = self.endian;
         let vaddr = bias + offset;
         match self.class {
-            Class::Elf32 => self.bytes(&bytes_of!(
-                program_header32::ProgramHeader {
-                    p_type: e.u32(p_type),
-                    p_offset: e.u32(offset as u32),
-                    p_vaddr: e.u32(vaddr as u32),
-                    p_paddr: e.u32(vaddr as u32),
-                    p_filesz: e.u32(size as u32),
-                    p_memsz: e.u32(size as u32),
-                    p_flags: e.u32(p_flags),
-                    p_align: e.u32(align as u32),
-                },
-                program_header32::ProgramHeader
-            )),
-            Class::Elf64 => self.bytes(&bytes_of!(
-                program_header64::ProgramHeader {
-                    p_type: e.u32(p_type),
-                    p_flags: e.u32(p_flags),
-                    p_offset: e.u64(offset as u64),
-                    p_vaddr: e.u64(vaddr as u64),
-                    p_paddr: e.u64(vaddr as u64),
-                    p_filesz: e.u64(size as u64),
-                    p_memsz: e.u64(size as u64),
-                    p_align: e.u64(align as u64),
-                },
-                program_header64::ProgramHeader
-            )),
+            Class::Elf32 => self.bytes(bytes_of(&program_header32::ProgramHeader {
+                p_type: e.u32(p_type),
+                p_offset: e.u32(offset as u32),
+                p_vaddr: e.u32(vaddr as u32),
+                p_paddr: e.u32(vaddr as u32),
+                p_filesz: e.u32(size as u32),
+                p_memsz: e.u32(size as u32),
+                p_flags: e.u32(p_flags),
+                p_align: e.u32(align as u32),
+            })),
+            Class::Elf64 => self.bytes(bytes_of(&program_header64::ProgramHeader {
+                p_type: e.u32(p_type),
+                p_flags: e.u32(p_flags),
+                p_offset: e.u64(offset as u64),
+                p_vaddr: e.u64(vaddr as u64),
+                p_paddr: e.u64(vaddr as u64),
+                p_filesz: e.u64(size as u64),
+                p_memsz: e.u64(size as u64),
+                p_align: e.u64(align as u64),
+            })),
         }
     }
 
     /// An `Elf_Dyn`.
     const fn dyn_entry(&mut self, d_tag: u64, d_val: usize) {
-        let e = self.e;
+        let e = self.endian;
         match self.class {
-            Class::Elf32 => self.bytes(&bytes_of!(
-                dyn32::Dyn {
-                    d_tag: e.u32(d_tag as u32),
-                    d_val: e.u32(d_val as u32),
-                },
-                dyn32::Dyn
-            )),
-            Class::Elf64 => self.bytes(&bytes_of!(
-                dyn64::Dyn {
-                    d_tag: e.u64(d_tag),
-                    d_val: e.u64(d_val as u64),
-                },
-                dyn64::Dyn
-            )),
+            Class::Elf32 => self.bytes(bytes_of(&dyn32::Dyn {
+                d_tag: e.u32(d_tag as u32),
+                d_val: e.u32(d_val as u32),
+            })),
+            Class::Elf64 => self.bytes(bytes_of(&dyn64::Dyn {
+                d_tag: e.u64(d_tag),
+                d_val: e.u64(d_val as u64),
+            })),
         }
     }
 }
