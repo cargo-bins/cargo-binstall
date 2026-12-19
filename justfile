@@ -11,7 +11,9 @@ glibc-version := env_var_or_default("GLIBC_VERSION", "")
 use-auditable := env_var_or_default("JUST_USE_AUDITABLE", "")
 timings := env_var_or_default("JUST_TIMINGS", "")
 build-std := env_var_or_default("JUST_BUILD_STD", "")
+keep-unwind-tables := env_var_or_default("JUST_KEEP_UNWIND_TABLES", "")
 enable-h3 := env_var_or_default("JUST_ENABLE_H3", "")
+glibc-sysroot := env_var_or_default("JUST_GLIBC_SYSROOT", "")
 cargo-nextest-additional-args := env_var_or_default("CARGO_NEXTEST_ADDITIONAL_ARGS", "")
 
 export BINSTALL_LOG_LEVEL := if env_var_or_default("RUNNER_DEBUG", "0") == "1" { "debug" } else { "info" }
@@ -43,13 +45,6 @@ output-profile-folder := if for-release != "" { "release" } else { "debug" }
 output-folder := "target" / target / output-profile-folder
 output-path := output-folder / output-filename
 
-# which tool to use for compiling
-cargo-bin := if use-auditable != "" {
-    "cargo-auditable auditable"
-} else {
-    cargo
-}
-
 # cargo compile options
 cargo-profile := if for-release != "" { "release" } else { "dev" }
 
@@ -58,11 +53,110 @@ ci-or-no := if ci != "" { "ci" } else { "noci" }
 
 # In release builds in CI, build the std library ourselves so it uses our
 # compile profile, and optimise panic messages out with immediate abort.
-cargo-buildstd := if build-std != "" {
+nightly-buildstd := if build-std != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else if target == "x86_64h-apple-darwin" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else { "" }
+
+# Linux release builds leave out unwind tables (about -1.9 MB): with
+# `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
+# function through LTO, so std is built here too, on stable rustc with
+# `RUSTC_BOOTSTRAP=1` for `-Z build-std`. macOS release builds build std the
+# same way: Apple targets don't default to unwind tables, but the prebuilt std
+# is built to unwind, so this saves 0.3-0.4 MB there. Set
+# JUST_KEEP_UNWIND_TABLES to build as before, e.g. if a new rustc breaks
+# build-std.
+#
+# What it costs: after a panic, RUST_BACKTRACE shows no frames (the
+# stripped binaries show no names anyway); debuggers still unwind with the
+# `.full` packages' debug info. RUSTC_BOOTSTRAP also has two side effects:
+# crates that probe the compiler (proc-macro2, anyhow, thiserror) use
+# unstable APIs, and `cfg(target_feature)` lists unstable target features
+# (on armv7, crypto-bigint then uses 64-bit words).
+no-unwind-tables := if nightly-buildstd != "" { ""
+    } else if keep-unwind-tables != "" { ""
+    } else if (cargo-profile / target-os) =~ "^release/(linux|macos)$" { "true"
+    } else { "" }
+
+# When std is built here, also:
+# - build it with only the optimize_for_size feature: smaller, slower code
+#   for sorting and number formatting/parsing. The explicit feature list
+#   leaves out std's default `backtrace` feature, so RUST_BACKTRACE does
+#   nothing.
+# - trim paths: std's source paths go back to `/rustc/<hash>/library`
+#   (build-std otherwise embeds the builder's rustup path) and dependencies'
+#   to `/cargo/registry/<hash>/..`, also in compiler diagnostics.
+# JUST_KEEP_UNWIND_TABLES turns these off too.
+cargo-buildstd := if no-unwind-tables != "" {
+    " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
+} else { nightly-buildstd }
+rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
+# Linux gnu release builds with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7
+# glibc 2.17 sysroot, see .github/scripts/centos7-sysroot.sh) link with clang
+# and rustup's rust-lld instead of cargo-zigbuild, whose linker can't read
+# rustc's bitcode. On x86_64-linux-gnu that saves 733 KB / 267 KB gzip
+# (stripped), mostly from:
+# - rust-lld optimising rustc's fat-LTO bitcode once more
+#   (`-C linker-plugin-lto`): -191 KB / -55 KB
+# - LLVM knobs tuned for size for that LTO (lld-mllvm below): -259 KB / -116 KB
+# - identical code folding (`--icf=safe`): -182 KB / -76 KB
+# - lld's `-O2` (string tail merging): -1 KB / -15 KB
+# Unlike the zig-linked binary, it needs libgcc_s.so.1 (std's backtrace),
+# like any Rust gnu binary.
+glibc-sysroot-build := if glibc-sysroot == "" { ""
+    } else if (cargo-profile / target-libc) != "release/gnu" { ""
+    } else if no-unwind-tables == "" {
+        error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_KEEP_UNWIND_TABLES and JUST_BUILD_STD (in CI, also drop the gnu sysroot step and build gnu with cargo-zigbuild again)")
+    } else { "true" }
+
+# JUST_GLIBC_RELR, with a glibc 2.36 sysroot (CI: .github/scripts/debian-sysroot.sh),
+# packs relative relocations as RELR (`-z pack-relative-relocs`): -620 KB /
+# -59 KB gzip on x86_64-linux-gnu (stripped), against the glibc 2.17 build.
+# lld then makes the binary need GLIBC_ABI_DT_RELR, i.e. glibc 2.36, so it
+# ships as a separate `-glibc2.36` package that only binstall versions
+# checking for that pick (see the overrides in crates/bin/Cargo.toml).
+glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
+package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
+
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
+# on x86_64-linux-gnu): nothing unwinds through them, and their
+# `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
+# (and with JUST_GLIBC_SYSROOT, CC_<target_with_underscores>) of your own is
+# replaced; CFLAGS and TARGET_CFLAGS still apply.
+# JUST_KEEP_UNWIND_TABLES keeps them.
+#
+# On armv7, also compile everything to Thumb-2 instead of A32 instructions:
+# std and our crates (-2.8 MB on the stripped binary, gzip -0.6 MB) and the C
+# dependencies (-180 KB, gzip -31 KB), -27% in all. Every ARMv7-A core runs
+# Thumb-2. `-Zllvm-target-feature` is the replacement for
+# `-C target-feature=+thumb-mode`, which rustc is phasing out (rust#162235);
+# it needs std built with it, so armv7 runs with JUST_FOR_RELEASE but without
+# build-std (check, clippy, unit-tests) fail, and so do build scripts' rustc
+# probes for the target: e.g. num-traits, rustix and thiserror take their
+# fallbacks for newer std APIs (same size). zig cc ignores `-mthumb`, so it
+# gets clang's target feature instead; that doesn't define `__thumb__` /
+# `__thumb2__`, so C code that checks those (e.g. for inline asm) sees A32.
+thumb := if (no-unwind-tables / target) =~ "^true/armv7-" { "true" } else { "" }
+rustc-thumb := if thumb != "" { " -Zllvm-target-feature=+thumb-mode" } else { "" }
+cflags-thumb := if thumb == "" { ""
+    } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
+    } else { " -mthumb" }
+cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + (if glibc-sysroot-build != "" {
+    " -fno-lto --sysroot=" + glibc-sysroot
+} else { "" })
+cargo-env := if no-unwind-tables != "" {
+    "env RUSTC_BOOTSTRAP=1 CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if glibc-sysroot-build != "" {
+        "CC_" + replace(target, "-", "_") + "=clang "
+    } else { "" })
+} else { "" }
+
+# which tool to use for compiling
+cargo-bin := cargo-env + (if use-auditable != "" {
+    "cargo-auditable auditable"
+} else {
+    cargo
+})
 
 # In musl release builds in CI, statically link gcclibs.
 rustc-gcclibs := if (cargo-profile / ci-or-no / target-libc) == "release/ci/musl" {
@@ -81,8 +175,8 @@ support-pkg-config := if target == target-host {
 
 h3-features := if enable-h3 != "" { ",http3" } else { "" }
 cargo-features := trim_end_match(if override-features != "" { override-features + h3-features
-    } else if (cargo-profile / ci-or-no) == "dev/ci" { "git,rustls,fancy-with-backtrace,zstd-thin,log_max_level_debug,zlib-rs" + (if support-pkg-config != "" { ",pkg-config" } else { "" }) + h3-features + extra-features
-    } else if (cargo-profile / ci-or-no) == "release/ci" { "git,static,rustls,trust-dns,fancy-no-backtrace,zstd-thin,log_release_max_level_debug,cross-lang-fat-lto,zlib-rs" + h3-features + extra-features
+    } else if (cargo-profile / ci-or-no) == "dev/ci" { "git,rustls,fancy-with-backtrace,zstd-thin,log_max_level_debug,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + (if support-pkg-config != "" { ",pkg-config" } else { "" }) + h3-features + extra-features
+    } else if (cargo-profile / ci-or-no) == "release/ci" { "git,static,rustls,trust-dns,fancy-no-backtrace,zstd-thin,log_release_max_level_debug,cross-lang-fat-lto,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + h3-features + extra-features
     } else if extra-features != "" { extra-features + h3-features
     } else if enable-h3 != "" { "http3"
     } else { ""
@@ -106,22 +200,18 @@ cargo-debuginfo := if for-release == "" { ""
 # **DISABLED because it's buggy**
 rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 
-# Use rust-lld that is bundled with rustup to speedup linking
-# and support for icf=safe.
+# With a glibc sysroot (see glibc-sysroot-build), link with clang as the
+# driver and rustup's rust-lld as the linker: its LLVM is rustc's, so it can
+# read rustc's bitcode (linker-plugin-lto below).
 #
-# -Zgcc-ld=lld uses the rust-lld that is bundled with rustup.
-#
-# TODO: There is ongoing effort to stabilise this and we will need to update
-# this once it is merged.
-# https://github.com/rust-lang/compiler-team/issues/510
-#
-# If cargo-zigbuild is used, then it will provide the lld linker.
-# This option is disabled on windows since it not supported.
-rust-lld := "" #if use-cargo-zigbuild != "" {
-#""
-#} else {
-#" -C link-arg=-fuse-ld=lld"
-#}
+# The `-mllvm` knobs apply to rust-lld's LTO and were found by tuning for
+# size on x86_64-linux-gnu with LLVM 23 (-262 KB / -117 KB gzip there,
+# -64 KB / -84 KB on aarch64). Most of it is size-aware block placement
+# (ext-tsp) and no machine LICM. Re-check them on LLVM upgrades.
+lld-mllvm := "-apply-ext-tsp-for-size -inline-call-penalty=10 -inline-threshold=5 -min-jump-table-entries=6 -tail-merge-size=2 -align-loops=1 -disable-lsr -disable-machine-licm"
+glibc-sysroot-link := if glibc-sysroot-build != "" {
+    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld -C link-arg=-Wl,-O2" + (if glibc-relr != "" { " -C link-arg=-Wl,-z,pack-relative-relocs" } else { "" }) + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
+} else { "" }
 
 # ICF: link-time identical code folding
 #
@@ -129,8 +219,8 @@ rust-lld := "" #if use-cargo-zigbuild != "" {
 rustc-icf := if for-release != "" {
     if target-os == "windows" {
         " -C link-arg=-Wl,--icf=safe"
-     } else if target-os == "linux" {
-        ""
+     } else if glibc-sysroot-build != "" {
+        " -C link-arg=-Wl,--icf=safe"
      } else {
         ""
     }
@@ -138,17 +228,12 @@ rustc-icf := if for-release != "" {
     ""
 }
 
-# Only enable linker-plugin-lto for release
-# Also disable this on windows since it uses msvc.
-#
-# Temporarily disable this on linux due to mismatch llvm version
-# } else if target-os == "linux" {
-#     "-C linker-plugin-lto "
-linker-plugin-lto := if for-release == "" {
-    ""
-} else {
-    ""
-}
+# rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
+# more before codegen (-191 KB / -55 KB gzip on x86_64-linux-gnu without
+# the knobs). cc-rs then builds C as bitcode too (`-flto=thin`), which
+# saves only 11 KB more but needs clang's LLVM to be no newer than rustc's,
+# so cflags has `-fno-lto`.
+linker-plugin-lto := if glibc-sysroot-build != "" { " -C linker-plugin-lto" } else { "" }
 
 target-glibc-ver-postfix := if glibc-version != "" {
     if use-cargo-zigbuild != "" {
@@ -160,7 +245,7 @@ target-glibc-ver-postfix := if glibc-version != "" {
     ""
 }
 
-toolchain-name := if cargo-buildstd != "" { "nightly" } else { "stable" }
+toolchain-name := if nightly-buildstd != "" { "nightly" } else { "stable" }
 cargo-nightly-args := if toolchain-name == "nightly" {
     " -Zprofile-hint-mostly-unused"
 } else {
@@ -169,7 +254,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (glibc-sysroot-link) + (rustc-icf) + (rustc-unwind-tables) + (rustc-thumb) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt
@@ -201,13 +286,14 @@ print-rustflags:
     @echo "$RUSTFLAGS"
 
 build: print-env
+    {{ if glibc-relr != "" { if glibc-sysroot-build == "" { error("JUST_GLIBC_RELR needs a Linux gnu release build with JUST_GLIBC_SYSROOT") } else { "" } } else { "" } }}
     {{cargo-bin}} build {{cargo-build-args}}
 
 check: print-env
     {{cargo-bin}} check {{cargo-build-args}} --profile check-only
     {{cargo-bin}} check -p binstalk-downloader --no-default-features --profile check-only
     {{cargo-bin}} check -p cargo-binstall --no-default-features --features rustls {{cargo-check-args}} --profile check-only
-    cargo-hack hack check -p binstalk-downloader \
+    {{cargo-env}}cargo-hack hack check -p binstalk-downloader \
         --feature-powerset \
         --include-features default,json \
         --profile check-only \
@@ -221,8 +307,17 @@ get-output file outdir=".":
 get-binary outdir=".": (get-output output-filename outdir)
     -chmod +x {{ outdir / output-filename }}
 
+# The binary under test detects its host with `$CARGO -vV` first, which
+# answers for the machine running the tests. Linux targets of another
+# architecture run emulated: use cargo-zigbuild there, whose `-vV` fails, so
+# that detection falls back to what the emulated binary sees, and which can
+# cross-compile for the tests that install from source.
+e2e-cargo := if target-os != "linux" { cargo
+    } else if replace_regex(target, "-.*", "") == replace_regex(target-host, "-.*", "") { cargo
+    } else { "cargo-zigbuild" }
+
 e2e-test file *arguments:
-    bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
+    CARGO={{e2e-cargo}} bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
 
 e2e-test-live: (e2e-test "live")
 e2e-test-subcrate: (e2e-test "subcrate")
@@ -253,6 +348,7 @@ e2e-test-target-arch: (e2e-test "target-arch")
 e2e-test-pkg-url-hint: (e2e-test "pkg-url-hint")
 e2e-test-manifest-lock: (e2e-test "manifest-lock")
 e2e-test-shared-package: (e2e-test "shared-package")
+e2e-test-multicall-bins: (e2e-test "multicall-bins")
 e2e-test-candidate-repos: (e2e-test "candidate-repos")
 e2e-test-mirror: (e2e-test "mirror")
 
@@ -264,6 +360,7 @@ e2e-test-tls: (e2e-test "tls" "1.2")
 e2e-test-tls: (e2e-test "tls" "1.2") (e2e-test "tls" "1.3")
 
 e2e-test-signing: (e2e-test "signing")
+e2e-test-github-attestations: (e2e-test "github-attestations")
 e2e-test-unpack-limit: (e2e-test "unpack-limit")
 
 # taplo ships a zip rather than a single compressed binary on Windows.
@@ -284,7 +381,7 @@ e2e-test-host-compat: (e2e-test "host-compat")
 e2e-test-host-compat:
 
 [parallel]
-e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-shared-package e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
+e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-github-attestations e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-shared-package e2e-test-multicall-bins e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
 
 unit-tests: print-env
     cargo test --no-run --target {{target}}
@@ -415,14 +512,22 @@ lipo-prepare: package-dir
     rm -rf packages/prep/{arm64,x64}
 
 
+# The plain packages, which installs and self-upgrades download, are
+# compressed harder than `gzip -9`/`zip -9`, about 3.5% smaller: zopfli
+# (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
+# for the macOS zips. Both are still plain gzip/zip that every tool reads.
+# The .full packages, which carry the large debug files, keep -9. Locally,
+# this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
 [linux]
 package: package-prepare
-    cd packages/prep && tar cv {{output-filename}} | gzip -9 > "../cargo-binstall-{{target}}.tgz"
-    cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}.full.tgz"
+    cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}{{package-suffix}}.tgz"
+    tar tvzf "packages/cargo-binstall-{{target}}{{package-suffix}}.tgz" | grep -q '^-rwx'
+    cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}{{package-suffix}}.full.tgz"
 
 [macos]
 package: package-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-{{target}}.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.full.zip" *
 
 [windows]
@@ -432,7 +537,8 @@ package: package-prepare
 
 [macos]
 package-lipo: lipo-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # assuming x64 and arm64 packages are already built, extract and lipo them
@@ -455,7 +561,8 @@ repackage-lipo: package-dir
     ./packages/prep/{{output-filename}} -vV
 
     rm -rf packages/prep/{arm64,x64}
-    cd packages/prep && zip -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # Merge the per-arch dSYM bundles of an extracted .full package into a

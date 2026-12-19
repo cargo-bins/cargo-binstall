@@ -1,6 +1,7 @@
-use std::{borrow::Cow, collections::BTreeSet, io, iter, mem, path::Path, str::FromStr, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
+    PackageFiles,
     cargo_toml_binstall::{BinaryMeta, Strategy},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
@@ -10,17 +11,21 @@ use leon::Template;
 use maybe_owned::MaybeOwned;
 use normalize_path::NormalizePath;
 use semver::{Comparator, Op as ComparatorOp, Version, VersionReq};
-use tokio::{task::spawn_blocking, time::timeout};
+use tokio::time::timeout;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 use url::Url;
 
 use crate::{
     DesiredTargets, bins,
-    errors::{BinstallError, VersionParseError},
+    errors::{
+        Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
+        message,
+    },
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
         cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
         download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
+        tasks::spawn_blocking,
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -45,14 +50,14 @@ pub fn resolve(
     crate_name: CrateName,
     curr_version: Option<Version>,
     pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
-) -> impl Future<Output = Result<Resolution, BinstallError>> {
+) -> impl Future<Output = Result<Resolution>> {
     // Not `#[instrument]`: it awaits the future at two places, with and
     // without the span, and `resolve_inner` got compiled once for each.
     async move {
         let crate_name_name = crate_name.name.clone();
         resolve_inner(opts, crate_name, curr_version, pkg_url_hint)
             .await
-            .map_err(|err| err.crate_context(crate_name_name))
+            .map_err(|err| crate_context(err, crate_name_name))
     }
     .instrument(info_span!("resolve"))
 }
@@ -62,7 +67,7 @@ async fn resolve_inner(
     crate_name: CrateName,
     curr_version: Option<Version>,
     pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
-) -> Result<Resolution, BinstallError> {
+) -> Result<Resolution> {
     info!("Resolving package: '{}'", crate_name);
 
     let version_req = crate_name.version_req.unwrap_or(VersionReq::STAR);
@@ -108,7 +113,7 @@ async fn resolve_inner(
                 target_related_info,
             }))
         })
-        .collect::<Result<Vec<_>, BinstallError>>()?;
+        .collect::<Result<Vec<_>>>()?;
     let resolvers = &opts.resolvers;
 
     let gh_api_client = opts.gh_api_client.get().await?;
@@ -131,7 +136,8 @@ async fn resolve_inner(
         package_info.version_str.clone(),
         package_info.repo.clone(),
     )
-    .with_bins(bin_infos);
+    .with_bins(bin_infos)
+    .with_pubtime(package_info.pubtime.clone());
     let data = Arc::new(match pkg_url_hint {
         Some((target, hint)) => data.with_pkg_url_hint(target, hint),
         None => data,
@@ -169,7 +175,7 @@ async fn resolve_inner(
                 warn!(
                     "Error while checking fetcher {}: {}",
                     fetcher.fetcher_name(),
-                    err
+                    err.display_chain()
                 );
                 continue;
             }
@@ -219,17 +225,17 @@ async fn resolve_inner(
                 The fetcher does not provide any optional binary",
                 found.source_name(),
             ),
-            Err(BinstallError::UserAbort) => return Err(BinstallError::UserAbort),
+            Err(err) if is_user_abort(err.frame()) => return Err(err),
             Err(err) => warn!(
                 "Error while downloading and extracting from fetcher {}: {}",
                 found.source_name(),
-                err
+                err.display_chain()
             ),
         }
     }
 
     if !opts.cargo_install_fallback {
-        return Err(BinstallError::NoFallbackToCargoInstall);
+        bail!(Exit::NoFallbackToCargoInstall);
     }
 
     let meta = package_info
@@ -244,7 +250,7 @@ async fn resolve_inner(
     if let Some(disabled_strategies) = target_meta.disabled_strategies.as_deref()
         && disabled_strategies.contains(&Strategy::Compile)
     {
-        return Err(BinstallError::NoFallbackToCargoInstall);
+        bail!(Exit::NoFallbackToCargoInstall);
     }
 
     fn has_aliases<'a>(mut binary: impl Iterator<Item = &'a BinaryMeta>) -> bool {
@@ -255,7 +261,7 @@ async fn resolve_inner(
     // created next to them would not be removed by `cargo uninstall`.
     if has_aliases(opts.cli_overrides.binary.values()) {
         // The user asked for them explicitly with `--aliases`.
-        return Err(BinstallError::CargoInstallDoesNotSupportAliases);
+        bail!(Exit::CargoInstallDoesNotSupportAliases);
     } else if has_aliases(target_meta.binary.values()) {
         // Set by the crate publisher: erroring would leave targets without a
         // prebuilt binary unable to install the crate at all.
@@ -286,7 +292,7 @@ async fn download_extract_and_verify(
     no_symlinks: bool,
     bins: &Option<Vec<CompactString>>,
     desired_targets: &DesiredTargets,
-) -> Result<Vec<bins::BinFile>, BinstallError> {
+) -> Result<Vec<bins::BinFile>> {
     // Download and extract it next to `bin_path`, unless another crate did
     // already. If that fails, then ignore this fetcher.
     let packages = found.fetch_and_extract(bin_path).await?;
@@ -303,35 +309,28 @@ async fn download_extract_and_verify(
             .collect::<Vec<_>>();
         let extracted = &package.extracted;
 
-        let files = collect_bin_files(
+        bin_files.extend(collect_bin_files(
             found,
             package_info,
             &binaries,
+            bins,
             package.meta,
-            extracted.dir(),
             install_path,
             no_symlinks,
             extracted.files(),
-        )?;
-
-        bin_files.extend(verify_bin_files(
-            package_info,
-            &binaries,
-            files,
-            extracted.files(),
-            bins,
         )?);
     }
 
     bins::check_aliases_unique(&bin_files)?;
 
+    // Bins that are links to these are of the same file, so need no check.
     for bin_file in &bin_files {
-        if let Err(reason) = desired_targets.check_binary(&bin_file.source).await {
-            return Err(BinstallError::IncompatibleBinary {
-                bin: bin_file.base_name.clone(),
-                target: found.target().into(),
-                reason,
-            });
+        if let Err(reason) = desired_targets.check_binary(bin_file.source()).await {
+            let (bin, target) = (&bin_file.base_name, found.target());
+            bail!(message!(
+                "{bin} for {target} can't run on this system: {reason} \
+                 (pass `--targets {target}` to install it anyway)"
+            ));
         }
     }
 
@@ -344,67 +343,19 @@ fn is_requested(bins: &Option<Vec<CompactString>>, bin: &Bin) -> bool {
         .is_none_or(|bins| bins.iter().any(|b| b == bin.name))
 }
 
-/// Verify that all non-optional `bin_files`, made for `binaries`, exist.
-fn verify_bin_files(
-    package_info: &PackageInfo,
-    binaries: &[&Bin],
-    bin_files: Vec<bins::BinFile>,
-    extracted_files: &ExtractedFiles,
-    bins: &Option<Vec<CompactString>>,
-) -> Result<Vec<bins::BinFile>, BinstallError> {
-    let name = &package_info.name;
-
-    binaries
-        .iter()
-        .zip(bin_files)
-        .filter_map(|(bin, bin_file)| {
-            // skip binaries that were not requested by user
-            if !is_requested(bins, bin) {
-                return None;
-            }
-            match bin_file.check_source_exists(&mut |p| extracted_files.has_file(p)) {
-                Ok(()) => Some(Ok(bin_file)),
-
-                // This binary is optional
-                Err(err) => {
-                    let required_features = &bin.required_features;
-                    let bin_name = bin.name.as_str();
-
-                    if required_features.is_empty() {
-                        error!(
-                            "When resolving {name} bin {bin_name} is not found. \
-This binary is not optional so it must be included in the archive, please contact with \
-upstream to fix this issue."
-                        );
-                        // This bin is not optional, error
-                        Some(Err(err))
-                    } else {
-                        // Optional, print a warning and continue.
-                        let features = required_features.iter().format(",");
-                        warn!(
-                            "When resolving {name} bin {bin_name} is not found. \
-But since it requires features {features}, this bin is ignored."
-                        );
-                        None
-                    }
-                }
-            }
-        })
-        .collect::<Result<Vec<bins::BinFile>, bins::Error>>()
-        .map_err(BinstallError::from)
-}
-
+/// The bin files of `binaries` requested with `bins`, found in the package.
+/// A missing one is an error, unless it is optional.
 #[allow(clippy::too_many_arguments)]
 fn collect_bin_files(
     found: &dyn Found,
     package_info: &PackageInfo,
     binaries: &[&Bin],
+    bins: &Option<Vec<CompactString>>,
     meta: PkgMeta,
-    bin_path: &Path,
     install_path: &Path,
     no_symlinks: bool,
     extracted_files: &ExtractedFiles,
-) -> Result<Vec<bins::BinFile>, BinstallError> {
+) -> Result<Vec<bins::BinFile>> {
     // `bin-dir` must use the same `{ target-arch }` as the URL the package
     // was found at.
     let target_related_info = TargetArchOverride {
@@ -420,7 +371,6 @@ fn collect_bin_files(
         version: &package_info.version_str,
         repo: package_info.repo.as_deref(),
         meta,
-        bin_path,
         install_path,
         target_related_info: &target_related_info,
     };
@@ -433,14 +383,10 @@ fn collect_bin_files(
         .unwrap_or_else(|| {
             let sole_root_dir = extracted_files
                 .get_dir(Path::new("."))
-                .and_then(|names| names.iter().exactly_one().ok())
-                .filter(|name| extracted_files.get_dir(Path::new(name)).is_some())
+                .and_then(|names| names.exactly_one().ok())
+                .filter(|name| extracted_files.has_dir(Path::new(name)))
                 .and_then(|name| name.to_str());
-            bins::infer_bin_dir_template(
-                &bin_data,
-                &mut |p| extracted_files.get_dir(p).is_some(),
-                sole_root_dir,
-            )
+            bins::infer_bin_dir_template(&bin_data, extracted_files, sole_root_dir)
         });
 
     let template = Template::parse(&bin_dir)?;
@@ -451,43 +397,74 @@ fn collect_bin_files(
             .iter()
             .any(|bin| bin.name == name.as_str())
     }) {
-        return Err(bins::Error::UnknownBinary(name.clone()).into());
+        bail!(bins::Error::UnknownBinary(name.clone()));
     }
 
-    // Create bin_files
-    let bin_files = binaries
-        .iter()
-        .map(|bin| {
-            let aliases = bin_data
-                .meta
-                .binary
-                .get(bin.name.as_str())
-                .map(|bin_meta| &*bin_meta.aliases)
-                .unwrap_or_default();
-            bins::BinFile::new(
-                &bin_data,
-                bin.name.as_str(),
-                &template,
-                &mut |p| extracted_files.get_dir(p).is_some(),
-                no_symlinks,
-                aliases,
-            )
-        })
-        .collect::<Result<Vec<_>, bins::Error>>()?;
+    let name = &package_info.name;
+    let mut bin_files = Vec::with_capacity(binaries.len());
+    // skip binaries that were not requested by user
+    for bin in binaries.iter().filter(|bin| is_requested(bins, bin)) {
+        let aliases = bin_data
+            .meta
+            .binary
+            .get(bin.name.as_str())
+            .map(|bin_meta| &*bin_meta.aliases)
+            .unwrap_or_default();
+        let res = bins::BinFile::new(
+            &bin_data,
+            bin.name.as_str(),
+            &template,
+            extracted_files,
+            no_symlinks,
+            aliases,
+        );
+        let err = match res {
+            Ok(bin_file) => {
+                bin_files.push(bin_file);
+                continue;
+            }
+            Err(err)
+                if matches!(
+                    err.find::<bins::Error>(),
+                    Some(bins::Error::BinFileNotFound(_))
+                ) =>
+            {
+                err
+            }
+            Err(err) => return Err(err),
+        };
 
-    bins::check_aliases_unique(&bin_files)?;
+        let required_features = &bin.required_features;
+        let bin_name = bin.name.as_str();
+        if required_features.is_empty() {
+            error!(
+                "When resolving {name} bin {bin_name} is not found. \
+This binary is not optional so it must be included in the archive, please contact with \
+upstream to fix this issue."
+            );
+            // This bin is not optional, error
+            return Err(err);
+        }
+        // Optional, print a warning and continue.
+        let features = required_features.iter().format(",");
+        warn!(
+            "When resolving {name} bin {bin_name} is not found. \
+But since it requires features {features}, this bin is ignored."
+        );
+    }
 
     let mut source_set = BTreeSet::new();
 
     for bin in &bin_files {
-        if !source_set.insert(&bin.source) {
-            return Err(BinstallError::DuplicateSourceFilePath {
-                path: bin.source.clone(),
-            });
+        if !source_set.insert(&bin.archive_source_path) {
+            bail!(message!(
+                "bin-dir configuration provided generates duplicate source path: {}",
+                bin.archive_source_path.display()
+            ));
         }
     }
 
-    Ok(bin_files)
+    Ok(bins::link_bins(bin_files))
 }
 
 struct PackageInfo {
@@ -516,7 +493,7 @@ impl PackageInfo {
         curr_version: Option<Version>,
         version_req: &VersionReq,
         client: Client,
-    ) -> Result<Option<Self>, BinstallError> {
+    ) -> Result<Option<Self>> {
         use CargoTomlFetchOverride::*;
 
         // Fetch crate via crates.io, git, or use a local manifest path
@@ -528,7 +505,7 @@ impl PackageInfo {
 
                     move || load_manifest_path(manifest_path, &name)
                 })
-                .await??,
+                .await?,
                 CrateSource {
                     source_type: SourceType::Path,
                     url: MaybeOwned::Owned(path_source_url(manifest_path)?),
@@ -548,22 +525,23 @@ impl PackageInfo {
                     let reference = reference.clone();
                     let name = name.clone();
                     move || {
-                        let dir = binstalk_types::TempDir::new()?;
+                        let dir = binstalk_types::TempDir::new().or_raise_io()?;
                         let repo = GitRepository::shallow_clone_reference(
                             git_url,
                             dir.as_ref(),
                             reference.as_borrowed(),
                             Some(cancellation_token),
-                        )?;
+                        )
+                        .or_raise_err(Exit::Git)?;
 
-                        Ok::<_, BinstallError>((
+                        Ok((
                             load_manifest_from_workspace(dir.as_ref(), &name)
-                                .map_err(BinstallError::from)?,
-                            repo.get_head_commit_hash()?,
+                                .or_raise_err(Exit::LoadManifestFromWorkspace)?,
+                            repo.get_head_commit_hash().or_raise_err(Exit::Git)?,
                         ))
                     }
                 })
-                .await??;
+                .await?;
 
                 // Git operation done, disarm it
                 cancel_on_drop.disarm();
@@ -579,7 +557,9 @@ impl PackageInfo {
             }
             None => {
                 let matched =
-                    Box::pin(opts.registry.find_crate_matched(client, &name, version_req)).await?;
+                    Box::pin(opts.registry.find_crate_matched(client, &name, version_req))
+                        .await
+                        .or_raise_err(Exit::Registry)?;
 
                 // The registry index already says which version would be
                 // installed, so don't download the crate just to find out
@@ -595,14 +575,22 @@ impl PackageInfo {
                 }
 
                 let pubtime = matched.pubtime().map(CompactString::from);
-                let manifest = Box::pin(matched.fetch_manifest()).await?;
+                let manifest = Box::pin(matched.fetch_manifest())
+                    .await
+                    .or_raise_err(Exit::Registry)?;
 
-                (manifest, opts.registry.crate_source()?, pubtime)
+                (
+                    manifest,
+                    opts.registry.crate_source().or_raise_err(Exit::UrlParse)?,
+                    pubtime,
+                )
             }
         };
 
         let Some(mut package) = manifest.package else {
-            return Err(BinstallError::CargoTomlMissingPackage(name));
+            return Err(Exit::CargoTomlMissingPackage.with(message!(
+                "Cargo.toml of crate {name} does not have section \"Package\""
+            )));
         };
 
         let manifest_version_str = package.version().to_compact_string();
@@ -660,12 +648,13 @@ impl PackageInfo {
             .iter()
             .find(|bin| !bins::is_valid_bin_name(&bin.name))
         {
-            return Err(bins::Error::InvalidBinName(bin.name.as_str().into()).into());
+            return Err(bins::Error::InvalidBinName(bin.name.as_str().into()))
+                .or_raise_err(Exit::BinFile);
         }
 
         // Check binaries
         if binaries.is_empty() {
-            Err(BinstallError::UnspecifiedBinaries)
+            Err(Exn::from(Exit::UnspecifiedBinaries))
         } else {
             Ok(Some(Self {
                 overrides: mem::take(&mut meta.overrides),
@@ -682,17 +671,13 @@ impl PackageInfo {
     }
 }
 
-fn parse_package_version(
-    version_str: CompactString,
-) -> Result<(CompactString, Version), BinstallError> {
+fn parse_package_version(version_str: CompactString) -> Result<(CompactString, Version)> {
     let version = match Version::parse(&version_str) {
         Ok(version) => version,
         Err(err) => {
-            return Err(Box::new(VersionParseError {
-                v: version_str,
-                err,
-            })
-            .into());
+            return Err(Exit::VersionParse.with(message!(
+                "version string '{version_str}' is not semver: {err}"
+            )));
         }
     };
 
@@ -723,19 +708,20 @@ fn exact_version_req(version_req: &VersionReq) -> Option<Version> {
 /// The source url of a crate installed with `--manifest-path`, like the one
 /// cargo writes to `.crates.toml` for `cargo install --path`: the absolute
 /// path of the directory.
-fn path_source_url(manifest_path: &Path) -> Result<Url, BinstallError> {
+fn path_source_url(manifest_path: &Path) -> Result<Url> {
     // Like cargo, without resolving symlinks.
-    let mut path = std::path::absolute(manifest_path)?.normalize();
+    let mut path = std::path::absolute(manifest_path)
+        .or_raise_io()?
+        .normalize();
     if path.is_file() {
         path.pop();
     }
 
     Url::from_file_path(&path).map_err(|()| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} cannot be written as a file url", path.display()),
-        )
-        .into()
+        Exit::Io.with(message!(
+            "{} cannot be written as a file url",
+            path.display()
+        ))
     })
 }
 
@@ -747,10 +733,11 @@ fn git_source_url(
     git_url: &crate::helpers::git::GitUrl,
     reference: crate::helpers::git::GitReference<'_>,
     commit_hash: impl std::fmt::Display,
-) -> Result<Url, BinstallError> {
+) -> Result<Url> {
     use crate::helpers::git::GitReference::*;
 
-    let mut url = Url::parse(&git_url.unredacted().to_string())?;
+    // `url::ParseError` does not include the url, which may hold credentials.
+    let mut url = Url::parse(&git_url.unredacted().to_string()).or_raise_err(Exit::UrlParse)?;
     let query = match reference {
         Branch(branch) => Some(("branch", branch)),
         Tag(tag) => Some(("tag", tag)),
@@ -770,15 +757,16 @@ fn git_source_url(
 pub fn load_manifest_path<P: AsRef<Path>, N: AsRef<str>>(
     manifest_path: P,
     name: N,
-) -> Result<Manifest<Meta>, BinstallError> {
-    fn inner(manifest_path: &Path, crate_name: &str) -> Result<Manifest<Meta>, BinstallError> {
+) -> Result<Manifest<Meta>> {
+    fn inner(manifest_path: &Path, crate_name: &str) -> Result<Manifest<Meta>> {
         debug!(
             "Reading crate {crate_name} manifest at local path: {}",
             manifest_path.display()
         );
 
         // Load and parse manifest (this checks file system for binary output names)
-        let manifest = load_manifest_from_workspace(manifest_path, crate_name)?;
+        let manifest = load_manifest_from_workspace(manifest_path, crate_name)
+            .or_raise_err(Exit::LoadManifestFromWorkspace)?;
 
         // Return metadata
         Ok(manifest)
@@ -809,6 +797,112 @@ mod path_source_tests {
         assert_eq!(
             path_source_url(Path::new("Cargo.toml")).unwrap(),
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::helpers::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
+
+    struct NoValues;
+    impl leon::Values for NoValues {
+        fn get_value(&self, _key: &str) -> Option<Cow<'_, str>> {
+            None
+        }
+    }
+
+    /// The bins `bins` of a package with symlinks and a hard link to a
+    /// multicall binary, at `bin-dir`, linked, as the names of each bin and
+    /// its links. With `replace_multi`, the multicall binary is replaced by
+    /// a later entry, as in a tar appended to.
+    fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
+        let tmp = binstalk_types::TempDir::new().unwrap();
+        let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
+        let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
+        for file in ["multi", "cat"] {
+            dir.write_file(&name(&format!("pkg-1.0/{file}")), &mut &b"bin"[..])
+                .unwrap();
+        }
+        for (link, to) in [
+            ("pkg", "pkg-1.0"),
+            ("pkg-1.0/ls", "pkg-1.0/multi"),
+            ("pkg-1.0/rm", "pkg-1.0/ls"),
+            ("pkg-1.0/hidden", "pkg-1.0/multi"),
+            ("pkg-1.0/other", "pkg-1.0/hidden"),
+        ] {
+            dir.symlink(&name(link), &name(to)).unwrap();
+        }
+        dir.hard_link(&name("pkg-1.0/cp"), &name("pkg-1.0/multi"))
+            .unwrap();
+        if replace_multi {
+            dir.write_file(&name("pkg-1.0/multi"), &mut &b"new"[..])
+                .unwrap();
+        }
+        let files = dir.into_extracted_files();
+
+        let data = bins::Data {
+            name: "multicall",
+            target: "x86_64-unknown-linux-gnu",
+            version: "1.0.0",
+            repo: None,
+            meta: PkgMeta::default(),
+            install_path: &tmp.path().join("bin"),
+            target_related_info: &NoValues,
+        };
+        let tt = Template::parse(bin_dir).unwrap();
+        let bin_files = bins
+            .iter()
+            .map(|bin| bins::BinFile::new(&data, bin, &tt, &files, true, &[]).unwrap());
+
+        fn tree(bin: &bins::BinFile) -> String {
+            let links = (bin.links().iter()).map(|link| {
+                let kind = link.link_kind().unwrap_or(bins::LinkKind::HardLink);
+                format!("{kind:?} {}", link.base_name)
+            });
+            format!("{}[{}]", bin.base_name, links.format(", "))
+        }
+        bins::link_bins(bin_files.collect())
+            .iter()
+            .map(tree)
+            .collect()
+    }
+
+    #[test]
+    fn bins_of_one_file_are_added_to_the_one_that_is_not_a_link() {
+        let bins = ["ls", "rm", "cp", "cat", "other", "multi"];
+        // Also through a symlink to the dir they are in, and with a bin-dir
+        // that is the dir or that symlink.
+        for bin_dir in ["pkg-1.0/{ bin }", "pkg/{ bin }", "pkg-1.0", "pkg"] {
+            assert_eq!(
+                linked(&bins, bin_dir, false),
+                [
+                    "cat[]",
+                    "multi[HardLink cp, Symlink ls, Symlink rm, Symlink other]"
+                ],
+                "{bin_dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn bins_of_one_file_are_added_to_a_hard_link_before_a_symlink() {
+        assert_eq!(
+            linked(
+                &["ls", "rm", "cp", "cat", "other"],
+                "pkg-1.0/{ bin }",
+                false
+            ),
+            ["cat[]", "cp[Symlink ls, Symlink rm, Symlink other]"]
+        );
+    }
+
+    #[test]
+    fn a_hard_link_to_a_replaced_file_is_a_file_of_its_own() {
+        assert_eq!(
+            linked(&["ls", "cp", "multi"], "pkg-1.0/{ bin }", true),
+            ["multi[Symlink ls]", "cp[]"]
         );
     }
 }

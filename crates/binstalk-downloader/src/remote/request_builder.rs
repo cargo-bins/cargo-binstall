@@ -3,7 +3,12 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use binstalk_types::SecretString;
+#[cfg(feature = "json")]
+use binstalk_types::errors::ResultExt;
+use binstalk_types::{
+    SecretString,
+    errors::{Exn, Result},
+};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
 use reqwest::{
@@ -12,7 +17,7 @@ use reqwest::{
 };
 use zeroize::Zeroizing;
 
-use super::{Client, Error, HttpError, HttpErrorKind, StatusCode, UnpackLimit, Url, header};
+use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
 
 pub use reqwest::Body;
 
@@ -88,7 +93,7 @@ impl RequestBuilder {
         }
     }
 
-    pub fn send(self, error_for_status: bool) -> impl Future<Output = Result<Response, Error>> {
+    pub fn send(self, error_for_status: bool) -> impl Future<Output = Result<Response>> {
         let Self { client, inner } = self;
         // Built here, so that the future holds the request and nothing of
         // the builder it was built from.
@@ -99,7 +104,7 @@ impl RequestBuilder {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
                 Ok(ref request) => client.send_request(request, error_for_status).await,
-                Err(err) => Err(err.into()),
+                Err(err) => Err(Exn::from(err)),
             }
         }
     }
@@ -112,8 +117,6 @@ pub struct Response {
     /// The url asked for, if the request was sent to a mirror instead: the
     /// url of `inner` is then the mirror's.
     asked_url: Option<Box<Url>>,
-    /// The [`Client::unpack_limit`] of the client that got it.
-    pub(crate) unpack_limit: UnpackLimit,
 }
 
 impl Response {
@@ -122,39 +125,28 @@ impl Response {
             inner,
             method,
             asked_url: asked_url.map(Box::new),
-            // Set to the client's by `Client::send_request`.
-            unpack_limit: UnpackLimit::DEFAULT,
         }
     }
 
-    pub fn bytes(self) -> impl Future<Output = Result<Bytes, Error>> {
-        self.inner.bytes().map_err(Error::from)
+    pub fn bytes(self) -> impl Future<Output = Result<Bytes>> {
+        self.inner.bytes().map_err(Exn::from)
     }
 
     /// The next chunk of the body, or `None` once it has all been read.
-    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
-        self.inner.chunk().await.map_err(|err| {
-            Error::Http(Box::new(HttpError {
-                method: self.method.clone(),
-                url: self.url().clone(),
-                err: err.into(),
-            }))
-        })
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        match self.inner.chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(err) => Err(err.raise_http(&self.method, self.url())),
+        }
     }
 
-    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes, Error>> {
+    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes>> {
         let url = Box::new(self.url().clone());
         let method = self.method;
 
-        self.inner.bytes_stream().map(move |res| {
-            res.map_err(|err| {
-                Error::Http(Box::new(HttpError {
-                    method: method.clone(),
-                    url: Url::clone(&*url),
-                    err: err.into(),
-                }))
-            })
-        })
+        self.inner
+            .bytes_stream()
+            .map(move |res| res.map_err(|err| err.raise_http(&method, &url)))
     }
 
     pub fn status(&self) -> StatusCode {
@@ -171,18 +163,12 @@ impl Response {
         &self.method
     }
 
-    pub fn error_for_status_ref(&self) -> Result<&Self, Error> {
-        match HttpErrorKind::check_status(&self.inner) {
-            Ok(()) => Ok(self),
-            Err(err) => Err(Error::Http(Box::new(HttpError {
-                method: self.method().clone(),
-                url: self.url().clone(),
-                err,
-            }))),
-        }
+    pub fn error_for_status_ref(&self) -> Result<&Self> {
+        HttpError::check_status(self.method(), self.url(), &self.inner)?;
+        Ok(self)
     }
 
-    pub fn error_for_status(self) -> Result<Self, Error> {
+    pub fn error_for_status(self) -> Result<Self> {
         match self.error_for_status_ref() {
             Ok(_) => Ok(self),
             Err(err) => Err(err),
@@ -194,19 +180,22 @@ impl Response {
     }
 
     #[cfg(feature = "json")]
-    pub fn json<T>(self) -> impl Future<Output = Result<T, Error>>
+    pub fn json<T>(self) -> impl Future<Output = Result<T>>
     where
         T: serde::de::DeserializeOwned,
     {
-        use futures_util::FutureExt;
+        use futures_util::{FutureExt, future};
 
         /// Not generic, so that reading the body is compiled once for
         /// every `T`.
-        async fn bytes_of_success(response: Response) -> Result<Bytes, Error> {
-            response.error_for_status()?.bytes().await
+        fn bytes_of_success(response: Response) -> impl Future<Output = Result<Bytes>> {
+            future::ready(response.error_for_status()).and_then(Response::bytes)
         }
 
-        bytes_of_success(self).map(|bytes| Ok(serde_json::from_slice(&bytes?)?))
+        bytes_of_success(self).map(|bytes| {
+            serde_json::from_slice(&bytes?)
+                .or_raise_simple_msg("Failed to parse http response body as Json")
+        })
     }
 }
 

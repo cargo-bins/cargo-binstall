@@ -464,8 +464,8 @@ pub struct Args {
     )]
     pub(crate) min_publish_age: Option<Duration>,
 
-    /// The most extracting a package may write to disk, against
-    /// decompression bombs.
+    /// The most extracting a package may write to disk, plus what it keeps
+    /// in memory of the package's layout, against decompression bombs.
     ///
     /// A number of bytes, optionally followed by `KiB`, `MiB`, `GiB` or `TiB`
     /// (or `K`, `M`, `G`, `T`), e.g. `4GiB`, or `unlimited`.
@@ -549,7 +549,11 @@ pub struct Args {
     /// Select the DNS resolver used for all network requests.
     ///
     /// `hickory` uses the built-in hickory-dns resolver, which reads the system nameservers itself
-    /// and falls back to public DNS. `system` uses the operating system's resolver (`getaddrinfo`)
+    /// and falls back to public DNS. It also validates each name with DNSSEC in the
+    /// background, without delaying the lookup, and may warn about answers that fail validation;
+    /// validation is skipped when the nameservers serve no DNSSEC records or it times out. It
+    /// does not protect against forged answers (HTTPS certificate checks do). `system` uses the
+    /// operating system's resolver (`getaddrinfo`)
     /// instead, which helps on hosts where hickory-dns cannot resolve names, for example behind
     /// some VPNs or in containers that rely on NSS. The value can also be set with the
     /// `BINSTALL_DNS` environment variable.
@@ -646,6 +650,10 @@ pub struct Args {
     ///
     /// The default is to verify signatures if they are available, but to allow
     /// unsigned packages as well.
+    ///
+    /// Packages of crates without signing information are accepted if they
+    /// were downloaded from a GitHub release and have a valid GitHub artifact
+    /// attestation from the repository.
     #[clap(help_heading = "Options", long)]
     pub(crate) only_signed: bool,
 

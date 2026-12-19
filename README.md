@@ -90,20 +90,23 @@ Download the relevant package for your system below, unpack it, and move the
 `cargo-binstall` executable into `$HOME/.cargo/bin`:
 
 <!-- BEGIN generated:download-table from .github/workflows/release-packages.yml, run `just update-docs` to update -->
-| OS      | Arch                      | URL                                                                                                                     |
-| ------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Linux   | x86\_64 (musl)            | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz      |
-| Linux   | x86\_64 (glibc 2.17+)     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-gnu.tgz       |
-| Linux   | armv7 (musl)              | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-musleabihf.tgz |
-| Linux   | armv7 (glibc 2.17+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-gnueabihf.tgz  |
-| Linux   | arm64 (musl)              | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-musl.tgz     |
-| Linux   | arm64 (glibc 2.17+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-gnu.tgz      |
-| Linux   | riscv64 (musl)            | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-riscv64gc-unknown-linux-musl.tgz   |
-| Mac     | Intel                     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-apple-darwin.zip            |
-| Mac     | Apple Silicon             | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-apple-darwin.zip           |
-| Mac     | Universal<br>(both archs) | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-universal-apple-darwin.zip         |
-| Windows | Intel/AMD                 | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-pc-windows-msvc.zip         |
-| Windows | ARM 64                    | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-pc-windows-msvc.zip        |
+| OS      | Arch                      | URL                                                                                                                              |
+| ------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | x86\_64 (musl)            | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz               |
+| Linux   | x86\_64 (glibc 2.17+)     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-gnu.tgz                |
+| Linux   | x86\_64 (glibc 2.36+)     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-gnu-glibc2.36.tgz      |
+| Linux   | armv7 (musl)              | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-musleabihf.tgz          |
+| Linux   | armv7 (glibc 2.17+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-gnueabihf.tgz           |
+| Linux   | armv7 (glibc 2.36+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-armv7-unknown-linux-gnueabihf-glibc2.36.tgz |
+| Linux   | arm64 (musl)              | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-musl.tgz              |
+| Linux   | arm64 (glibc 2.17+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-gnu.tgz               |
+| Linux   | arm64 (glibc 2.36+)       | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-unknown-linux-gnu-glibc2.36.tgz     |
+| Linux   | riscv64 (musl)            | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-riscv64gc-unknown-linux-musl.tgz            |
+| Mac     | Intel                     | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-apple-darwin.zip                     |
+| Mac     | Apple Silicon             | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-apple-darwin.zip                    |
+| Mac     | Universal<br>(both archs) | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-universal-apple-darwin.zip                  |
+| Windows | Intel/AMD                 | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-pc-windows-msvc.zip                  |
+| Windows | ARM 64                    | https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-aarch64-pc-windows-msvc.zip                 |
 <!-- END generated:download-table -->
 
 ### From source
@@ -122,7 +125,12 @@ We provide a first-party, minimal action that installs Binstall:
 - uses: cargo-bins/cargo-binstall@main
   with:
       version: "1.2.3" # optional, or "latest"; defaults to the action's own version
+      verify-attestation: "true" # optional; defaults to "auto"
 ```
+
+Before running the downloaded Binstall, the action checks it with [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) against the provenance attested by Binstall's release workflow, so a tampered release asset is caught without trusting Binstall to check itself.
+With the default `auto`, the check is skipped with a warning when `gh` isn't installed (it is on GitHub-hosted runners), the job runs on GitHub Enterprise Server or GHE.com (its token is not for github.com), or the version predates attestations (before 1.19.0); `true` fails instead, and `false` turns the check off.
+Only `gh` gets the job's token, not the installed Binstall.
 
 For more features, we recommend the excellent
 [taiki-e/install-action](https://github.com/marketplace/actions/install-development-tools),
@@ -282,6 +290,8 @@ mirror may not serve it, so more possible package names may be tried. Any other
 host works the same way, e.g.
 `https://raw.githubusercontent.com/` for QuickInstall, and crates.io itself can
 be replaced with `--registry`.
+The [Sigstore trusted roots](./SIGNING.md#sigstore) are not updated through a
+mirror: without their hosts, the roots built into binstall are used.
 
 ### What if a server stops answering?
 
@@ -294,7 +304,7 @@ out is retried a few times, and a download is continued from where it stopped.
 ### What do the error codes mean?
 
 You can find a full description of errors including exit codes here:
-<https://docs.rs/binstalk/latest/binstalk/errors/enum.BinstallError.html>
+<https://docs.rs/binstalk/latest/binstalk/errors/enum.Exit.html>
 
 ### Are debug symbols available?
 

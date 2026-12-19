@@ -1,6 +1,6 @@
 [package]
 name = "atomic-file-install"
-version = "1.0.16"
+version = "1.0.17"
 edition = "2024"
 description = "For atomically installing a file or a symlink."
 repository = "https://github.com/cargo-bins/cargo-binstall"
@@ -11,8 +11,8 @@ rust-version = "1.88.0"
 
 [dependencies]
 reflink-copy = "0.1.15"
-tempfile = "3.5.0"
+tempfile = "3.20.0"
 tracing = "0.1.43"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.0", features = ["Win32_Storage_FileSystem"] }
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.23", features = ["fmt"], default-features = false }

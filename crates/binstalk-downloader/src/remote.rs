@@ -5,6 +5,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use binstalk_types::{
+    errors::{Exn, FrameExt, Result, ResultExt},
+    message, redact_url,
+};
 use bytes::Bytes;
 use futures_util::{FutureExt, Stream, TryFutureExt};
 use httpdate::parse_http_date;
@@ -27,7 +31,7 @@ mod certificate;
 pub use certificate::Certificate;
 
 mod dns_resolver;
-pub use dns_resolver::{DnsResolver, HickoryDnsError};
+pub use dns_resolver::{DnsResolver, HickoryDnsError, is_hickory_dns_error};
 
 mod client_builder;
 pub use client_builder::ClientBuilder;
@@ -59,93 +63,111 @@ const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 #[allow(dead_code)]
 const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
 
-#[derive(Debug, ThisError)]
-#[non_exhaustive]
-pub enum Error {
-    #[error("Reqwest error: {0}")]
-    Reqwest(#[from] reqwest::Error),
-
-    #[error(transparent)]
-    Http(Box<HttpError>),
-
-    /// A proxy, such as Cargo's `http.proxy`, is not a valid URL.
-    #[error("invalid proxy URL: {0}")]
-    InvalidProxyUrl(#[from] url::ParseError),
-
-    /// A response body ended before the length its headers promised, and the
-    /// remainder could not be fetched.
-    #[error("{url} ended after {read} of {expected} bytes")]
-    Truncated {
-        url: Box<url::Url>,
-        read: u64,
-        expected: u64,
-    },
-
-    #[cfg(feature = "json")]
-    #[error("Failed to parse http response body as Json: {0}")]
-    Json(#[from] JsonError),
-
-    /// A [`Mirror`] answered 401 Unauthorized.
-    #[error(
-        "the mirror answered 401 Unauthorized for {url}: {}",
-        if *.sent_credentials { "it rejected the credentials sent to it" } else { "it needs credentials" }
-    )]
-    MirrorUnauthorized {
-        /// Where the request was sent, without credentials.
-        url: Box<url::Url>,
-        /// Whether credentials were sent to the mirror.
-        sent_credentials: bool,
-    },
+/// Parse `url`, with `url` in the error message on failure, without any
+/// credentials, query or fragment, see [`redact_url`].
+#[track_caller]
+pub fn parse_url(url: &str) -> Result<Url> {
+    Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
 }
 
+/// Inspect the [`HttpError`] in an error tree.
+pub trait HttpErrorExt: FrameExt {
+    /// The status the server answered with, if the tree has an [`HttpError`]
+    /// from a status, see [`HttpError::status`].
+    fn http_status(&self) -> Option<StatusCode> {
+        self.find::<HttpError>().and_then(HttpError::status)
+    }
+}
+
+impl<T: FrameExt + ?Sized> HttpErrorExt for T {}
+
+/// Raise a [`ReqwestError`] as a child of an [`HttpError`].
+pub(crate) trait ReqwestErrorExt {
+    /// `url` is the one asked for, not [`ReqwestError::url`]: that is the
+    /// mirrored url when a mirror is used, and `None` for an error reading
+    /// the body.
+    fn raise_http(self, method: &Method, url: &Url) -> Exn;
+}
+
+impl ReqwestErrorExt for ReqwestError {
+    #[track_caller]
+    fn raise_http(self, method: &Method, url: &Url) -> Exn {
+        let status = self.status();
+        Exn::new(self)
+            .raise(HttpError {
+                method: method.clone(),
+                url: url.clone(),
+                status,
+            })
+            .into()
+    }
+}
+
+/// A failed HTTP request, the [`ReqwestError`] or the status is attached as
+/// its child frame.
+///
+/// Find it in an error tree with [`FrameExt::find`] to inspect the status
+/// code.
 #[derive(Debug, ThisError)]
-#[error("could not {method} {url}: {err}")]
+#[error("could not {method} {url}")]
 pub struct HttpError {
     method: reqwest::Method,
     url: url::Url,
-    #[source]
-    err: HttpErrorKind,
+    status: Option<StatusCode>,
 }
 
 impl HttpError {
     /// Returns true if the error is from [`Response::error_for_status`].
     pub fn is_status(&self) -> bool {
-        self.status().is_some()
+        self.status.is_some()
     }
 
     /// The status the server answered with, if the error is from
     /// [`Response::error_for_status`].
     pub fn status(&self) -> Option<StatusCode> {
-        match &self.err {
-            HttpErrorKind::Reqwest(err) => err.status(),
-            HttpErrorKind::Status(status) => Some(*status),
-        }
+        self.status
     }
-}
 
-#[derive(Debug, ThisError)]
-enum HttpErrorKind {
-    #[error(transparent)]
-    Reqwest(#[from] reqwest::Error),
-
-    /// A status that is not a success, but that
-    /// [`reqwest::Response::error_for_status`] lets through since it is
-    /// neither 4xx nor 5xx, e.g. the 618 GitHub sometimes answers with.
-    #[error("HTTP status error ({0})")]
-    Status(StatusCode),
-}
-
-impl HttpErrorKind {
     /// `Err` unless `response` is a success.
-    fn check_status(response: &reqwest::Response) -> Result<(), Self> {
-        response.error_for_status_ref()?;
+    ///
+    /// Unlike [`reqwest::Response::error_for_status`], a status that is
+    /// neither 4xx nor 5xx is an error too, e.g. the 618 GitHub sometimes
+    /// answers with.
+    #[track_caller]
+    pub(crate) fn check_status(
+        method: &Method,
+        url: &Url,
+        response: &reqwest::Response,
+    ) -> Result<()> {
+        if let Err(err) = response.error_for_status_ref() {
+            return Err(err.raise_http(method, url));
+        }
         let status = response.status();
         if status.is_success() {
             Ok(())
         } else {
-            Err(Self::Status(status))
+            Err(Exn::new(message!("HTTP status error ({status})"))
+                .raise(HttpError {
+                    method: method.clone(),
+                    url: url.clone(),
+                    status: Some(status),
+                })
+                .into())
         }
     }
+}
+
+/// A [`Mirror`] answered 401 Unauthorized.
+#[derive(Debug, ThisError)]
+#[error(
+    "the mirror answered 401 Unauthorized for {url}: {}",
+    if *.sent_credentials { "it rejected the credentials sent to it" } else { "it needs credentials" }
+)]
+pub struct MirrorUnauthorized {
+    /// Where the request was sent, without credentials.
+    pub url: Box<url::Url>,
+    /// Whether credentials were sent to the mirror.
+    pub sent_credentials: bool,
 }
 
 #[derive(Debug)]
@@ -196,7 +218,7 @@ impl Client {
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
         certificates: impl IntoIterator<Item = Certificate>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self> {
         Self::from_builder(
             Self::default_builder(
                 user_agent.as_ref(),
@@ -258,7 +280,7 @@ impl Client {
         builder: impl Into<ClientBuilder>,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self> {
         Self::from_client_builder(builder.into(), per_millis, num_request)
     }
 
@@ -270,7 +292,7 @@ impl Client {
         }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self> {
         let client = inner.build()?;
 
         Ok(Client(Arc::new(Inner {
@@ -427,23 +449,17 @@ impl Client {
         &'a self,
         request: &'a Request,
         error_for_status: bool,
-    ) -> impl Future<Output = Result<Response, Error>> + 'a {
+    ) -> impl Future<Output = Result<Response>> + 'a {
         debug!("Downloading from: '{}'", request.url());
 
         self.0
             .mirrors
             .send(request, |to_send| {
-                self.send_request_inner(to_send).map_err(|err| {
-                    Error::Http(Box::new(HttpError {
-                        method: request.method().clone(),
-                        url: request.url().clone(),
-                        err: err.into(),
-                    }))
-                })
+                self.send_request_inner(to_send)
+                    .map_err(|err| err.raise_http(request.method(), request.url()))
             })
             .map(move |response| {
-                let mut response = response?;
-                response.unpack_limit = self.unpack_limit();
+                let response = response?;
                 if error_for_status {
                     response.error_for_status()
                 } else {
@@ -459,7 +475,7 @@ impl Client {
         url: Url,
         error_for_status: bool,
         get_after_404: bool,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response> {
         let mut request = Request::new(Method::HEAD, url);
         let res = self.send_request(&request, error_for_status).await;
 
@@ -474,9 +490,8 @@ impl Client {
         };
 
         let retry_with_get = match &res {
-            Err(Error::Http(http_error)) => http_error.status().is_some_and(is_retryable),
+            Err(err) => err.http_status().is_some_and(is_retryable),
             Ok(response) => is_retryable(response.status()),
-            Err(_) => false,
         };
         if !retry_with_get {
             return res;
@@ -488,8 +503,9 @@ impl Client {
     }
 
     /// Check if remote exists using `Method::GET`.
-    pub async fn remote_gettable(&self, url: Url) -> Result<bool, Error> {
-        Ok(self.get_if_exists(url).await?.is_some())
+    pub fn remote_gettable(&self, url: Url) -> impl Future<Output = Result<bool>> {
+        self.get_if_exists(url)
+            .map_ok(|response| response.is_some())
     }
 
     /// `GET` `url`, returning the response if it is a success, `None` if
@@ -498,13 +514,14 @@ impl Client {
     /// Its body is left unread: convert it into a
     /// [`Download`](crate::download::Download) to download it without asking
     /// again, or drop it if only whether `url` exists matters.
-    pub async fn get_if_exists(&self, url: Url) -> Result<Option<GetResponse>, Error> {
-        let response = self.get(url.clone()).send(false).await?;
-        Ok(response.status().is_success().then(|| GetResponse {
-            client: self.clone(),
-            url,
-            response,
-        }))
+    pub fn get_if_exists(&self, url: Url) -> impl Future<Output = Result<Option<GetResponse>>> {
+        self.get(url.clone()).send(false).map_ok(|response| {
+            response.status().is_success().then(|| GetResponse {
+                client: self.clone(),
+                url,
+                response,
+            })
+        })
     }
 
     /// Attempt to get final redirected url using `Method::HEAD` or fallback
@@ -518,18 +535,18 @@ impl Client {
         &self,
         url: Url,
         get_after_404: bool,
-    ) -> impl Future<Output = Result<Url, Error>> {
+    ) -> impl Future<Output = Result<Url>> {
         self.head_or_fallback_to_get(url, true, get_after_404)
             .map_ok(|response| response.url().clone())
     }
 
     /// Create `GET` request to `url` and return a stream of the response data.
     /// On status code other than 200, it will return an error.
-    pub async fn get_stream(
+    pub fn get_stream(
         &self,
         url: Url,
-    ) -> Result<impl Stream<Item = Result<Bytes, Error>> + use<>, Error> {
-        Ok(self.get(url).send(true).await?.bytes_stream())
+    ) -> impl Future<Output = Result<impl Stream<Item = Result<Bytes>> + use<>>> {
+        self.get(url).send(true).map_ok(Response::bytes_stream)
     }
 
     /// Create a new request.
@@ -875,19 +892,20 @@ mod tests {
             let err = client.get_if_exists(url.clone()).await.unwrap_err();
             assert!(
                 matches!(
-                    &err,
-                    Error::MirrorUnauthorized { url, sent_credentials: sent }
+                    err.find::<MirrorUnauthorized>(),
+                    Some(MirrorUnauthorized { url, sent_credentials: sent })
                         if url.as_str() == format!("http://{addr}/m/o/r/releases/download/v1/a.tgz")
                             && *sent == sent_credentials
                 ),
                 "{err:?}"
             );
-            assert!(!err.to_string().contains("pass"), "{err}");
+            let chain = err.display_chain().to_string();
+            assert!(!chain.contains("pass"), "{chain}");
             let err = client
                 .get_redirected_final_url(url, true)
                 .await
                 .unwrap_err();
-            assert!(matches!(err, Error::MirrorUnauthorized { .. }), "{err:?}");
+            assert!(err.contains::<MirrorUnauthorized>(), "{err:?}");
 
             assert_eq!(server.requests().await.len(), 2);
         }
@@ -911,8 +929,8 @@ mod tests {
         let err = client.get_if_exists(url).await.unwrap_err();
         assert!(
             matches!(
-                &err,
-                Error::MirrorUnauthorized { url, .. }
+                err.find::<MirrorUnauthorized>(),
+                Some(MirrorUnauthorized { url, .. })
                     if url.as_str() == format!("http://{addr}/m/o/r/releases/download/v1/a.tgz")
             ),
             "{err:?}"
@@ -987,7 +1005,7 @@ mod tests {
         let server = server.serve([empty_response("618 Unknown")]);
 
         let err = test_client(true).get(url).send(true).await.unwrap_err();
-        let Error::Http(err) = err else {
+        let Some(err) = err.find::<HttpError>() else {
             panic!("expected an http error, got {err:?}")
         };
         assert_eq!(err.status(), Some(StatusCode::from_u16(618).unwrap()));
@@ -1072,7 +1090,7 @@ mod tests {
             .get_redirected_final_url(url, false)
             .await
             .unwrap_err();
-        let Error::Http(err) = err else {
+        let Some(err) = err.find::<HttpError>() else {
             panic!("expected an http error, got {err:?}")
         };
         assert_eq!(err.method, Method::HEAD);

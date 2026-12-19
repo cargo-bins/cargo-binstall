@@ -86,6 +86,68 @@ case "${BINSTALL_VERSION:-}" in
     *) BINSTALL_VERSION="v$BINSTALL_VERSION" ;; # Add a leading `v`
 esac
 
+# Verify the downloaded archive with `gh attestation verify` against the
+# provenance that cargo-binstall's release workflow attests, independently of
+# cargo-binstall itself. `BINSTALL_VERIFY_ATTESTATION` is one of:
+# - `false` (the default): don't verify;
+# - `auto`: verify if `gh` is installed, the job runs on github.com and the
+#   release has the attestation, otherwise warn;
+# - `true`: verify, and fail if that's not possible.
+# Releases before v1.19.0 have no provenance attestation.
+# `gh` uses `GH_TOKEN` or `GITHUB_TOKEN`, or else `BINSTALL_GH_TOKEN`, which the
+# action sets to the job's token without exposing it to the installed
+# cargo-binstall.
+verify_attestation() {
+    mode="${BINSTALL_VERIFY_ATTESTATION:-false}"
+    case "$mode" in
+        false) return 0 ;;
+        auto | true) ;;
+        *)
+            echo "BINSTALL_VERIFY_ATTESTATION must be auto, true or false, not '$mode'" >&2
+            exit 1
+            ;;
+    esac
+
+    reason=""
+    if ! command -v gh >/dev/null 2>&1; then
+        reason="gh (GitHub CLI) is not installed"
+    elif [ "${GITHUB_SERVER_URL:-https://github.com}" != https://github.com ]; then
+        reason="the job's token is for $GITHUB_SERVER_URL, not github.com"
+    else
+        case "${downloaded_version:-}" in
+            0.* | 1.[0-9] | 1.[0-9].* | 1.1[0-8] | 1.1[0-8].*)
+                reason="v$downloaded_version predates attestations (v1.19.0)"
+                ;;
+        esac
+    fi
+
+    if [ -n "$reason" ]; then
+        if [ "$mode" = true ]; then
+            echo "Cannot verify the attestation of cargo-binstall: $reason" >&2
+            exit 1
+        fi
+        if [ -n "${GITHUB_ACTIONS:-}" ]; then
+            echo "::warning::Not verifying the attestation of cargo-binstall: $reason"
+        else
+            echo "warning: not verifying the attestation of cargo-binstall: $reason" >&2
+        fi
+        return 0
+    fi
+
+    # In a subshell, so that the token is exported to `gh` only, and without
+    # tracing, so that it stays out of the log.
+    (
+        set +x
+        if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] && [ -n "${BINSTALL_GH_TOKEN:-}" ]; then
+            GH_TOKEN="$BINSTALL_GH_TOKEN"
+            export GH_TOKEN
+        fi
+        gh attestation verify "$1" \
+            --repo cargo-bins/cargo-binstall \
+            --signer-workflow cargo-bins/cargo-binstall/.github/workflows/release-cli.yml
+    )
+}
+
 cd "$(mktemp -d)"
 
 # Fetch binaries from `[..]/releases/latest/download/[..]` if _no_ version is
@@ -116,6 +178,7 @@ fetch() {
 os="$(uname -s)"
 if [ "$os" = "Darwin" ]; then
     fetch cargo-binstall-universal-apple-darwin.zip
+    verify_attestation cargo-binstall-universal-apple-darwin.zip
     unzip cargo-binstall-universal-apple-darwin.zip
 elif [ "$os" = "Linux" ]; then
     machine="$(uname -m)"
@@ -131,11 +194,13 @@ elif [ "$os" = "Linux" ]; then
     fi
 
     fetch "cargo-binstall-${target}.tgz"
+    verify_attestation "cargo-binstall-${target}.tgz"
     tar -xvzf "cargo-binstall-${target}.tgz"
 elif [ "${OS-}" = "Windows_NT" ]; then
     machine="$(uname -m)"
     target="${machine}-pc-windows-msvc"
     fetch "cargo-binstall-${target}.zip"
+    verify_attestation "cargo-binstall-${target}.zip"
     # Windows runner images since 20261207 have no unzip, but Windows' own
     # tar.exe (bsdtar) extracts zip files.
     if command -v unzip >/dev/null; then
@@ -147,6 +212,9 @@ else
     echo "Unsupported OS ${os}"
     exit 1
 fi
+
+# The token was for `gh` only.
+unset BINSTALL_GH_TOKEN
 
 ./cargo-binstall --self-install || ./cargo-binstall -y --force "cargo-binstall${downloaded_version:+@$downloaded_version}"
 

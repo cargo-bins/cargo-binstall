@@ -3,18 +3,17 @@ name = "binstalk-manifests"
 description = "The binstall toolkit for manipulating with manifest"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-manifests"
-version = "0.19.14"
+version = "0.19.15"
 rust-version = "1.88.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
-binstalk-types = { version = "0.12.0", path = "../binstalk-types" }
+binstalk-types = { version = "0.13.0", path = "../binstalk-types", features = ["exn"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
 fs-lock = { version = "0.1.17", path = "../fs-lock", features = ["tracing"] }
 home = "0.5.9"
-miette = "7.0.0"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.163", features = ["derive"] }
@@ -22,11 +21,11 @@ serde-tuple-vec-map = "1.0.1"
 serde_json = "1.0.149"
 tempfile = "3.5.0"
 thiserror = "2.0.11"
-toml_edit = { version = "0.25.1", features = ["serde"] }
+toml = { version = "1.0.0", default-features = false, features = ["std", "serde", "parse", "display", "preserve_order"] }
 tracing = "0.1.43"
 url = { version = "2.5.8", features = ["serde"] }
 winnow = "1.0.5"
 zeroize = "1.9.1"
 
 [dev-dependencies]
-detect-targets = { version = "0.1.99", path = "../detect-targets" }
+detect-targets = { version = "0.1.100", path = "../detect-targets" }

@@ -8,9 +8,10 @@
 //! a chance to reject it.
 //!
 //! What is counted is what extraction writes to disk, through
-//! [`UnpackBudget::writer`] at each place that writes an extracted file, or
-//! [`UnpackBudget::take`] before a library writes one, so the cap does not
-//! depend on which library decompresses or parses the archive.
+//! [`UnpackBudget::writer`] where [`ExtractDir`](super::extract_fs::ExtractDir)
+//! writes a file, so the cap does not depend on which library decompresses or
+//! parses the archive, and what it keeps of the archive's tree in memory,
+//! through [`UnpackBudget::take`].
 //!
 //! It is a fixed number of bytes rather than a multiple of the download's
 //! size, since the size of the body reqwest hands over is the size after any
@@ -19,9 +20,12 @@
 
 use std::io::{self, Write};
 
-use super::DownloadError;
+use binstalk_types::errors::IntoIo;
 
-/// How many bytes extracting a download may write to disk.
+use super::UnpackLimitExceeded;
+
+/// How many bytes extracting a download may write to disk, plus what it keeps
+/// in memory of the package's layout.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct UnpackLimit(u64);
 
@@ -65,25 +69,17 @@ impl UnpackBudget {
         }
     }
 
-    /// Draw `n` bytes about to be written by something that writes the file
-    /// itself, so can't be given a [`UnpackBudget::writer`], such as the tar
-    /// crate.
+    /// Take `n` bytes from what is left, or fail if fewer are left.
     pub(crate) fn take(&mut self, n: u64) -> io::Result<()> {
-        self.check(n)?;
-        self.written = self.written.saturating_add(n);
+        if n > self.limit - self.written {
+            return Err(self.exceeded());
+        }
+        self.written += n;
         Ok(())
     }
 
-    fn check(&self, n: u64) -> io::Result<()> {
-        if self.written.saturating_add(n) > self.limit {
-            Err(self.exceeded())
-        } else {
-            Ok(())
-        }
-    }
-
     fn exceeded(&self) -> io::Error {
-        io::Error::other(DownloadError::UnpackLimitExceeded { limit: self.limit })
+        UnpackLimitExceeded { limit: self.limit }.into_io()
     }
 }
 
@@ -122,12 +118,15 @@ impl<W> LimitedWriter<'_, W> {
 
 #[cfg(test)]
 mod tests {
+    use binstalk_types::errors::{FrameExt, IntoExn};
+
     use super::*;
 
     fn limit_of(err: io::Error) -> u64 {
-        match err.downcast::<DownloadError>() {
-            Ok(DownloadError::UnpackLimitExceeded { limit }) => limit,
-            other => panic!("unexpected error {other:?}"),
+        let err = err.into_exn();
+        match err.find::<UnpackLimitExceeded>() {
+            Some(&UnpackLimitExceeded { limit }) => limit,
+            None => panic!("unexpected error {err:?}"),
         }
     }
 
@@ -153,21 +152,14 @@ mod tests {
     }
 
     #[test]
-    fn take_shares_the_budget_with_writers() {
+    fn take_is_all_or_nothing() {
         let mut budget = UnpackBudget::new(UnpackLimit::new(100));
         budget.take(60).unwrap();
-        assert_eq!(limit_of(budget.take(41).unwrap_err()), 100);
+        assert_eq!(limit_of(budget.take(50).unwrap_err()), 100);
 
         let mut out = Vec::new();
         budget.writer(&mut out).write_all(&[0; 40]).unwrap();
-        budget.writer(&mut out).write_all(&[0]).unwrap_err();
-    }
-
-    #[test]
-    fn take_unlimited_does_not_overflow() {
-        let mut budget = UnpackBudget::new(UnpackLimit::new(u64::MAX));
-        budget.take(10).unwrap();
-        budget.take(u64::MAX - 5).unwrap();
+        budget.take(1).unwrap_err();
     }
 
     #[test]

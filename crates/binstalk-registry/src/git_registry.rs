@@ -8,8 +8,11 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::Client;
-use binstalk_types::TempDir;
+use binstalk_downloader::remote::{Client, parse_url};
+use binstalk_types::{
+    TempDir,
+    errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
+};
 use compact_str::{CompactString, ToCompactString};
 use fs_lock::FileLock;
 use jiff::Timestamp;
@@ -23,8 +26,8 @@ use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, RegistryError,
-    crate_prefix_components, publish_age::publish_cutoff, render_dl_template,
+    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, crate_prefix_components, not_found,
+    publish_age::publish_cutoff, render_dl_template,
 };
 
 /// Where the index is read from.
@@ -57,7 +60,7 @@ impl GitIndex {
         cargo_url: Option<&Url>,
         cargo_home: Option<&Path>,
         cancellation_token: GitCancellationToken,
-    ) -> Result<Self, RegistryError> {
+    ) -> Result<Self> {
         if let Some(repo) = cargo_url.and_then(open_local) {
             return Self::with_repo(&url, IndexDir::Local, repo);
         }
@@ -71,7 +74,7 @@ impl GitIndex {
         cargo_url: Option<&Url>,
         cargo_home: Option<&Path>,
         cancellation_token: GitCancellationToken,
-    ) -> Result<Self, RegistryError> {
+    ) -> Result<Self> {
         let shared = cargo_home.and_then(|cargo_home| {
             match open_cargo_clone(&url, cargo_url, cargo_home, cancellation_token.clone()) {
                 Ok(repo) => repo.map(|repo| {
@@ -82,8 +85,9 @@ impl GitIndex {
                 }),
                 Err(err) => {
                     warn!(
-                        "Failed to use cargo's clone of git index {url} in {}: {err}, cloning to a temporary directory instead",
-                        cargo_home.display()
+                        "Failed to use cargo's clone of git index {url} in {}: {}, cloning to a temporary directory instead",
+                        cargo_home.display(),
+                        err.display_chain()
                     );
                     None
                 }
@@ -98,19 +102,15 @@ impl GitIndex {
     }
 
     /// WARNING: This is a blocking operation.
-    fn with_repo(url: &GitUrl, dir: IndexDir, repo: Repository) -> Result<Self, RegistryError> {
+    fn with_repo(url: &GitUrl, dir: IndexDir, repo: Repository) -> Result<Self> {
         let config: RegistryConfig = {
             let _lock = dir.lock()?;
             let config = repo
-                .get_entry_data_by_ref_and_path(dir.reference(), "config.json")?
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("config.json not found in repository `{url}`"),
-                    )
-                })?;
+                .get_entry_data_by_ref_and_path(dir.reference(), "config.json")
+                .or_raise_simple_msg("Failed to read git index")?
+                .ok_or_raise_msg(format_args!("config.json not found in repository `{url}`"))?;
 
-            json_from_slice(&config).map_err(RegistryError::from)?
+            json_from_slice(&config)?
         };
 
         Ok(Self { dir, repo, config })
@@ -161,10 +161,12 @@ fn open_local(url: &Url) -> Option<Repository> {
 fn clone_to_tempdir(
     url: &GitUrl,
     cancellation_token: GitCancellationToken,
-) -> Result<(IndexDir, Repository), RegistryError> {
+) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
-    let repo = Repository::init(tempdir.path())?;
-    repo.fetch_head(url.clone(), true, Some(cancellation_token))?;
+    let repo = Repository::init(tempdir.path())
+        .or_raise_simple_msg("Failed to shallow clone git repository")?;
+    repo.fetch_head(url.clone(), true, Some(cancellation_token))
+        .or_raise_simple_msg("Failed to shallow clone git repository")?;
 
     Ok((IndexDir::Temp(tempdir), repo))
 }
@@ -186,7 +188,7 @@ fn open_cargo_clone(
     cargo_url: Option<&Url>,
     cargo_home: &Path,
     cancellation_token: GitCancellationToken,
-) -> Result<Option<Repository>, RegistryError> {
+) -> Result<Option<Repository>> {
     let Some(name) = cargo_url.and_then(|cargo_url| cargo_index_dir_name(cargo_url.clone())) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
         return Ok(None);
@@ -201,8 +203,9 @@ fn open_cargo_clone(
             Ok(repo) => return Ok(Some(repo)),
             // It is cargo's to repair, a full clone is too expensive for us.
             Err(err) => warn!(
-                "Failed to update cargo's clone of git index {url} in {}: {err}",
-                full.display()
+                "Failed to update cargo's clone of git index {url} in {}: {}",
+                full.display(),
+                err.display_chain()
             ),
         }
     }
@@ -218,8 +221,9 @@ fn open_cargo_clone(
             match fetch_existing(url, &shallow, cancellation_token.clone()) {
                 Ok(repo) => return Ok(Some(repo)),
                 Err(err) => warn!(
-                    "Failed to update shallow clone of git index {url} in {}: {err}, cloning it again",
-                    shallow.display()
+                    "Failed to update shallow clone of git index {url} in {}: {}, cloning it again",
+                    shallow.display(),
+                    err.display_chain()
                 ),
             }
         }
@@ -229,8 +233,10 @@ fn open_cargo_clone(
     }
 
     fs::create_dir_all(&shallow)?;
-    let repo = Repository::init(&shallow)?;
-    repo.fetch_head(url.clone(), true, Some(cancellation_token))?;
+    let repo =
+        Repository::init(&shallow).or_raise_simple_msg("Failed to shallow clone git repository")?;
+    repo.fetch_head(url.clone(), true, Some(cancellation_token))
+        .or_raise_simple_msg("Failed to shallow clone git repository")?;
 
     Ok(Some(repo))
 }
@@ -242,10 +248,13 @@ fn fetch_existing(
     url: &GitUrl,
     path: &Path,
     cancellation_token: GitCancellationToken,
-) -> Result<Repository, RegistryError> {
+) -> Result<Repository> {
     let repo = Repository::open(path)?;
     let shallow = repo.is_shallow()?;
-    if repo.fetch_head(url.clone(), shallow, Some(cancellation_token))? {
+    if repo
+        .fetch_head(url.clone(), shallow, Some(cancellation_token))
+        .or_raise_simple_msg("Failed to fetch git repository")?
+    {
         maybe_gc(&repo);
     }
 
@@ -471,7 +480,7 @@ impl GitRegistry {
         (c1, c2): &(CompactString, Option<CompactString>),
         version_req: &VersionReq,
         cutoff: Option<Timestamp>,
-    ) -> Result<MatchedVersion, RegistryError> {
+    ) -> Result<MatchedVersion> {
         let mut path = PathBuf::with_capacity(128);
         path.push(&**c1);
         if let Some(c2) = c2 {
@@ -480,8 +489,9 @@ impl GitRegistry {
 
         path.push(&*crate_name.to_lowercase());
         let crate_versions = repo
-            .get_entry_data_by_ref_and_path(reference, path)?
-            .ok_or_else(|| RegistryError::NotFound(crate_name.into()))?;
+            .get_entry_data_by_ref_and_path(reference, path)
+            .or_raise_simple_msg("Failed to read git index")?
+            .ok_or_raise_else(|| not_found(crate_name))?;
 
         MatchedVersion::find(
             &mut JsonDeserializer::from_slice(&crate_versions).into_iter(),
@@ -504,7 +514,7 @@ impl GitRegistry {
         name: &str,
         version_req: &VersionReq,
         min_publish_age: Option<Duration>,
-    ) -> Result<MatchedCrate, RegistryError> {
+    ) -> Result<MatchedCrate> {
         let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(name)?;
         let crate_name = name.to_compact_string();
@@ -535,14 +545,14 @@ impl GitRegistry {
                 cutoff,
             )?;
 
-            let url = Url::parse(&render_dl_template(
+            let url = parse_url(&render_dl_template(
                 &config.dl,
                 &crate_name,
                 &crate_prefix,
                 &matched_version,
             )?)?;
 
-            Ok::<_, RegistryError>((matched_version, url, config.auth_required))
+            Ok::<_, Exn>((matched_version, url, config.auth_required))
         })
         .await??;
 
@@ -551,9 +561,7 @@ impl GitRegistry {
 
         let auth = if auth_required {
             let Some(auth) = auth else {
-                return Err(RegistryError::AuthenticationRequired(Box::new(
-                    dl_url.clone(),
-                )));
+                bail!(crate::auth_required(&dl_url));
             };
 
             Some(auth)
@@ -582,7 +590,7 @@ mod tests {
         let url: GitUrl = "https://token:secret@example.com/index.git"
             .parse()
             .unwrap();
-        assert_eq!(url.to_string(), "https://redacted@example.com/index.git");
+        assert_eq!(url.to_string(), "https://<redacted>@example.com/index.git");
 
         let registry = GitRegistry::new(url);
         assert_eq!(

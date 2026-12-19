@@ -3,7 +3,7 @@ name = "cargo-binstall"
 description = "Binary installation for rust projects"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/cargo-binstall"
-version = "1.29.0"
+version = "1.30.0"
 rust-version = "1.100.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
@@ -31,11 +31,20 @@ pkg-fmt = "zip"
 [package.metadata.binstall.overrides.universal2-apple-darwin]
 pkg-fmt = "zip"
 
+# The smaller RELR build needs glibc 2.36 (GLIBC_ABI_DT_RELR). Binstall 1.31
+# and newer refuse a binary the host's glibc can't run and fall back to the
+# musl package, so only they take it; older versions never match this and
+# keep the glibc 2.17 build. Keep the version at the first release that
+# checks for GLIBC_ABI_DT_RELR. Binstall gives armv7-unknown-linux-gnueabihf
+# target_env "gnueabihf", not "gnu" like rustc.
+[package.metadata.binstall.overrides.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "gnueabihf"), binstall_version_at_least = "1.31"))']
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36.{ archive-format }"
+
 [dependencies]
-atomic-file-install = { version = "1.0.16", path = "../atomic-file-install" }
-binstalk = { path = "../binstalk", version = "0.32.0", default-features = false }
-binstalk-manifests = { path = "../binstalk-manifests", version = "0.19.14" }
-binstalk-types = { path = "../binstalk-types", version = "0.12.0" }
+atomic-file-install = { version = "1.0.17", path = "../atomic-file-install" }
+binstalk = { path = "../binstalk", version = "0.33.0", default-features = false }
+binstalk-manifests = { path = "../binstalk-manifests", version = "0.19.15" }
+binstalk-types = { path = "../binstalk-types", version = "0.13.0" }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }
 clap-cargo = "0.19.0"
 clap_complete = "4.5.54"
@@ -44,9 +53,11 @@ compact_str = "0.10.0"
 file-format = { version = "0.29.0", default-features = false }
 home = "0.5.9"
 itertools = "0.15.0"
+leon = "3.0.0"
 log = { version = "0.4.22", features = ["std"] }
 miette = "7.0.0"
 mimalloc = { version = "0.1.39", default-features = false, optional = true, features = ["v3", "override"] }
+ref-cast = "1.0.0"
 semver = "1.0.28"
 serde_json = "1.0.149"
 strum = "0.28.0"
@@ -60,6 +71,9 @@ tracing-log = { version = "0.2.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "json", "ansi"], default-features = false }
 zeroize = "1.9.1"
 
+[target.'cfg(unix)'.dependencies]
+rlimit = "0.12.0"
+
 [build-dependencies]
 embed-resource = "3.0.9"
 vergen-gitcl = { version = "10.0.0", features = ["build", "cargo", "rustc"] }
@@ -68,10 +82,34 @@ vergen-gitcl = { version = "10.0.0", features = ["build", "cargo", "rustc"] }
 serde_json = "1.0.149"
 
 [features]
-default = ["static", "rustls", "trust-dns", "fancy-no-backtrace", "zstd-thin", "git"]
+default = [
+    "static",
+    "rustls",
+    "trust-dns",
+    "fancy-no-backtrace",
+    "zstd-thin",
+    "git",
+    "github-attestations",
+    "openpgp-signing",
+    "sigstore-signing",
+    "ssh-signing",
+]
 
 git = ["binstalk/git"]
 git-max-perf = ["binstalk/git-max-perf"]
+
+# Verify GitHub artifact attestations of packages (`algorithm =
+# "github-attestations"`, or `--only-signed` without a signing section).
+github-attestations = ["binstalk/github-attestations", "sigstore-signing"]
+
+# Verify OpenPGP (GnuPG) signatures of packages (`algorithm = "openpgp"`).
+openpgp-signing = ["binstalk/openpgp-signing"]
+
+# Verify Sigstore bundles of keyless signatures (`algorithm = "sigstore"`).
+sigstore-signing = ["binstalk/sigstore-signing"]
+
+# Verify SSH signatures (sshsig) of packages (`algorithm = "ssh"`).
+ssh-signing = ["binstalk/ssh-signing"]
 
 mimalloc = ["dep:mimalloc"]
 

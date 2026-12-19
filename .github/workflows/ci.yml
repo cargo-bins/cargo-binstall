@@ -52,6 +52,7 @@ jobs:
       crates_changed: ${{ steps.list-changed-files.outputs.crates_changed }}
       has_detect_target_changed: ${{ steps.list-changed-files.outputs.has_detect_target_changed }}
       has_fs_lock_changed: ${{ steps.list-changed-files.outputs.has_fs_lock_changed }}
+      has_atomic_file_install_changed: ${{ steps.list-changed-files.outputs.has_atomic_file_install_changed }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,9 +80,11 @@ jobs:
           crates_changed="$(for file in $ALL_CHANGED_FILES; do echo $file; done | grep crates | cut -d / -f 2 | sed 's/^bin$/cargo-binstall/' || echo)"
           has_detect_target_changed="$(echo "$crates_changed" | grep -q detect-targets && echo true || echo false)"
           has_fs_lock_changed="$(echo "$crates_changed" | grep -q fs-lock && echo true || echo false)"
+          has_atomic_file_install_changed="$(echo "$crates_changed" | grep -q atomic-file-install && echo true || echo false)"
           echo "crates_changed=${crates_changed//$'\n'/ }" | tee -a "$GITHUB_OUTPUT"
           echo "has_detect_target_changed=$has_detect_target_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_fs_lock_changed=$has_fs_lock_changed" | tee -a "$GITHUB_OUTPUT"
+          echo "has_atomic_file_install_changed=$has_atomic_file_install_changed" | tee -a "$GITHUB_OUTPUT"
 
   unit-tests:
     needs: changed-files
@@ -385,6 +388,10 @@ jobs:
       matrix:
         container:
           - archlinux
+          # glibc < 2.34 writes to the probe's dynamic section
+          - centos:7
+          - debian:11
+          - ubuntu:20.04
           - fedora:37
           - fedora:38
           - fedora:39
@@ -509,6 +516,26 @@ jobs:
         # and build quite a few unused dependencies.
         working-directory: crates/detect-targets
 
+  # The unit tests only run on Linux, and installing over a running exe
+  # matters on Windows.
+  atomic-file-install-windows-test:
+    needs: changed-files
+    if: needs.changed-files.outputs.has_atomic_file_install_changed == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.event_name != 'merge_group' }}
+      - name: Test atomic-file-install
+        run: cargo test
+        # Set working directory here, otherwise `cargo` would download
+        # and build quite a few unused dependencies.
+        working-directory: crates/atomic-file-install
+
   fs-lock-cross-check:
     needs: changed-files
     if: needs.changed-files.outputs.has_fs_lock_changed == 'true'
@@ -584,7 +611,11 @@ jobs:
           docker logs artifactory 2>&1 | tail -100
           exit 1
 
+      # The first install of an asset waits for Artifactory to fetch it from
+      # GitHub, which can take more than the default 15 s to resolve.
       - run: bash e2e-tests/run_tests.sh artifactory-mirror "$PWD/packages/cargo-binstall"
+        env:
+          BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
       - if: failure()
         run: docker exec artifactory tail -200 /var/opt/jfrog/artifactory/log/artifactory-request.log
@@ -607,6 +638,7 @@ jobs:
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
       - detect-targets-android-check
+      - atomic-file-install-windows-test
       - artifactory-mirror
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest
