@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.101](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.100...detect-targets-v0.1.101) - 2026-12-19
+
+### Added
+
+- *(detect-targets)* let glibc's loader check a binary's glibc versions ([#2968](https://github.com/cargo-bins/cargo-binstall/pull/2968))
+
+### Fixed
+
+- *(detect-targets)* map the probe's dynamic section writable for glibc < 2.34 ([#2977](https://github.com/cargo-bins/cargo-binstall/pull/2977))
+- *(detect-targets)* refuse binaries needing an unnumbered glibc version ([#2962](https://github.com/cargo-bins/cargo-binstall/pull/2962))
+
+### Other
+
+- return futures directly from async fns that wrap one await ([#2964](https://github.com/cargo-bins/cargo-binstall/pull/2964))
+
 ## [0.1.100](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.99...detect-targets-v0.1.100) - 2026-12-12
 
 ### Added

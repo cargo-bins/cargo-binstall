@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.15.0...binstalk-registry-v0.16.0) - 2026-12-19
+
+### Other
+
+- return futures directly from async fns that wrap one await ([#2964](https://github.com/cargo-bins/cargo-binstall/pull/2964))
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+- build simple-git without sirocco ([#2956](https://github.com/cargo-bins/cargo-binstall/pull/2956))
+- *(manifests)* [**breaking**] read and write TOML with toml instead of toml_edit ([#2949](https://github.com/cargo-bins/cargo-binstall/pull/2949))
+- [**breaking**] DataVerifier only takes the data in; signatures verify in one extract_verified() ([#2944](https://github.com/cargo-bins/cargo-binstall/pull/2944))
+
 ## [0.15.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.14.0...binstalk-registry-v0.15.0) - 2026-12-12
 
 ### Added
