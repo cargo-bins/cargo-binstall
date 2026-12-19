@@ -63,7 +63,8 @@ const MAX_LINK_TARGET: u64 = 4096;
 /// entries of that size.
 const MAX_PENDING: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 
-/// How much the entries that are not extracted may decompress to in all.
+/// How much the entries that are not extracted may decompress to in all. They
+/// are only read to get past them, their content is never needed.
 const MAX_SKIPPED: u64 = 1 << 20;
 
 const S_IFMT: u32 = 0o170_000;
@@ -285,7 +286,8 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                 io::copy(&mut content, &mut io::sink())?;
                 if content.read > content.limit && content.limit < limit {
                     bail!(message!(
-                        "zip entries that are not extracted decompress to more than {MAX_SKIPPED} bytes"
+                        "zip entries that are not extracted decompress to more than {MAX_SKIPPED} bytes, at {}",
+                        String::from_utf8_lossy(&raw_name)
                     ));
                 }
                 skipped += content.read;
