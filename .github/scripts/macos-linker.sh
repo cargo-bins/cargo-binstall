@@ -4,9 +4,9 @@
 #
 # - `-C linker-plugin-lto` passes `-plugin-opt=O2` and `-plugin-opt=mcpu=CPU`
 #   through `-Wl,`; ld64.lld only knows `--lto-O2` and `-mcpu CPU`.
-# - ld64.lld deletes the object its LTO wrote once the link is done, but
-#   dsymutil, which rustc runs after the link, reads the debug info from it.
-#   `-object_path_lto` keeps it next to the output.
+# - ld64.lld deletes the objects its LTO wrote once the link is done, but
+#   dsymutil, which rustc runs after the link, reads the debug info from
+#   them. `-object_path_lto` keeps them in a directory next to the output.
 set -euo pipefail
 
 # rustc puts its tools directory (with rust-lld) first in the linker's PATH.
@@ -35,4 +35,4 @@ for arg in "$@"; do
     args+=("$arg")
 done
 
-exec cc --ld-path="$lld" "${args[@]}" -Wl,-object_path_lto,"$out.lto.o"
+exec cc --ld-path="$lld" "${args[@]}" -Xlinker -object_path_lto -Xlinker "$out.lto"

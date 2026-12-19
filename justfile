@@ -118,7 +118,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - LLVM knobs tuned for size for that LTO (lld-mllvm below)
 # - identical code folding (`--icf=safe`; on Windows rustc already passes
 #   `/OPT:REF,ICF`)
-# - lld's `-O2` (string tail merging; lld-link does it with `/OPT:REF`)
+# - on Linux, lld's `-O2` (string tail merging)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
 # Gnu needs clang (any version) on the build host.
@@ -273,8 +273,9 @@ llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -t
 # rustup's crt objects and libc (`link-self-contained=yes`). Gnu needs the
 # sysroot's glibc and crt objects, so clang drives the link there; its own
 # LLVM version doesn't matter. Windows runs it as lld-link, which takes only
-# the `-mllvm` knobs below: rustc already passes the ICF and tail merging
-# options (see lld-build).
+# the `-mllvm` knobs below (rustc already passes `/OPT:REF,ICF`). macOS runs
+# it as ld64.lld under cc, through .github/scripts/macos-linker.sh (see
+# there), with ICF and the `-mllvm` knobs.
 #
 # The `-mllvm` knobs apply to rust-lld's LTO: llvm-size-opts (above), plus
 # a lower inline threshold and call penalty, which make rust-lld's LTO
@@ -545,6 +546,10 @@ split-debuginfo bin:
 package-prepare: build package-dir
     just get-binary packages/prep
     just get-output cargo-binstall.dSYM packages/prep
+    # The dSYM must hold our code's line tables, not only the C dependencies'
+    # (dsymutil succeeds either way, e.g. if it can't find ld64.lld's LTO
+    # object; see .github/scripts/macos-linker.sh).
+    dwarfdump --debug-line packages/prep/cargo-binstall.dSYM | grep -q 'main\.rs'
 
     just get-output detect-wasi{{output-ext}} packages/prep
     just get-output detect-wasi.dSYM packages/prep
