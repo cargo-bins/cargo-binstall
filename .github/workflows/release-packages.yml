@@ -99,6 +99,23 @@ jobs:
           echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
 
       - run: just package
+      - name: Diagnose
+        if: failure()
+        shell: bash
+        run: |
+          n() { while IFS= read -r l; do echo "::notice title=diag::$l"; done; }
+          T=target/$CARGO_BUILD_TARGET/release
+          ls -la $T packages/prep 2>&1 | n
+          find target -name '*.lto' -maxdepth 6 2>&1 | head -20 | n
+          find target -path '*.lto/*' 2>&1 | head -20 | xargs ls -la 2>&1 | n
+          command -v dwarfdump 2>&1 | n
+          for d in $T/cargo-binstall.dSYM packages/prep/cargo-binstall.dSYM; do
+            echo "$d" | n
+            dwarfdump --debug-line "$d" 2>&1 | grep -c 'name:' | n
+            dwarfdump --debug-line "$d" 2>&1 | grep -m8 'name:\|include_dir\|error' | n
+            dwarfdump --debug-info "$d" 2>&1 | grep -m5 'DW_AT_name' | n
+          done
+          nm -ap $T/cargo-binstall 2>&1 | grep -m10 ' OSO ' | n
       - name: Report sizes
         shell: bash
         run: |
