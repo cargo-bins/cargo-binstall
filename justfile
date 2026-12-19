@@ -63,7 +63,11 @@ nightly-buildstd := if build-std != "" {
 # for `-Z build-std`, so that std gets our release profile (opt-level z,
 # `panic = "abort"`, so no landing pads) instead of the prebuilt std's.
 # Set JUST_PREBUILT_STD to build as before, with the prebuilt std (and on
-# Linux with unwind tables), e.g. if a new rustc breaks build-std.
+# Linux and macOS with unwind tables), e.g. if a new rustc breaks build-std.
+# RUSTC_BOOTSTRAP has two side effects: crates that probe the compiler
+# (proc-macro2, anyhow, thiserror) use unstable APIs, and
+# `cfg(target_feature)` lists unstable target features (on armv7,
+# crypto-bigint then uses 64-bit words).
 #
 # Linux release builds also leave out unwind tables to save size: with
 # `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
@@ -74,10 +78,7 @@ nightly-buildstd := if build-std != "" {
 # What it costs on Linux and macOS: after a panic, RUST_BACKTRACE shows no
 # frames (the stripped binaries show no names anyway, and std is built
 # without its `backtrace` feature, see below); debuggers still unwind with
-# the `.full` packages' debug info. RUSTC_BOOTSTRAP also has two side effects:
-# crates that probe the compiler (proc-macro2, anyhow, thiserror) use
-# unstable APIs, and `cfg(target_feature)` lists unstable target features
-# (on armv7, crypto-bigint then uses 64-bit words).
+# the `.full` packages' debug info.
 release-buildstd := if nightly-buildstd != "" { ""
     } else if prebuilt-std != "" { ""
     } else if (cargo-profile / target-os) =~ "^release/(linux|macos|windows)$" { "true"
@@ -151,7 +152,8 @@ rustc-musl-static := if musl-lld-build != "" { " -C relocation-model=static -C t
 glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
 package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
 
-# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too:
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (not on
+# Windows):
 # nothing unwinds through them, and their `.debug_frame` stays in the debug
 # info. A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT,
 # CC_<target_with_underscores>) of your own is replaced; CFLAGS and
