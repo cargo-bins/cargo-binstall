@@ -158,11 +158,16 @@ class HttpsServer:
     Otherwise a `Range: bytes=N-` request for a file is answered with a 206
     and the rest of the file from byte N, unless an `If-Range` doesn't match
     the file's `Last-Modified`.
+
+    AUTH, if given, is a `(PREFIX, TOKEN)` pair: a request for a path that
+    starts with PREFIX gets a 401 with `WWW-Authenticate: Cargo`, like a
+    private cargo registry's, unless its `Authorization` header is TOKEN.
     """
 
-    def __init__(self, directory, routes=None):
+    def __init__(self, directory, routes=None, auth=None):
         self.directory = directory
         self.routes = {path: list(responses) for path, responses in (routes or {}).items()}
+        self.auth = auth
         self._requests = []
         self._sent = []
         # The number of connections being answered, so that the logs are read
@@ -301,6 +306,10 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         print(f"HTTPS server: {request}")
         with server._cond:
             server._requests.append(request)
+            if server.auth is not None:
+                prefix, token = server.auth
+                if path.startswith(prefix) and self.headers.get("Authorization") != token:
+                    return {"status": 401, "headers": {"WWW-Authenticate": "Cargo"}}
             actions = server.routes.get(path)
             return actions.pop(0) if actions else None
 

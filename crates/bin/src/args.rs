@@ -413,6 +413,11 @@ pub struct Args {
 
     /// The URL of the registry index to use.
     ///
+    /// If the registry requires authentication, the token comes from the
+    /// credential provider of the registry configured with this index, or
+    /// else from `registry.global-credential-providers`, like in Cargo: only
+    /// use an index you trust with that token.
+    ///
     /// Cannot be used with `--registry`.
     #[clap(help_heading = "Options", long)]
     pub(crate) index: Option<Registry>,
@@ -427,6 +432,13 @@ pub struct Args {
     /// If a registry name is provided, Cargo first checks the environment variable
     /// `CARGO_REGISTRIES_{registry_name}_INDEX` for the index URL. If that is not
     /// set, it falls back to the `registries.<name>.index` key in `.cargo/config.toml`.
+    ///
+    /// If the registry requires authentication, the token comes from the
+    /// credential providers configured for Cargo
+    /// <https://doc.rust-lang.org/cargo/reference/registry-authentication.html>:
+    /// `cargo:token`, `cargo:token-from-stdout` and external providers are
+    /// supported, while `cargo:wincred`, `cargo:macos-keychain` and
+    /// `cargo:libsecret` are not yet.
     ///
     /// Cannot be combined with `--index`.
     #[clap(
