@@ -102,14 +102,23 @@ index = "sparse+{server.url}/public/index/"
     requests_log = os.path.join(provider_dir, "requests")
     script = os.path.join(provider_dir, "provider.py")
     with open(script, "w") as f:
-        f.write(f"""import json, sys
+        # E2E_PROVIDER picks the response: the token (default), not-found, or
+        # an error.
+        f.write(f"""import json, os, sys
 assert sys.argv[1:] == ["--cargo-plugin"], sys.argv
 print(json.dumps({{"v": [1]}}), flush=True)
 request = sys.stdin.readline()
 with open({requests_log!r}, "a") as log:
     log.write(request)
-print(json.dumps({{"Ok": {{"kind": "get", "token": {TOKEN!r}, "cache": "session",
-                          "operation_independent": True}}}}), flush=True)
+mode = os.environ.get("E2E_PROVIDER", "token")
+if mode == "not-found":
+    response = {{"Err": {{"kind": "not-found"}}}}
+elif mode == "error":
+    response = {{"Err": {{"kind": "other", "message": "vault is locked"}}}}
+else:
+    response = {{"Ok": {{"kind": "get", "token": {TOKEN!r}, "cache": "session",
+                        "operation_independent": True}}}}
+print(json.dumps(response), flush=True)
 """)
     if os.name == "nt":
         provider = os.path.join(provider_dir, "provider.bat")
@@ -149,3 +158,36 @@ e2e-provider = [{json.dumps(provider)}, "--some-arg"]""")
     assert request["registry"]["index-url"] == f"sparse+{server.url}/private/index/", request
     assert request["registry"]["name"] == "private", request
     assert any(h.lower() == "www-authenticate: cargo" for h in request["registry"]["headers"]), request
+
+    def provider_requests():
+        with open(requests_log) as f:
+            requests = [json.loads(line) for line in f]
+        os.remove(requests_log)
+        return requests
+
+    provider_requests()
+
+    # A provider without the token: the next one, `cargo:token`, is tried.
+    install("private", env={"E2E_PROVIDER": "not-found", "CARGO_REGISTRIES_PRIVATE_TOKEN": TOKEN})
+    assert authorized("/private/dl/signing-test-0.1.0.crate")
+    assert len(provider_requests()) == 1
+
+    # A provider failing: the install fails, saying why.
+    result = install("private", env={"E2E_PROVIDER": "error"}, check=False, capture=True)
+    assert result.returncode != 0, "Installed though the provider failed"
+    assert "Failed to get a token for registry private" in result.stdout, result.stdout
+    assert "vault is locked" in result.stdout, result.stdout
+    provider_requests()
+
+    # `--index` with the private registry's index: the provider is asked for
+    # the token of the registry configured with it, by name, like in cargo.
+    server.clear()
+    binstall(
+        "--force", "--no-confirm", "--index", f"sparse+{server.url}/private/index/",
+        "--strategies", "crate-meta-data",
+        "--pkg-url", f"{server.url}/signing-test.tar",
+        "signing-test@0.1.0",
+    )
+    assert authorized("/private/dl/signing-test-0.1.0.crate")
+    (request,) = provider_requests()
+    assert request["registry"]["name"] == "private", request
