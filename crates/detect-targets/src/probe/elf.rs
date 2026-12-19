@@ -112,26 +112,19 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     assert!(spec.stub.len() <= MAX_STUB && spec.interp.len() <= MAX_INTERP);
     let l = Layout::of(spec.class);
     let mut buf = template(spec.class, spec.endian).to_vec();
-    let mut w = Writer::new(&mut buf, spec);
+    let mut w = Writer::new(&mut buf, spec.class, spec.endian);
 
-    w.pos = l.e_machine;
-    w.u16(spec.e_machine);
-    w.pos = l.e_flags;
-    w.u32(spec.e_flags);
-    w.pos = l.stub;
-    w.bytes(spec.stub);
+    w.at(l.e_machine).u16(spec.e_machine);
+    w.at(l.e_flags).u32(spec.e_flags);
+    w.at(l.stub).bytes(spec.stub);
 
     if with_interp {
         let phdr = l.phdr(PH_INTERP);
         let size = spec.interp.len() + 1; // including NUL
-        w.pos = phdr + l.p_type;
-        w.u32(PT_INTERP);
-        w.pos = phdr + l.p_filesz;
-        w.word(size);
-        w.word(size); // p_memsz
+        w.at(phdr + l.p_type).u32(PT_INTERP);
+        w.at(phdr + l.p_filesz).word(size).word(size); // and p_memsz
         // NUL-terminated by the zeroed byte that follows.
-        w.pos = l.interp;
-        w.bytes(spec.interp.as_bytes());
+        w.at(l.interp).bytes(spec.interp.as_bytes());
     }
 
     if !glibc_versions.is_empty() {
@@ -156,9 +149,9 @@ fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
     let total = strtab + strsz;
     assert!(total <= RW_BIAS, "the probe must fit below RW_BIAS");
     buf.resize(total, 0);
-    let mut w = Writer::new(buf, spec);
+    let mut w = Writer::new(buf, spec.class, spec.endian);
 
-    w.pos = verneed;
+    w.at(verneed);
     let libc = 1;
     let need = Verneed {
         vn_version: e.u16(VER_NEED_CURRENT),
@@ -194,10 +187,9 @@ fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
         w.pos += 1;
         w.bytes(version.as_bytes());
     }
+    debug_assert_eq!(w.pos + 1, total);
 
-    w.pos = l.phdr(PH_LOAD) + l.p_filesz;
-    w.word(total);
-    w.word(total); // p_memsz
+    w.at(l.phdr(PH_LOAD) + l.p_filesz).word(total).word(total); // and p_memsz
     w.set_dyn(DYN_STRTAB, DT_STRTAB, strtab);
     w.set_dyn(DYN_STRSZ, DT_STRSZ, strsz);
     w.set_dyn(DYN_NEEDED, DT_NEEDED, libc);
@@ -360,12 +352,7 @@ fn template(class: Class, endian: Endian) -> &'static [u8] {
 const fn build_template<const N: usize>(class: Class, endian: Endian) -> [u8; N] {
     let l = Layout::of(class);
     let mut buf = [0; N];
-    let mut w = Writer {
-        buf: &mut buf,
-        pos: 0,
-        class,
-        endian,
-    };
+    let mut w = Writer::new(&mut buf, class, endian);
     let e = endian;
 
     let mut e_ident = [0; SIZEOF_IDENT];
@@ -402,14 +389,10 @@ const fn build_template<const N: usize>(class: Class, endian: Endian) -> [u8; N]
     w.phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0x10);
 
     // Hash table: nbucket = nchain = 1.
-    w.pos = l.hash;
-    w.u32(1);
-    w.u32(1);
+    w.at(l.hash).u32(1).u32(1);
+    w.at(l.versym).u16(VER_NDX_LOCAL);
 
-    w.pos = l.versym;
-    w.u16(VER_NDX_LOCAL);
-
-    w.pos = l.dynamic;
+    w.at(l.dynamic);
     w.dyn_entry(DT_HASH, l.hash);
     w.dyn_entry(DT_STRTAB, l.strtab);
     w.dyn_entry(DT_SYMTAB, l.symtab);
@@ -421,8 +404,7 @@ const fn build_template<const N: usize>(class: Class, endian: Endian) -> [u8; N]
     buf
 }
 
-/// Writes ELF data of a class and byte order at `pos`: whole structures
-/// at compile time, for the templates, and single fields at run time.
+/// Writes ELF data of a class and byte order at `pos`, advancing it.
 struct Writer<'a> {
     buf: &'a mut [u8],
     pos: usize,
@@ -431,52 +413,58 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(buf: &'a mut [u8], spec: &ElfSpec) -> Self {
+    const fn new(buf: &'a mut [u8], class: Class, endian: Endian) -> Self {
         Self {
             buf,
             pos: 0,
-            class: spec.class,
-            endian: spec.endian,
+            class,
+            endian,
         }
     }
 
-    const fn bytes(&mut self, bytes: &[u8]) {
+    /// Continue at `pos`.
+    const fn at(&mut self, pos: usize) -> &mut Self {
+        self.pos = pos;
+        self
+    }
+
+    const fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
         let (_, rest) = self.buf.split_at_mut(self.pos);
         rest.split_at_mut(bytes.len()).0.copy_from_slice(bytes);
         self.pos += bytes.len();
+        self
     }
 
     /// The low `size` bytes of `value`.
-    const fn uint(&mut self, value: u64, size: usize) {
+    const fn uint(&mut self, value: u64, size: usize) -> &mut Self {
         let (bytes, start) = match self.endian {
             Endian::Little => (value.to_le_bytes(), 0),
             Endian::Big => (value.to_be_bytes(), 8 - size),
         };
-        self.bytes(bytes.split_at(start).1.split_at(size).0);
+        self.bytes(bytes.split_at(start).1.split_at(size).0)
     }
 
-    const fn u16(&mut self, value: u16) {
-        self.uint(value as u64, 2);
+    const fn u16(&mut self, value: u16) -> &mut Self {
+        self.uint(value as u64, 2)
     }
 
-    const fn u32(&mut self, value: u32) {
-        self.uint(value as u64, 4);
+    const fn u32(&mut self, value: u32) -> &mut Self {
+        self.uint(value as u64, 4)
     }
 
     /// An address, offset, size or `Elf_Dyn` field.
-    const fn word(&mut self, value: usize) {
+    const fn word(&mut self, value: usize) -> &mut Self {
         let size = match self.class {
             Class::Elf32 => 4,
             Class::Elf64 => 8,
         };
-        self.uint(value as u64, size);
+        self.uint(value as u64, size)
     }
 
     /// Set dynamic entry `i` of the template.
     fn set_dyn(&mut self, i: usize, d_tag: u64, d_val: usize) {
-        self.pos = Layout::of(self.class).dyn_entry(i);
-        self.word(d_tag as usize);
-        self.word(d_val);
+        let at = Layout::of(self.class).dyn_entry(i);
+        self.at(at).word(d_tag as usize).word(d_val);
     }
 
     /// An `Elf_Phdr` of a segment whose size in memory equals its size in
