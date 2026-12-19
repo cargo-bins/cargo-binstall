@@ -100,20 +100,23 @@ cargo-buildstd := if release-buildstd != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=" + std-features + " -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
-# Linux release builds link with rustup's rust-lld (see rust-lld below)
-# instead of zig's linker (cargo-zigbuild), whose LLVM is older than rustc's
-# and can't read rustc's bitcode:
+# Linux and Windows release builds link with rustup's rust-lld (see
+# rust-lld below) instead of zig's linker (cargo-zigbuild) or link.exe,
+# which can't read rustc's bitcode (zig's LLVM is older than rustc's):
 # - gnu with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7 glibc 2.17 sysroot,
 #   see .github/scripts/centos7-sysroot.sh).
 # - musl with JUST_USE_CARGO_ZIGBUILD; rustup ships musl's crt objects,
 #   libc.a and libunwind.a (link-self-contained). zig cc still compiles the
 #   C dependencies.
+# - windows, as lld-link (rust-lld -flavor link). cl.exe still compiles the
+#   C dependencies, and the MSVC libraries are the same as link.exe's.
 # The binaries get smaller, mostly from:
 # - rust-lld optimising rustc's fat-LTO bitcode once more
 #   (`-C linker-plugin-lto`)
 # - LLVM knobs tuned for size for that LTO (lld-mllvm below)
-# - identical code folding (`--icf=safe`)
-# - lld's `-O2` (string tail merging)
+# - identical code folding (`--icf=safe`; on Windows rustc already passes
+#   `/OPT:REF,ICF`)
+# - lld's `-O2` (string tail merging; lld-link does it with `/OPT:REF`)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
 # Gnu needs clang (any version) on the build host.
@@ -123,7 +126,8 @@ glibc-sysroot-build := if glibc-sysroot == "" { ""
         error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_PREBUILT_STD and JUST_BUILD_STD (in CI, also drop the gnu sysroot step and build gnu with cargo-zigbuild again)")
     } else { "true" }
 musl-lld-build := if (no-unwind-tables / target-libc / use-cargo-zigbuild) =~ "^true/musl/." { "true" } else { "" }
-lld-build := if glibc-sysroot-build != "" { "true" } else { musl-lld-build }
+windows-lld-build := if (release-buildstd / target-os) == "true/windows" { "true" } else { "" }
+lld-build := if glibc-sysroot-build != "" { "true" } else if musl-lld-build != "" { "true" } else { windows-lld-build }
 
 # zig links x86_64, aarch64 and armv7 musl binaries as static non-PIE
 # executables (ET_EXEC) even though rustc compiles position-independent
@@ -264,7 +268,9 @@ llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -t
 # read rustc's bitcode (linker-plugin-lto below). Musl runs it directly, with
 # rustup's crt objects and libc (`link-self-contained=yes`). Gnu needs the
 # sysroot's glibc and crt objects, so clang drives the link there; its own
-# LLVM version doesn't matter.
+# LLVM version doesn't matter. Windows runs it as lld-link, which takes only
+# the `-mllvm` knobs below: rustc already passes the ICF and tail merging
+# options (see lld-build).
 #
 # The `-mllvm` knobs apply to rust-lld's LTO: llvm-size-opts (above), plus
 # a lower inline threshold and call penalty, which make rust-lld's LTO
@@ -291,6 +297,8 @@ rust-lld := if glibc-sysroot-build != "" {
         + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
 } else if musl-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
+} else if windows-lld-build != "" {
+    " -C linker=rust-lld -C linker-flavor=lld-link" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-mllvm:-")
 } else { "" }
 
 # rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
