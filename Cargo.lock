@@ -4198,15 +4198,14 @@ dependencies = [
 
 [[package]]
 name = "jobslot"
-version = "0.2.26"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "214e1609b106f53df6d985075cf851865ba7083c036d75acd53d547071fd06f7"
+checksum = "4046da39eb2cc71073fe1432a783bb86786ee9000532ea2b84999c7337bec28a"
 dependencies = [
  "cfg-if",
  "derive_destructure2",
  "getrandom 0.4.4",
  "libc",
- "scopeguard",
  "tokio",
  "windows-sys 0.101.0",
 ]
