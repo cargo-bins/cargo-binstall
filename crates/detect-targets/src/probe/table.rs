@@ -7,7 +7,7 @@
 //! assembler and are committed as commented hex.
 
 use super::Probe;
-use super::elf::{Class, ElfSpec, Endian};
+use super::elf::{Class, ElfSpec, Endian, Layout, write};
 
 /// `mov eax, 231; xor edi, edi; syscall`
 const STUB_X86_64: &[u8] = &[0xb8, 0xe7, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05];
@@ -138,3 +138,18 @@ pub(super) const PROBES: &[Probe] = &[
     probe!("aarch64-linux-android", Elf64, Little, EM_AARCH64, 0, "/system/bin/linker64", STUB_AARCH64),
     probe!("armv7-linux-androideabi", Elf32, Little, EM_ARM, EF_ARM_SF, "/system/bin/linker", STUB_ARM),
 ];
+
+// Synthesize every probe, with and without `PT_INTERP`, at compile time:
+// none of them can fail to fit or run out of its buffer at run time.
+const _: () = {
+    let mut buf = [0; 1024];
+    let mut i = 0;
+    while i < PROBES.len() {
+        let spec = &PROBES[i].spec;
+        let layout = Layout::new(spec, true, &[]);
+        write(spec, &layout, &[], buf.split_at_mut(layout.total).0);
+        let layout = Layout::new(spec, false, &[]);
+        write(spec, &layout, &[], buf.split_at_mut(layout.total).0);
+        i += 1;
+    }
+};
