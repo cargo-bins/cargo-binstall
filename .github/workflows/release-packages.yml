@@ -48,8 +48,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { o: macos-latest, t: x86_64-apple-darwin, e: true }
-          - { o: macos-latest, t: aarch64-apple-darwin }
+          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
+          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
+          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
+          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
+          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
+          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
+          - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
+          - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
+          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
+          - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
     runs-on: ${{ matrix.o }}
@@ -106,11 +114,11 @@ jobs:
             if [ -f "$f" ]; then echo "::notice title=size $CARGO_BUILD_TARGET::$(wc -c < "$f") $f"; fi
           done
       - name: Diagnostics
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set +e
-          echo "::notice title=diag cc::$(cc --version | head -1) / $(rustc -vV | grep LLVM)"
+          echo "::notice title=diag cc::$(cc --version | head -1) / $(clang --version | head -1) / $(rustc -vV | grep LLVM)"
           b=target/$CARGO_BUILD_TARGET/release/cargo-binstall
           echo "::notice title=diag sections::$(size -m -x "$b" | grep -E 'Section (__text|__eh_frame|__unwind_info|__const|__cstring|__gcc_except_tab):' | tr -s ' ' | tr '\n' ';')"
           for a in $(find target/$CARGO_BUILD_TARGET/release/build -name '*.a' | grep -E 'aws_lc|zstd|lzma'); do
