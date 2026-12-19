@@ -38,6 +38,7 @@ permissions:
   contents: read
 
 env:
+  C_MODE: ""
   CARGO_TERM_COLOR: always
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   JUST_TIMINGS: true
@@ -48,8 +49,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { o: macos-latest, t: x86_64-apple-darwin, e: true }
-          - { o: macos-latest, t: aarch64-apple-darwin }
+          - { o: windows-latest, t: x86_64-pc-windows-msvc }
+          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
 
     name: ${{ matrix.t }}${{ matrix.s }}
     runs-on: ${{ matrix.o }}
@@ -98,6 +99,17 @@ jobs:
           .github/scripts/debian-sysroot.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sysroot"
           echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
 
+      - name: C compiler for the experiment
+        if: env.C_MODE != ''
+        shell: bash
+        run: |
+          t=${CARGO_BUILD_TARGET//-/_}
+          echo "CC_$t=clang-cl" >> "$GITHUB_ENV"
+          case "$C_MODE" in
+            clang) echo "CFLAGS_$t=-fno-lto" >> "$GITHUB_ENV" ;;
+            lto) echo "CFLAGS_$t=-flto" >> "$GITHUB_ENV" ;;
+          esac
+          echo "::notice title=diag cc::$(clang-cl --version | head -1)"
       - run: just package
       - name: Report sizes
         shell: bash
@@ -105,6 +117,16 @@ jobs:
           for f in target/$CARGO_BUILD_TARGET/release/cargo-binstall target/$CARGO_BUILD_TARGET/release/cargo-binstall.exe packages/cargo-binstall-*; do
             if [ -f "$f" ]; then echo "::notice title=size $CARGO_BUILD_TARGET::$(wc -c < "$f") $f"; fi
           done
+      - name: Windows diagnostics
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "::notice title=diag rustc::$(rustc -vV | grep LLVM) C_MODE=$C_MODE"
+          find target/$CARGO_BUILD_TARGET/release/build -name '*.lib' | grep -E 'aws_lc|zstd|lzma' | python -c "
+          import sys
+          for p in sys.stdin.read().split():
+              d=open(p,'rb').read(); bc=d.count(b'BC\xc0\xde'); print('::notice title=diag lib::%s size=%d bitcode_magics=%d' % (p.rsplit('/',1)[-1], len(d), bc))
+          "
       - name: Diagnostics
         if: runner.os == 'macOS'
         shell: bash
