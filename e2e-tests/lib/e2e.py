@@ -28,7 +28,6 @@ import sys
 import tarfile
 import tempfile
 import threading
-import time
 from dataclasses import dataclass
 from email.message import Message
 from email.utils import formatdate
@@ -114,9 +113,6 @@ class Request:
     method: str
     path: str
     headers: Message
-    # For a request answered with a "hang", when the client hung up, in
-    # time.monotonic() seconds.
-    hung_up_at: float | None = None
 
     def __repr__(self):
         range_header = self.headers.get("Range")
@@ -296,7 +292,7 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
     def next_action(self):
         path = self.url_path()
         server = self.https_server
-        request = self.record = Request(self.command, path, self.headers)
+        request = Request(self.command, path, self.headers)
         # Printed as it comes, so that it shows among cargo-binstall's logs.
         print(f"HTTPS server: {request}")
         with server._cond:
@@ -316,7 +312,6 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
                 pass
         except OSError:
             pass
-        self.record.hung_up_at = time.monotonic()
 
     def handle_action(self, action):
         if action is None:
