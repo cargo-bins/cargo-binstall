@@ -113,7 +113,9 @@ with HttpsServer(serve_dir, routes) as server:
     # wait but not starting the process: from outside, the same install has
     # taken 50 to 95 s under Rosetta on a busy runner, while cargo-binstall
     # was done in 16 s.
-    took = float(re.search(r"Done in ([0-9.]+)s$", output, re.MULTILINE)[1])
+    done_in = re.search(r"Done in ([0-9.]+)s$", output, re.MULTILINE)
+    assert done_in, "No `Done in N s` in the output of silent.tar"
+    took = float(done_in[1])
     assert timeout <= took < 30, f"silent.tar took {took} s"
 
     install(
