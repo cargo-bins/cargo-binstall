@@ -1,6 +1,17 @@
 name: Build packages for release
 
 on:
+  workflow_dispatch:
+    inputs:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS:
+        type: string
+        default: "16"
+      cache:
+        type: boolean
+        default: false
+      e2e-tests:
+        type: boolean
+        default: true
   workflow_call:
     inputs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS:
@@ -38,18 +49,11 @@ jobs:
       matrix:
         include:
           - { o: macos-latest, t: x86_64-apple-darwin, e: true }
-          - { o: macos-latest, t: aarch64-apple-darwin }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
           - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
           - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
           - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
           - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
           - { o: windows-latest, t: x86_64-pc-windows-msvc }
-          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
           - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
@@ -100,6 +104,12 @@ jobs:
           echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
 
       - run: just package
+      - name: Report sizes
+        shell: bash
+        run: |
+          for f in target/$CARGO_BUILD_TARGET/release/cargo-binstall target/$CARGO_BUILD_TARGET/release/cargo-binstall.exe packages/cargo-binstall-*; do
+            if [ -f "$f" ]; then echo "::notice title=size $CARGO_BUILD_TARGET::$(wc -c < "$f") $f"; fi
+          done
       - if: runner.os == 'Windows'
         run: Get-ChildItem packages/
       - if: runner.os != 'Windows'
