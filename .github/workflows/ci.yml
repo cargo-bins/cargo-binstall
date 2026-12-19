@@ -587,8 +587,8 @@ jobs:
           set -exuo pipefail
           sudo add-apt-repository -y ppa:fex-emu/fex
           sudo apt-get update
-          sudo apt-get install -y fex-emu-armv8.2 fex-emu-binfmt32 fex-emu-binfmt64 squashfs-tools
-          FEXRootFSFetcher --assume-yes --extract --distro-name=ubuntu --distro-version=24.04 --distro-list-first
+          sudo apt-get install -y fex-emu-armv8.2 fex-emu-binfmt32 fex-emu-binfmt64 squashfs-tools erofs-utils
+          FEXRootFSFetcher --assume-yes --extract --force-ui=tty --distro-name=ubuntu --distro-version=24.04 --distro-list-first
 
       - name: Check x86_64 binaries under FEX-Emu
         run: |
