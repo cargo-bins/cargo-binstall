@@ -523,8 +523,8 @@ jobs:
             printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main\nArchitectures: arm64\n' \
               "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/arm64.sources
             sudo apt-get update
-            # The runner's GCC runtime libraries come from a PPA without
-            # arm64 builds, so they go back to the release's to match.
+            # Both architectures of a library need the same version, and the
+            # runner image can have newer ones than the arm64 archive.
             sudo apt-get install -y --allow-downgrades qemu-user-binfmt libc6:arm64
           fi
 
