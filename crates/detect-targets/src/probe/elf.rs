@@ -33,11 +33,10 @@
 //! All probes of one class and byte order share one layout, with room
 //! for the longest stub and interpreter path of the table, so most of
 //! the file is a template built at compile time. [`synthesize`] copies
-//! it and fills in what differs: `e_machine`, `e_flags`, the stub,
-//! `PT_INTERP` and its path, and the glibc versions, which go after the
-//! template.
-
-use core::mem::offset_of;
+//! it and writes what differs, as whole structures with the same
+//! `const fn`s that build the template: the ELF and program headers, the
+//! dynamic section, the stub, the interpreter path, and the glibc
+//! versions, which go after the template.
 
 use goblin::elf::{
     dynamic::{
@@ -121,37 +120,37 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
 
     let l = Layout::of(spec.class);
     let mut buf = template(spec.class, spec.endian).to_vec();
-    let mut w = Writer::new(&mut buf, spec.class, spec.endian);
-    w.at(l.e_machine).u16(spec.e_machine);
-    w.at(l.e_flags).u32(spec.e_flags);
-    w.at(l.stub).bytes(spec.stub);
+    let dynamic = if glibc_versions.is_empty() {
+        Dynamic::template(l)
+    } else {
+        need_glibc(&mut buf, spec.endian, glibc_versions)
+    };
+    let total = buf.len();
 
+    let mut w = Writer::new(&mut buf, spec.class, spec.endian);
+    w.headers(&Headers {
+        e_machine: spec.e_machine,
+        e_flags: spec.e_flags,
+        interp: with_interp.then_some(spec.interp.len() + 1), // including NUL
+        total,
+    });
+    w.dynamic(&dynamic);
+    w.at(l.stub).bytes(spec.stub);
     if with_interp {
-        let phdr = l.phdr(PH_INTERP);
-        let size = spec.interp.len() + 1; // including NUL
-        w.at(phdr + l.p_type).u32(PT_INTERP);
-        w.at(phdr + l.p_filesz).word(size).word(size); // and p_memsz
         // NUL-terminated by the zeroed byte that follows.
         w.at(l.interp).bytes(spec.interp.as_bytes());
     }
 
-    if !glibc_versions.is_empty() {
-        need_glibc(&mut buf, spec, glibc_versions);
-    }
-
     // Also bounds the version count (each takes at least 18 bytes) well
     // below the 15-bit version indices.
-    assert!(buf.len() <= RW_BIAS, "the probe must fit below RW_BIAS");
+    assert!(total <= RW_BIAS, "the probe must fit below RW_BIAS");
     buf
 }
 
-/// Make the probe `buf` of `spec` need `libc.so.6` with `glibc_versions`:
-/// append a string table with their names and `DT_VERNEED` (a `Verneed`
-/// for libc.so.6 and a `Vernaux` per version), and point the dynamic
-/// section at them.
-fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
-    let (l, e) = (Layout::of(spec.class), spec.endian);
-
+/// Append to the probe `buf` a string table with `libc.so.6` and
+/// `glibc_versions`, and `DT_VERNEED` (a `Verneed` for libc.so.6 and a
+/// `Vernaux` per version), and return the dynamic section needing them.
+fn need_glibc(buf: &mut Vec<u8>, e: Endian, glibc_versions: &[&str]) -> Dynamic {
     // The initial NUL, then NUL-terminated names.
     let strtab = buf.len();
     buf.extend_from_slice(&[0]); // Not `push`, which costs more code.
@@ -165,13 +164,14 @@ fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
     let names: Vec<usize> = glibc_versions.iter().map(|v| add_name(v)).collect();
     let strsz = buf.len() - strtab;
 
-    buf.resize(buf.len().next_multiple_of(8), 0);
+    // Zero padding, to align the `Verneed`.
+    buf.resize(buf.len().next_multiple_of(align_of::<Verneed>()), 0);
     let verneed = buf.len();
     buf.extend_from_slice(bytes_of(&Verneed {
         vn_version: e.u16(VER_NEED_CURRENT),
         vn_cnt: e.u16(names.len() as u16),
         vn_file: e.u32(libc as u32),
-        vn_aux: e.u32(size_of::<Verneed>() as u32),
+        vn_aux: e.u32(const { size_of::<Verneed>() as u32 }),
         vn_next: 0,
     }));
     for (i, (version, &name)) in glibc_versions.iter().zip(&names).enumerate() {
@@ -180,25 +180,58 @@ fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
             vna_hash: e.u32(elf_hash(version.as_bytes())),
             vna_flags: 0,
             // Version indices come after VER_NDX_GLOBAL.
-            vna_other: e.u16(VER_NDX_GLOBAL + 1 + i as u16),
+            vna_other: e.u16(const { VER_NDX_GLOBAL + 1 } + i as u16),
             vna_name: e.u32(name as u32),
             vna_next: if last {
                 0
             } else {
-                e.u32(size_of::<Vernaux>() as u32)
+                e.u32(const { size_of::<Vernaux>() as u32 })
             },
         }));
     }
-    let total = buf.len();
 
-    let mut w = Writer::new(buf, spec.class, spec.endian);
-    w.at(l.phdr(PH_LOAD) + l.p_filesz).word(total).word(total); // and p_memsz
-    w.set_dyn(DYN_STRTAB, DT_STRTAB, strtab);
-    w.set_dyn(DYN_STRSZ, DT_STRSZ, strsz);
-    w.set_dyn(DYN_NEEDED, DT_NEEDED, libc);
-    w.set_dyn(DYN_NEEDED + 1, DT_VERSYM, l.versym);
-    w.set_dyn(DYN_NEEDED + 2, DT_VERNEED, verneed);
-    w.set_dyn(DYN_NEEDED + 3, DT_VERNEEDNUM, 1);
+    Dynamic {
+        strtab,
+        strsz,
+        needed: Some(Needed { libc, verneed }),
+    }
+}
+
+/// What differs in the ELF and program headers.
+struct Headers {
+    e_machine: u16,
+    e_flags: u32,
+    /// The size of the `PT_INTERP` path with its NUL. Without it, that
+    /// program header is `PT_NULL`.
+    interp: Option<usize>,
+    /// The file size.
+    total: usize,
+}
+
+/// What differs in the dynamic section.
+struct Dynamic {
+    strtab: usize,
+    strsz: usize,
+    needed: Option<Needed>,
+}
+
+impl Dynamic {
+    /// The template's: just the initial NUL as the string table.
+    const fn template(l: &Layout) -> Self {
+        Self {
+            strtab: l.strtab,
+            strsz: 1,
+            needed: None,
+        }
+    }
+}
+
+/// `DT_NEEDED` libc.so.6 and its versions.
+struct Needed {
+    /// The name's offset in the string table.
+    libc: usize,
+    /// The offset of the `Verneed`.
+    verneed: usize,
 }
 
 /// The program headers, in this order (the gABI wants `PT_PHDR` and
@@ -212,25 +245,15 @@ fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
 /// without it glibc assumes a load base of 0 and crashes dereferencing
 /// unrelocated `p_vaddr` values.
 const PHNUM: usize = 6;
-/// `PT_INTERP`, which is `PT_NULL` in the template and in static probes.
-const PH_INTERP: usize = 1;
-/// The read+execute `PT_LOAD`, mapping the whole file.
-const PH_LOAD: usize = 2;
 
 /// The dynamic entries, in this order:
 ///
 /// `DT_HASH`, `DT_STRTAB`, `DT_SYMTAB`, `DT_STRSZ`, `DT_SYMENT`, then
 /// `DT_NEEDED`, `DT_VERSYM`, `DT_VERNEED`, `DT_VERNEEDNUM` with glibc
 /// versions, then `DT_NULL`.
-///
-/// The template leaves the four version entries zero, that is `DT_NULL`.
 const DYNNUM: usize = 10;
-const DYN_STRTAB: usize = 1;
-const DYN_STRSZ: usize = 3;
-const DYN_NEEDED: usize = 5;
 
-/// The file offsets of a template's parts and of the fields that
-/// [`synthesize`] fills in. Since it is `ET_DYN`, virtual addresses equal
+/// The file offsets of a template's parts. Since it is `ET_DYN`, virtual addresses equal
 /// file offsets (the read+execute `PT_LOAD` maps the whole file at base
 /// 0), except for the dynamic section, see [`RW_BIAS`].
 struct Layout {
@@ -238,13 +261,6 @@ struct Layout {
     phentsize: usize,
     dynent: usize,
     syment: usize,
-    /// `e_machine` and `e_flags` in the ELF header.
-    e_machine: usize,
-    e_flags: usize,
-    /// `p_type` and `p_filesz` in a program header, which `p_memsz`
-    /// follows.
-    p_type: usize,
-    p_filesz: usize,
     /// `DT_HASH`, empty: `nbucket = 1, nchain = 1, bucket[0] = 0, chain[0] = 0`.
     hash: usize,
     /// `DT_SYMTAB` with only the mandatory null symbol.
@@ -269,22 +285,16 @@ impl Layout {
 
     const fn new(class: Class) -> Self {
         macro_rules! sizes {
-            ($header:ident, $program_header:ident, $dyn:ident, $sym:ident) => {{
-                use $program_header::ProgramHeader;
+            ($header:ident, $program_header:ident, $dyn:ident, $sym:ident) => {
                 (
                     $header::SIZEOF_EHDR,
                     $program_header::SIZEOF_PHDR,
                     $dyn::SIZEOF_DYN,
                     $sym::SIZEOF_SYM,
-                    offset_of!($header::Header, e_machine),
-                    offset_of!($header::Header, e_flags),
-                    offset_of!(ProgramHeader, p_type),
-                    offset_of!(ProgramHeader, p_filesz),
                 )
-            }};
+            };
         }
-        let (ehsize, phentsize, dynent, syment, e_machine, e_flags, p_type, p_filesz) = match class
-        {
+        let (ehsize, phentsize, dynent, syment) = match class {
             Class::Elf32 => sizes!(header32, program_header32, dyn32, sym32),
             Class::Elf64 => sizes!(header64, program_header64, dyn64, sym64),
         };
@@ -302,10 +312,6 @@ impl Layout {
             phentsize,
             dynent,
             syment,
-            e_machine,
-            e_flags,
-            p_type,
-            p_filesz,
             hash,
             symtab,
             versym,
@@ -316,87 +322,41 @@ impl Layout {
             total,
         }
     }
-
-    /// The offset of program header `i`.
-    const fn phdr(&self, i: usize) -> usize {
-        self.ehsize + i * self.phentsize
-    }
-
-    /// The offset of dynamic entry `i`.
-    const fn dyn_entry(&self, i: usize) -> usize {
-        self.dynamic + i * self.dynent
-    }
 }
 
 /// The template of `class` and `endian`, built at compile time.
 ///
 /// No probe of the table is 32-bit big-endian, so there is no template
 /// for it (`table.rs` checks).
-fn template(class: Class, endian: Endian) -> &'static [u8] {
+const fn template(class: Class, endian: Endian) -> &'static [u8] {
     use {Class::*, Endian::*};
     const ELF32: usize = Layout::of(Elf32).total;
     const ELF64: usize = Layout::of(Elf64).total;
     match (class, endian) {
         (Elf32, Little) => const { &build_template::<ELF32>(Elf32, Little) },
-        (Elf32, Big) => unreachable!("no 32-bit big-endian probe"),
+        (Elf32, Big) => panic!("no 32-bit big-endian probe"),
         (Elf64, Little) => const { &build_template::<ELF64>(Elf64, Little) },
         (Elf64, Big) => const { &build_template::<ELF64>(Elf64, Big) },
     }
 }
 
 /// A static probe of `class` and `endian` with `e_machine`, `e_flags` and
-/// the stub left zero. The `PT_INTERP` program header is `PT_NULL`,
-/// already pointing at the room for the path.
+/// the stub left zero. The `PT_INTERP` program header is `PT_NULL`.
 const fn build_template<const N: usize>(class: Class, endian: Endian) -> [u8; N] {
     let l = Layout::of(class);
     let mut buf = [0; N];
     let mut w = Writer::new(&mut buf, class, endian);
-    let e = endian;
 
-    let mut e_ident = [0; SIZEOF_IDENT];
-    e_ident.split_at_mut(ELFMAG.len()).0.copy_from_slice(ELFMAG);
-    e_ident[EI_CLASS] = class as u8;
-    e_ident[EI_DATA] = endian as u8;
-    e_ident[EI_VERSION] = EV_CURRENT;
-    per_class!(
-        w,
-        header::Header {
-            e_ident,
-            e_type: e.u16(ET_DYN),
-            e_machine: 0,
-            e_version: e.u32(EV_CURRENT as u32),
-            e_entry: word(e, l.stub),
-            e_phoff: word(e, l.ehsize),
-            e_shoff: 0, // no section headers
-            e_flags: 0,
-            e_ehsize: e.u16(l.ehsize as u16),
-            e_phentsize: e.u16(l.phentsize as u16),
-            e_phnum: e.u16(PHNUM as u16),
-            e_shentsize: 0,
-            e_shnum: 0,
-            e_shstrndx: 0,
-        }
-    );
-
-    let (dynamic, dynamic_size) = (l.dynamic, DYNNUM * l.dynent);
-    w.phdr(PT_PHDR, PF_R, l.ehsize, 0, PHNUM * l.phentsize, 8);
-    w.phdr(PT_NULL, PF_R, l.interp, 0, 0, 1);
-    w.phdr(PT_LOAD, PF_R | PF_X, 0, 0, l.total, 0x1000);
-    w.phdr(PT_LOAD, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 0x1000);
-    w.phdr(PT_DYNAMIC, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 8);
-    w.phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0x10);
-
+    w.headers(&Headers {
+        e_machine: 0,
+        e_flags: 0,
+        interp: None,
+        total: l.total,
+    });
     // Hash table: nbucket = nchain = 1.
     w.at(l.hash).u32(1).u32(1);
     w.at(l.versym).u16(VER_NDX_LOCAL);
-
-    w.at(l.dynamic);
-    w.dyn_entry(DT_HASH, l.hash);
-    w.dyn_entry(DT_STRTAB, l.strtab);
-    w.dyn_entry(DT_SYMTAB, l.symtab);
-    w.dyn_entry(DT_STRSZ, 1);
-    w.dyn_entry(DT_SYMENT, l.syment);
-    // The rest, the version entries and DT_NULL, are zero.
+    w.dynamic(&Dynamic::template(l));
 
     assert!(l.total <= RW_BIAS, "the probe must fit below RW_BIAS");
     buf
@@ -450,19 +410,62 @@ impl<'a> Writer<'a> {
         self.uint(value as u64, 4)
     }
 
-    /// An address, offset, size or `Elf_Dyn` field.
-    const fn word(&mut self, value: usize) -> &mut Self {
-        let size = match self.class {
-            Class::Elf32 => 4,
-            Class::Elf64 => 8,
-        };
-        self.uint(value as u64, size)
+    /// The ELF header and the program headers, at the start.
+    const fn headers(&mut self, h: &Headers) {
+        let (l, e) = (Layout::of(self.class), self.endian);
+        let mut e_ident = [0; SIZEOF_IDENT];
+        e_ident.split_at_mut(ELFMAG.len()).0.copy_from_slice(ELFMAG);
+        e_ident[EI_CLASS] = self.class as u8;
+        e_ident[EI_DATA] = e as u8;
+        e_ident[EI_VERSION] = EV_CURRENT;
+        self.at(0);
+        per_class!(
+            self,
+            header::Header {
+                e_ident,
+                e_type: e.u16(ET_DYN),
+                e_machine: e.u16(h.e_machine),
+                e_version: e.u32(EV_CURRENT as u32),
+                e_entry: word(e, l.stub),
+                e_phoff: word(e, l.ehsize),
+                e_shoff: 0, // no section headers
+                e_flags: e.u32(h.e_flags),
+                e_ehsize: e.u16(l.ehsize as u16),
+                e_phentsize: e.u16(l.phentsize as u16),
+                e_phnum: e.u16(PHNUM as u16),
+                e_shentsize: 0,
+                e_shnum: 0,
+                e_shstrndx: 0,
+            }
+        );
+
+        let (dynamic, dynamic_size) = (l.dynamic, DYNNUM * l.dynent);
+        self.phdr(PT_PHDR, PF_R, l.ehsize, 0, PHNUM * l.phentsize, 8);
+        match h.interp {
+            Some(size) => self.phdr(PT_INTERP, PF_R, l.interp, 0, size, 1),
+            None => self.phdr(PT_NULL, PF_R, l.interp, 0, 0, 1),
+        }
+        self.phdr(PT_LOAD, PF_R | PF_X, 0, 0, h.total, 0x1000);
+        self.phdr(PT_LOAD, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 0x1000);
+        self.phdr(PT_DYNAMIC, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 8);
+        self.phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0x10);
     }
 
-    /// Set dynamic entry `i` of the template.
-    fn set_dyn(&mut self, i: usize, d_tag: u64, d_val: usize) {
-        let at = Layout::of(self.class).dyn_entry(i);
-        self.at(at).word(d_tag as usize).word(d_val);
+    /// The dynamic section. Entries left out stay zero, that is `DT_NULL`.
+    const fn dynamic(&mut self, d: &Dynamic) {
+        let l = Layout::of(self.class);
+        self.at(l.dynamic);
+        self.dyn_entry(DT_HASH, l.hash);
+        self.dyn_entry(DT_STRTAB, d.strtab);
+        self.dyn_entry(DT_SYMTAB, l.symtab);
+        self.dyn_entry(DT_STRSZ, d.strsz);
+        self.dyn_entry(DT_SYMENT, l.syment);
+        if let Some(needed) = &d.needed {
+            self.dyn_entry(DT_NEEDED, needed.libc);
+            self.dyn_entry(DT_VERSYM, l.versym);
+            self.dyn_entry(DT_VERNEED, needed.verneed);
+            self.dyn_entry(DT_VERNEEDNUM, 1);
+        }
     }
 
     /// An `Elf_Phdr` of a segment whose size in memory equals its size in
