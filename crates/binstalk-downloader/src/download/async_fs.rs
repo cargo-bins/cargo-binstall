@@ -92,7 +92,7 @@ impl Op {
         if !at_end {
             // Or the rest of the archive would be skipped without an error.
             return Err(io::Error::other(format!(
-                "{} was not written to its end",
+                "{} was not read to its end by the fs",
                 name.as_path().display()
             )));
         }
@@ -342,7 +342,8 @@ mod tests {
             };
             let err = fs.finish(res).await.unwrap_err();
             assert!(
-                err.to_string().contains("f was not written to its end"),
+                err.to_string()
+                    .contains("f was not read to its end by the fs"),
                 "{err}"
             );
         }

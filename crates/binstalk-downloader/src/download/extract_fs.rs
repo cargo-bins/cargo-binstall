@@ -34,7 +34,8 @@ pub trait ExtractFs {
     fn create_dir(&mut self, name: &EntryName) -> io::Result<()>;
 
     /// Create the file `name`, with its parents, replacing a file or symlink
-    /// already there, and fill it with `content`.
+    /// already there, and fill it with `content`, read to its end (zip
+    /// extraction fails otherwise).
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()>;
 
     /// Create `name` as a symlink to `target`, as [`EntryName::resolve`]
