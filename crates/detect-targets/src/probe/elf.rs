@@ -131,20 +131,38 @@ pub(crate) enum Linking<'a> {
     NeedingGlibc(&'a GlibcVersions),
 }
 
-/// The glibc versions a probe needs, such as `GLIBC_2.39`: 1 to
-/// [`Self::MAX`] names of at most [`Self::MAX_LEN`] bytes each, so that
-/// every probe fits below [`RW_BIAS`] (checked at compile time).
+/// The glibc versions a probe needs: 1 to [`Self::MAX`] names that are
+/// [glibc-like](Self::is_glibc_like), so that every probe fits below
+/// [`RW_BIAS`] (checked at compile time).
 pub(crate) struct GlibcVersions(Vec<String>);
 
 impl GlibcVersions {
+    /// A binary needs a few dozen. The bound keeps a crafted one from
+    /// making a huge probe.
     pub(crate) const MAX: usize = 256;
+    /// glibc's longest so far is `GLIBC_ABI_DT_X86_64_PLT`. Names are
+    /// offsets into a string table, so every suffix of a string is one
+    /// too: without a bound, a crafted binary's names could add up to the
+    /// square of its size.
     pub(crate) const MAX_LEN: usize = 64;
 
-    /// `None` if there are no `names`, too many, or too long a one.
+    /// `None` if there are no `names`, too many, or one isn't glibc-like.
     pub(crate) fn new(names: Vec<String>) -> Option<Self> {
-        let bounded = (1..=Self::MAX).contains(&names.len())
-            && names.iter().all(|name| name.len() <= Self::MAX_LEN);
-        bounded.then_some(Self(names))
+        let valid = (1..=Self::MAX).contains(&names.len())
+            && names.iter().all(|name| Self::is_glibc_like(name));
+        valid.then_some(Self(names))
+    }
+
+    /// Whether `name` is like the versions glibc defines, e.g.
+    /// `GLIBC_2.39`, of at most [`Self::MAX_LEN`] bytes. Other names are
+    /// never passed on, nor printed, so they can't carry e.g. terminal
+    /// escapes.
+    pub(crate) fn is_glibc_like(name: &str) -> bool {
+        let glibc_like = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+        name.len() <= Self::MAX_LEN
+            && name
+                .strip_prefix("GLIBC_")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(glibc_like))
     }
 
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &str> {
@@ -846,6 +864,38 @@ mod tests {
         // Without versions, libc.so.6 isn't needed.
         let bytes = synthesize(x86_64_gnu_spec(), Linking::Dynamic);
         assert!(Elf::parse(&bytes).unwrap().libraries.is_empty());
+    }
+
+    #[test]
+    fn glibc_versions_bounded() {
+        let names = |n: usize, name: &str| vec![name.to_owned(); n];
+        let longest = format!("GLIBC_{}", "9".repeat(GlibcVersions::MAX_LEN - 6));
+        assert!(GlibcVersions::new(names(GlibcVersions::MAX, &longest)).is_some());
+        assert!(GlibcVersions::new(names(1, "GLIBC_2.39")).is_some());
+        assert!(GlibcVersions::new(vec![]).is_none());
+        assert!(GlibcVersions::new(names(GlibcVersions::MAX + 1, "GLIBC_2.39")).is_none());
+        assert!(GlibcVersions::new(names(1, &format!("{longest}9"))).is_none());
+        assert!(GlibcVersions::new(names(1, "GLIBC_2.39\0")).is_none());
+        assert!(GlibcVersions::new(names(1, "GCC_3.0")).is_none());
+    }
+
+    /// The largest probe of every table entry fits below `RW_BIAS`: the
+    /// compile-time check restates `need_glibc`'s layout.
+    #[test]
+    fn largest_probes_fit() {
+        let longest: Vec<String> = (0..GlibcVersions::MAX)
+            .map(|i| format!("GLIBC_{i:9>58}"))
+            .collect();
+        assert!(
+            longest
+                .iter()
+                .all(|name| name.len() == GlibcVersions::MAX_LEN)
+        );
+        let versions = GlibcVersions::new(longest).unwrap();
+        for probe in crate::probe::probes() {
+            let elf = synthesize(&probe.spec, Linking::NeedingGlibc(&versions));
+            assert!(elf.len() <= RW_BIAS, "{}", probe.target);
+        }
     }
 
     /// glibc < 2.34 writes to the dynamic section of a PIE, so it must
