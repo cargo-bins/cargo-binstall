@@ -155,12 +155,14 @@ rustc-musl-static := if musl-lld-build != "" { " -C relocation-model=static -C t
 glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
 package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
 
-# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (not on
-# Windows):
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too:
 # nothing unwinds through them, and their `.debug_frame` stays in the debug
-# info. A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT or
-# on Windows, CC_<target_with_underscores>) of your own is replaced; CFLAGS
-# and TARGET_CFLAGS still apply.
+# info. Not on Windows: its x64 and arm64 ABIs require unwind info
+# (`.pdata`/`.xdata`) for SEH and stack walking, for C as for Rust (see
+# no-unwind-tables).
+# A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT or on
+# Windows, CC_<target_with_underscores>) of your own is replaced; CFLAGS and
+# TARGET_CFLAGS still apply.
 # JUST_PREBUILT_STD keeps them.
 #
 # On armv7, also compile everything (std, our crates and the C dependencies)
