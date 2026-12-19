@@ -42,6 +42,9 @@ jobs:
           - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
           - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
           - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
+          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
+          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
+          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
           - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
           - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
           - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
@@ -49,13 +52,14 @@ jobs:
           - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
           - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
-    name: ${{ matrix.t }}
+    name: ${{ matrix.t }}${{ matrix.s }}
     runs-on: ${{ matrix.o }}
     permissions:
       contents: read
     env:
       CARGO_BUILD_TARGET: ${{ matrix.t }}
       GLIBC_VERSION: ${{ matrix.g }}
+      JUST_GLIBC_RELR: ${{ matrix.s && 'true' || '' }}
       JUST_USE_CARGO_ZIGBUILD: ${{ matrix.c }}
       JUST_FOR_RELEASE: true
       JUST_ENABLE_H3: true
@@ -82,11 +86,17 @@ jobs:
       - run: just toolchain rust-src
 
       # Linux gnu packages (g) link against glibc 2.17 from CentOS 7 with
-      # clang and rust-lld (see JUST_GLIBC_SYSROOT in the justfile).
+      # clang and rust-lld (see JUST_GLIBC_SYSROOT in the justfile), and the
+      # `-glibc2.36` ones against glibc 2.36 from Debian 12, with RELR.
       - name: Set up a CentOS 7 sysroot
-        if: matrix.g
+        if: matrix.g == '2.17'
         run: |
           .github/scripts/centos7-sysroot.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sysroot"
+          echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
+      - name: Set up a Debian 12 sysroot
+        if: matrix.g == '2.36'
+        run: |
+          .github/scripts/debian-sysroot.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sysroot"
           echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
 
       - run: just package
@@ -98,14 +108,14 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: package-${{ matrix.t }}
+          name: package-${{ matrix.t }}${{ matrix.s }}
           path: packages/cargo-binstall-*
           retention-days: 1
 
       - name: Upload timings
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.t }}-cargo-timings
+          name: ${{ matrix.t }}${{ matrix.s }}-cargo-timings
           path: target/cargo-timings
           retention-days: 1
 

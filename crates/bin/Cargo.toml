@@ -31,6 +31,15 @@ pkg-fmt = "zip"
 [package.metadata.binstall.overrides.universal2-apple-darwin]
 pkg-fmt = "zip"
 
+# The smaller RELR build needs glibc 2.36 (GLIBC_ABI_DT_RELR). Binstall 1.31
+# and newer refuse a binary the host's glibc can't run and fall back to the
+# musl package, so only they take it; older versions never match this and
+# keep the glibc 2.17 build. Keep the version at the first release that
+# checks for GLIBC_ABI_DT_RELR. Binstall gives armv7-unknown-linux-gnueabihf
+# target_env "gnueabihf", not "gnu" like rustc.
+[package.metadata.binstall.overrides.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "gnueabihf"), binstall_version_at_least = "1.31"))']
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36.{ archive-format }"
+
 [dependencies]
 atomic-file-install = { version = "1.0.17", path = "../atomic-file-install" }
 binstalk = { path = "../binstalk", version = "0.33.0", default-features = false }

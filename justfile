@@ -132,6 +132,15 @@ lld-build := if glibc-sysroot-build != "" { "true" } else { musl-lld-build }
 # dynamic linking, so riscv64 now loses ASLR like the others.
 rustc-musl-static := if musl-lld-build != "" { " -C relocation-model=static -C target-feature=+crt-static" } else { "" }
 
+# JUST_GLIBC_RELR, with a glibc 2.36 sysroot (CI: .github/scripts/debian-sysroot.sh),
+# packs relative relocations as RELR (`-z pack-relative-relocs`): -620 KB /
+# -59 KB gzip on x86_64-linux-gnu (stripped), against the glibc 2.17 build.
+# lld then makes the binary need GLIBC_ABI_DT_RELR, i.e. glibc 2.36, so it
+# ships as a separate `-glibc2.36` package that only binstall versions
+# checking for that pick (see the overrides in crates/bin/Cargo.toml).
+glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
+package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
+
 # C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (-79 KB
 # on x86_64-linux-gnu): nothing unwinds through them, and their
 # `.debug_frame` stays in the debug info. A CFLAGS_<target_with_underscores>
@@ -249,6 +258,7 @@ lld-icf := if target =~ "^(arm|thumb|i[3-6]86)" { "" } else { "--icf=safe " }
 lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
 rust-lld := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
+        + (if glibc-relr != "" { " -C link-arg=-Wl,-z,pack-relative-relocs" } else { "" })
         + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
 } else if musl-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
@@ -326,6 +336,7 @@ print-rustflags:
     @echo "$RUSTFLAGS"
 
 build: print-env
+    {{ if glibc-relr != "" { if glibc-sysroot-build == "" { error("JUST_GLIBC_RELR needs a Linux gnu release build with JUST_GLIBC_SYSROOT") } else { "" } } else { "" } }}
     {{cargo-bin}} build {{cargo-build-args}}
 
 check: print-env
@@ -559,9 +570,9 @@ lipo-prepare: package-dir
 # this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
 [linux]
 package: package-prepare
-    cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}.tgz"
-    tar tvzf "packages/cargo-binstall-{{target}}.tgz" | grep -q '^-rwx'
-    cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}.full.tgz"
+    cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}{{package-suffix}}.tgz"
+    tar tvzf "packages/cargo-binstall-{{target}}{{package-suffix}}.tgz" | grep -q '^-rwx'
+    cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}{{package-suffix}}.full.tgz"
 
 [macos]
 package: package-prepare
