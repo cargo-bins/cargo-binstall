@@ -109,6 +109,7 @@ pub(crate) struct ElfSpec {
 /// table's, or with too many versions to fit below [`RW_BIAS`].
 pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
     assert!(with_interp || glibc_versions.is_empty());
+    assert!(spec.stub.len() <= MAX_STUB && spec.interp.len() <= MAX_INTERP);
     let l = Layout::of(spec.class);
     let mut f = Fill {
         buf: template(spec.class, spec.endian).to_vec(),
@@ -283,17 +284,19 @@ impl Layout {
 }
 
 /// The template of `class` and `endian`, built at compile time.
+///
+/// No probe of the table is 32-bit big-endian, so there is no template
+/// for it (`table.rs` checks).
 fn template(class: Class, endian: Endian) -> &'static [u8] {
     use {Class::*, Endian::*};
     const ELF32: usize = Layout::of(Elf32).total;
     const ELF64: usize = Layout::of(Elf64).total;
     const ELF32_LE: [u8; ELF32] = build_template(Elf32, Little);
-    const ELF32_BE: [u8; ELF32] = build_template(Elf32, Big);
     const ELF64_LE: [u8; ELF64] = build_template(Elf64, Little);
     const ELF64_BE: [u8; ELF64] = build_template(Elf64, Big);
     match (class, endian) {
         (Elf32, Little) => &ELF32_LE,
-        (Elf32, Big) => &ELF32_BE,
+        (Elf32, Big) => unreachable!("no 32-bit big-endian probe"),
         (Elf64, Little) => &ELF64_LE,
         (Elf64, Big) => &ELF64_BE,
     }

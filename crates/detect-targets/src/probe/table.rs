@@ -155,6 +155,11 @@ const fn longest() -> (usize, usize) {
         if spec.stub.len() > stub {
             stub = spec.stub.len();
         }
+        // `elf::template` has none for these.
+        assert!(
+            !matches!((spec.class, spec.endian), (Class::Elf32, Endian::Big)),
+            "no template for 32-bit big-endian probes"
+        );
         i += 1;
     }
     (interp, stub)
