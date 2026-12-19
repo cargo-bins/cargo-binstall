@@ -40,7 +40,9 @@ use goblin::elf::{
         DT_HASH, DT_NEEDED, DT_NULL, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, DT_VERNEED,
         DT_VERNEEDNUM, DT_VERSYM, dyn32, dyn64,
     },
-    header::{ELFMAG, ET_DYN, EV_CURRENT, SIZEOF_IDENT, header32, header64},
+    header::{
+        EI_CLASS, EI_DATA, EI_VERSION, ELFMAG, ET_DYN, EV_CURRENT, SIZEOF_IDENT, header32, header64,
+    },
     program_header::{
         PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR, program_header32,
         program_header64,
@@ -135,12 +137,6 @@ struct Layout {
 }
 
 const LIBC: &str = "libc.so.6";
-/// The size of `Elf32_Verneed` and `Elf64_Verneed`, which are the same.
-const VERNEED_SIZE: usize = 16;
-/// The size of `Elf32_Vernaux` and `Elf64_Vernaux`, which are the same.
-const VERNAUX_SIZE: usize = 16;
-/// `vn_version` of the only `Verneed` format there is.
-const VER_NEED_CURRENT: u16 = 1;
 
 impl Layout {
     /// The layout of [`synthesize`]'s executable, see [`write()`] for the
@@ -195,7 +191,7 @@ impl Layout {
         let verneed_size = if glibc_versions.is_empty() {
             0
         } else {
-            VERNEED_SIZE + glibc_versions.len() * VERNAUX_SIZE
+            size_of::<Verneed>() + glibc_versions.len() * size_of::<Vernaux>()
         };
         let dynamic = (verneed + verneed_size).next_multiple_of(8);
         let dynamic_size = dynamic_count * dynent;
@@ -242,26 +238,10 @@ pub(crate) const fn write(
         buf,
         pos: 0,
         class: spec.class,
-        endian: spec.endian,
+        e: spec.endian,
     };
 
-    // Elf_Ehdr
-    w.bytes(ELFMAG);
-    w.bytes(&[spec.class as u8, spec.endian as u8, EV_CURRENT]);
-    w.pos = SIZEOF_IDENT;
-    w.u16(ET_DYN); // e_type
-    w.u16(spec.e_machine);
-    w.u32(EV_CURRENT as u32); // e_version
-    w.word(l.stub); // e_entry
-    w.word(l.phoff); // e_phoff
-    w.word(0); // e_shoff: no section headers
-    w.u32(spec.e_flags);
-    w.u16(l.ehsize as u16); // e_ehsize
-    w.u16(l.phentsize as u16); // e_phentsize
-    w.u16(l.phnum as u16);
-    w.u16(0); // e_shentsize
-    w.u16(0); // e_shnum
-    w.u16(0); // e_shstrndx
+    w.ehdr(spec, l);
 
     // The gABI wants PT_PHDR and PT_INTERP before any PT_LOAD.
     //
@@ -269,27 +249,14 @@ pub(crate) const fn write(
     // load base of an ET_DYN main program (l_addr = AT_PHDR -
     // PT_PHDR.p_vaddr); without it glibc assumes a load base of 0 and
     // crashes dereferencing unrelocated p_vaddr values.
+    let (dynamic, dynamic_size) = (l.dynamic, l.dynamic_size);
     w.phdr(PT_PHDR, PF_R, l.phoff, 0, l.phnum * l.phentsize, 8);
     if l.with_interp {
         w.phdr(PT_INTERP, PF_R, l.interp, 0, l.interp_size, 1);
     }
     w.phdr(PT_LOAD, PF_R | PF_X, 0, 0, l.total, 0x1000);
-    w.phdr(
-        PT_LOAD,
-        PF_R | PF_W,
-        l.dynamic,
-        RW_BIAS,
-        l.dynamic_size,
-        0x1000,
-    );
-    w.phdr(
-        PT_DYNAMIC,
-        PF_R | PF_W,
-        l.dynamic,
-        RW_BIAS,
-        l.dynamic_size,
-        8,
-    );
+    w.phdr(PT_LOAD, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 0x1000);
+    w.phdr(PT_DYNAMIC, PF_R | PF_W, dynamic, RW_BIAS, dynamic_size, 8);
     w.phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0x10);
 
     if l.with_interp {
@@ -299,11 +266,11 @@ pub(crate) const fn write(
 
     // Hash table: nbucket = nchain = 1.
     w.pos = l.hash;
-    w.u32(1);
-    w.u32(1);
+    let e = w.e;
+    w.bytes(&bytes_of!([e.u32(1), e.u32(1)], [u32; 2]));
 
     w.pos = l.versym;
-    w.u16(VER_NDX_LOCAL);
+    w.bytes(&e.u16(VER_NDX_LOCAL).to_ne_bytes());
 
     // The string table's names, after its initial NUL, and the version
     // needs, each naming one of them.
@@ -313,22 +280,32 @@ pub(crate) const fn write(
         w.bytes(LIBC.as_bytes());
 
         w.pos = l.verneed;
-        w.u16(VER_NEED_CURRENT); // vn_version
-        w.u16(glibc_versions.len() as u16); // vn_cnt
-        w.u32(libc as u32); // vn_file
-        w.u32(VERNEED_SIZE as u32); // vn_aux
-        w.u32(0); // vn_next
+        let need = Verneed {
+            vn_version: e.u16(VER_NEED_CURRENT),
+            vn_cnt: e.u16(glibc_versions.len() as u16),
+            vn_file: e.u32(libc as u32),
+            vn_aux: e.u32(size_of::<Verneed>() as u32),
+            vn_next: 0,
+        };
+        w.bytes(&bytes_of!(need, Verneed));
 
         let mut name = libc + LIBC.len() + 1;
         let mut i = 0;
         while i < glibc_versions.len() {
             let version = glibc_versions[i].as_bytes();
             let last = i + 1 == glibc_versions.len();
-            w.u32(elf_hash(version)); // vna_hash
-            w.u16(0); // vna_flags
-            w.u16(VER_NDX_GLOBAL + 1 + i as u16); // vna_other
-            w.u32(name as u32); // vna_name
-            w.u32(if last { 0 } else { VERNAUX_SIZE as u32 }); // vna_next
+            let aux = Vernaux {
+                vna_hash: e.u32(elf_hash(version)),
+                vna_flags: 0,
+                vna_other: e.u16(VER_NDX_GLOBAL + 1 + i as u16),
+                vna_name: e.u32(name as u32),
+                vna_next: if last {
+                    0
+                } else {
+                    e.u32(size_of::<Vernaux>() as u32)
+                },
+            };
+            w.bytes(&bytes_of!(aux, Vernaux));
 
             let vernaux = w.pos;
             w.pos = l.strtab + name;
@@ -357,13 +334,97 @@ pub(crate) const fn write(
     w.bytes(spec.stub);
 }
 
-/// Writes the fields of ELF structures in the class and byte order of
-/// the executable.
+/// The bytes of `$value`, of type `$ty`, which must be `repr(C)` with only
+/// integer fields and no padding, and hold its fields in the byte order
+/// of the executable (see [`Endian::u16`]).
+macro_rules! bytes_of {
+    ($value:expr, $ty:ty) => {{
+        let value: $ty = $value;
+        // SAFETY: `$ty` has no padding (checked below), so all
+        // its bytes are initialized integer bytes.
+        unsafe { core::mem::transmute::<$ty, [u8; size_of::<$ty>()]>(value) }
+    }};
+}
+use bytes_of;
+
+// The structures `bytes_of!` is used on are their on-disk sizes, the sums
+// of their fields' sizes, so they have no padding.
+const _: () = {
+    assert!(size_of::<header32::Header>() == header32::SIZEOF_EHDR);
+    assert!(size_of::<header64::Header>() == header64::SIZEOF_EHDR);
+    assert!(size_of::<program_header32::ProgramHeader>() == program_header32::SIZEOF_PHDR);
+    assert!(size_of::<program_header64::ProgramHeader>() == program_header64::SIZEOF_PHDR);
+    assert!(size_of::<dyn32::Dyn>() == dyn32::SIZEOF_DYN);
+    assert!(size_of::<dyn64::Dyn>() == dyn64::SIZEOF_DYN);
+    assert!(size_of::<Verneed>() == 2 + 2 + 4 + 4 + 4);
+    assert!(size_of::<Vernaux>() == 4 + 2 + 2 + 4 + 4);
+};
+
+/// `Elf32_Verneed` and `Elf64_Verneed`, which are the same: the versions
+/// needed from one library. goblin's is private.
+#[repr(C)]
+struct Verneed {
+    vn_version: u16,
+    vn_cnt: u16,
+    vn_file: u32,
+    vn_aux: u32,
+    vn_next: u32,
+}
+
+/// `Elf32_Vernaux` and `Elf64_Vernaux`, which are the same: one version
+/// needed. goblin's is private.
+#[repr(C)]
+struct Vernaux {
+    vna_hash: u32,
+    vna_flags: u16,
+    vna_other: u16,
+    vna_name: u32,
+    vna_next: u32,
+}
+
+/// `vn_version` of the only `Verneed` format there is.
+const VER_NEED_CURRENT: u16 = 1;
+
+impl Endian {
+    const fn is_native(self) -> bool {
+        matches!(self, Endian::Little) == cfg!(target_endian = "little")
+    }
+
+    /// `value` in this byte order, stored as a native integer: its native
+    /// bytes are the bytes of the field in the executable.
+    const fn u16(self, value: u16) -> u16 {
+        if self.is_native() {
+            value
+        } else {
+            value.swap_bytes()
+        }
+    }
+
+    /// See [`Self::u16`].
+    const fn u32(self, value: u32) -> u32 {
+        if self.is_native() {
+            value
+        } else {
+            value.swap_bytes()
+        }
+    }
+
+    /// See [`Self::u16`].
+    const fn u64(self, value: u64) -> u64 {
+        if self.is_native() {
+            value
+        } else {
+            value.swap_bytes()
+        }
+    }
+}
+
+/// Writes ELF structures of the executable's class and byte order.
 struct Writer<'a> {
     buf: &'a mut [u8],
     pos: usize,
     class: Class,
-    endian: Endian,
+    e: Endian,
 }
 
 impl Writer<'_> {
@@ -373,36 +434,54 @@ impl Writer<'_> {
         self.pos += bytes.len();
     }
 
-    /// The low `size` bytes of `value`.
-    const fn uint(&mut self, value: u64, size: usize) {
-        assert!(size == 8 || value >> (8 * size) == 0, "the value must fit");
-        let bytes = match self.endian {
-            Endian::Little => value.to_le_bytes(),
-            Endian::Big => value.to_be_bytes(),
-        };
-        let start = match self.endian {
-            Endian::Little => 0,
-            Endian::Big => 8 - size,
-        };
-        self.bytes(bytes.split_at(start).1.split_at(size).0);
-    }
-
-    const fn u16(&mut self, value: u16) {
-        self.uint(value as u64, 2);
-    }
-
-    const fn u32(&mut self, value: u32) {
-        self.uint(value as u64, 4);
-    }
-
-    /// An address, offset, size or `Dyn` field, which are as wide as the
-    /// class.
-    const fn word(&mut self, value: usize) {
-        let size = match self.class {
-            Class::Elf32 => 4,
-            Class::Elf64 => 8,
-        };
-        self.uint(value as u64, size);
+    /// The `Elf_Ehdr`.
+    const fn ehdr(&mut self, spec: &ElfSpec, l: &Layout) {
+        let e = self.e;
+        let mut e_ident = [0; SIZEOF_IDENT];
+        e_ident.split_at_mut(ELFMAG.len()).0.copy_from_slice(ELFMAG);
+        e_ident[EI_CLASS] = spec.class as u8;
+        e_ident[EI_DATA] = spec.endian as u8;
+        e_ident[EI_VERSION] = EV_CURRENT;
+        match self.class {
+            Class::Elf32 => self.bytes(&bytes_of!(
+                header32::Header {
+                    e_ident,
+                    e_type: e.u16(ET_DYN),
+                    e_machine: e.u16(spec.e_machine),
+                    e_version: e.u32(EV_CURRENT as u32),
+                    e_entry: e.u32(l.stub as u32),
+                    e_phoff: e.u32(l.phoff as u32),
+                    e_shoff: 0, // no section headers
+                    e_flags: e.u32(spec.e_flags),
+                    e_ehsize: e.u16(l.ehsize as u16),
+                    e_phentsize: e.u16(l.phentsize as u16),
+                    e_phnum: e.u16(l.phnum as u16),
+                    e_shentsize: 0,
+                    e_shnum: 0,
+                    e_shstrndx: 0,
+                },
+                header32::Header
+            )),
+            Class::Elf64 => self.bytes(&bytes_of!(
+                header64::Header {
+                    e_ident,
+                    e_type: e.u16(ET_DYN),
+                    e_machine: e.u16(spec.e_machine),
+                    e_version: e.u32(EV_CURRENT as u32),
+                    e_entry: e.u64(l.stub as u64),
+                    e_phoff: e.u64(l.phoff as u64),
+                    e_shoff: 0, // no section headers
+                    e_flags: e.u32(spec.e_flags),
+                    e_ehsize: e.u16(l.ehsize as u16),
+                    e_phentsize: e.u16(l.phentsize as u16),
+                    e_phnum: e.u16(l.phnum as u16),
+                    e_shentsize: 0,
+                    e_shnum: 0,
+                    e_shstrndx: 0,
+                },
+                header64::Header
+            )),
+        }
     }
 
     /// An `Elf_Phdr` of a segment whose size in memory equals its size in
@@ -414,28 +493,59 @@ impl Writer<'_> {
         offset: usize,
         bias: usize,
         size: usize,
-        p_align: usize,
+        align: usize,
     ) {
-        let elf64 = matches!(self.class, Class::Elf64);
-        self.u32(p_type);
-        if elf64 {
-            self.u32(p_flags);
+        let e = self.e;
+        let vaddr = bias + offset;
+        match self.class {
+            Class::Elf32 => self.bytes(&bytes_of!(
+                program_header32::ProgramHeader {
+                    p_type: e.u32(p_type),
+                    p_offset: e.u32(offset as u32),
+                    p_vaddr: e.u32(vaddr as u32),
+                    p_paddr: e.u32(vaddr as u32),
+                    p_filesz: e.u32(size as u32),
+                    p_memsz: e.u32(size as u32),
+                    p_flags: e.u32(p_flags),
+                    p_align: e.u32(align as u32),
+                },
+                program_header32::ProgramHeader
+            )),
+            Class::Elf64 => self.bytes(&bytes_of!(
+                program_header64::ProgramHeader {
+                    p_type: e.u32(p_type),
+                    p_flags: e.u32(p_flags),
+                    p_offset: e.u64(offset as u64),
+                    p_vaddr: e.u64(vaddr as u64),
+                    p_paddr: e.u64(vaddr as u64),
+                    p_filesz: e.u64(size as u64),
+                    p_memsz: e.u64(size as u64),
+                    p_align: e.u64(align as u64),
+                },
+                program_header64::ProgramHeader
+            )),
         }
-        self.word(offset); // p_offset
-        self.word(bias + offset); // p_vaddr
-        self.word(bias + offset); // p_paddr
-        self.word(size); // p_filesz
-        self.word(size); // p_memsz
-        if !elf64 {
-            self.u32(p_flags);
-        }
-        self.word(p_align);
     }
 
     /// An `Elf_Dyn`.
     const fn dyn_entry(&mut self, d_tag: u64, d_val: usize) {
-        self.word(d_tag as usize);
-        self.word(d_val);
+        let e = self.e;
+        match self.class {
+            Class::Elf32 => self.bytes(&bytes_of!(
+                dyn32::Dyn {
+                    d_tag: e.u32(d_tag as u32),
+                    d_val: e.u32(d_val as u32),
+                },
+                dyn32::Dyn
+            )),
+            Class::Elf64 => self.bytes(&bytes_of!(
+                dyn64::Dyn {
+                    d_tag: e.u64(d_tag),
+                    d_val: e.u64(d_val as u64),
+                },
+                dyn64::Dyn
+            )),
+        }
     }
 }
 
