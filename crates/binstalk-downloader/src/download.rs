@@ -12,7 +12,6 @@ use futures_util::{Stream, StreamExt, TryFutureExt, stream::FusedStream};
 use thiserror::Error as ThisError;
 use tracing::{Instrument, debug, error, info_span, instrument};
 
-pub use async_zip::error::ZipError;
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
 
 use crate::remote::{Client, GetResponse, Response, Url};

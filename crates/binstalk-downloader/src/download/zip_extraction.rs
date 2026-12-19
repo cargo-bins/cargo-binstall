@@ -63,9 +63,8 @@ const MAX_LINK_TARGET: u64 = 4096;
 /// entries of that size.
 const MAX_PENDING: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 
-/// How much the entries that are not extracted may decompress to in all, the
-/// same as [`UnpackLimit::DEFAULT`](super::UnpackLimit::DEFAULT).
-const MAX_SKIPPED: u64 = if cfg!(test) { 64 << 10 } else { 2 << 30 };
+/// How much the entries that are not extracted may decompress to in all.
+const MAX_SKIPPED: u64 = 1 << 20;
 
 const S_IFMT: u32 = 0o170_000;
 const S_IFLNK: u32 = 0o120_000;
