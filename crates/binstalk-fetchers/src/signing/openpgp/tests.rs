@@ -419,7 +419,12 @@ fn valid() -> Vec<(&'static str, Vec<u8>)> {
         ed25519_sig(|c| {
             c.hashed_subpackets.push(
                 Subpacket::critical(SubpacketData::SignatureExpirationTime(
-                    expires.try_into().unwrap(),
+                    // Zero is `NoExpiration`, written as 0.
+                    if expires.is_zero() {
+                        ExpirationDuration::NoExpiration
+                    } else {
+                        expires.try_into().unwrap()
+                    },
                 ))
                 .unwrap(),
             )

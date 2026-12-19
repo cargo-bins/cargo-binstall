@@ -36,8 +36,8 @@ use pgp::{
     },
     ser::Serialize,
     types::{
-        EcdsaPublicParams, EddsaLegacyPublicParams, KeyDetails, KeyVersion, Mpi, PublicParams,
-        RsaPublicParams, SignatureBytes, Tag, Timestamp,
+        EcdsaPublicParams, EddsaLegacyPublicParams, ExpirationDuration, KeyDetails, KeyVersion,
+        Mpi, PublicParams, RsaPublicParams, SignatureBytes, Tag, Timestamp,
     },
 };
 use tracing::{debug, trace, warn};
@@ -237,15 +237,10 @@ fn check_signature(signature: &Signature) -> Result<(), String> {
 
 /// Whether something made at `created`, which expires `expires_after` later
 /// (never if absent or zero), had expired at `at`.
-fn expired(
-    created: Timestamp,
-    expires_after: Option<pgp::types::Duration>,
-    at: SystemTime,
-) -> bool {
-    expires_after.is_some_and(|expires_after| {
-        expires_after.as_secs() != 0
-            && SystemTime::from(created) + Duration::from(expires_after) < at
-    })
+fn expired(created: Timestamp, expires_after: Option<ExpirationDuration>, at: SystemTime) -> bool {
+    expires_after
+        .and_then(ExpirationDuration::as_secs)
+        .is_some_and(|secs| SystemTime::from(created) + Duration::from_secs(secs.into()) < at)
 }
 
 /// Whether `signature` had expired at `at`, as its own Signature Expiration
@@ -407,8 +402,8 @@ fn armored_blocks(data: &[u8]) -> usize {
 /// signature) twice, which is about 134 KB of the release binary. Dearmoring
 /// here and always handing rPGP a `&[u8]` compiles it once.
 ///
-/// [`from_armor_many_buf_with_options`]: https://github.com/rpgp/rpgp/blob/v0.21.1/src/composed/shared.rs#L82-L118
-/// [`PacketParser`]: https://github.com/rpgp/rpgp/blob/v0.21.1/src/composed/shared.rs#L123-L132
+/// [`from_armor_many_buf_with_options`]: https://github.com/rpgp/rpgp/blob/v0.22.1/src/composed/shared.rs#L82-L120
+/// [`PacketParser`]: https://github.com/rpgp/rpgp/blob/v0.22.1/src/composed/shared.rs#L123-L131
 fn dearmor<T: Deserializable>(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut dearmor = Dearmor::new(data);
     dearmor.read_header().map_err(|err| err.to_string())?;
