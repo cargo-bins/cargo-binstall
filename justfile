@@ -96,9 +96,9 @@ cargo-buildstd := if release-buildstd != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
-# Linux and Windows release builds link with rustup's rust-lld (see
-# rust-lld below) instead of zig's linker (cargo-zigbuild) or link.exe,
-# which can't read rustc's bitcode (zig's LLVM is older than rustc's):
+# Release builds link with rustup's rust-lld (see rust-lld below) instead
+# of zig's linker (cargo-zigbuild), link.exe or Apple's ld, which can't read
+# rustc's bitcode (zig's LLVM is older than rustc's):
 # - gnu with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7 glibc 2.17 sysroot,
 #   see .github/scripts/centos7-sysroot.sh).
 # - musl with JUST_USE_CARGO_ZIGBUILD; rustup ships musl's crt objects,
@@ -106,6 +106,8 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 #   C dependencies.
 # - windows, as lld-link (rust-lld -flavor link). cl.exe still compiles the
 #   C dependencies, and the MSVC libraries are the same as link.exe's.
+# - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
+#   the link (SDK, libSystem) and compiles the C dependencies.
 # The binaries get smaller, mostly from:
 # - rust-lld optimising rustc's fat-LTO bitcode once more
 #   (`-C linker-plugin-lto`)
@@ -123,7 +125,8 @@ glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else { "true" }
 musl-lld-build := if (no-unwind-tables / target-libc / use-cargo-zigbuild) =~ "^true/musl/." { "true" } else { "" }
 windows-lld-build := if (release-buildstd / target-os) == "true/windows" { "true" } else { "" }
-lld-build := if glibc-sysroot-build != "" { "true" } else if musl-lld-build != "" { "true" } else { windows-lld-build }
+macos-lld-build := if (no-unwind-tables / target-os) == "true/macos" { "true" } else { "" }
+lld-build := if (glibc-sysroot-build + musl-lld-build + windows-lld-build + macos-lld-build) != "" { "true" } else { "" }
 
 # zig links x86_64, aarch64 and armv7 musl binaries as static non-PIE
 # executables (ET_EXEC) even though rustc compiles position-independent
@@ -173,6 +176,7 @@ cflags-thumb := if thumb == "" { ""
 # leaves C functions alone either way.
 cflags-lld := if glibc-sysroot-build != "" { " -fno-lto --sysroot=" + glibc-sysroot
     } else if musl-lld-build != "" { " -fno-lto -fno-addrsig"
+    } else if macos-lld-build != "" { " -fno-lto"
     } else { "" }
 cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld
 cargo-env := if no-unwind-tables != "" {
@@ -292,6 +296,8 @@ rust-lld := if glibc-sysroot-build != "" {
         + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
 } else if musl-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
+} else if macos-lld-build != "" {
+    " -C linker=" + justfile_directory() / ".github/scripts/macos-linker.sh" + " -C link-arg=-Wl,--icf=safe" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
 } else if windows-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=lld-link" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-mllvm:-")
 } else { "" }
