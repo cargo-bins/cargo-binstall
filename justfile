@@ -285,12 +285,14 @@ llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -t
 # AArch64 was tuned on its own (aarch64-unknown-linux-musl) and differs:
 # - inline-threshold=10 instead of 5
 # - jump-threading-threshold=10: duplicate fewer blocks to thread jumps
-# - enable-global-merge-func: merge functions that differ only in
-#   constants into one with extra parameters (makes x86_64 bigger)
-# - enable-misched=false: no machine instruction scheduling, so the code
-#   keeps a more regular order that compresses better (wide out-of-order
-#   cores reorder anyway; in-order cores such as the Cortex-A53 lose some
-#   speed in hot loops)
+# - enable-global-merge-func: turn functions that differ only in constants
+#   into thunks around copies that take the constants as parameters; lld's
+#   ICF then folds the identical copies (makes x86_64 bigger)
+# - enable-misched=false: no machine instruction scheduling before register
+#   allocation, so the code keeps a more regular order that compresses
+#   better. Wide out-of-order cores reorder anyway; in-order cores such as
+#   the Cortex-A53 may lose some speed in hot Rust loops (inflate, hashing;
+#   the C dependencies are compiled separately).
 lld-mllvm := llvm-size-opts + " -inline-call-penalty=10 -align-loops=1" + (if target =~ "^aarch64" {
     " -inline-threshold=10 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
 } else {
