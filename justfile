@@ -282,7 +282,22 @@ llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -t
 # The `-mllvm` knobs apply to rust-lld's LTO: llvm-size-opts (above), plus
 # a lower inline threshold and call penalty, which make rust-lld's LTO
 # smaller (unlike rustc's own), and less loop alignment.
-lld-mllvm := llvm-size-opts + " -inline-call-penalty=10 -inline-threshold=5 -align-loops=1"
+# AArch64 was tuned on its own (aarch64-unknown-linux-musl) and differs:
+# - inline-threshold=10 instead of 5
+# - jump-threading-threshold=10: duplicate fewer blocks to thread jumps
+# - enable-global-merge-func: turn functions that differ only in constants
+#   into thunks around copies that take the constants as parameters; lld's
+#   ICF then folds the identical copies (makes x86_64 bigger)
+# - enable-misched=false: no machine instruction scheduling before register
+#   allocation, so the code keeps a more regular order that compresses
+#   better. Wide out-of-order cores reorder anyway; in-order cores such as
+#   the Cortex-A53 may lose some speed in hot Rust loops (inflate, hashing;
+#   the C dependencies are compiled separately).
+lld-mllvm := llvm-size-opts + " -inline-call-penalty=10 -align-loops=1" + (if target =~ "^aarch64" {
+    " -inline-threshold=10 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
+} else {
+    " -inline-threshold=5"
+})
 # rustc tells rust-lld's LTO the CPU but not the target's features; on
 # riscv64gc that prints a "Hard-float 'd' ABI" warning, and functions LTO
 # creates without features could get the soft-float ABI.
