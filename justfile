@@ -285,8 +285,10 @@ linker-plugin-lto := if lld-build != "" { " -C linker-plugin-lto" } else { "" }
 # - tail-merge-size=2: merge shorter common tails
 # - min-jump-table-entries=6: no jump tables for small switches. AArch64
 #   and RISC-V ignore it and read their own option.
-# All of them are codegen options, so they go wherever codegen runs: to
-# rustc here, or to the linker when it does LTO. Each rustc process applies
+# All of them are codegen options, so they go wherever codegen runs. With
+# linker-plugin-lto (the rust-lld builds), rustc only emits bitcode and
+# rust-lld's LTO does the codegen, so they go to rust-lld through lld-mllvm
+# and not to rustc. Otherwise they go to rustc. Each rustc process applies
 # them to every crate, including those built at opt-level 3 for speed
 # (zlib-rs, miniz_oxide); their inflate speed on x86_64 stayed the same.
 # In rustc's own LTO, lowering the inliner thresholds made the binary bigger.
