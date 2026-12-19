@@ -30,10 +30,10 @@
 //! `PT_LOAD` maps the dynamic section again at [`RW_BIAS`] above the
 //! read+execute one, and `PT_DYNAMIC` points there.
 //!
-//! Everything here is a `const fn`, so the probes of the table are
-//! checked at compile time (see `table.rs`); at run time it is only
-//! called with the glibc versions a binary needs, and for the table
-//! probes themselves, which are small enough not to be worth storing.
+//! [`write`] is a `const fn`, so the table's probes without glibc
+//! versions are also synthesized at compile time (see `table.rs`). They
+//! are still synthesized at run time too: storing them would take more
+//! space than the code, which the glibc versions need anyway.
 
 use goblin::elf::{
     dynamic::{
@@ -46,7 +46,7 @@ use goblin::elf::{
         program_header64,
     },
     sym::{sym32, sym64},
-    symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL},
+    symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL, VERSYM_VERSION},
 };
 
 /// How far above its file offset the dynamic section is mapped
@@ -54,7 +54,7 @@ use goblin::elf::{
 /// this is the largest page size of any probed architecture (64 KiB,
 /// e.g. arm64, ppc64 and loongarch64), and the whole file must fit
 /// below it.
-const RW_BIAS: usize = 0x10000;
+pub(crate) const RW_BIAS: usize = 0x10000;
 
 /// ELF file class, `e_ident[EI_CLASS]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,11 +97,8 @@ pub(crate) struct ElfSpec {
 /// needs `libc.so.6` defining all of them. They need a loader, and so
 /// `with_interp`.
 pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
-    let layout = Layout::new(spec, with_interp, glibc_versions);
-    // Everything not written (padding, the null symbol, the hash
-    // table's bucket and chain) is zero.
-    let mut buf = vec![0; layout.total];
-    write(spec, &layout, glibc_versions, &mut buf);
+    let mut buf = vec![0; Layout::new(spec, with_interp, glibc_versions).total];
+    write(spec, with_interp, glibc_versions, &mut buf);
     buf
 }
 
@@ -109,7 +106,9 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
 /// `ET_DYN`, virtual addresses equal file offsets (the read+execute
 /// `PT_LOAD` maps the whole file at base 0), except for the dynamic
 /// section, see [`RW_BIAS`].
-pub(crate) struct Layout {
+struct Layout {
+    with_interp: bool,
+    ehsize: usize,
     /// The program headers, which follow the ELF header.
     phoff: usize,
     phentsize: usize,
@@ -132,7 +131,7 @@ pub(crate) struct Layout {
     dynamic: usize,
     dynamic_size: usize,
     stub: usize,
-    pub(crate) total: usize,
+    total: usize,
 }
 
 const LIBC: &str = "libc.so.6";
@@ -144,11 +143,9 @@ const VERNAUX_SIZE: usize = 16;
 const VER_NEED_CURRENT: u16 = 1;
 
 impl Layout {
-    /// The layout of [`synthesize`]'s executable.
-    ///
-    /// Panics if it doesn't fit below [`RW_BIAS`], or has more versions
-    /// than a `vna_other` can number.
-    pub(crate) const fn new(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Self {
+    /// The layout of [`synthesize`]'s executable, see [`write`] for the
+    /// panics.
+    const fn new(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Self {
         let (ehsize, phentsize, dynent, syment) = match spec.class {
             Class::Elf32 => (
                 header32::SIZEOF_EHDR,
@@ -164,8 +161,8 @@ impl Layout {
             ),
         };
         assert!(with_interp || glibc_versions.is_empty());
-        // Version indices (`vna_other`) are 16-bit, after VER_NDX_GLOBAL.
-        assert!(glibc_versions.len() < (u16::MAX - VER_NDX_GLOBAL) as usize);
+        // Version indices (`vna_other`) are 15-bit, after VER_NDX_GLOBAL.
+        assert!(glibc_versions.len() < (VERSYM_VERSION - VER_NDX_GLOBAL) as usize);
 
         // PT_PHDR, [PT_INTERP,] PT_LOAD (R+X), PT_LOAD (R+W), PT_DYNAMIC,
         // PT_GNU_STACK
@@ -206,6 +203,8 @@ impl Layout {
         let total = stub + spec.stub.len();
         assert!(total <= RW_BIAS, "the probe must fit below RW_BIAS");
         Self {
+            with_interp,
+            ehsize,
             phoff,
             phentsize,
             phnum,
@@ -226,16 +225,19 @@ impl Layout {
     }
 }
 
-/// Write the executable of `spec` laid out as `layout` to `buf`, which
-/// is `layout.total` zeros.
+/// Write the executable of [`synthesize`] to the start of `buf`, which
+/// must be zeros: everything not written (padding, the null symbol, the
+/// hash table's bucket and chain) is zero.
+///
+/// Panics if `buf` is too small, the executable doesn't fit below
+/// [`RW_BIAS`], or it has more versions than a `vna_other` can number.
 pub(crate) const fn write(
     spec: &ElfSpec,
-    layout: &Layout,
+    with_interp: bool,
     glibc_versions: &[&str],
     buf: &mut [u8],
 ) {
-    let l = layout;
-    let with_interp = l.interp_size != 0;
+    let l = &Layout::new(spec, with_interp, glibc_versions);
     let mut w = Writer {
         buf,
         pos: 0,
@@ -254,7 +256,7 @@ pub(crate) const fn write(
     w.word(l.phoff); // e_phoff
     w.word(0); // e_shoff: no section headers
     w.u32(spec.e_flags);
-    w.u16(l.phoff as u16); // e_ehsize: the program headers follow it
+    w.u16(l.ehsize as u16); // e_ehsize
     w.u16(l.phentsize as u16); // e_phentsize
     w.u16(l.phnum as u16);
     w.u16(0); // e_shentsize
@@ -268,7 +270,7 @@ pub(crate) const fn write(
     // PT_PHDR.p_vaddr); without it glibc assumes a load base of 0 and
     // crashes dereferencing unrelocated p_vaddr values.
     w.phdr(PT_PHDR, PF_R, l.phoff, 0, l.phnum * l.phentsize, 8);
-    if with_interp {
+    if l.with_interp {
         w.phdr(PT_INTERP, PF_R, l.interp, 0, l.interp_size, 1);
     }
     w.phdr(PT_LOAD, PF_R | PF_X, 0, 0, l.total, 0x1000);
@@ -290,7 +292,7 @@ pub(crate) const fn write(
     );
     w.phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0x10);
 
-    if with_interp {
+    if l.with_interp {
         // NUL-terminated by the zeroed byte that follows.
         w.bytes(spec.interp.as_bytes());
     }
