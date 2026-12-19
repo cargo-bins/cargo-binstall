@@ -52,7 +52,7 @@ use goblin::elf::{
         program_header32, program_header64,
     },
     sym::{sym32, sym64},
-    symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL, VERSYM_VERSION},
+    symver::{VER_NDX_GLOBAL, VER_NDX_LOCAL},
 };
 
 use super::table::{MAX_INTERP, MAX_STUB};
@@ -106,14 +106,18 @@ pub(crate) struct ElfSpec {
 /// `with_interp`.
 ///
 /// Panics if `spec` has a longer stub or interpreter path than the
-/// table's, or with too many versions to fit below [`RW_BIAS`].
+/// table's, or if the probe doesn't fit below [`RW_BIAS`] (only possible
+/// with thousands of versions).
 pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&str]) -> Vec<u8> {
-    assert!(with_interp || glibc_versions.is_empty());
+    assert!(
+        with_interp || glibc_versions.is_empty(),
+        "versions need a loader"
+    );
     assert!(spec.stub.len() <= MAX_STUB && spec.interp.len() <= MAX_INTERP);
+
     let l = Layout::of(spec.class);
     let mut buf = template(spec.class, spec.endian).to_vec();
     let mut w = Writer::new(&mut buf, spec.class, spec.endian);
-
     w.at(l.e_machine).u16(spec.e_machine);
     w.at(l.e_flags).u32(spec.e_flags);
     w.at(l.stub).bytes(spec.stub);
@@ -130,43 +134,46 @@ pub(crate) fn synthesize(spec: &ElfSpec, with_interp: bool, glibc_versions: &[&s
     if !glibc_versions.is_empty() {
         need_glibc(&mut buf, spec, glibc_versions);
     }
+
+    assert!(buf.len() <= RW_BIAS, "the probe must fit below RW_BIAS");
     buf
 }
 
 /// Make the probe `buf` of `spec` need `libc.so.6` with `glibc_versions`:
-/// append `DT_VERNEED` (a `Verneed` for libc.so.6 and a `Vernaux` per
-/// version) and a string table with their names, and point the dynamic
+/// append a string table with their names and `DT_VERNEED` (a `Verneed`
+/// for libc.so.6 and a `Vernaux` per version), and point the dynamic
 /// section at them.
 fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
-    // Version indices (`vna_other`) are 15-bit, after VER_NDX_GLOBAL.
-    assert!(glibc_versions.len() < (VERSYM_VERSION - VER_NDX_GLOBAL) as usize);
     let (l, e) = (Layout::of(spec.class), spec.endian);
 
-    let verneed = buf.len().next_multiple_of(8);
-    let strtab = verneed + size_of::<Verneed>() + glibc_versions.len() * size_of::<Vernaux>();
-    // The initial NUL, then the names.
-    let strsz = 1 + LIBC.len() + 1 + glibc_versions.iter().map(|v| v.len() + 1).sum::<usize>();
-    let total = strtab + strsz;
-    assert!(total <= RW_BIAS, "the probe must fit below RW_BIAS");
-    buf.resize(total, 0);
-    let mut w = Writer::new(buf, spec.class, spec.endian);
+    // The initial NUL, then NUL-terminated names.
+    let strtab = buf.len();
+    buf.push(0);
+    let mut add_name = |name: &str| {
+        let offset = buf.len() - strtab;
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        offset
+    };
+    let libc = add_name(LIBC);
+    let names: Vec<usize> = glibc_versions.iter().map(|v| add_name(v)).collect();
+    let strsz = buf.len() - strtab;
 
-    w.at(verneed);
-    let libc = 1;
-    let need = Verneed {
+    buf.resize(buf.len().next_multiple_of(8), 0);
+    let verneed = buf.len();
+    buf.extend_from_slice(bytes_of(&Verneed {
         vn_version: e.u16(VER_NEED_CURRENT),
-        vn_cnt: e.u16(glibc_versions.len() as u16),
+        vn_cnt: e.u16(names.len() as u16),
         vn_file: e.u32(libc as u32),
         vn_aux: e.u32(size_of::<Verneed>() as u32),
         vn_next: 0,
-    };
-    w.bytes(bytes_of(&need));
-    let mut name = libc + LIBC.len() + 1;
-    for (i, version) in glibc_versions.iter().enumerate() {
-        let last = i + 1 == glibc_versions.len();
-        let aux = Vernaux {
+    }));
+    for (i, (version, &name)) in glibc_versions.iter().zip(&names).enumerate() {
+        let last = i + 1 == names.len();
+        buf.extend_from_slice(bytes_of(&Vernaux {
             vna_hash: e.u32(elf_hash(version.as_bytes())),
             vna_flags: 0,
+            // Version indices come after VER_NDX_GLOBAL.
             vna_other: e.u16(VER_NDX_GLOBAL + 1 + i as u16),
             vna_name: e.u32(name as u32),
             vna_next: if last {
@@ -174,21 +181,11 @@ fn need_glibc(buf: &mut Vec<u8>, spec: &ElfSpec, glibc_versions: &[&str]) {
             } else {
                 e.u32(size_of::<Vernaux>() as u32)
             },
-        };
-        w.bytes(bytes_of(&aux));
-        name += version.len() + 1;
+        }));
     }
+    let total = buf.len();
 
-    // The string table, right after: NUL-separated by the zeroes skipped.
-    debug_assert_eq!(w.pos, strtab);
-    w.pos += 1;
-    w.bytes(LIBC.as_bytes());
-    for version in glibc_versions {
-        w.pos += 1;
-        w.bytes(version.as_bytes());
-    }
-    debug_assert_eq!(w.pos + 1, total);
-
+    let mut w = Writer::new(buf, spec.class, spec.endian);
     w.at(l.phdr(PH_LOAD) + l.p_filesz).word(total).word(total); // and p_memsz
     w.set_dyn(DYN_STRTAB, DT_STRTAB, strtab);
     w.set_dyn(DYN_STRSZ, DT_STRSZ, strsz);
@@ -258,11 +255,9 @@ struct Layout {
 
 impl Layout {
     const fn of(class: Class) -> &'static Self {
-        const ELF32: Layout = Layout::new(Class::Elf32);
-        const ELF64: Layout = Layout::new(Class::Elf64);
         match class {
-            Class::Elf32 => &ELF32,
-            Class::Elf64 => &ELF64,
+            Class::Elf32 => const { &Layout::new(Class::Elf32) },
+            Class::Elf64 => const { &Layout::new(Class::Elf64) },
         }
     }
 
@@ -335,14 +330,11 @@ fn template(class: Class, endian: Endian) -> &'static [u8] {
     use {Class::*, Endian::*};
     const ELF32: usize = Layout::of(Elf32).total;
     const ELF64: usize = Layout::of(Elf64).total;
-    const ELF32_LE: [u8; ELF32] = build_template(Elf32, Little);
-    const ELF64_LE: [u8; ELF64] = build_template(Elf64, Little);
-    const ELF64_BE: [u8; ELF64] = build_template(Elf64, Big);
     match (class, endian) {
-        (Elf32, Little) => &ELF32_LE,
+        (Elf32, Little) => const { &build_template::<ELF32>(Elf32, Little) },
         (Elf32, Big) => unreachable!("no 32-bit big-endian probe"),
-        (Elf64, Little) => &ELF64_LE,
-        (Elf64, Big) => &ELF64_BE,
+        (Elf64, Little) => const { &build_template::<ELF64>(Elf64, Little) },
+        (Elf64, Big) => const { &build_template::<ELF64>(Elf64, Big) },
     }
 }
 
