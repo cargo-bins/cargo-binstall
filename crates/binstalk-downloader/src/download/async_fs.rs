@@ -7,10 +7,7 @@ use binstalk_types::{
     message,
 };
 use bytes::{Bytes, BytesMut};
-use futures_util::{
-    Stream, StreamExt,
-    io::{AsyncRead, AsyncReadExt},
-};
+use futures_util::io::{AsyncRead, AsyncReadExt};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::extract_fs::{EntryName, ExtractFs};
@@ -23,11 +20,11 @@ const CHUNK: usize = 1 << 16; // 64 KiB
 /// only allocated once all of it is used.
 const BUF: usize = 1 << 20; // 1 MiB
 
-/// How much memory the operations sent to the blocking task at once may
-/// take. They are sent in batches, since waking the task up for each of the
-/// many directories and small files of an archive takes longer than running
-/// them.
-const BATCH: usize = 1 << 18; // 256 KiB
+/// How many operations are sent to the blocking task at once, each with at
+/// most [`CHUNK`] bytes. They are sent in batches, since waking the task up
+/// for each of the many directories and small files of an archive takes
+/// longer than running them.
+const BATCH: usize = 64;
 
 /// How many batches may wait for the blocking task.
 const BATCHES: usize = 4;
@@ -45,8 +42,6 @@ const CHUNKS: usize = 4;
 pub(super) struct AsyncFs<F> {
     tx: mpsc::Sender<Vec<Op>>,
     batch: Vec<Op>,
-    /// The memory taken by `batch`.
-    batched: usize,
     task: JoinHandle<io::Result<F>>,
     /// Whether the task stopped, which it only does on an error.
     stopped: bool,
@@ -63,17 +58,6 @@ enum Op {
 }
 
 impl Op {
-    /// The memory taken by this operation.
-    fn size(&self) -> usize {
-        let len = |name: &EntryName| name.as_path().as_os_str().len();
-        size_of::<Self>()
-            + match self {
-                Self::Dir(name) | Self::Stream(name, _) => len(name),
-                Self::Symlink(name, target) => len(name) + len(target),
-                Self::File(name, data) => len(name) + data.len(),
-            }
-    }
-
     fn run(self, fs: &mut impl ExtractFs) -> io::Result<()> {
         let (name, at_end) = match self {
             Self::Dir(name) => return fs.create_dir(&name),
@@ -112,7 +96,6 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
         Self {
             tx,
             batch: Vec::new(),
-            batched: 0,
             task,
             stopped: false,
             buf: BytesMut::new(),
@@ -150,9 +133,8 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
     }
 
     async fn send(&mut self, op: Op) -> Result<()> {
-        self.batched += op.size();
         self.batch.push(op);
-        if self.batched > BATCH {
+        if self.batch.len() >= BATCH {
             self.flush().await?;
         }
         Ok(())
@@ -162,7 +144,6 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
         if self.batch.is_empty() {
             return Ok(());
         }
-        self.batched = 0;
         let batch = std::mem::take(&mut self.batch);
         if self.tx.send(batch).await.is_err() {
             return self.stopped();
@@ -200,24 +181,6 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
                 return self.stopped();
             }
             chunk = self.read_chunk(&mut content).await?;
-        }
-        Ok(())
-    }
-
-    /// Write `stream` as the file `name`.
-    pub(super) async fn write_stream(
-        &mut self,
-        name: EntryName,
-        mut stream: impl Stream<Item = Result<Bytes>> + Unpin,
-    ) -> Result<()> {
-        let tx = self.write_chunks(name).await?;
-        while let Some(bytes) = stream.next().await.transpose()? {
-            if bytes.is_empty() {
-                continue;
-            }
-            if tx.send(bytes).await.is_err() {
-                return self.stopped();
-            }
         }
         Ok(())
     }
@@ -306,6 +269,10 @@ mod tests {
         fn hard_link(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
             unreachable!()
         }
+
+        fn spool(&mut self, _: &mut dyn io::Read) -> io::Result<std::fs::File> {
+            unreachable!()
+        }
     }
 
     /// Reads only the start of each file.
@@ -327,6 +294,10 @@ mod tests {
         }
 
         fn hard_link(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn spool(&mut self, _: &mut dyn io::Read) -> io::Result<std::fs::File> {
             unreachable!()
         }
     }

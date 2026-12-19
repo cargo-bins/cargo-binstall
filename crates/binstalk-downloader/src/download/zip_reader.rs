@@ -183,16 +183,14 @@ pub(super) async fn read_zip(
     let modes = check_central_directory(&mut reader, cd_offset, &locals).await?;
 
     let is_symlink = |mode: Option<u32>| mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
-    for ((_, local), mode) in locals.iter().zip(&modes) {
-        if local.streamed && is_symlink(*mode) {
-            bail!(message!(
-                "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
-                String::from_utf8_lossy(&local.name)
-            ));
-        }
-    }
     for ((_, local), mode) in locals.into_iter().zip(modes) {
         let Some(Held { name, data }) = local.held else {
+            if local.streamed && is_symlink(mode) {
+                bail!(message!(
+                    "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
+                    String::from_utf8_lossy(&local.name)
+                ));
+            }
             continue;
         };
         visitor

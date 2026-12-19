@@ -26,11 +26,9 @@ where
 {
     debug!("Writing to `{}`", name.as_path().display());
 
-    async move {
-        let mut fs = AsyncFs::new(fs);
-        let res = fs.write_stream(name, stream).await;
-        fs.finish(res).await
-    }
+    extract_with_blocking_fs(stream, fs, move |mut content, fs| {
+        fs.write_file(&name, &mut content)
+    })
 }
 
 /// Decompress a single binary that was compressed without an archive around
