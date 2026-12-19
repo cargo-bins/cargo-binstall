@@ -451,7 +451,7 @@ update-help-md: print-env
 # Regenerate the `<!-- BEGIN generated:... -->` sections of SUPPORT.md from the
 # crates' source, through binstalk-fetchers' `support_md` test.
 update-support-md: print-env
-    UPDATE_DOCS=1 cargo test -p binstalk-fetchers --lib support_md
+    BINSTALL_UPDATE_DOCS=1 cargo test -p binstalk-fetchers --lib support_md
 
 # Regenerate the README download table from release-packages.yml.
 update-readme-download-table:
