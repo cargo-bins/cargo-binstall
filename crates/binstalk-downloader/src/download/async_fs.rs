@@ -21,8 +21,8 @@ const MAX_QUEUED: usize = 1 << 20; // 1 MiB
 ///
 /// Operations that need no more than what is in memory are queued, and run
 /// together with the next file that is streamed in, once they take more
-/// than [`MAX_QUEUED`], or by [`into_inner`](Self::into_inner), so that an archive of many small entries
-/// does not take a blocking task each.
+/// than [`MAX_QUEUED`], or by [`into_inner`](Self::into_inner), so that an
+/// archive of many small entries does not take a blocking task each.
 pub(super) struct AsyncFs<F> {
     /// Taken while an operation runs.
     fs: Option<F>,
