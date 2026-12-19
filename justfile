@@ -103,14 +103,17 @@ cargo-buildstd := if release-buildstd != "" {
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
 # Release builds link with rustup's rust-lld (see rust-lld below) instead
 # of zig's linker (cargo-zigbuild), link.exe or Apple's ld, which can't read
-# rustc's bitcode (zig's LLVM is older than rustc's):
+# rustc's bitcode (zig's LLVM is older than rustc's). The C dependencies
+# are compiled to bitcode too, except on aarch64 macOS (see cflags-lld and
+# linker-plugin-lto):
 # - gnu with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7 glibc 2.17 sysroot,
 #   see .github/scripts/centos7-sysroot.sh).
 # - musl with JUST_USE_CARGO_ZIGBUILD; rustup ships musl's crt objects,
 #   libc.a and libunwind.a (link-self-contained). zig cc still compiles the
 #   C dependencies.
-# - windows, as lld-link (rust-lld -flavor link). cl.exe still compiles the
-#   C dependencies, and the MSVC libraries are the same as link.exe's.
+# - windows, as lld-link (rust-lld -flavor link). clang-cl compiles the C
+#   dependencies instead of cl.exe, and the MSVC libraries are the same as
+#   link.exe's.
 # - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
 #   the link (SDK, libSystem) and compiles the C dependencies.
 # The binaries get smaller, mostly from:
@@ -122,7 +125,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - on Linux, lld's `-O2` (string tail merging)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
-# Gnu needs clang (any version) on the build host.
+# Gnu needs clang and Windows clang-cl on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {
@@ -155,9 +158,9 @@ package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
 # C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too (not on
 # Windows):
 # nothing unwinds through them, and their `.debug_frame` stays in the debug
-# info. A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT,
-# CC_<target_with_underscores>) of your own is replaced; CFLAGS and
-# TARGET_CFLAGS still apply.
+# info. A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT or
+# on Windows, CC_<target_with_underscores>) of your own is replaced; CFLAGS
+# and TARGET_CFLAGS still apply.
 # JUST_PREBUILT_STD keeps them.
 #
 # On armv7, also compile everything (std, our crates and the C dependencies)
@@ -175,20 +178,25 @@ rustc-thumb := if thumb != "" { " -Zllvm-target-feature=+thumb-mode" } else { ""
 cflags-thumb := if thumb == "" { ""
     } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
     } else { " -mthumb" }
-# With rust-lld (see lld-build), C stays plain objects (see
-# linker-plugin-lto). zig cc writes `.llvm_addrsig` sections without a link
-# to their symbol table, which rust-lld's `--icf=safe` warns about once per
-# object and then ignores, so musl builds leave the section out; ICF still
-# leaves C functions alone either way.
-cflags-lld := if glibc-sysroot-build != "" { " -fno-lto --sysroot=" + glibc-sysroot
-    } else if musl-lld-build != "" { " -fno-lto -fno-addrsig"
-    } else if macos-lld-build != "" { " -fno-lto"
+# With rust-lld (see lld-build), C is compiled to bitcode (`-flto`, see
+# linker-plugin-lto), except on aarch64 macOS: Apple's clang marks every C
+# function there to probe the stack by calling `___chkstk_darwin` (in large
+# frames), which LLVM's arm64 backend can't do, so rust-lld's LTO aborts
+# ("Unsupported stack probing method").
+cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
+    } else if musl-lld-build != "" { " -flto"
+    } else if (macos-lld-build / target-arch) == "true/arm64" { " -fno-lto"
+    } else if macos-lld-build != "" { " -flto"
     } else { "" }
-cflags := "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld
+cflags := if windows-lld-build != "" { "-flto"
+    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld }
+cc := if glibc-sysroot-build != "" { "clang"
+    } else if windows-lld-build != "" { "clang-cl"
+    } else { "" }
 cargo-env := if release-buildstd == "" { "" } else {
-    "env RUSTC_BOOTSTRAP=1 " + (if no-unwind-tables == "" { "" } else {
-        "CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if glibc-sysroot-build != "" {
-            "CC_" + replace(target, "-", "_") + "=clang "
+    "env RUSTC_BOOTSTRAP=1 " + (if (no-unwind-tables + windows-lld-build) == "" { "" } else {
+        "CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if cc != "" {
+            "CC_" + replace(target, "-", "_") + "=" + cc + " "
         } else { "" })
     })
 }
@@ -273,8 +281,8 @@ llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -t
 # Link with rustup's rust-lld (see lld-build): its LLVM is rustc's, so it can
 # read rustc's bitcode (linker-plugin-lto below). Musl runs it directly, with
 # rustup's crt objects and libc (`link-self-contained=yes`). Gnu needs the
-# sysroot's glibc and crt objects, so clang drives the link there; its own
-# LLVM version doesn't matter. Windows runs it as lld-link, which takes only
+# sysroot's glibc and crt objects, so clang drives the link there (and
+# compiles the C dependencies, see linker-plugin-lto). Windows runs it as lld-link, which takes only
 # the `-mllvm` knobs below (rustc already passes `/OPT:REF,ICF`). macOS runs
 # it as ld64.lld under cc, through .github/scripts/macos-linker.sh (see
 # there), with ICF and the `-mllvm` knobs.
@@ -311,10 +319,12 @@ rust-lld := if glibc-sysroot-build != "" {
 } else { "" }
 
 # rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
-# more before codegen. cc-rs then builds C as bitcode too (`-flto=thin`),
-# which saves little more but needs the C compiler's LLVM to be no newer
-# than rustc's, so cflags has `-fno-lto` (it also overrides the `-flto`
-# that `cross-lang-fat-lto` gives zstd).
+# more before codegen, together with the C dependencies' bitcode (cflags has
+# `-flto`, which merges them into that module; cc-rs alone would pick
+# `-flto=thin`). That needs the C compiler's LLVM major version to be no
+# newer than rustc's, or rust-lld can't read the C bitcode and the link
+# fails; then pin the C compiler (zig comes from zigbuild-requirements.txt)
+# or set `-fno-lto` for that target in cflags-lld.
 linker-plugin-lto := if lld-build != "" { " -C linker-plugin-lto" } else { "" }
 
 # llvm-size-opts for rustc's codegen; with linker-plugin-lto rust-lld does
