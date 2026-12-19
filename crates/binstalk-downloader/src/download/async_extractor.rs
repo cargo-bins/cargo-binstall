@@ -6,7 +6,7 @@ use futures_util::{Stream, StreamExt};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
-use binstalk_types::errors::{IntoExn, IntoIo, Result};
+use binstalk_types::errors::{IntoExn, Result};
 
 use super::{
     CompressionFmt, TarBasedFmt,
@@ -14,8 +14,8 @@ use super::{
     extractor::*,
 };
 use crate::{
-    download::zip_extraction::do_extract_zip,
-    utils::{StreamReadable, extract_with_blocking_task, stream_reader},
+    download::{async_fs::AsyncFs, zip_extraction::do_extract_zip},
+    utils::{StreamReadable, async_stream_reader, extract_with_blocking_task, stream_reader},
 };
 
 /// Write the download as the single file `name` in `fs`.
@@ -26,9 +26,11 @@ where
 {
     debug!("Writing to `{}`", name.as_path().display());
 
-    extract_with_blocking_fs(stream, fs, move |mut content, fs| {
-        fs.write_file(&name, &mut content)
-    })
+    async move {
+        let mut fs = AsyncFs::new(fs);
+        let res = fs.write_stream(name, stream).await;
+        fs.finish(res).await
+    }
 }
 
 /// Decompress a single binary that was compressed without an archive around
@@ -73,15 +75,13 @@ where
     S: Stream<Item = Result<Bytes>> + Unpin + Send,
     F: ExtractFs + Send + 'static,
 {
-    debug!("Downloading from zip archive to tempfile");
+    debug!("Extracting from zip archive");
 
-    extract_with_blocking_fs(stream, fs, |mut content, fs| {
-        let spool = fs.spool(&mut content)?;
-
-        debug!("Decompressing from zip archive");
-
-        do_extract_zip(spool, fs).map_err(IntoIo::into_io)
-    })
+    async move {
+        let mut fs = AsyncFs::new(fs);
+        let res = do_extract_zip(async_stream_reader(stream), &mut fs).await;
+        fs.finish(res).await
+    }
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar

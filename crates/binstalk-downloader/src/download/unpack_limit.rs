@@ -110,12 +110,6 @@ impl<W: Write> Write for LimitedWriter<'_, W> {
     }
 }
 
-impl<W> LimitedWriter<'_, W> {
-    pub(crate) fn into_inner(self) -> W {
-        self.inner
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use binstalk_types::errors::{FrameExt, IntoExn};

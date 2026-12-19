@@ -13,7 +13,6 @@ use thiserror::Error as ThisError;
 use tracing::{Instrument, debug, error, info_span, instrument};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
-pub use rc_zip_sync::rc_zip::error::Error as ZipError;
 
 use crate::remote::{Client, GetResponse, Response, Url};
 
@@ -29,7 +28,9 @@ mod extractor;
 mod extracted_files;
 pub use extracted_files::ExtractedFiles;
 
+mod async_fs;
 mod zip_extraction;
+mod zip_reader;
 
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};

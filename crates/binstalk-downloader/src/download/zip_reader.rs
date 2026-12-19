@@ -1,0 +1,495 @@
+//! Read a zip archive as it streams in, backed by Astral's hardened fork of
+//! `async_zip`, rejecting the archives that zip implementations read
+//! differently (CVE-2025-54368), the way uv does.
+//!
+//! Every entry is read from its local file header, and checked against its
+//! data descriptor. Once the central directory is reached, every entry is
+//! checked against it: names, compression method, CRC32 and sizes must agree,
+//! every local file header must have a central directory entry and vice
+//! versa, the entry count must match, and nothing may follow the archive
+//! (`async_zip` also rejects zip-in-comment and a central directory not bound
+//! to the end record). Any disagreement is an error.
+//!
+//! Symlinks are only known from the central directory (unix mode), so
+//! entries small enough to be one are held in memory until then, and visited
+//! once the archive is known to be valid. Larger ones are visited as they
+//! arrive, as regular files, and an archive turning one of those into a
+//! symlink is rejected.
+//!
+//! What the visitor does not read of an entry is read here, to check it, like
+//! the tar reader does, up to [`MAX_SKIPPED`] bytes in all.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+
+use async_zip::{
+    base::read::{
+        cd::{CentralDirectoryReader, Entry},
+        stream::ZipFileReader,
+    },
+    error::ZipError,
+};
+use binstalk_types::{
+    errors::{Error, Exn, IntoExn, Result, ResultExt, bail, from_io},
+    message,
+};
+use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor, copy, sink};
+
+use super::{TooManyFiles, extract_fs::ExtractDir};
+
+/// The longest symlink target, `PATH_MAX` on Linux (it is 1024 on macOS).
+pub(super) const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
+
+/// About how much memory the entries kept until the central directory may
+/// take, held contents included, so that a small archive of many entries
+/// cannot exhaust it.
+pub(super) const MAX_HELD: usize = if cfg!(test) {
+    1 << 21 // 2 MiB, more than ExtractDir::MAX_FILES empty files take
+} else {
+    1 << 26 // 64 MiB
+};
+
+/// How much the entries, or what of them, that the visitor does not read may
+/// decompress to in all. They are only read to get past and check them.
+pub(super) const MAX_SKIPPED: u64 = if cfg!(test) {
+    1 << 16 // 64 KiB
+} else {
+    1 << 31 // 2 GiB
+};
+
+const S_IFMT: u32 = 0o170_000;
+const S_IFLNK: u32 = 0o120_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZipEntryType {
+    Regular,
+    Directory,
+    /// Its content is the target.
+    Symlink,
+}
+
+/// One entry of a zip archive, and its decompressed content.
+pub(super) struct ZipEntry<'a> {
+    raw_name: &'a [u8],
+    name: Option<&'a str>,
+    entry_type: ZipEntryType,
+    content: &'a mut (dyn AsyncRead + Unpin + Send),
+    /// How much of `content` the visitor read.
+    read: u64,
+}
+
+impl ZipEntry<'_> {
+    /// The name, if it is UTF-8 by the archive's own account.
+    pub(super) fn name(&self) -> Option<&str> {
+        self.name
+    }
+
+    /// The name, for messages.
+    pub(super) fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(self.raw_name)
+    }
+
+    pub(super) fn entry_type(&self) -> ZipEntryType {
+        self.entry_type
+    }
+}
+
+impl AsyncRead for ZipEntry<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut *self.content).poll_read(cx, buf))?;
+        self.read += n as u64;
+        Poll::Ready(Ok(n))
+    }
+}
+
+/// The decompressed content of an entry as it arrives, ending after one byte
+/// more than `limit`, which [`read_zip`] then rejects.
+struct Content<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Content<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        // Decompressing what is already downloaded never waits, so give the
+        // other tasks a turn now and then.
+        let coop = ready!(tokio::task::coop::poll_proceed(cx));
+        let left = self.limit.saturating_add(1) - self.read;
+        let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = ready!(Pin::new(&mut self.inner).poll_read(cx, &mut buf[..len]))?;
+        coop.made_progress();
+        self.read += n as u64;
+        Poll::Ready(Ok(n))
+    }
+}
+
+/// What to do with each entry of [`read_zip`].
+pub(super) trait ZipVisitor: Send {
+    /// Called once per entry: directories and larger files as they arrive,
+    /// then the entries held until the central directory once it checked
+    /// out, in the order of the archive.
+    fn visit(&mut self, entry: &mut ZipEntry<'_>) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// An entry held until the central directory.
+struct Held {
+    name: Option<String>,
+    data: Vec<u8>,
+}
+
+/// What [`read_zip`] has checked of one local entry.
+struct Local {
+    name: Vec<u8>,
+    compression: u16,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    held: Option<Held>,
+    /// Visited as a regular file as it arrived.
+    streamed: bool,
+}
+
+/// An error of `async_zip`, with an error of the download it read from
+/// recovered.
+fn zip_error(err: ZipError) -> Error {
+    match err {
+        ZipError::UpstreamReadError(err) => from_io(err),
+        err => Exn::new(err).into(),
+    }
+}
+
+/// Read the zip archive `reader` streams, handing each entry to `visitor`:
+/// directories and larger files as they arrive, and the entries held until
+/// the central directory once the whole archive is known to be valid.
+pub(super) async fn read_zip(
+    mut reader: impl AsyncBufRead + Unpin + Send,
+    visitor: &mut impl ZipVisitor,
+) -> Result<()> {
+    let (locals, cd_offset) = read_local_entries(&mut reader, visitor).await?;
+    let modes = check_central_directory(&mut reader, cd_offset, &locals).await?;
+
+    let is_symlink = |mode: Option<u32>| mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
+    for ((_, local), mode) in locals.iter().zip(&modes) {
+        if local.streamed && is_symlink(*mode) {
+            bail!(message!(
+                "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
+                String::from_utf8_lossy(&local.name)
+            ));
+        }
+    }
+    for ((_, local), mode) in locals.into_iter().zip(modes) {
+        let Some(Held { name, data }) = local.held else {
+            continue;
+        };
+        visitor
+            .visit(&mut ZipEntry {
+                raw_name: &local.name,
+                name: name.as_deref(),
+                entry_type: if is_symlink(mode) {
+                    ZipEntryType::Symlink
+                } else {
+                    ZipEntryType::Regular
+                },
+                content: &mut Cursor::new(data),
+                read: 0,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Read every entry from its local file header, verifying its CRC32 and
+/// sizes against the header or its data descriptor.
+///
+/// Returns the entries by offset, and the offset of the central directory.
+async fn read_local_entries(
+    reader: &mut (impl AsyncBufRead + Unpin + Send),
+    visitor: &mut impl ZipVisitor,
+) -> Result<(Vec<(u64, Local)>, u64)> {
+    let mut locals = Vec::new();
+    let mut skipped = 0;
+    let mut held_size = 0;
+    let mut num_held = 0;
+
+    let mut zip = ZipFileReader::new(reader);
+    let cd_offset = loop {
+        // Reaching the central directory consumes the reader, so keep where
+        // it starts.
+        let offset = zip.offset();
+        let next = zip.next_with_entry().await;
+        let unsupported = matches!(
+            next,
+            Err(ZipError::CompressionNotSupported(_) | ZipError::FeatureNotSupported(_))
+        );
+        let next = next.map_err(zip_error).or_raise_else(|| {
+            if unsupported {
+                message!("the zip entry at offset {offset} uses a format not supported yet")
+            } else {
+                message!("cannot read the zip entry at offset {offset}")
+            }
+        })?;
+        let Some(mut entry) = next else {
+            break offset;
+        };
+
+        let header = entry.reader().entry();
+        let file_offset = header.file_offset();
+        let compression = header.compression().into();
+        let header_crc32 = header.crc32();
+        let header_size = header.uncompressed_size();
+        let header_compressed_size = header.compressed_size();
+        let data_descriptor = header.data_descriptor();
+        let raw_name = header.filename().as_bytes().to_vec();
+        let utf8_name = header.filename().as_str().ok().map(str::to_owned);
+        let name = String::from_utf8_lossy(&raw_name).into_owned();
+        let mut content = Content {
+            inner: entry.reader_mut(),
+            read: 0,
+            // What the entry may decompress to before it is known to be
+            // wrong.
+            limit: if data_descriptor {
+                u64::MAX
+            } else {
+                header_size
+            },
+        };
+
+        let mut held = None;
+        let mut streamed = false;
+        // How much of the entry was used, by the visitor or to hold it.
+        let used;
+        if raw_name.ends_with(b"/") {
+            if content.read(&mut [0]).await.into_exn()? != 0 {
+                bail!(message!("zip directory {name} has content"));
+            }
+            visitor
+                .visit(&mut ZipEntry {
+                    raw_name: &raw_name,
+                    name: utf8_name.as_deref(),
+                    entry_type: ZipEntryType::Directory,
+                    content: &mut content,
+                    read: 0,
+                })
+                .await?;
+            used = 0;
+        } else {
+            let mut head = Vec::with_capacity(MAX_LINK_TARGET as usize + 1);
+            (&mut content)
+                .take(MAX_LINK_TARGET + 1)
+                .read_to_end(&mut head)
+                .await
+                .into_exn()?;
+            if head.len() as u64 <= MAX_LINK_TARGET {
+                // It may be a symlink.
+                head.shrink_to_fit();
+                held_size += head.capacity() + utf8_name.as_ref().map_or(0, String::len);
+                // Bounded by count too, so that an archive of more files
+                // than are extracted fails right away, however small.
+                num_held += 1;
+                if num_held > ExtractDir::MAX_FILES.get() {
+                    bail!(TooManyFiles {
+                        limit: ExtractDir::MAX_FILES.get(),
+                    });
+                }
+                used = head.len() as u64;
+                held = Some(Held {
+                    name: utf8_name,
+                    data: head,
+                });
+            } else {
+                streamed = true;
+                let mut entry = ZipEntry {
+                    raw_name: &raw_name,
+                    name: utf8_name.as_deref(),
+                    entry_type: ZipEntryType::Regular,
+                    content: &mut Cursor::new(head).chain(&mut content),
+                    read: 0,
+                };
+                visitor.visit(&mut entry).await?;
+                used = entry.read;
+            }
+        }
+
+        let left = MAX_SKIPPED - skipped;
+        copy((&mut content).take(left + 1), &mut sink())
+            .await
+            .into_exn()?;
+        let unused = content.read - used;
+        if unused > left {
+            bail!(message!(
+                "zip entries decompress to more than {MAX_SKIPPED} bytes that are not extracted, at {name}"
+            ));
+        }
+        skipped += unused;
+        if content.read > content.limit {
+            bail!(message!(
+                "zip entry {name} is larger than its local file header says"
+            ));
+        }
+        let size = content.read;
+
+        let reader = entry.reader_mut();
+        let compressed_size = reader.bytes_read();
+        let crc32 = reader.compute_hash();
+
+        let (descriptor, next) = entry.done().await.map_err(zip_error)?;
+        zip = next;
+
+        let expected = match (data_descriptor, descriptor) {
+            (false, None) => (header_crc32, header_size, header_compressed_size),
+            (true, Some(descriptor)) => {
+                // With a data descriptor, the local header usually has zeros.
+                let agrees = |header: u64, actual: u64| header == 0 || header == actual;
+                if !agrees(header_crc32.into(), crc32.into())
+                    || !agrees(header_size, size)
+                    || !agrees(header_compressed_size, compressed_size)
+                {
+                    bail!(message!(
+                        "zip entry {name}: local file header disagrees with its data descriptor"
+                    ));
+                }
+                (
+                    descriptor.crc,
+                    descriptor.uncompressed_size,
+                    descriptor.compressed_size,
+                )
+            }
+            _ => bail!(message!(
+                "zip entry {name}: data descriptor flag disagrees with the archive"
+            )),
+        };
+        for (what, want, actual) in [
+            ("CRC32", expected.0.into(), crc32.into()),
+            ("size", expected.1, size),
+            ("compressed size", expected.2, compressed_size),
+        ] {
+            if want != actual {
+                bail!(message!(
+                    "zip entry {name}: {what} should be {want}, is {actual}"
+                ));
+            }
+        }
+
+        held_size += size_of::<(u64, Local)>() + raw_name.len();
+        if held_size > MAX_HELD {
+            bail!(message!(
+                "zip archive has more entries than can be kept until its central directory"
+            ));
+        }
+        locals.push((
+            file_offset,
+            Local {
+                name: raw_name,
+                compression,
+                crc32,
+                compressed_size,
+                uncompressed_size: size,
+                held,
+                streamed,
+            },
+        ));
+    };
+
+    Ok((locals, cd_offset))
+}
+
+/// Check the local entries against the central directory at `cd_offset`.
+async fn check_central_directory(
+    reader: &mut (impl AsyncBufRead + Unpin + Send),
+    cd_offset: u64,
+    locals: &[(u64, Local)],
+) -> Result<Vec<Option<u32>>> {
+    // The offsets only grow as the archive is read.
+    let mut by_offset: HashMap<_, _> = locals
+        .iter()
+        .enumerate()
+        .map(|(index, (offset, local))| (*offset, (index, local)))
+        .collect();
+    let mut modes = vec![None; locals.len()];
+
+    let mut num_entries = 0;
+    let mut cd = CentralDirectoryReader::new(reader, cd_offset);
+    loop {
+        match cd.next().await.map_err(zip_error)? {
+            Entry::CentralDirectoryEntry(entry) => {
+                num_entries += 1;
+                let cd_name = entry.filename().as_bytes();
+
+                let Some((index, local)) = by_offset.remove(&entry.file_offset()) else {
+                    bail!(message!(
+                        "zip central directory entry {} has no local file header",
+                        String::from_utf8_lossy(cd_name)
+                    ));
+                };
+                let name = String::from_utf8_lossy(&local.name);
+                if cd_name != local.name.as_slice() {
+                    bail!(message!(
+                        "zip entry is {name} in its local file header but {} in the central directory",
+                        String::from_utf8_lossy(cd_name)
+                    ));
+                }
+                for (what, in_cd, in_local) in [
+                    (
+                        "compression method",
+                        entry.compression_method().into(),
+                        local.compression.into(),
+                    ),
+                    ("CRC32", entry.crc32().into(), local.crc32.into()),
+                    ("size", entry.uncompressed_size(), local.uncompressed_size),
+                    (
+                        "compressed size",
+                        entry.compressed_size(),
+                        local.compressed_size,
+                    ),
+                ] {
+                    if in_cd != in_local {
+                        bail!(message!(
+                            "zip entry {name}: {what} is {in_cd} in the central directory but {in_local} in the entry"
+                        ));
+                    }
+                }
+
+                modes[index] = entry.unix_permissions();
+            }
+            Entry::EndOfCentralDirectoryRecord {
+                record, extensible, ..
+            } => {
+                if extensible {
+                    bail!(message!(
+                        "zip64 end of central directory record with extensible data"
+                    ));
+                }
+                if record.num_entries() != num_entries {
+                    bail!(message!(
+                        "zip end record lists {} entries but the central directory has {num_entries}",
+                        record.num_entries()
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some((_, local)) = by_offset.values().next() {
+        bail!(message!(
+            "zip local file header {} has no central directory entry",
+            String::from_utf8_lossy(&local.name)
+        ));
+    }
+
+    Ok(modes)
+}
