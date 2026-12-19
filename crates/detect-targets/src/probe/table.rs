@@ -7,7 +7,7 @@
 //! assembler and are committed as commented hex.
 
 use super::Probe;
-use super::elf::{Class, ElfSpec, Endian, RW_BIAS, write};
+use super::elf::{Class, ElfSpec, Endian};
 
 /// `mov eax, 231; xor edi, edi; syscall`
 const STUB_X86_64: &[u8] = &[0xb8, 0xe7, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05];
@@ -139,14 +139,23 @@ pub(super) const PROBES: &[Probe] = &[
     probe!("armv7-linux-androideabi", Elf32, Little, EM_ARM, EF_ARM_SF, "/system/bin/linker", STUB_ARM),
 ];
 
-// Synthesize every probe without glibc versions, with and without
-// `PT_INTERP`, at compile time: none of them can fail at run time.
-const _: () = {
+// The longest interpreter path and stub, which every probe's template
+// has room for.
+pub(super) const MAX_INTERP: usize = longest().0;
+pub(super) const MAX_STUB: usize = longest().1;
+
+const fn longest() -> (usize, usize) {
+    let (mut interp, mut stub) = (0, 0);
     let mut i = 0;
     while i < PROBES.len() {
         let spec = &PROBES[i].spec;
-        write(spec, true, &[], &mut [0; RW_BIAS]);
-        write(spec, false, &[], &mut [0; RW_BIAS]);
+        if spec.interp.len() > interp {
+            interp = spec.interp.len();
+        }
+        if spec.stub.len() > stub {
+            stub = spec.stub.len();
+        }
         i += 1;
     }
-};
+    (interp, stub)
+}
