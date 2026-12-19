@@ -30,12 +30,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use async_zip::base::read::{
-    cd::{CentralDirectoryReader, Entry},
-    stream::ZipFileReader,
+use async_zip::{
+    base::read::{
+        cd::{CentralDirectoryReader, Entry},
+        stream::ZipFileReader,
+    },
+    error::ZipError,
 };
 use binstalk_types::{
-    errors::{Result, bail},
+    errors::{Result, ResultExt, bail},
     message,
 };
 use futures_lite::{
@@ -46,7 +49,10 @@ use futures_lite::{
 use futures_util::io::AllowStdIo;
 use tracing::warn;
 
-use super::extract_fs::{EntryName, ExtractFs};
+use super::{
+    TooManyFiles,
+    extract_fs::{EntryName, ExtractDir, ExtractFs},
+};
 
 const MAX_LINK_TARGET: u64 = 4096;
 
@@ -219,13 +225,27 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
     let mut names = HashSet::new();
     let mut pending = 0;
     let mut skipped = 0;
+    let mut files = 0;
 
     let mut zip = ZipFileReader::new(reader);
     let cd_offset = loop {
         // Reaching the central directory consumes the reader, so keep where
         // it starts.
         let offset = zip.offset();
-        let Some(mut entry) = block_on(zip.next_with_entry())? else {
+        let next = block_on(zip.next_with_entry());
+        let unsupported = matches!(
+            next,
+            Err(ZipError::CompressionNotSupported(_) | ZipError::FeatureNotSupported(_))
+        );
+        let next = next.or_raise_else(|| {
+            if unsupported {
+                message!("the zip entry at offset {offset} uses a format not supported yet")
+            } else {
+                message!("cannot read the zip entry at offset {offset}")
+            }
+        })?;
+
+        let Some(mut entry) = next else {
             break offset;
         };
 
@@ -283,6 +303,14 @@ fn extract_local_entries<R: AsyncBufRead + Unpin>(
                 Output::Nothing
             }
             Some((name, false)) => {
+                // Checked here already, so that an archive of too many
+                // entries fails before they are all held.
+                files += 1;
+                if files > ExtractDir::MAX_FILES.get() {
+                    bail!(TooManyFiles {
+                        limit: ExtractDir::MAX_FILES.get(),
+                    });
+                }
                 if !names.insert(name.clone()) {
                     bail!(message!(
                         "zip archive has two entries named {}",
@@ -849,6 +877,15 @@ mod tests {
         }
     }
 
+    /// The error of extracting `zip`, with its causes.
+    fn extract_err(sb: &Sandbox, zip: &[u8]) -> String {
+        use binstalk_types::errors::FrameExt;
+
+        let err = sb.extract_raw(zip).unwrap_err();
+        sb.assert_out_is_empty();
+        err.display_chain().to_string()
+    }
+
     /// The offset of `field` in the first header with `signature`.
     fn field_offset(zip: &[u8], signature: &[u8; 4], field: usize) -> usize {
         zip.windows(4).position(|w| w == signature).unwrap() + field
@@ -861,9 +898,42 @@ mod tests {
         let at = field_offset(&zip, b"PK\x01\x02", 10);
         zip[at..at + 2].copy_from_slice(&8u16.to_le_bytes()); // deflate
 
-        let sb = Sandbox::new();
-        assert!(sb.extract_raw(&zip).is_err());
-        sb.assert_out_is_empty();
+        let err = extract_err(&Sandbox::new(), &zip);
+        assert!(
+            err.contains("compression method is 8 in the central directory but 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unsupported_formats_say_so() {
+        let mut zip = build_zip(&[TestEntry::file("a.txt", b"a")]);
+        let at = field_offset(&zip, b"PK\x03\x04", 8);
+        zip[at..at + 2].copy_from_slice(&14u16.to_le_bytes()); // LZMA
+
+        let err = extract_err(&Sandbox::new(), &zip);
+        assert!(
+            err.contains("zip entry at offset 0 uses a format not supported yet"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn too_many_files_fail_while_streaming() {
+        use binstalk_types::errors::FrameExt;
+
+        let entries: Vec<_> = (0..=ExtractDir::MAX_FILES.get())
+            .map(|n| TestEntry::file(&n.to_string(), b""))
+            .collect();
+        let mut zip = build_zip(&entries);
+        // Cut off before the central directory: the limit is hit first.
+        zip.truncate(field_offset(&zip, b"PK\x01\x02", 0));
+
+        let err = Sandbox::new().extract_raw(&zip).unwrap_err();
+        assert!(
+            matches!(err.find::<TooManyFiles>(), Some(TooManyFiles { limit }) if *limit == ExtractDir::MAX_FILES.get()),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -872,9 +942,11 @@ mod tests {
         let at = field_offset(&zip, b"PK\x03\x04", 22);
         zip[at..at + 4].copy_from_slice(&10u32.to_le_bytes());
 
-        let sb = Sandbox::new();
-        assert!(sb.extract_raw(&zip).is_err());
-        sb.assert_out_is_empty();
+        let err = extract_err(&Sandbox::new(), &zip);
+        assert!(
+            err.contains("zip entry big is larger than its local file header says"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -891,13 +963,15 @@ mod tests {
             .unwrap();
         assert_eq!(read(&files, "ok"), b"ok");
 
+        let zip = build_zip(&[
+            TestEntry::file("../a", &data),
+            TestEntry::file("../b", &data),
+            TestEntry::file("../c", b"x"),
+        ]);
+        let err = extract_err(&Sandbox::new(), &zip);
         assert!(
-            sb.extract(&[
-                TestEntry::file("../a", &data),
-                TestEntry::file("../b", &data),
-                TestEntry::file("../c", b"x"),
-            ])
-            .is_err()
+            err.contains("zip entries that are not extracted decompress to more than"),
+            "{err}"
         );
     }
 
