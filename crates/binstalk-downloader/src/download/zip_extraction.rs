@@ -1,13 +1,4 @@
-//! Streaming zip extraction, backed by Astral's hardened fork of `async_zip`.
-//!
-//! Entries are extracted from their local file headers while the archive is
-//! still being downloaded. Once the central directory is reached, every entry
-//! is reconciled against it, the way uv does since CVE-2025-54368: names,
-//! compression method, CRC32 and sizes must agree, every local file header must have a central
-//! directory entry and vice versa, the entry count must match, and nothing may
-//! follow the archive (`async_zip` also rejects zip-in-comment and a central
-//! directory not bound to the end record). Any disagreement is an error, and
-//! the caller drops what was extracted.
+//! Extract a zip archive as it is downloaded, read by [`read_zip`].
 //!
 //! Since zip implementations disagree on which of two entries with the same
 //! name wins, such archives are rejected too.
@@ -19,36 +10,26 @@
 //!
 //! Entries that are not extracted, such as ones named outside the extraction
 //! dir, are still read to check them, up to [`MAX_SKIPPED`] bytes in all.
-//!
-//! The archive is parsed and decompressed in async code as it is downloaded,
-//! and written by an [`AsyncFs`] on a blocking thread.
 
 use std::{
-    collections::{HashMap, HashSet},
-    io,
+    collections::HashSet,
+    future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    task::{Context, Poll},
 };
 
-use async_zip::{
-    base::read::{
-        cd::{CentralDirectoryReader, Entry},
-        stream::ZipFileReader,
-    },
-    error::ZipError,
-};
 use binstalk_types::{
-    errors::{Error, Exn, IntoExn, Result, ResultExt, bail, from_io},
+    errors::{IntoExn, Result, bail},
     message,
 };
-use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor};
+use futures_util::io::{AsyncBufRead, AsyncReadExt, Cursor};
 use tracing::warn;
 
 use super::{
     TooManyFiles,
     async_fs::AsyncFs,
     extract_fs::{EntryName, ExtractDir, ExtractFs},
+    zip_reader::{ZipEntry, ZipVisitor, read_zip},
 };
 
 const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
@@ -75,264 +56,84 @@ const MAX_SKIPPED: u64 = if cfg!(test) {
 const S_IFMT: u32 = 0o170_000;
 const S_IFLNK: u32 = 0o120_000;
 
-/// Where the streaming pass put a local entry.
+/// What became of an entry as it arrived.
 enum Output {
     /// Skipped, or a directory.
     Nothing,
     /// Extracted as a regular file.
-    Written,
+    Written(EntryName),
     /// Held until the central directory tells whether it is a symlink.
     Pending(EntryName, Vec<u8>),
 }
 
-/// What the streaming pass computed for one local file header.
-struct LocalEntry {
-    name: Vec<u8>,
-    compression: u16,
-    crc32: u32,
-    compressed_size: u64,
-    uncompressed_size: u64,
-    output: Output,
+/// Extracts each entry as it arrives.
+struct Extractor<'f, F> {
+    fs: &'f mut AsyncFs<F>,
+    names: HashSet<EntryName>,
+    files: u32,
+    pending: usize,
+    skipped: u64,
 }
 
-/// Reads an entry, counting the bytes read, and ending after one byte more
-/// than `limit`.
-struct Counted<R> {
-    reader: R,
-    read: u64,
-    limit: u64,
-}
+impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
+    type Output = Output;
 
-impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let left = self.limit.saturating_add(1) - self.read;
-        let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let n = std::task::ready!(Pin::new(&mut self.reader).poll_read(cx, &mut buf[..len]))?;
-        self.read += n as u64;
-        Poll::Ready(Ok(n))
+    fn visit<'a>(
+        &'a mut self,
+        entry: &'a mut ZipEntry<'_>,
+    ) -> Pin<Box<dyn Future<Output = Result<Output>> + Send + 'a>> {
+        Box::pin(self.extract(entry))
     }
 }
 
-/// An error of `async_zip`, with an error of the download it read from
-/// recovered.
-fn zip_error(err: ZipError) -> Error {
-    match err {
-        ZipError::UpstreamReadError(err) => from_io(err),
-        err => Exn::new(err).into(),
-    }
-}
-
-/// Extract the zip archive `reader` streams into `fs`.
-pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
-    mut reader: impl AsyncBufRead + Unpin,
-    fs: &mut AsyncFs<F>,
-) -> Result<()> {
-    let (mut locals, cd_offset) = extract_local_entries(&mut reader, fs).await?;
-
-    let mut num_entries = 0;
-    let mut deferred = Vec::new();
-    let mut cd = CentralDirectoryReader::new(&mut reader, cd_offset);
-    loop {
-        match cd.next().await.map_err(zip_error)? {
-            Entry::CentralDirectoryEntry(entry) => {
-                num_entries += 1;
-                let cd_name = entry.filename().as_bytes();
-
-                let Some(local) = locals.remove(&entry.file_offset()) else {
-                    bail!(message!(
-                        "zip central directory entry {} has no local file header",
-                        String::from_utf8_lossy(cd_name)
-                    ));
-                };
-                let name = String::from_utf8_lossy(&local.name);
-                if cd_name != local.name.as_slice() {
-                    bail!(message!(
-                        "zip entry is {name} in its local file header but {} in the central directory",
-                        String::from_utf8_lossy(cd_name)
-                    ));
-                }
-                for (what, in_cd, in_local) in [
-                    (
-                        "compression method",
-                        entry.compression_method().into(),
-                        local.compression.into(),
-                    ),
-                    ("CRC32", entry.crc32().into(), local.crc32.into()),
-                    ("size", entry.uncompressed_size(), local.uncompressed_size),
-                    (
-                        "compressed size",
-                        entry.compressed_size(),
-                        local.compressed_size,
-                    ),
-                ] {
-                    if in_cd != in_local {
-                        bail!(message!(
-                            "zip entry {name}: {what} is {in_cd} in the central directory but {in_local} in the entry"
-                        ));
-                    }
-                }
-
-                let is_symlink = entry
-                    .unix_permissions()
-                    .is_some_and(|mode| mode & S_IFMT == S_IFLNK);
-                match local.output {
-                    Output::Written if is_symlink => {
-                        bail!(message!("zip symlink {name} has a target that is too long"))
-                    }
-                    Output::Pending(name, data) => deferred.push((name, data, is_symlink)),
-                    Output::Nothing | Output::Written => (),
-                }
-            }
-            Entry::EndOfCentralDirectoryRecord {
-                record, extensible, ..
-            } => {
-                if extensible {
-                    bail!(message!(
-                        "zip64 end of central directory record with extensible data"
-                    ));
-                }
-                if record.num_entries() != num_entries {
-                    bail!(message!(
-                        "zip end record lists {} entries but the central directory has {num_entries}",
-                        record.num_entries()
-                    ));
-                }
-                break;
-            }
-        }
-    }
-
-    if let Some(local) = locals.values().next() {
-        bail!(message!(
-            "zip local file header {} has no central directory entry",
-            String::from_utf8_lossy(&local.name)
-        ));
-    }
-
-    // The archive is valid, now extract what had to wait for it.
-    for (name, data, is_symlink) in deferred {
-        if !is_symlink {
-            fs.write_file(name, Cursor::new(data)).await?;
-        } else if let Some(target) = path_from_bytes(data) {
-            if let Some(target) = name.resolve(&target) {
-                fs.symlink(name, target).await?;
-            }
-        } else {
-            warn!(
-                "Skip zip symlink {} with invalid target",
-                name.as_path().display()
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// Extract every entry from its local file header, verifying its CRC32 and
-/// sizes against the header or its data descriptor.
-///
-/// Returns the entries by offset, and the offset of the central directory.
-async fn extract_local_entries<R: AsyncBufRead + Unpin, F: ExtractFs + Send + 'static>(
-    reader: &mut R,
-    fs: &mut AsyncFs<F>,
-) -> Result<(HashMap<u64, LocalEntry>, u64)> {
-    let mut locals = HashMap::new();
-    let mut names = HashSet::new();
-    let mut pending = 0;
-    let mut skipped = 0;
-    let mut files = 0;
-
-    let mut zip = ZipFileReader::new(reader);
-    let cd_offset = loop {
-        // Reaching the central directory consumes the reader, so keep where
-        // it starts.
-        let offset = zip.offset();
-        let next = zip.next_with_entry().await;
-        let unsupported = matches!(
-            next,
-            Err(ZipError::CompressionNotSupported(_) | ZipError::FeatureNotSupported(_))
-        );
-        let next = next.map_err(zip_error).or_raise_else(|| {
-            if unsupported {
-                message!("the zip entry at offset {offset} uses a format not supported yet")
-            } else {
-                message!("cannot read the zip entry at offset {offset}")
-            }
-        })?;
-
-        let Some(mut entry) = next else {
-            break offset;
-        };
-
-        let header = entry.reader().entry();
-        let file_offset = header.file_offset();
-        let raw_name = header.filename().as_bytes().to_vec();
-        let compression = header.compression().into();
-        let header_crc32 = header.crc32();
-        let header_size = header.uncompressed_size();
-        let header_compressed_size = header.compressed_size();
-        let data_descriptor = header.data_descriptor();
-        let name = match header.filename().as_str() {
-            Ok(name) => EntryName::new(Path::new(name)).map(|n| (n, name.ends_with('/'))),
-            Err(_) => {
+impl<F: ExtractFs + Send + 'static> Extractor<'_, F> {
+    async fn extract(&mut self, entry: &mut ZipEntry<'_>) -> Result<Output> {
+        let name = match entry.name() {
+            Some(name) => EntryName::new(Path::new(name)).map(|n| (n, name.ends_with('/'))),
+            None => {
                 warn!(
                     "Skip zip entry {} with a non-UTF-8 name, report to packager please",
-                    String::from_utf8_lossy(&raw_name)
+                    entry.display_name()
                 );
                 None
             }
         };
-        // What the entry may decompress to before it is known to be wrong.
-        let limit = if data_descriptor {
-            u64::MAX
-        } else {
-            header_size
-        };
 
-        let mut content = Counted {
-            reader: entry.reader_mut(),
-            read: 0,
-            limit,
-        };
-        let output = match name {
+        match name {
             None => {
-                content.limit = limit.min(MAX_SKIPPED - skipped);
-                futures_util::io::copy(&mut content, &mut futures_util::io::sink())
+                let left = MAX_SKIPPED - self.skipped;
+                futures_util::io::copy((&mut *entry).take(left + 1), &mut futures_util::io::sink())
                     .await
                     .into_exn()?;
-                if content.read > content.limit && content.limit < limit {
+                if entry.bytes_read() > left {
                     bail!(message!(
                         "zip entries that are not extracted decompress to more than {MAX_SKIPPED} bytes, at {}",
-                        String::from_utf8_lossy(&raw_name)
+                        entry.display_name()
                     ));
                 }
-                skipped += content.read;
-                Output::Nothing
+                self.skipped += entry.bytes_read();
+                Ok(Output::Nothing)
             }
             Some((name, true)) => {
-                if content.read(&mut [0]).await.into_exn()? != 0 {
+                if entry.read(&mut [0]).await.into_exn()? != 0 {
                     bail!(message!(
                         "zip directory {} has content",
                         name.as_path().display()
                     ));
                 }
-                fs.create_dir(name).await?;
-                Output::Nothing
+                self.fs.create_dir(name).await?;
+                Ok(Output::Nothing)
             }
             Some((name, false)) => {
                 // Checked here already, so that an archive of too many
                 // entries fails before they are all held.
-                files += 1;
-                if files > ExtractDir::MAX_FILES.get() {
+                self.files += 1;
+                if self.files > ExtractDir::MAX_FILES.get() {
                     bail!(TooManyFiles {
                         limit: ExtractDir::MAX_FILES.get(),
                     });
                 }
-                if !names.insert(name.clone()) {
+                if !self.names.insert(name.clone()) {
                     bail!(message!(
                         "zip archive has two entries named {}",
                         name.as_path().display()
@@ -340,94 +141,73 @@ async fn extract_local_entries<R: AsyncBufRead + Unpin, F: ExtractFs + Send + 's
                 }
 
                 let mut head = Vec::with_capacity(MAX_LINK_TARGET as usize + 1);
-                (&mut content)
+                (&mut *entry)
                     .take(MAX_LINK_TARGET + 1)
                     .read_to_end(&mut head)
                     .await
                     .into_exn()?;
                 if head.len() as u64 <= MAX_LINK_TARGET {
                     head.shrink_to_fit();
-                    pending += head.capacity() + name.as_path().as_os_str().len();
-                    if pending > MAX_PENDING {
+                    self.pending += head.capacity() + name.as_path().as_os_str().len();
+                    if self.pending > MAX_PENDING {
                         bail!(message!(
                             "zip archive has more small entries than can be held until its central directory"
                         ));
                     }
-                    Output::Pending(name, head)
+                    Ok(Output::Pending(name, head))
                 } else {
-                    fs.write_file(name, Cursor::new(head).chain(&mut content))
+                    self.fs
+                        .write_file(name.clone(), Cursor::new(head).chain(entry))
                         .await?;
-                    Output::Written
+                    Ok(Output::Written(name))
                 }
             }
-        };
-
-        let size = content.read;
-        if size > limit {
-            bail!(message!(
-                "zip entry {} is larger than its local file header says",
-                String::from_utf8_lossy(&raw_name)
-            ));
         }
-        let reader = entry.reader_mut();
-        let compressed_size = reader.bytes_read();
-        let crc32 = reader.compute_hash();
+    }
+}
 
-        let (descriptor, next) = entry.skip().await.map_err(zip_error)?;
-        zip = next;
-
-        let name = String::from_utf8_lossy(&raw_name);
-        let expected = match (data_descriptor, descriptor) {
-            (false, None) => (header_crc32, header_size, header_compressed_size),
-            (true, Some(descriptor)) => {
-                // With a data descriptor, the local header usually has zeros.
-                let agrees = |header: u64, actual: u64| header == 0 || header == actual;
-                if !agrees(header_crc32.into(), crc32.into())
-                    || !agrees(header_size, size)
-                    || !agrees(header_compressed_size, compressed_size)
-                {
-                    bail!(message!(
-                        "zip entry {name}: local file header disagrees with its data descriptor"
-                    ));
-                }
-                (
-                    descriptor.crc,
-                    descriptor.uncompressed_size,
-                    descriptor.compressed_size,
-                )
-            }
-            _ => bail!(message!(
-                "zip entry {name}: data descriptor flag disagrees with the archive"
-            )),
-        };
-        for (what, want, actual) in [
-            ("CRC32", expected.0.into(), crc32.into()),
-            ("size", expected.1, size),
-            ("compressed size", expected.2, compressed_size),
-        ] {
-            if want != actual {
-                bail!(message!(
-                    "zip entry {name}: {what} should be {want}, is {actual}"
-                ));
-            }
-        }
-
-        let local = LocalEntry {
-            name: raw_name,
-            compression,
-            crc32,
-            compressed_size,
-            uncompressed_size: size,
-            output,
-        };
-        if locals.insert(file_offset, local).is_some() {
-            bail!(message!(
-                "zip archive has two local file headers at {file_offset}"
-            ));
-        }
+/// Extract the zip archive `reader` streams into `fs`.
+pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
+    reader: impl AsyncBufRead + Unpin + Send,
+    fs: &mut AsyncFs<F>,
+) -> Result<()> {
+    let mut extractor = Extractor {
+        fs,
+        names: HashSet::new(),
+        files: 0,
+        pending: 0,
+        skipped: 0,
     };
+    let entries = read_zip(reader, &mut extractor).await?;
+    let fs = extractor.fs;
 
-    Ok((locals, cd_offset))
+    // The archive is valid, now extract what had to wait for it.
+    for entry in entries {
+        let is_symlink = entry.unix_mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
+        match entry.output {
+            Output::Written(name) if is_symlink => bail!(message!(
+                "zip symlink {} has a target that is too long",
+                name.as_path().display()
+            )),
+            Output::Pending(name, data) if !is_symlink => {
+                fs.write_file(name, Cursor::new(data)).await?;
+            }
+            Output::Pending(name, data) => match path_from_bytes(data) {
+                Some(target) => {
+                    if let Some(target) = name.resolve(&target) {
+                        fs.symlink(name, target).await?;
+                    }
+                }
+                None => warn!(
+                    "Skip zip symlink {} with invalid target",
+                    name.as_path().display()
+                ),
+            },
+            Output::Nothing | Output::Written(_) => (),
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1044,7 +824,7 @@ mod tests {
         // The download fails halfway through the file.
         let chunks = [
             Ok(bytes::Bytes::copy_from_slice(&zip[..50_000])),
-            Err(Exn::new(message!("connection reset")).into()),
+            Err(binstalk_types::errors::Exn::new(message!("connection reset")).into()),
         ];
         let err = tokio::runtime::Builder::new_current_thread()
             .build()

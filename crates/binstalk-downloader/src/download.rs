@@ -29,6 +29,7 @@ mod extracted_files;
 pub use extracted_files::ExtractedFiles;
 
 mod zip_extraction;
+mod zip_reader;
 
 mod async_fs;
 
