@@ -188,7 +188,7 @@ cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
     } else if (macos-lld-build / target-arch) == "true/arm64" { " -fno-lto"
     } else if macos-lld-build != "" { " -flto"
     } else { "" }
-cflags := if windows-lld-build != "" { "-flto"
+cflags := if windows-lld-build != "" { "-flto /clang:-Oz"
     } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld }
 cc := if glibc-sysroot-build != "" { "clang"
     } else if windows-lld-build != "" { "clang-cl"

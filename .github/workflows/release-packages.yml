@@ -48,20 +48,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { o: macos-latest, t: x86_64-apple-darwin, e: true }
-          - { o: macos-latest, t: aarch64-apple-darwin }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
           - { o: windows-latest, t: x86_64-pc-windows-msvc }
           - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
-          - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
     runs-on: ${{ matrix.o }}
