@@ -12,7 +12,7 @@ use crate::utils::asyncify;
 /// How much of a file is handed to the blocking thread at a time.
 const CHUNK: usize = 1 << 16; // 64 KiB
 
-/// How much file content may be queued before it is written.
+/// How much memory queued operations may take before they are run.
 const MAX_QUEUED: usize = 1 << 20; // 1 MiB
 
 /// An [`ExtractFs`] whose operations run on a blocking thread, so that an
@@ -20,14 +20,14 @@ const MAX_QUEUED: usize = 1 << 20; // 1 MiB
 /// downloaded.
 ///
 /// Operations that need no more than what is in memory are queued, and run
-/// together with the next file that is streamed in, or by
-/// [`into_inner`](Self::into_inner), so that an archive of many small entries
+/// together with the next file that is streamed in, once they take more
+/// than [`MAX_QUEUED`], or by [`into_inner`](Self::into_inner), so that an archive of many small entries
 /// does not take a blocking task each.
 pub(super) struct AsyncFs<F> {
     /// Taken while an operation runs.
     fs: Option<F>,
     queue: Vec<Queued>,
-    /// The bytes of the files queued.
+    /// The memory taken by the operations queued.
     queued: usize,
     /// Buffers handed back by the blocking thread, for the next file.
     bufs: Vec<Box<[u8]>>,
@@ -40,6 +40,17 @@ enum Queued {
 }
 
 impl Queued {
+    /// The memory taken by this operation.
+    fn size(&self) -> usize {
+        let len = |name: &EntryName| name.as_path().as_os_str().len();
+        size_of::<Self>()
+            + match self {
+                Self::Dir(name) => len(name),
+                Self::Symlink(name, target) => len(name) + len(target),
+                Self::File(name, data) => len(name) + data.capacity(),
+            }
+    }
+
     fn run(self, fs: &mut impl ExtractFs) -> io::Result<()> {
         match self {
             Self::Dir(name) => fs.create_dir(&name),
@@ -88,22 +99,27 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
         res.into_exn()
     }
 
-    pub(super) fn create_dir(&mut self, name: EntryName) {
-        self.queue.push(Queued::Dir(name));
-    }
-
-    pub(super) fn symlink(&mut self, name: EntryName, target: EntryName) {
-        self.queue.push(Queued::Symlink(name, target));
-    }
-
-    /// Write `data` as the file `name`.
-    pub(super) async fn write_data(&mut self, name: EntryName, data: Vec<u8>) -> Result<()> {
-        self.queued += data.len();
-        self.queue.push(Queued::File(name, data));
+    /// Queue `op`, and run the queue once it takes more than [`MAX_QUEUED`].
+    async fn queue(&mut self, op: Queued) -> Result<()> {
+        self.queued += op.size();
+        self.queue.push(op);
         if self.queued > MAX_QUEUED {
             self.run(|_| Ok(())).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn create_dir(&mut self, name: EntryName) -> Result<()> {
+        self.queue(Queued::Dir(name)).await
+    }
+
+    pub(super) async fn symlink(&mut self, name: EntryName, target: EntryName) -> Result<()> {
+        self.queue(Queued::Symlink(name, target)).await
+    }
+
+    /// Write `data` as the file `name`.
+    pub(super) async fn write_data(&mut self, name: EntryName, data: Vec<u8>) -> Result<()> {
+        self.queue(Queued::File(name, data)).await
     }
 
     /// Write `content` as the file `name`, after what is queued.
@@ -163,10 +179,13 @@ impl<F: ExtractFs + Send + 'static> AsyncFs<F> {
             tokio::pin!(writer, reader);
             tokio::select! {
                 read = &mut reader => {
+                    // The writer still has the fs, so it has to finish before
+                    // returning, which it does since the reading stopped.
+                    let written = writer.await;
                     // Whatever stopped the reading is what failed, rather
                     // than the file it cut short.
                     read.into_exn()?;
-                    writer.await?;
+                    written?;
                 }
                 // Without waiting for more of a download that may be stalled.
                 written = &mut writer => {
@@ -231,5 +250,76 @@ impl Read for Chunks {
 impl Drop for Chunks {
     fn drop(&mut self) {
         self.give_back();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::Path,
+        pin::Pin,
+        task::{Context, Poll},
+        thread::sleep,
+        time::Duration,
+    };
+
+    use super::*;
+
+    /// Counts what it did, slowly.
+    #[derive(Default)]
+    struct SlowFs(usize);
+
+    impl ExtractFs for SlowFs {
+        fn create_dir(&mut self, _: &EntryName) -> io::Result<()> {
+            sleep(Duration::from_millis(1));
+            self.0 += 1;
+            Ok(())
+        }
+
+        fn write_file(&mut self, _: &EntryName, content: &mut dyn Read) -> io::Result<()> {
+            io::copy(content, &mut io::sink())?;
+            sleep(Duration::from_millis(100));
+            self.0 += 1;
+            Ok(())
+        }
+
+        fn symlink(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn hard_link(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    /// Gives one chunk, then fails.
+    struct Failing(bool);
+
+    impl AsyncRead for Failing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            if std::mem::replace(&mut self.0, true) {
+                Poll::Ready(Err(io::Error::other("download failed")))
+            } else {
+                buf.fill(0);
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_download_waits_for_the_fs() {
+        let name = |n: &str| EntryName::new(Path::new(n)).unwrap();
+        let mut fs = AsyncFs::new(SlowFs::default());
+        for i in 0..100 {
+            fs.create_dir(name(&format!("d{i}"))).await.unwrap();
+        }
+        let err = fs.write_file(name("f"), Failing(false)).await.unwrap_err();
+        assert!(err.to_string().contains("download failed"), "{err}");
+        // The fs is back, with everything before the file done.
+        assert_eq!(fs.into_inner().await.unwrap().0, 101);
     }
 }

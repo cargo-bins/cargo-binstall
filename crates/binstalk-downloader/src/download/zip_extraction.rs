@@ -121,7 +121,7 @@ impl<F: ExtractFs + Send + 'static> Extractor<'_, F> {
                         name.as_path().display()
                     ));
                 }
-                self.fs.create_dir(name);
+                self.fs.create_dir(name).await?;
                 Ok(Output::Nothing)
             }
             Some((name, false)) => {
@@ -203,7 +203,7 @@ pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
             Output::Pending(name, data) => match path_from_bytes(data) {
                 Some(target) => {
                     if let Some(target) = name.resolve(&target) {
-                        fs.symlink(name, target);
+                        fs.symlink(name, target).await?;
                     }
                 }
                 None => warn!(
