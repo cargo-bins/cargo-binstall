@@ -37,6 +37,125 @@ pub fn load_manifest_from_workspace<Metadata: DeserializeOwned>(
     inner(workspace_path.as_ref(), crate_name.as_ref())
 }
 
+/// Turn a manifest parsed with the catch-all [`cargo_toml::Value`] metadata
+/// into one with typed `Metadata`.
+///
+/// `cargo_toml` always parses the workspace root as `Manifest<Value>`, so
+/// parsing every manifest that way and converting only the two metadata
+/// tables compiles the manifest deserializer once instead of once per
+/// metadata type.
+#[allow(deprecated)] // `replace`
+pub fn with_metadata<Metadata: DeserializeOwned>(
+    manifest: Manifest,
+) -> Result<Manifest<Metadata>, CargoTomlError> {
+    fn convert<Metadata: DeserializeOwned>(
+        value: Option<cargo_toml::Value>,
+        table: &str,
+    ) -> Result<Option<Metadata>, CargoTomlError> {
+        value
+            .map(|value| value.try_into())
+            .transpose()
+            .map_err(|err| {
+                // A `Value` has no spans, so name the table the key path
+                // in `err` starts from.
+                let err = serde::de::Error::custom(format_args!("invalid `{table}`: {err}"));
+                CargoTomlError::Parse(Box::new(err))
+            })
+    }
+
+    let Manifest {
+        package,
+        workspace,
+        dependencies,
+        dev_dependencies,
+        build_dependencies,
+        target,
+        features,
+        replace,
+        patch,
+        lib,
+        profile,
+        badges,
+        bin,
+        bench,
+        test,
+        example,
+        lints,
+    } = manifest;
+
+    let package = match package {
+        Some(old) => {
+            // `Package` is `#[non_exhaustive]`, so start from `Package::new`.
+            // A field added to it in a later cargo_toml would keep its default
+            // here, so when bumping cargo_toml, add new `[package]` keys to
+            // `test_with_metadata_keeps_every_field`.
+            let mut package = cargo_toml::Package::new(old.name, cargo_toml::SemVer::new(0, 0, 0));
+            package.version = old.version;
+            package.edition = old.edition;
+            package.rust_version = old.rust_version;
+            package.build = old.build;
+            package.workspace = old.workspace;
+            package.authors = old.authors;
+            package.links = old.links;
+            package.description = old.description;
+            package.homepage = old.homepage;
+            package.documentation = old.documentation;
+            package.readme = old.readme;
+            package.keywords = old.keywords;
+            package.categories = old.categories;
+            package.exclude = old.exclude;
+            package.include = old.include;
+            package.license = old.license;
+            package.license_file = old.license_file;
+            package.repository = old.repository;
+            package.default_run = old.default_run;
+            package.autobins = old.autobins;
+            package.autolib = old.autolib;
+            package.autoexamples = old.autoexamples;
+            package.autotests = old.autotests;
+            package.autobenches = old.autobenches;
+            package.publish = old.publish;
+            package.resolver = old.resolver;
+            package.metadata = convert(old.metadata, "package.metadata")?;
+            Some(package)
+        }
+        None => None,
+    };
+    let workspace = match workspace {
+        Some(w) => Some(cargo_toml::Workspace {
+            members: w.members,
+            default_members: w.default_members,
+            package: w.package,
+            exclude: w.exclude,
+            metadata: convert(w.metadata, "workspace.metadata")?,
+            resolver: w.resolver,
+            dependencies: w.dependencies,
+            lints: w.lints,
+        }),
+        None => None,
+    };
+
+    Ok(Manifest {
+        package,
+        workspace,
+        dependencies,
+        dev_dependencies,
+        build_dependencies,
+        target,
+        features,
+        replace,
+        patch,
+        lib,
+        profile,
+        badges,
+        bin,
+        bench,
+        test,
+        example,
+        lints,
+    })
+}
+
 #[derive(Debug, ThisError)]
 #[error("Failed to load {crate_name} from {}", workspace_path.display())]
 pub struct Error {
@@ -84,7 +203,7 @@ fn load_manifest_from_workspace_inner<Metadata: DeserializeOwned>(
     let mut manifest_paths = vec![manifest_path];
 
     while let Some(manifest_path) = manifest_paths.pop() {
-        let manifest = Manifest::<Metadata>::from_path_with_metadata(&manifest_path)?;
+        let manifest = Manifest::from_path(&manifest_path)?;
 
         let name = manifest.package.as_ref().map(|p| &*p.name);
         debug!(
@@ -94,7 +213,7 @@ fn load_manifest_from_workspace_inner<Metadata: DeserializeOwned>(
         );
 
         if name == Some(crate_name) {
-            return Ok(manifest);
+            return Ok(with_metadata(manifest)?);
         }
 
         let Some(ws) = manifest.workspace else {
@@ -285,6 +404,87 @@ fn push_subdirs(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_with_metadata() {
+        type Meta = std::collections::BTreeMap<String, u32>;
+
+        let manifest = Manifest::from_str(
+            r#"
+            [package]
+            name = "a"
+            version = "1.2.3"
+            metadata = { n = 1 }
+
+            [workspace.metadata]
+            n = 2
+            "#,
+        )
+        .unwrap();
+        let manifest = with_metadata::<Meta>(manifest).unwrap();
+        let package = manifest.package.unwrap();
+        assert_eq!(package.name, "a");
+        assert_eq!(package.version.get().unwrap().to_string(), "1.2.3");
+        assert_eq!(package.metadata, Some(Meta::from([("n".into(), 1)])));
+        let workspace = manifest.workspace.unwrap();
+        assert_eq!(workspace.metadata, Some(Meta::from([("n".into(), 2)])));
+
+        let manifest =
+            Manifest::from_str(r#"package = { name = "a", metadata = { n = "x" } }"#).unwrap();
+        let Err(CargoTomlError::Parse(err)) = with_metadata::<Meta>(manifest) else {
+            panic!("expected a parse error");
+        };
+        let err = err.to_string();
+        assert!(err.starts_with("invalid `package.metadata`: "), "{err}");
+        assert!(err.contains("in `n`"), "{err}");
+    }
+
+    #[test]
+    fn test_with_metadata_keeps_every_field() {
+        // Every `[package]` key, none left at its default.
+        let manifest = Manifest::from_str(
+            r#"
+            [package]
+            name = "a"
+            version = "1.2.3"
+            edition = "2024"
+            rust-version = "1.80"
+            build = "build2.rs"
+            workspace = "../ws"
+            authors = ["A"]
+            links = "z"
+            description = "d"
+            homepage = "https://h"
+            documentation = "https://d"
+            readme = "R.md"
+            keywords = ["k"]
+            categories = ["c"]
+            exclude = ["e"]
+            include = ["i"]
+            license = "MIT"
+            license-file = "L"
+            repository = "https://r"
+            default-run = "b"
+            autobins = false
+            autolib = false
+            autoexamples = false
+            autotests = false
+            autobenches = false
+            publish = false
+            resolver = "2"
+            metadata = { n = 1 }
+
+            [workspace]
+            members = ["m"]
+            metadata = { n = 2 }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_metadata::<cargo_toml::Value>(manifest.clone()).unwrap(),
+            manifest
+        );
+    }
 
     #[test]
     fn test_load() {
