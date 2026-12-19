@@ -21,6 +21,17 @@ updates:
       day: "saturday"
     cooldown:
       default-days: 7
+    # These track the version another dependency uses, so they can only move
+    # with it (see crates/binstalk-fetchers/Cargo.toml): digest and rand
+    # follow pgp, der follows sigstore-crypto. Cargo 0.x bumps count as
+    # minor, so ignore minor and major ones; patch updates still come in.
+    ignore:
+      - dependency-name: "der"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "digest"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "rand"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       deps:
         patterns:
