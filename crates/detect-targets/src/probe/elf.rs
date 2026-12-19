@@ -444,14 +444,15 @@ impl Writer<'_> {
         e_ident[EI_CLASS] = spec.class as u8;
         e_ident[EI_DATA] = spec.endian as u8;
         e_ident[EI_VERSION] = EV_CURRENT;
-        match self.class {
-            Class::Elf32 => self.bytes(bytes_of(&header32::Header {
+        per_class!(
+            self,
+            header::Header {
                 e_ident,
                 e_type: e.u16(ET_DYN),
                 e_machine: e.u16(spec.e_machine),
                 e_version: e.u32(EV_CURRENT as u32),
-                e_entry: e.u32(l.stub as u32),
-                e_phoff: e.u32(l.phoff as u32),
+                e_entry: word(e, l.stub),
+                e_phoff: word(e, l.phoff),
                 e_shoff: 0, // no section headers
                 e_flags: e.u32(spec.e_flags),
                 e_ehsize: e.u16(l.ehsize as u16),
@@ -460,24 +461,8 @@ impl Writer<'_> {
                 e_shentsize: 0,
                 e_shnum: 0,
                 e_shstrndx: 0,
-            })),
-            Class::Elf64 => self.bytes(bytes_of(&header64::Header {
-                e_ident,
-                e_type: e.u16(ET_DYN),
-                e_machine: e.u16(spec.e_machine),
-                e_version: e.u32(EV_CURRENT as u32),
-                e_entry: e.u64(l.stub as u64),
-                e_phoff: e.u64(l.phoff as u64),
-                e_shoff: 0, // no section headers
-                e_flags: e.u32(spec.e_flags),
-                e_ehsize: e.u16(l.ehsize as u16),
-                e_phentsize: e.u16(l.phentsize as u16),
-                e_phnum: e.u16(l.phnum as u16),
-                e_shentsize: 0,
-                e_shnum: 0,
-                e_shstrndx: 0,
-            })),
-        }
+            }
+        );
     }
 
     /// An `Elf_Phdr` of a segment whose size in memory equals its size in
@@ -492,46 +477,68 @@ impl Writer<'_> {
         align: usize,
     ) {
         let e = self.endian;
-        let vaddr = bias + offset;
-        match self.class {
-            Class::Elf32 => self.bytes(bytes_of(&program_header32::ProgramHeader {
-                p_type: e.u32(p_type),
-                p_offset: e.u32(offset as u32),
-                p_vaddr: e.u32(vaddr as u32),
-                p_paddr: e.u32(vaddr as u32),
-                p_filesz: e.u32(size as u32),
-                p_memsz: e.u32(size as u32),
-                p_flags: e.u32(p_flags),
-                p_align: e.u32(align as u32),
-            })),
-            Class::Elf64 => self.bytes(bytes_of(&program_header64::ProgramHeader {
+        per_class!(
+            self,
+            program_header::ProgramHeader {
                 p_type: e.u32(p_type),
                 p_flags: e.u32(p_flags),
-                p_offset: e.u64(offset as u64),
-                p_vaddr: e.u64(vaddr as u64),
-                p_paddr: e.u64(vaddr as u64),
-                p_filesz: e.u64(size as u64),
-                p_memsz: e.u64(size as u64),
-                p_align: e.u64(align as u64),
-            })),
-        }
+                p_offset: word(e, offset),
+                p_vaddr: word(e, bias + offset),
+                p_paddr: word(e, bias + offset),
+                p_filesz: word(e, size),
+                p_memsz: word(e, size),
+                p_align: word(e, align),
+            }
+        );
     }
 
     /// An `Elf_Dyn`.
     const fn dyn_entry(&mut self, d_tag: u64, d_val: usize) {
         let e = self.endian;
-        match self.class {
-            Class::Elf32 => self.bytes(bytes_of(&dyn32::Dyn {
-                d_tag: e.u32(d_tag as u32),
-                d_val: e.u32(d_val as u32),
-            })),
-            Class::Elf64 => self.bytes(bytes_of(&dyn64::Dyn {
-                d_tag: e.u64(d_tag),
-                d_val: e.u64(d_val as u64),
-            })),
-        }
+        per_class!(
+            self,
+            dynamic::Dyn {
+                d_tag: word(e, d_tag as usize),
+                d_val: word(e, d_val),
+            }
+        );
     }
 }
+
+/// Write `$value`, an ELF structure of the writer's class, with `$w`.
+///
+/// `$value` names the class's goblin modules as `header`,
+/// `program_header` and `dynamic`, and gives class-sized fields (addresses,
+/// offsets, sizes and `Elf_Dyn` fields) with `word(endian, value)`.
+macro_rules! per_class {
+    ($w:expr, $value:expr) => {
+        match $w.class {
+            Class::Elf32 => {
+                #[allow(unused_imports)] // only one of them is named
+                use goblin::elf::{
+                    dynamic::dyn32 as dynamic, header::header32 as header,
+                    program_header::program_header32 as program_header,
+                };
+                const fn word(endian: Endian, value: usize) -> u32 {
+                    endian.u32(value as u32)
+                }
+                $w.bytes(bytes_of(&$value))
+            }
+            Class::Elf64 => {
+                #[allow(unused_imports)] // only one of them is named
+                use goblin::elf::{
+                    dynamic::dyn64 as dynamic, header::header64 as header,
+                    program_header::program_header64 as program_header,
+                };
+                const fn word(endian: Endian, value: usize) -> u64 {
+                    endian.u64(value as u64)
+                }
+                $w.bytes(bytes_of(&$value))
+            }
+        }
+    };
+}
+use per_class;
 
 /// The System V ABI `elf_hash` of a version name, `vna_hash`, which the
 /// loader compares with the `vd_hash` of the library's definition.
