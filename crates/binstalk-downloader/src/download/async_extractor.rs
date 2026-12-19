@@ -78,7 +78,7 @@ where
     async move {
         let mut fs = AsyncFs::new(fs);
         do_extract_zip(async_stream_reader(stream), &mut fs).await?;
-        Ok(fs.into_inner())
+        fs.into_inner().await
     }
 }
 

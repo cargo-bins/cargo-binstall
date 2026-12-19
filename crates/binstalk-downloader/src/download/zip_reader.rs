@@ -66,9 +66,13 @@ impl AsyncRead for ZipEntry<'_> {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        // Decompressing what is already downloaded never waits, so give the
+        // other tasks a turn now and then.
+        let coop = ready!(tokio::task::coop::poll_proceed(cx));
         let left = self.limit.saturating_add(1) - self.read;
         let len = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let n = ready!(Pin::new(&mut *self.content).poll_read(cx, &mut buf[..len]))?;
+        coop.made_progress();
         self.read += n as u64;
         Poll::Ready(Ok(n))
     }
@@ -79,10 +83,10 @@ pub(super) trait ZipVisitor: Send {
     type Output: Send;
 
     /// Read `entry` to its end.
-    fn visit<'a>(
-        &'a mut self,
-        entry: &'a mut ZipEntry<'_>,
-    ) -> Pin<Box<dyn Future<Output = Result<Self::Output>> + Send + 'a>>;
+    fn visit(
+        &mut self,
+        entry: &mut ZipEntry<'_>,
+    ) -> impl Future<Output = Result<Self::Output>> + Send;
 }
 
 /// One entry of a [`read_zip`] archive, once the central directory agrees.
@@ -256,14 +260,12 @@ async fn check_central_directory<T>(
     locals: Vec<(u64, Local<T>)>,
 ) -> Result<Vec<Visited<T>>> {
     let num_locals = locals.len();
-    let mut by_offset = HashMap::with_capacity(num_locals);
-    for (index, (offset, local)) in locals.into_iter().enumerate() {
-        if by_offset.insert(offset, (index, local)).is_some() {
-            bail!(message!(
-                "zip archive has two local file headers at {offset}"
-            ));
-        }
-    }
+    // The offsets only grow as the archive is read.
+    let mut by_offset: HashMap<_, _> = locals
+        .into_iter()
+        .enumerate()
+        .map(|(index, (offset, local))| (offset, (index, local)))
+        .collect();
     let mut visited = Vec::with_capacity(num_locals);
 
     let mut num_entries = 0;

@@ -175,6 +175,9 @@ where
 
 /// Read `stream` as a futures [`AsyncBufRead`](futures_util::io::AsyncBufRead),
 /// like [`stream_reader`].
+///
+/// A function, so that the closure is hidden in its return type: in the type
+/// of a future, it trips up the compiler's check that the future is `Send`.
 pub(super) fn async_stream_reader<S>(stream: S) -> impl futures_util::io::AsyncBufRead + Unpin
 where
     S: Stream<Item = Result<Bytes>> + Unpin,

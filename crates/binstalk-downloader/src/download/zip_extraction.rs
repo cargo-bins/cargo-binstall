@@ -15,7 +15,6 @@ use std::{
     collections::HashSet,
     future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
 };
 
 use binstalk_types::{
@@ -33,6 +32,10 @@ use super::{
 };
 
 const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
+
+/// Files up to this size are read into memory and written together with
+/// others, rather than each streamed to a blocking thread of its own.
+const SMALL_FILE: u64 = 1 << 16; // 64 KiB
 
 /// How much of the small entries may be held in memory until the central
 /// directory is reached, so that a small archive of many entries that each
@@ -78,11 +81,8 @@ struct Extractor<'f, F> {
 impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
     type Output = Output;
 
-    fn visit<'a>(
-        &'a mut self,
-        entry: &'a mut ZipEntry<'_>,
-    ) -> Pin<Box<dyn Future<Output = Result<Output>> + Send + 'a>> {
-        Box::pin(self.extract(entry))
+    fn visit(&mut self, entry: &mut ZipEntry<'_>) -> impl Future<Output = Result<Output>> + Send {
+        self.extract(entry)
     }
 }
 
@@ -121,7 +121,7 @@ impl<F: ExtractFs + Send + 'static> Extractor<'_, F> {
                         name.as_path().display()
                     ));
                 }
-                self.fs.create_dir(name).await?;
+                self.fs.create_dir(name);
                 Ok(Output::Nothing)
             }
             Some((name, false)) => {
@@ -156,9 +156,19 @@ impl<F: ExtractFs + Send + 'static> Extractor<'_, F> {
                     }
                     Ok(Output::Pending(name, head))
                 } else {
-                    self.fs
-                        .write_file(name.clone(), Cursor::new(head).chain(entry))
-                        .await?;
+                    let left = SMALL_FILE + 1 - head.len() as u64;
+                    (&mut *entry)
+                        .take(left)
+                        .read_to_end(&mut head)
+                        .await
+                        .into_exn()?;
+                    if head.len() as u64 <= SMALL_FILE {
+                        self.fs.write_data(name.clone(), head).await?;
+                    } else {
+                        self.fs
+                            .write_file(name.clone(), Cursor::new(head).chain(entry))
+                            .await?;
+                    }
                     Ok(Output::Written(name))
                 }
             }
@@ -189,13 +199,11 @@ pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
                 "zip symlink {} has a target that is too long",
                 name.as_path().display()
             )),
-            Output::Pending(name, data) if !is_symlink => {
-                fs.write_file(name, Cursor::new(data)).await?;
-            }
+            Output::Pending(name, data) if !is_symlink => fs.write_data(name, data).await?,
             Output::Pending(name, data) => match path_from_bytes(data) {
                 Some(target) => {
                     if let Some(target) = name.resolve(&target) {
-                        fs.symlink(name, target).await?;
+                        fs.symlink(name, target);
                     }
                 }
                 None => warn!(
