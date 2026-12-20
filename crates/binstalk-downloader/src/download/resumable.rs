@@ -515,9 +515,13 @@ mod tests {
                     let has_changed = case.changes_at.is_some_and(|at| i >= at);
                     let artefact = if has_changed { &changed } else { &case.body };
                     match answer {
-                        // As RFC 9110 has it: the whole of what it has become
-                        // if `If-Range` names what it was.
-                        Answer::Rest { .. } if has_changed && if_range.is_some() => {
+                        // As RFC 9110 has it: the whole of it if `If-Range`
+                        // names anything else.
+                        Answer::Rest { .. }
+                            if if_range.as_ref().is_some_and(|validator| {
+                                validator != if has_changed { "\"v2\"" } else { "\"v1\"" }
+                            }) =>
+                        {
                             ("200 OK\r\n".into(), &artefact[..], None)
                         }
                         Answer::Rest { cut } => (
@@ -660,7 +664,14 @@ mod tests {
                     Kind::Good => self.cut(len),
                     Kind::Stalls | Kind::Bad => self.below(len - 1) + 1,
                 },
-                accept_ranges: [None, Some("bytes"), Some("none"), Some("None")][self.below(4)],
+                accept_ranges: [
+                    None,
+                    None,
+                    Some("bytes"),
+                    Some("bytes"),
+                    Some("none"),
+                    Some("None"),
+                ][self.below(6)],
                 etag,
                 changes_at,
                 answers,
