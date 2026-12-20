@@ -1,6 +1,8 @@
 # IPv6 / DNS Remediation Plan
 
 **Status:** implemented (§5.1 option 1) and verified on an affected host; salvage parser refactored to use `resolv_conf` crate (PR #2579), with follow-up fixes to retain best-effort salvage on malformed `resolv.conf` lines, to log all (not just the first) parse errors at debug, and to apply opportunistic encryption to salvaged nameservers (§5.1.1)
+**Update:** the macOS and Windows release binaries no longer use hickory at all (§5.1.2), so
+this only matters there for builds from source.
 **Scope:** restore `cargo-binstall` DNS resolution on macOS hosts where the failure
 manifests as an IPv6-related error. Other (non-IPv6) failures are out of scope.
 
@@ -326,9 +328,9 @@ features, which are already enabled in this workspace. Covered by the
 On macOS and Windows the nameserver IPs hickory reads (`State:/Network/Global/DNS`, the
 default adapter's DNS servers) are only part of the system's DNS configuration. Asking them
 directly bypasses mDNSResponder and the DNS Client service: the OS DNS cache, encrypted DNS
-configured in the OS (macOS profiles and DDR, Windows 11 DoH), VPN split DNS
-(`/etc/resolver`, NRPT, VPN adapters that are not the default one) and Windows Zero Trust
-DNS. So the macOS and Windows release builds leave out the `trust-dns` feature, which makes
+configured in the OS (macOS profiles and DDR, Windows 11 DoH) and VPN split DNS
+(`/etc/resolver`, NRPT, VPN adapters that are not the default one). Windows Zero Trust DNS
+even blocks connections to the addresses hickory finds. So the macOS and Windows release builds leave out the `trust-dns` feature, which makes
 `--dns system` (`getaddrinfo`) the only resolver there. Builds from source keep hickory.
 
 ### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE

@@ -227,7 +227,7 @@ cargo-no-default-features := if default-features == "false" { " --no-default-fea
 # macOS and Windows releases resolve names with the OS resolver (`--dns system`),
 # which, unlike hickory-dns, uses the OS DNS cache, the OS encrypted DNS and VPN /
 # per-domain DNS rules.
-trust-dns-feature := if target-os == "macos" { "" } else if target-os == "windows" { "" } else { "trust-dns," }
+trust-dns-feature := if target-os =~ "^(macos|windows)$" { "" } else { "trust-dns," }
 
 support-pkg-config := if target == target-host {
     if target-os == "linux" { "true" } else { "" }
