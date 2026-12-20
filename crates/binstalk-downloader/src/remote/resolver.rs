@@ -218,7 +218,8 @@ impl Resolve for TrustDnsResolver {
 
 /// Public DNS (Cloudflare and Google), used when no usable system nameserver is found:
 /// DoT and DoH if `encrypted`, plain UDP/TCP otherwise. Plain DNS is a separate fallback
-/// rather than the end of the encrypted list, as hickory may ask any listed server first.
+/// rather than the end of the encrypted list: hickory gives up on a list once its timeout
+/// passes, so where encrypted servers get no answer it would never reach plain ones.
 ///
 /// No DoQ (neither provider serves it) and no DoH3: hickory 0.26 waits 5 s for a QUIC
 /// handshake whatever the timeout, so where UDP 443 is blocked DoH3 stalls lookups.
@@ -228,18 +229,20 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
     opts.timeout = Duration::from_millis(750);
 
     if encrypted {
-        // DoT and DoH of both providers over IPv4 are asked at once, IPv6 next: where
-        // packets are dropped only the first batch is asked before the timeout, so it
-        // must cover a network that blocks port 853 or 443 or one of the providers.
+        // Asked four at a time, one address of each provider per batch, so the first batch
+        // has DoT and DoH of both: where packets are dropped only that batch is asked
+        // before the timeout, so it must cover a network that blocks port 853 or 443 or
+        // one of the providers. Each lookup thus goes to four servers.
         //
-        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back to the first batch (six at
-        // once), and set `NetworkConfig::connect_timeout` to `opts.timeout`: it bounds the
-        // DoH, DoQ and DoH3 connects that wait 5 s in 0.26, and keeps DoT's TCP connect at
-        // the timeout (the 0.27 default is 2 s). DoQ only once a listed provider serves it.
+        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back to each batch (six at once,
+        // so six servers per lookup), and set `NetworkConfig::connect_timeout` to
+        // `opts.timeout`: it bounds the DoH, DoQ and DoH3 connects that wait 5 s in 0.26,
+        // and keeps DoT's TCP connect at the timeout (the 0.27 default is 2 s). DoQ only
+        // once a listed provider serves it.
         CLOUDFLARE
             .tls()
-            .zip(GOOGLE.https())
-            .zip(GOOGLE.tls().zip(CLOUDFLARE.https()))
+            .zip(CLOUDFLARE.https())
+            .zip(GOOGLE.tls().zip(GOOGLE.https()))
             .flat_map(|((a, b), (c, d))| [a, b, c, d])
             .for_each(|name_server| config.add_name_server(name_server));
         opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
@@ -620,19 +623,20 @@ mod tests {
         assert_eq!(opts.num_concurrent_reqs, 4);
         assert_eq!(opts.attempts, 0);
 
-        let servers: Vec<String> = config
+        let mut servers: Vec<String> = config
             .name_servers()
             .iter()
             .map(|ns| format!("{} {:?}", ns.ip, ns.connections[0].protocol.to_protocol()))
             .collect();
         assert_eq!(servers.len(), 16, "{servers:?}");
+        servers[..4].sort();
         assert_eq!(
             servers[..4],
             [
+                "1.1.1.1 Https",
                 "1.1.1.1 Tls",
                 "8.8.8.8 Https",
-                "8.8.8.8 Tls",
-                "1.1.1.1 Https"
+                "8.8.8.8 Tls"
             ]
         );
     }

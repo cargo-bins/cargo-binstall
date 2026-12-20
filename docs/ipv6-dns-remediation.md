@@ -354,9 +354,11 @@ stays 750ms so a blocked transport fails fast. Covered by the
 > "no such records". Cloudflare and Google serve no DoQ, and DoH3 is left out because
 > hickory 0.26 waits 5 s for a QUIC handshake whatever the timeout (configurable from
 > hickory 0.27). The encrypted servers are asked in a fixed order (`UserProvidedOrder`),
-> four at a time, so the first batch has DoT and DoH of both providers over IPv4: where
-> packets are dropped only that batch is asked before the timeout, and a network that
-> blocks port 853 or 443 or one provider still gets encrypted DNS. The encrypted
+> four at a time, so the first batch has DoT and DoH of both providers: where packets
+> are dropped only that batch is asked before the timeout, and a network that blocks
+> port 853 or 443 or one provider still gets encrypted DNS. The cost is that each lookup
+> goes to four servers (about twice the encrypted queries of asking two at a time). The
+> encrypted
 > resolver gets a single try (a DoH connect or a TLS handshake without an answer also
 > waits 5 s), and after it times out once the rest of the run uses plain DNS only.
 
