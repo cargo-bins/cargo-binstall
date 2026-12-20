@@ -94,6 +94,39 @@ grep -F "cargo-binstall 0.12.0 (registry+https://github.com/rust-lang/crates.io-
 
 test_cargo_binstall_install
 
+# Replace the logical crates.io source with the local git index.
+cat >>"$CARGO_HOME/config.toml" << EOF
+
+[source.crates-io]
+replace-with = "local-replacement"
+
+[source.local-replacement]
+registry = 'file://$INDEX'
+EOF
+
+# Removing the crate from the replacement index must make a logical crates.io
+# install fail; otherwise binstall bypassed the configured replacement.
+git -C "$INDEX" rm -q ca/rg/cargo-binstall
+git -C "$INDEX" -c user.email='test@example.com' -c user.name='test' commit -q -m "Remove crate for replacement"
+
+set +e
+"$1" binstall --force --registry crates-io -y cargo-binstall@0.12.0
+exit_code="$?"
+set -e
+
+if [ "$exit_code" = 0 ]; then
+    echo "Expected the source replacement's missing crate to make installation fail"
+    exit 1
+fi
+
+git -C "$INDEX" revert --no-edit HEAD
+
+"$1" binstall --force --registry crates-io -y cargo-binstall@0.12.0
+
+grep -F "cargo-binstall 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)" <"$CARGO_HOME/.crates.toml"
+
+test_cargo_binstall_install
+
 # Install binaries using registry t4 in config
 "$1" binstall --force --registry t4 -y cargo-binstall@0.12.0
 

@@ -12,43 +12,65 @@
 //!
 //! They are only ever sent to that host, as with cargo and curl.
 
-use std::{cell::LazyCell, env, path::Path};
+use std::{cell::LazyCell, path::Path};
 
 use binstalk::{
     errors::FrameExt,
     helpers::remote::{Mirror, Url, header::HeaderValue},
-    registry::Registry,
+    registry::{Registry, RegistryAuth},
 };
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
 
-use crate::registry_auth::{get_registry_env_var, normalize_registry_name, resolve_registry_auth};
+use crate::registry_auth::{
+    get_registry_env_var_from, normalize_registry_name, registry_env_vars,
+    resolve_registry_auth_with_env,
+};
 
-/// * `default_registry` - The registry `--registry` or `registry.default`
-///   names, whose token is preferred when several registries share a host.
+/// Fills missing mirror credentials from Cargo credentials and netrc.
 pub(crate) fn fill(
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     default_registry: Option<&str>,
+    effective_index: &str,
+    effective_auth: Option<&RegistryAuth>,
 ) -> Vec<Mirror> {
-    fill_with(mirrors, cargo_config, cargo_home, default_registry, || {
-        Netrc::load()
-            .inspect_err(|err| warn!("Not using the netrc file: {}", err.display_chain()))
-            .ok()
-    })
+    let env_vars = registry_env_vars();
+    fill_with(
+        mirrors,
+        cargo_config,
+        cargo_home,
+        default_registry,
+        Some(effective_index),
+        effective_auth,
+        &env_vars,
+        || {
+            Netrc::load()
+                .inspect_err(|err| warn!("Not using the netrc file: {}", err.display_chain()))
+                .ok()
+        },
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit dependency injection keeps tests isolated from process-global Cargo state"
+)]
 fn fill_with(
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     default_registry: Option<&str>,
+    effective_index: Option<&str>,
+    effective_auth: Option<&RegistryAuth>,
+    env_vars: &[(String, String)],
     read_netrc: impl FnOnce() -> Option<Netrc>,
 ) -> Vec<Mirror> {
-    let registries = LazyCell::new(|| registry_names(cargo_config, default_registry));
+    let registries =
+        LazyCell::new(|| registry_names_with_env(cargo_config, default_registry, env_vars));
     // Read once, and only if a mirror needs it.
     let netrc = LazyCell::new(read_netrc);
 
@@ -60,7 +82,13 @@ fn fill_with(
             }
 
             if let Some(header) =
-                registry_authorization(mirror.to(), &registries, cargo_config, cargo_home)
+                effective_authorization(mirror.to(), effective_index, effective_auth)
+            {
+                return mirror.with_authorization(header);
+            }
+
+            if let Some(header) =
+                registry_authorization(mirror.to(), &registries, cargo_config, cargo_home, env_vars)
             {
                 return mirror.with_authorization(header);
             }
@@ -77,16 +105,25 @@ fn fill_with(
         .collect()
 }
 
-/// The names of the registries cargo knows, from its config and from
-/// `CARGO_REGISTRIES_<NAME>_INDEX`, `default_registry` first.
-fn registry_names(
+fn effective_authorization(
+    to: &Url,
+    effective_index: Option<&str>,
+    effective_auth: Option<&RegistryAuth>,
+) -> Option<HeaderValue> {
+    let auth = effective_auth?;
+    let index = effective_index?;
+    let url = index.strip_prefix("sparse+").unwrap_or(index);
+    (Url::parse(url).ok()?.origin() == to.origin()).then(|| auth.header().clone())
+}
+
+/// Lists configured registries with the default registry first.
+fn registry_names_with_env(
     cargo_config: &CargoConfig,
     default_registry: Option<&str>,
+    env_vars: &[(String, String)],
 ) -> Vec<CompactString> {
-    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
-    let from_env = env::vars_os().filter_map(|(key, _)| {
+    let from_env = env_vars.iter().filter_map(|(key, _)| {
         let name = key
-            .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix("_INDEX")?;
         // As cargo names it in the environment.
@@ -111,11 +148,12 @@ fn registry_authorization(
     registries: &[CompactString],
     cargo_config: &CargoConfig,
     cargo_home: &Path,
+    env_vars: &[(String, String)],
 ) -> Option<HeaderValue> {
     let origin = to.origin();
 
     registries.iter().find_map(|name| {
-        let index = get_registry_env_var(name, "INDEX")
+        let index = get_registry_env_var_from(env_vars, name, "INDEX")
             .or_else(|| cargo_config.get_registry_index(name).map(Into::into))?;
         let url = index.strip_prefix("sparse+").unwrap_or(&index);
         if Url::parse(url).ok()?.origin() != origin {
@@ -123,7 +161,13 @@ fn registry_authorization(
         }
 
         let registry: Registry = index.parse().ok()?;
-        let auth = resolve_registry_auth(cargo_config, cargo_home, Some(name), &registry)?;
+        let auth = resolve_registry_auth_with_env(
+            cargo_config,
+            cargo_home,
+            Some(name),
+            &registry,
+            env_vars,
+        )?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
         Some(auth.into_header())
     })
@@ -133,7 +177,10 @@ fn registry_authorization(
 mod test {
     use std::fs;
 
+    use clap::{CommandFactory, FromArgMatches};
+
     use super::*;
+    use crate::{args::Args, registry_resolution::resolve_registry_with_env};
 
     fn mirror(to: &str) -> Mirror {
         Mirror::parse("https://github.com/", to).unwrap()
@@ -167,6 +214,9 @@ mod test {
             &cargo_config,
             cargo_home.path(),
             None,
+            None,
+            None,
+            &[],
             || Netrc::parse("machine netrc.example.com login u password p").ok(),
         );
 
@@ -179,15 +229,16 @@ mod test {
 
     #[test]
     fn registries_from_env_and_default_first() {
-        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
-        // thread reads or writes the environment concurrently.
-        unsafe {
-            env::set_var(
-                "CARGO_REGISTRIES_MIRROR_ENV_ONLY_INDEX",
-                "sparse+https://env-only.example.com/index/",
-            );
-            env::set_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN", "env-token");
-        }
+        let env_vars = [
+            (
+                "CARGO_REGISTRIES_MIRROR_ENV_ONLY_INDEX".into(),
+                "sparse+https://env-only.example.com/index/".into(),
+            ),
+            (
+                "CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN".into(),
+                "env-token".into(),
+            ),
+        ];
         let cargo_home = binstalk_types::TempDir::new().unwrap();
         let cargo_config = CargoConfig::load_from_reader(
             "[registries.b]\nindex = \"sparse+https://b.example.com/\"\n[registries.a]\nindex = \"sparse+https://a.example.com/\"\n"
@@ -196,7 +247,7 @@ mod test {
         )
         .unwrap();
 
-        let names = registry_names(&cargo_config, Some("b"));
+        let names = registry_names_with_env(&cargo_config, Some("b"), &env_vars);
         assert_eq!(names[..2], ["b", "a"]);
         assert!(names.iter().any(|name| name == "mirror-env-only"));
 
@@ -205,14 +256,54 @@ mod test {
             &cargo_config,
             cargo_home.path(),
             None,
+            None,
+            None,
+            &env_vars,
             || None,
         );
         assert!(filled[0].has_credentials());
+    }
 
-        // SAFETY: as above.
-        unsafe {
-            env::remove_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_INDEX");
-            env::remove_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN");
-        }
+    #[test]
+    fn resolved_source_registry_auth_is_reused_for_mirrors() {
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
+        fs::write(
+            cargo_home.path().join("credentials.toml"),
+            "[registries.replacement]\ntoken = \"Bearer secret\"\n",
+        )
+        .unwrap();
+        let cargo_config = CargoConfig::load_from_reader(
+            r#"
+[source.crates-io]
+replace-with = "replacement"
+[source.replacement]
+registry = "sparse+https://source-only.example.com/index/"
+[registries.replacement]
+credential-provider = "cargo:token"
+"#
+            .as_bytes(),
+            cargo_home.path(),
+        )
+        .unwrap();
+        let matches = Args::command()
+            .mut_args(|argument| argument.env(None::<&str>))
+            .try_get_matches_from(["cargo-binstall", "example"])
+            .unwrap();
+        let args = Args::from_arg_matches(&matches).unwrap();
+        let selection =
+            resolve_registry_with_env(&args, &cargo_config, cargo_home.path(), &[]).unwrap();
+
+        let filled = fill_with(
+            vec![mirror("https://source-only.example.com/github/")],
+            &cargo_config,
+            cargo_home.path(),
+            selection.auth_registry_name.as_deref(),
+            Some(&selection.effective_index_url),
+            selection.auth.as_ref(),
+            &[],
+            || None,
+        );
+
+        assert!(filled[0].has_credentials());
     }
 }

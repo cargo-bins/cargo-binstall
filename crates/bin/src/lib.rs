@@ -13,6 +13,7 @@ mod logging;
 mod main_impl;
 mod mirror_credentials;
 mod registry_auth;
+mod registry_resolution;
 mod report;
 mod settings;
 mod signal;

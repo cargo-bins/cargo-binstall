@@ -84,6 +84,55 @@ impl Merge for Http {
     }
 }
 
+/// A Cargo source definition used to locate or replace dependency sources.
+///
+/// Source definitions can redirect a registry to another source and describe
+/// the location of registry, directory, or Git-backed dependencies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Source {
+    /// Name of the source that replaces this source.
+    #[serde(rename = "replace-with")]
+    pub replace_with: Option<CompactString>,
+    /// Registry URL that provides this source.
+    pub registry: Option<CompactString>,
+    /// Filesystem path to a local registry checkout.
+    #[serde(rename = "local-registry")]
+    pub local_registry: Option<PathBuf>,
+    /// Filesystem path to a directory source.
+    pub directory: Option<PathBuf>,
+    /// Git URL that provides this source.
+    pub git: Option<CompactString>,
+    /// Git branch selected from the source repository.
+    pub branch: Option<CompactString>,
+    /// Git tag selected from the source repository.
+    pub tag: Option<CompactString>,
+    /// Git revision selected from the source repository.
+    pub rev: Option<CompactString>,
+}
+
+impl Merge for Source {
+    fn merge(&mut self, other: Self) {
+        let Self {
+            replace_with,
+            registry,
+            local_registry,
+            directory,
+            git,
+            branch,
+            tag,
+            rev,
+        } = other;
+        overwrite_none(&mut self.replace_with, replace_with);
+        overwrite_none(&mut self.registry, registry);
+        overwrite_none(&mut self.local_registry, local_registry);
+        overwrite_none(&mut self.directory, directory);
+        overwrite_none(&mut self.git, git);
+        overwrite_none(&mut self.branch, branch);
+        overwrite_none(&mut self.tag, tag);
+        overwrite_none(&mut self.rev, rev);
+    }
+}
+
 #[derive(Eq, PartialEq, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Env {
@@ -237,6 +286,8 @@ pub struct Config {
     pub registries: BTreeMap<CompactString, Registry>,
     pub registry: Option<DefaultRegistry>,
     #[serde(default)]
+    pub source: BTreeMap<CompactString, Source>,
+    #[serde(default)]
     pub include: Vec<IncludedConfig>,
     #[serde(default, rename = "credential-alias")]
     pub credential_alias: BTreeMap<CompactString, CredentialProvider>,
@@ -253,6 +304,7 @@ impl Config {
             env,
             registries,
             registry,
+            source,
             include: _,
             credential_alias,
         } = other;
@@ -261,6 +313,7 @@ impl Config {
         merge_btreemap(&mut self.env, env);
         merge_btreemap_recursive(&mut self.registries, registries);
         merge_option(&mut self.registry, registry);
+        merge_btreemap_recursive(&mut self.source, source);
         merge_btreemap(&mut self.credential_alias, credential_alias);
     }
 }
@@ -320,6 +373,25 @@ impl Config {
         Self::load_from_path(Self::default_path()?)
     }
 
+    /// Load Cargo's configuration from the specified Cargo home directory.
+    ///
+    /// Cargo prefers the extensionless `config` file when both supported
+    /// filenames exist. If neither exists, this returns an empty config.
+    pub fn load_from_home(cargo_home: impl AsRef<Path>) -> Result<Self> {
+        fn inner(cargo_home: &Path) -> Result<Config> {
+            let legacy_path = cargo_home.join("config");
+            let path = if legacy_path.try_exists()? {
+                legacy_path
+            } else {
+                cargo_home.join("config.toml")
+            };
+
+            Config::load_from_path(path)
+        }
+
+        inner(cargo_home.as_ref())
+    }
+
     fn load_from_reader_inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Self> {
         let mut vec = Vec::new();
         reader.read_to_end(&mut vec)?;
@@ -359,6 +431,10 @@ impl Config {
                 if path.is_relative() {
                     *value = base.join(path).to_string_lossy().into();
                 }
+            }
+            for source in config.source.values_mut() {
+                join_if_relative(source.local_registry.as_mut(), base);
+                join_if_relative(source.directory.as_mut(), base);
             }
 
             for included_config in &mut config.include {
@@ -406,23 +482,32 @@ impl Config {
     }
 
     pub fn get_registry_index(&self, name: &str) -> Option<&str> {
-        let registry = self.registries.get(name)?;
-
-        if let Some(name) = registry.replace_with.as_deref() {
-            self.get_registry_index(name)
-        } else {
-            registry.index.as_deref()
-        }
+        self.get_registry(name)?.index.as_deref()
     }
 
     pub fn get_registry(&self, name: &str) -> Option<&Registry> {
-        let registry = self.registries.get(name)?;
+        fn inner<'config>(
+            config: &'config Config,
+            name: &str,
+            visited: &mut HashSet<&'config str>,
+        ) -> Option<&'config Registry> {
+            let (name, registry) = config.registries.get_key_value(name)?;
 
-        if let Some(name) = registry.replace_with.as_deref() {
-            self.get_registry(name)
-        } else {
-            Some(registry)
+            // Registry replacement names form a graph. Returning no registry
+            // on a repeated name keeps malformed cyclic configuration from
+            // recursing indefinitely.
+            if !visited.insert(name.as_str()) {
+                return None;
+            }
+
+            if let Some(name) = registry.replace_with.as_deref() {
+                inner(config, name, visited)
+            } else {
+                Some(registry)
+            }
         }
+
+        inner(self, name, &mut HashSet::new())
     }
 }
 
@@ -501,6 +586,112 @@ custom = ["cargo-credential-example", "--account", "test"]
                 force: None,
                 relative: Some(true),
             }
+        );
+    }
+
+    #[test]
+    fn test_source_deserialization() {
+        let config = Config::load_from_reader(
+            Cursor::new(
+                r#"
+[source.mirror]
+replace-with = "replacement"
+registry = "sparse+https://registry.example.com/index/"
+local-registry = "local-registry"
+directory = "vendor"
+git = "https://example.com/repository.git"
+branch = "main"
+tag = "v1.0.0"
+rev = "deadbeef"
+"#,
+            ),
+            &Path::new("project").join(".cargo"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.source.get("mirror"),
+            Some(&Source {
+                replace_with: Some(CompactString::new("replacement")),
+                registry: Some(CompactString::new(
+                    "sparse+https://registry.example.com/index/",
+                )),
+                local_registry: Some(PathBuf::from("project").join("local-registry")),
+                directory: Some(PathBuf::from("project").join("vendor")),
+                git: Some(CompactString::new("https://example.com/repository.git")),
+                branch: Some(CompactString::new("main")),
+                tag: Some(CompactString::new("v1.0.0")),
+                rev: Some(CompactString::new("deadbeef")),
+            })
+        );
+    }
+
+    #[test]
+    fn test_relative_source_paths_and_include() {
+        let dir = binstalk_types::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let cargo_home = home.join(".cargo");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            r#"
+include = ["extra.toml", "../outside.toml"]
+
+[source.root]
+directory = "root-directory"
+local-registry = "root-registry"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cargo_home.join("extra.toml"),
+            r#"
+[source.included]
+directory = "included-directory"
+local-registry = "included-registry"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("outside.toml"),
+            r#"
+[source.outside]
+directory = "outside-directory"
+local-registry = "outside-registry"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_from_path(cargo_home.join("config.toml")).unwrap();
+
+        let root = config.source.get("root").unwrap();
+        assert_eq!(
+            root.directory.as_deref(),
+            Some(home.join("root-directory").as_path())
+        );
+        assert_eq!(
+            root.local_registry.as_deref(),
+            Some(home.join("root-registry").as_path())
+        );
+
+        let included = config.source.get("included").unwrap();
+        assert_eq!(
+            included.directory.as_deref(),
+            Some(home.join("included-directory").as_path())
+        );
+        assert_eq!(
+            included.local_registry.as_deref(),
+            Some(home.join("included-registry").as_path())
+        );
+
+        let outside = config.source.get("outside").unwrap();
+        assert_eq!(
+            outside.directory.as_deref(),
+            Some(dir.path().join("outside-directory").as_path())
+        );
+        assert_eq!(
+            outside.local_registry.as_deref(),
+            Some(dir.path().join("outside-registry").as_path())
         );
     }
 
@@ -625,6 +816,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                 credential_provider: None,
                 global_credential_providers: Some(VecDeque::from([CompactString::new("left")])),
             }),
+            source: BTreeMap::new(),
         };
         config.merge(Config {
             install: None,
@@ -666,6 +858,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                     ["right", "2"].into_iter().map(Into::into).collect(),
                 ),
             }),
+            source: BTreeMap::new(),
         });
 
         assert_eq!(
@@ -711,6 +904,126 @@ custom = ["cargo-credential-example", "--account", "test"]
                 .map(CompactString::new)
                 .collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn test_merge_source_config() {
+        let mut config = Config {
+            source: BTreeMap::from([(
+                CompactString::new("shared"),
+                Source {
+                    replace_with: None,
+                    registry: Some(CompactString::new("left-registry")),
+                    directory: Some(PathBuf::from("left-directory")),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        config.merge(Config {
+            source: BTreeMap::from([
+                (
+                    CompactString::new("shared"),
+                    Source {
+                        replace_with: Some(CompactString::new("replacement")),
+                        registry: Some(CompactString::new("right-registry")),
+                        directory: Some(PathBuf::from("right-directory")),
+                        branch: Some(CompactString::new("right-branch")),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    CompactString::new("new"),
+                    Source {
+                        git: Some(CompactString::new("https://example.com/repository.git")),
+                        tag: Some(CompactString::new("v1")),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            config.source.get("shared"),
+            Some(&Source {
+                replace_with: Some(CompactString::new("replacement")),
+                registry: Some(CompactString::new("left-registry")),
+                directory: Some(PathBuf::from("left-directory")),
+                branch: Some(CompactString::new("right-branch")),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            config.source.get("new"),
+            Some(&Source {
+                git: Some(CompactString::new("https://example.com/repository.git")),
+                tag: Some(CompactString::new("v1")),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn test_load_from_home_prefers_config() {
+        let dir = binstalk_types::TempDir::new().unwrap();
+        let cargo_home = dir.path().join("cargo-home");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::write(
+            cargo_home.join("config"),
+            "[http]\nproxy = 'extensionless'\n",
+        )
+        .unwrap();
+        std::fs::write(cargo_home.join("config.toml"), "[http]\nproxy = 'toml'\n").unwrap();
+
+        let config = Config::load_from_home(&cargo_home).unwrap();
+
+        assert_eq!(config.http.unwrap().proxy.as_deref(), Some("extensionless"));
+    }
+
+    #[test]
+    fn test_load_from_home_uses_config_toml_fallback() {
+        let dir = binstalk_types::TempDir::new().unwrap();
+        let cargo_home = dir.path().join("cargo-home");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::write(cargo_home.join("config.toml"), "[http]\nproxy = 'toml'\n").unwrap();
+
+        let config = Config::load_from_home(&cargo_home).unwrap();
+
+        assert_eq!(config.http.unwrap().proxy.as_deref(), Some("toml"));
+    }
+
+    #[test]
+    fn test_load_from_home_defaults_when_config_is_missing() {
+        let dir = binstalk_types::TempDir::new().unwrap();
+
+        let config = Config::load_from_home(dir.path()).unwrap();
+
+        assert!(config.install.is_none());
+        assert!(config.http.is_none());
+        assert!(config.env.is_empty());
+        assert!(config.registries.is_empty());
+        assert!(config.registry.is_none());
+        assert!(config.source.is_empty());
+        assert!(config.include.is_empty());
+        assert!(config.credential_alias.is_empty());
+    }
+
+    #[test]
+    fn test_registry_replacement_cycle_returns_none() {
+        let config: Config = toml::from_str(
+            r#"
+[registries.a]
+replace-with = "b"
+
+[registries.b]
+replace-with = "a"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.get_registry_index("a"), None);
+        assert!(config.get_registry("a").is_none());
     }
 
     #[test]

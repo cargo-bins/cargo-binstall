@@ -8,9 +8,7 @@ use std::{
 use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
-    errors::{
-        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, crate_errors, message,
-    },
+    errors::{Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, crate_errors},
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
@@ -43,7 +41,7 @@ use crate::{
     gh_token, git_credentials,
     initialise::Init,
     mirror_credentials,
-    registry_auth::{get_registry_env_var, resolve_registry_auth},
+    registry_resolution::{self, RegistrySelection},
     ui::{TimeInPrompts, confirm},
 };
 
@@ -63,6 +61,7 @@ pub fn install_crates(
         temp_dir,
     } = crate::initialise::initialise(&mut args, &time_in_prompts)?;
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
+    let selection = registry_resolution::resolve_registry(&args, &cargo_config, cargo_home)?;
 
     let mut cargo_install_fallback = false;
     let resolvers: Vec<_> = settings
@@ -144,12 +143,14 @@ pub fn install_crates(
             client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
     }
 
-    let registry_name = args.registry.clone().or_else(|| {
-        cargo_config
-            .registry
-            .as_ref()
-            .and_then(|registry| registry.default.clone())
-    });
+    let RegistrySelection {
+        resolved_registry,
+        effective_index_url,
+        auth: registry_auth,
+        auth_registry_name,
+        cargo_install_registry,
+        cargo_install_index,
+    } = selection;
 
     let client = Client::from_builder(
         client_builder
@@ -157,7 +158,9 @@ pub fn install_crates(
                 settings.mirrors,
                 &cargo_config,
                 cargo_home,
-                registry_name.as_deref(),
+                auth_registry_name.as_deref(),
+                &effective_index_url,
+                registry_auth.as_ref(),
             ))
             .unpack_limit(UnpackLimit::new(args.max_unpack_size)),
         rate_limit.duration,
@@ -195,53 +198,6 @@ pub fn install_crates(
             }
         });
 
-    let (resolved_registry, cargo_install_registry, cargo_install_index) = {
-        if let Some(index) = args.index.clone() {
-            let resolved_registry =
-                binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(cargo_home), None);
-            let cargo_install_index = resolved_registry.cargo_install_index_arg().into();
-
-            (resolved_registry, None, Some(cargo_install_index))
-        } else {
-            let registry = if let Some(registry_name) = registry_name.as_deref() {
-                let index = get_registry_env_var(registry_name, "INDEX");
-
-                let index = index
-                    .as_deref()
-                    .or_else(|| cargo_config.get_registry_index(registry_name));
-
-                if let Some(index) = index {
-                    index
-                        .parse::<binstalk::registry::Registry>()
-                        .or_raise_err(Exit::RegistryParse)?
-                } else if registry_name.eq_ignore_ascii_case("crates-io") {
-                    Default::default()
-                } else {
-                    return Err(Exit::UnknownRegistryName.with(message!(
-                        "Unknown registry name {registry_name}, env `CARGO_REGISTRIES_{registry_name}_INDEX` nor is it in .cargo/config.toml"
-                    )));
-                }
-            } else {
-                Default::default()
-            };
-
-            // Only for a named registry, as before: a global
-            // `cargo:token-from-stdout` would otherwise run for crates.io too,
-            // whose token is never sent.
-            let registry_auth = registry_name.as_deref().and_then(|registry_name| {
-                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
-            });
-
-            (
-                binstalk::registry::ResolvedRegistry::new(
-                    registry.with_cargo_home(cargo_home),
-                    registry_auth,
-                ),
-                registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),
-                None,
-            )
-        }
-    };
     let resolved_registry = match args.min_publish_age {
         Some(min_publish_age) => resolved_registry.with_min_publish_age(min_publish_age),
         None => resolved_registry,
