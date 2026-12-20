@@ -179,6 +179,9 @@ fn public_dns_configs() -> (ResolverConfig, ResolverOpts) {
     let mut config = ResolverConfig::default();
     let mut opts = ResolverOpts::default();
     opts.timeout = Duration::from_millis(750);
+    // TODO: also list DoQ, DoH3 and DoH (all served by Quad9, DoH3/DoH by Cloudflare, DoH
+    // by Google) once hickory's opportunistic encryption supports DoH/DoH3 (0.26 only DoT
+    // and DoQ) and probes the next encrypted transport when one fails (0.26 only the first).
     [CLOUDFLARE, GOOGLE, QUAD9]
         .iter()
         .flat_map(|provider| provider.udp_and_tcp())
