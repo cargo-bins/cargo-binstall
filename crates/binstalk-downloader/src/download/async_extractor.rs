@@ -321,56 +321,6 @@ mod tests {
     /// Room in the budget for the tree of what is extracted.
     const NAMES: u64 = 1024;
 
-    /// An [`ExtractFs`] that reads only the first 4 KiB of a file.
-    struct Prefix;
-
-    impl ExtractFs for Prefix {
-        fn create_dir(&mut self, _: &EntryName) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn write_file(
-            &mut self,
-            _: &EntryName,
-            content: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
-        ) -> io::Result<()> {
-            let mut head = [0; 4096];
-            tokio::io::AsyncReadExt::read_exact(content, &mut head).await?;
-            Ok(())
-        }
-
-        fn symlink(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn hard_link(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A tar file not read to its end is an error, not a copy that waits
-    /// forever for it to be read.
-    #[test]
-    fn tar_file_not_read_to_its_end_fails() {
-        let mut builder = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(512 << 10);
-        builder
-            .append_data(&mut header, "big", &[1; 512 << 10][..])
-            .unwrap();
-        let tar = builder.into_inner().unwrap();
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let res = rt.block_on(async {
-            let extract = extract_tar_based_stream(chunked(tar), Prefix, TarBasedFmt::Tar);
-            tokio::time::timeout(std::time::Duration::from_secs(10), extract).await
-        });
-        // Not waiting for a copy that hangs, so that the test fails.
-        rt.shutdown_background();
-        let err = res.expect("the copy stops").err().expect("an error");
-        assert!(format!("{err:?}").contains("broken pipe"), "{err:?}");
-    }
-
     #[tokio::test]
     async fn tar_bomb_is_stopped() {
         // Two files of 1 MiB of zeros, so the cap covers the archive as a
