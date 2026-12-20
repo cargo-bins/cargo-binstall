@@ -13,7 +13,6 @@ use thiserror::Error as ThisError;
 use tracing::{Instrument, debug, error, info_span, instrument};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
-pub use rc_zip_sync::rc_zip::error::Error as ZipError;
 
 use crate::remote::{Client, GetResponse, Response, Url};
 
@@ -30,6 +29,7 @@ mod extracted_files;
 pub use extracted_files::ExtractedFiles;
 
 mod zip_extraction;
+mod zip_reader;
 
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
@@ -370,6 +370,10 @@ impl Download<'_> {
     ///
     /// NOTE that this will only extract directories, regular files, symlinks
     /// and (from tar) hard links.
+    ///
+    /// # Panics
+    ///
+    /// On a zip archive, if the tokio runtime is a current-thread one.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
     where
@@ -488,7 +492,7 @@ mod test {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_and_extract() {
         let client = crate::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
