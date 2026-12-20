@@ -196,7 +196,8 @@ impl HttpError {
 /// A [`Mirror`] answered 401 Unauthorized.
 #[derive(Debug, ThisError)]
 #[error(
-    "the mirror answered 401 Unauthorized for {url}: {}",
+    "the mirror answered 401 Unauthorized for {}: {}",
+    redact_url(url.as_str()),
     if *.sent_credentials { "it rejected the credentials sent to it" } else { "it needs credentials" }
 )]
 pub struct MirrorUnauthorized {
@@ -394,7 +395,7 @@ impl Inner {
         skip_all,
         fields(
             method = format_args!("{}", request.method()),
-            url = format_args!("{}", request.url()),
+            url = format_args!("{}", redact_url(request.url().as_str())),
         ),
     )]
     async fn do_send_request(
@@ -515,7 +516,7 @@ impl Inner {
         use_mirrors: bool,
         error_for_status: bool,
     ) -> impl Future<Output = Result<Response>> + 'a {
-        debug!("Downloading from: '{}'", request.url());
+        debug!("Downloading from: '{}'", redact_url(request.url().as_str()));
 
         self.mirrors
             .send(request, use_mirrors, |to_send| {
@@ -542,7 +543,12 @@ impl Client {
         error_for_status: bool,
         get_after_404: bool,
     ) -> Result<Response> {
-        let mut request = Request::new(Method::HEAD, url);
+        // Built as `get` builds its requests, which takes the credentials
+        // out of the url and sends them as basic auth.
+        let mut request = match self.0.client.head(url).build() {
+            Ok(request) => request,
+            Err(err) => return Err(Exn::from(err.without_url())),
+        };
         let res = self.0.send_request(&request, true, error_for_status).await;
 
         let is_retryable = |status| match status {
@@ -563,7 +569,10 @@ impl Client {
             return res;
         }
 
-        info!("HEAD on {} is not allowed, fallback to GET", request.url());
+        info!(
+            "HEAD on {} is not allowed, fallback to GET",
+            redact_url(request.url().as_str())
+        );
         *request.method_mut() = Method::GET;
         self.0.send_request(&request, true, error_for_status).await
     }
@@ -802,6 +811,122 @@ mod tests {
         assert!(value.is_sensitive());
         // Moved, not copied.
         assert_eq!(value.as_bytes().as_ptr(), ptr);
+    }
+
+    /// Credentials in a url, such as a registry's
+    /// `sparse+https://user:<token>@host/index/`, are left out of every log
+    /// line and every error, whatever the request comes to.
+    #[tokio::test]
+    async fn no_credentials_in_logs_or_errors() {
+        use std::sync::{Arc, Mutex};
+
+        const SECRETS: [&str; 3] = ["CANARY-USER", "CANARY-PASSWORD", "CANARY-QUERY"];
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer({
+                    let logs = logs.clone();
+                    move || logs.clone()
+                })
+                .finish(),
+        );
+
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let not_allowed = empty_response("405 Method Not Allowed");
+        let not_found = empty_response("404 Not Found");
+        let error = empty_response("500 Internal Server Error");
+
+        let client = test_client(true);
+        let server = TestServer::bind().await;
+        let addr = server.addr();
+        let served = server.serve(
+            [
+                ok.as_bytes().to_vec(),
+                not_allowed,
+                ok.as_bytes().to_vec(),
+                not_found,
+            ]
+            .into_iter()
+            .chain(std::iter::repeat_n(
+                error,
+                client.0.max_attempts.get() as usize,
+            )),
+        );
+        let url = |addr| {
+            Url::parse(&format!(
+                "http://CANARY-USER:CANARY-PASSWORD@{addr}/index/config.json?CANARY-QUERY"
+            ))
+            .unwrap()
+        };
+
+        let mut errors = Vec::new();
+
+        client.get(url(addr)).send(true).await.unwrap();
+        client
+            .get_redirected_final_url(url(addr), true)
+            .await
+            .unwrap();
+        errors.push(client.get(url(addr)).send(true).await.unwrap_err());
+        errors.push(client.get(url(addr)).send(true).await.unwrap_err());
+        // Each sent its credentials as basic auth, the `HEAD` too.
+        for request in served.requests().await {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("\r\nauthorization: basic "),
+                "{request}"
+            );
+        }
+
+        // A mirror is sent the rest of the url, query included.
+        let mirror = TestServer::bind().await;
+        let mirror_url = mirror.url("/m/");
+        let served = mirror.serve([empty_response("401 Unauthorized")]);
+        let mirrored = test_client_with_mirrors([Mirror::new(
+            Url::parse(&format!("http://{addr}/")).unwrap(),
+            mirror_url,
+        )
+        .unwrap()]);
+        let err = mirrored.get(url(addr)).send(true).await.unwrap_err();
+        assert!(err.find::<MirrorUnauthorized>().is_some(), "{err:?}");
+        errors.push(err);
+        served.requests().await;
+
+        // Nothing listens there any more.
+        errors.push(client.get(url(addr)).send(true).await.unwrap_err());
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains(&addr.to_string()), "{logs}");
+        for err in errors {
+            for shown in [
+                err.to_string(),
+                format!("{err:?}"),
+                err.display_chain().to_string(),
+            ] {
+                for secret in SECRETS {
+                    assert!(!shown.contains(secret), "{shown}");
+                }
+            }
+        }
+        for secret in SECRETS {
+            assert!(!logs.contains(secret), "{logs}");
+        }
     }
 
     #[cfg(feature = "hickory-dns")]

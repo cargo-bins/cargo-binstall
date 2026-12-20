@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use binstalk_types::{
     errors::{Error, Exn, FrameExt, Result},
-    message,
+    message, redact_url,
 };
 use bytes::Bytes;
 use futures_util::{Stream, stream::try_unfold};
@@ -183,7 +183,7 @@ impl Resumable {
     fn truncated(&self) -> Error {
         Exn::from(message!(
             "{} ended after {} of {} bytes",
-            self.url,
+            redact_url(self.url.as_str()),
             self.read,
             self.len.unwrap_or(self.read)
         ))

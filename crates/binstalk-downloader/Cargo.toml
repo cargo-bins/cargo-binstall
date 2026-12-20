@@ -182,3 +182,4 @@ zip = { version = "9.10.0", default-features = false, features = [
     "xz",
 ] }
 tempfile = "3.5.0"
+tracing-subscriber = { version = "0.3.23", features = ["fmt"], default-features = false }
