@@ -35,7 +35,7 @@ cfg_select! {
         pub async fn available_glibc_versions<'a, V: AsRef<str>>(
             _target: &str,
             _versions: &'a [V],
-        ) -> Vec<&'a V> {
+        ) -> Vec<&'a str> {
             Vec::new()
         }
     }

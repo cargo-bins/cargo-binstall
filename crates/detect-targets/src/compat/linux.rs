@@ -63,7 +63,7 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
 pub async fn available_glibc_versions<'a, V: AsRef<str>>(
     target: &str,
     versions: &'a [V],
-) -> Vec<&'a V> {
+) -> Vec<&'a str> {
     // Each one makes the probe a little larger.
     const MAX_VERSIONS: usize = 16;
     const CANARY: &str = "GLIBC_BINSTALL_CANARY";
@@ -71,10 +71,10 @@ pub async fn available_glibc_versions<'a, V: AsRef<str>>(
     let Some(probe) = find(target).filter(|_| target.contains("-linux-gnu")) else {
         return Vec::new();
     };
-    let (asked, mut names): (Vec<&'a V>, Vec<String>) = versions
+    let (asked, mut names): (Vec<&'a str>, Vec<String>) = versions
         .iter()
         .take(MAX_VERSIONS)
-        .map(|version| (version, format!("GLIBC_{}", version.as_ref())))
+        .map(|version| (version.as_ref(), format!("GLIBC_{}", version.as_ref())))
         .filter(|(_, name)| GlibcVersions::is_glibc_like(name) && name != CANARY)
         .unzip();
     if asked.is_empty() {
@@ -90,7 +90,7 @@ pub async fn available_glibc_versions<'a, V: AsRef<str>>(
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
     let missing: BTreeSet<&str> = missing_versions(&stderr).collect();
-    let available: Vec<&'a V> = if missing.contains(CANARY) {
+    let available: Vec<&'a str> = if missing.contains(CANARY) {
         // `names` ends with the canary, which `zip` leaves out.
         asked
             .into_iter()
@@ -104,9 +104,8 @@ pub async fn available_glibc_versions<'a, V: AsRef<str>>(
     };
     #[cfg(feature = "tracing")]
     tracing::debug!(
-        "glibc versions for {target} here: {:?} of {:?}",
-        available.iter().map(|v| v.as_ref()).collect::<Vec<_>>(),
-        versions.iter().map(|v| v.as_ref()).collect::<Vec<_>>(),
+        "glibc versions for {target} here: {available:?} of {:?}",
+        versions.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
     );
     available
 }
@@ -306,24 +305,23 @@ mod tests {
     /// never matched.
     #[tokio::test]
     async fn glibc_versions_probed() {
-        async fn available<'a>(target: &str, versions: &'a [&'a str]) -> Vec<&'a str> {
-            let available = available_glibc_versions(target, versions).await;
-            available.into_iter().copied().collect()
-        }
-
         if TARGET.contains("-linux-gnu") && find(TARGET).is_some() {
             assert_eq!(
-                available(TARGET, &["2.99", "2.17", "2.17\n", "BINSTALL_CANARY"]).await,
+                available_glibc_versions(TARGET, &["2.99", "2.17", "2.17\n", "BINSTALL_CANARY"])
+                    .await,
                 ["2.17"]
             );
-            assert_eq!(available(TARGET, &["2.99"]).await, [""; 0]);
+            assert_eq!(available_glibc_versions(TARGET, &["2.99"]).await, [""; 0]);
         }
-        assert_eq!(available(TARGET, &[]).await, [""; 0]);
+        assert_eq!(available_glibc_versions::<&str>(TARGET, &[]).await, [""; 0]);
         assert_eq!(
-            available("x86_64-unknown-linux-musl", &["2.17"]).await,
+            available_glibc_versions("x86_64-unknown-linux-musl", &["2.17"]).await,
             [""; 0]
         );
-        assert_eq!(available("x86_64-unknown-none", &["2.17"]).await, [""; 0]);
+        assert_eq!(
+            available_glibc_versions("x86_64-unknown-none", &["2.17"]).await,
+            [""; 0]
+        );
     }
 
     /// Not an ELF file, or missing: nothing to check.

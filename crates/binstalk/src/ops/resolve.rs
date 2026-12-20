@@ -7,6 +7,7 @@ use binstalk_types::{
 };
 use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::available_glibc_versions;
+use futures_util::future;
 use itertools::Itertools;
 use leon::Template;
 use maybe_owned::MaybeOwned;
@@ -92,31 +93,38 @@ async fn resolve_inner(
 
     // The glibc versions overrides ask the host about, and the targets'
     // binaries that have them here.
-    let host_glibc_versions: Arc<[String]> = package_info
+    let host_glibc_versions: Arc<[CompactString]> = package_info
         .overrides
         .host_glibc_versions()
-        .map_err(|err| Exit::CargoManifest.with(err))?
+        .map_err(|version| {
+            Exit::CargoManifest.with(
+                message!("`not(binstall_host_glibc_has = \"{version}\")` is not supported")
+                    .with_help(
+                        "Binstall before 1.32 matches it whatever the host's glibc: \
+                         keep the metadata for older glibc versions as the default",
+                    ),
+            )
+        })?
         .into_iter()
-        .map(str::to_owned)
+        .map(CompactString::from)
         .collect();
     let targets = opts.desired_targets.get().await;
-    let host_glibc_tasks: Vec<_> = targets
-        .iter()
-        .map(|target| {
+    let host_glibc = if host_glibc_versions.is_empty() {
+        vec![Vec::new(); targets.len()]
+    } else {
+        future::try_join_all(targets.iter().map(|target| {
             let (target, versions) = (target.clone(), host_glibc_versions.clone());
             AutoAbortJoinHandle::spawn(async move {
                 available_glibc_versions(&target, &versions)
                     .await
                     .into_iter()
-                    .map(|version| host_glibc_has(version))
+                    .map(host_glibc_has)
                     .collect::<Vec<_>>()
             })
-        })
-        .collect();
-    let mut host_glibc = Vec::with_capacity(host_glibc_tasks.len());
-    for task in host_glibc_tasks {
-        host_glibc.push(task.await.or_raise_join()?);
-    }
+        }))
+        .await
+        .or_raise_join()?
+    };
 
     let desired_targets = targets
         .iter()

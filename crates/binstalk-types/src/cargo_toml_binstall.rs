@@ -14,8 +14,6 @@ use serde::{
 };
 use strum_macros::{EnumCount, VariantArray};
 
-use crate::{errors::Message, message};
-
 mod package_formats;
 mod target_triple;
 
@@ -274,14 +272,14 @@ impl PkgOverrides {
     /// host has for a target go into the `cfgs` passed to
     /// [`Self::get_matching`] for it, as [`host_glibc_has`].
     ///
-    /// Errors if one is inside `not(...)`, which Binstall before 1.32
-    /// matches whatever the host's glibc.
-    pub fn host_glibc_versions(&self) -> Result<Vec<&str>, Message> {
+    /// Errs with the version if one is inside `not(...)`, which Binstall
+    /// before 1.32 matches whatever the host's glibc.
+    pub fn host_glibc_versions(&self) -> Result<Vec<&str>, &str> {
         fn collect<'a>(
             expr: &'a CfgExpr,
             negated: bool,
             versions: &mut IndexSet<&'a str>,
-        ) -> Result<(), Message> {
+        ) -> Result<(), &'a str> {
             match expr {
                 CfgExpr::Not(e) => collect(e, true, versions),
                 CfgExpr::All(e) | CfgExpr::Any(e) => {
@@ -289,13 +287,7 @@ impl PkgOverrides {
                 }
                 CfgExpr::Value(Cfg::KeyPair(key, version)) if key.name == HOST_GLIBC_HAS => {
                     if negated {
-                        return Err(message!(
-                            "`not({HOST_GLIBC_HAS} = \"{version}\")` is not supported"
-                        )
-                        .with_help(
-                            "Binstall before 1.32 matches it whatever the host's glibc: \
-                             keep the metadata for older glibc versions as the default",
-                        ));
+                        return Err(version);
                     }
                     versions.insert(version);
                     Ok(())
