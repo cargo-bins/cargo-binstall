@@ -21,12 +21,22 @@ use std::{error::Error, fmt};
 cfg_select! {
     any(target_os = "linux", target_os = "android") => {
         mod linux;
-        pub use linux::check;
+        pub use linux::{check, check_at};
     }
     _ => {
         /// Check whether the executable at `path` can run here: always
         /// `Ok` on this OS.
         pub async fn check(_path: &std::path::Path) -> Result<(), Incompatible> {
+            Ok(())
+        }
+
+        /// Check whether the executable stored in `file` at `offset`,
+        /// `len` bytes long, can run here: always `Ok` on this OS.
+        pub async fn check_at(
+            _file: std::fs::File,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<(), Incompatible> {
             Ok(())
         }
     }

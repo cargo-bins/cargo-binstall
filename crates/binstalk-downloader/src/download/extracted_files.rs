@@ -6,8 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_types::{LinkKind, PackageFile, PackageFiles};
-use tempfile::NamedTempFile;
+use binstalk_types::{LinkKind, PackageFile, PackageFiles, StoredFile};
 
 use super::{EntryName, extract_fs::is_root};
 
@@ -18,20 +17,19 @@ const MAX_SYMLINKS: usize = 40;
 pub(super) enum ExtractedFilesEntry {
     /// A dir, named in the archive or with something in it.
     Dir,
-    /// A file, stored on disk as a temporary file, removed once it has no
-    /// name left, unless kept.
-    File(Arc<NamedTempFile>),
+    /// A file, stored on disk in the file all files are written to.
+    File(Arc<StoredFile>),
     /// Another name of a file, made by a hard link to it.
-    HardLink(Arc<NamedTempFile>),
+    HardLink(Arc<StoredFile>),
     /// A symlink to the entry at this path.
     Symlink(Box<Path>),
 }
 
 /// The tree of an extracted package.
 ///
-/// Only files are on disk, each as a temporary file of its own in the dir
-/// extracted to, held open, so dirs and symlinks are only here, and the
-/// lookups follow symlinks in it.
+/// Only the content of files is on disk, one after another in a single
+/// temporary file in the dir extracted to, so dirs and symlinks are only
+/// here, and the lookups follow symlinks in it.
 ///
 /// Paths looked up are relative to the root of the package, which is ".".
 #[derive(Debug)]
@@ -56,8 +54,6 @@ impl ExtractedFiles {
     /// file or symlink, as with a tar appended to. Anything else, such as a
     /// file in what is a file already, is an error.
     ///
-    /// A file replaced is removed from disk once it has no other name.
-    ///
     /// Returns about how many bytes of memory that takes up. On an error,
     /// some of the dirs may have been added already, so extraction stops
     /// there.
@@ -65,9 +61,11 @@ impl ExtractedFiles {
         let path = name.as_path();
         let target_len = match &entry {
             ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
-            ExtractedFilesEntry::File(file) => file.path().as_os_str().len() as u64,
-            // It shares its file with another entry.
-            ExtractedFilesEntry::HardLink(_) | ExtractedFilesEntry::Dir => 0,
+            // A file's place on disk is in the size of the entry, and a
+            // hard link shares it with another entry.
+            ExtractedFilesEntry::File(_)
+            | ExtractedFilesEntry::HardLink(_)
+            | ExtractedFilesEntry::Dir => 0,
         };
 
         // What is already there has its dirs added already.
@@ -166,7 +164,7 @@ impl ExtractedFiles {
     }
 
     /// The file `path` leads to, as stored on disk, following symlinks.
-    pub(super) fn stored_file(&self, path: &Path) -> Option<&Arc<NamedTempFile>> {
+    pub(super) fn stored_file(&self, path: &Path) -> Option<&Arc<StoredFile>> {
         match self.get_entry(path, true)?.1 {
             ExtractedFilesEntry::File(file) | ExtractedFilesEntry::HardLink(file) => Some(file),
             _ => None,
@@ -233,9 +231,14 @@ mod tests {
 
     /// A file holding `n`, which `stored_file` reads back.
     fn file(n: usize) -> ExtractedFilesEntry {
-        let mut file = NamedTempFile::new().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
         write!(file, "{n}").unwrap();
-        ExtractedFilesEntry::File(Arc::new(file))
+        let len = file.as_file().metadata().unwrap().len();
+        ExtractedFilesEntry::File(Arc::new(StoredFile {
+            arena: Arc::new(file),
+            offset: 0,
+            len,
+        }))
     }
 
     /// Files hold their place in the list. Symlinks whose
@@ -264,9 +267,9 @@ mod tests {
         files.add(&EntryName::new(Path::new(path)).unwrap(), entry)
     }
 
-    fn read(file: &NamedTempFile) -> String {
+    fn read(file: &StoredFile) -> String {
         let mut n = String::new();
-        file.reopen().unwrap().read_to_string(&mut n).unwrap();
+        file.reader().unwrap().read_to_string(&mut n).unwrap();
         n
     }
 

@@ -1,6 +1,6 @@
 use crate::{compat, detect_targets};
 
-use std::{path::Path, sync::Arc};
+use std::{fs::File, sync::Arc};
 
 use tokio::sync::SetOnce;
 
@@ -49,15 +49,21 @@ impl DesiredTargets {
         }
     }
 
-    /// Check whether the executable at `path`, a binary for one of the
-    /// targets, can run on this host, see [`compat::check`].
+    /// Check whether the executable stored in `file` at `offset`, `len`
+    /// bytes long, a binary for one of the targets, can run on this host,
+    /// see [`compat::check`].
     ///
     /// Targets given explicitly are not checked, as they may be meant for
     /// another machine, e.g. when installing into a sysroot.
-    pub async fn check_binary(&self, path: &Path) -> Result<(), compat::Incompatible> {
+    pub async fn check_binary(
+        &self,
+        file: File,
+        offset: u64,
+        len: u64,
+    ) -> Result<(), compat::Incompatible> {
         match self.0 {
             DesiredTargetsInner::Initialized(_) => Ok(()),
-            DesiredTargetsInner::AutoDetect(_) => compat::check(path).await,
+            DesiredTargetsInner::AutoDetect(_) => compat::check_at(file, offset, len).await,
         }
     }
 }

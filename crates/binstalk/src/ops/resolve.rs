@@ -325,7 +325,12 @@ async fn download_extract_and_verify(
 
     // Bins that are links to these are of the same file, so need no check.
     for bin_file in &bin_files {
-        if let Err(reason) = desired_targets.check_binary(bin_file.source()).await {
+        let source = bin_file.source();
+        let file = source.arena.as_file().try_clone()?;
+        if let Err(reason) = desired_targets
+            .check_binary(file, source.offset, source.len)
+            .await
+        {
             let (bin, target) = (&bin_file.base_name, found.target());
             bail!(message!(
                 "{bin} for {target} can't run on this system: {reason} \
@@ -821,9 +826,17 @@ mod link_tests {
         let tmp = binstalk_types::TempDir::new().unwrap();
         let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
         let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
-        for file in ["multi", "cat"] {
-            dir.write_file(&name(&format!("pkg-1.0/{file}")), &mut &b"bin"[..])
+        let write = |dir: &mut ExtractDir, path: &str, content: &[u8]| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
                 .unwrap();
+            rt.block_on(async {
+                dir.write_file(&name(path), &mut &*content).await.unwrap();
+                dir.finish().await.unwrap();
+            });
+        };
+        for file in ["multi", "cat"] {
+            write(&mut dir, &format!("pkg-1.0/{file}"), b"bin");
         }
         for (link, to) in [
             ("pkg", "pkg-1.0"),
@@ -837,8 +850,7 @@ mod link_tests {
         dir.hard_link(&name("pkg-1.0/cp"), &name("pkg-1.0/multi"))
             .unwrap();
         if replace_multi {
-            dir.write_file(&name("pkg-1.0/multi"), &mut &b"new"[..])
-                .unwrap();
+            write(&mut dir, "pkg-1.0/multi", b"new");
         }
         let files = dir.into_extracted_files();
 

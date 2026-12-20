@@ -23,6 +23,7 @@ mod async_tar_visitor;
 use async_tar_visitor::extract_tar_based_stream_and_visit;
 pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
 
+mod arena;
 mod extractor;
 
 mod extracted_files;
@@ -52,8 +53,8 @@ pub struct UnpackLimitExceeded {
     pub limit: u64,
 }
 
-/// The archive has more files than an [`ExtractDir`] extracts, each of
-/// which is held open, which is most likely a bomb.
+/// The archive has more files than an [`ExtractDir`] extracts, which is
+/// most likely a bomb.
 #[derive(Debug, ThisError)]
 #[error(
     "Archive has more than {limit} files, refusing to extract further (possible decompression bomb)"
@@ -370,26 +371,33 @@ impl Download<'_> {
     ///
     /// NOTE that this will only extract directories, regular files, symlinks
     /// and (from tar) hard links.
-    ///
-    /// # Panics
-    ///
-    /// On a zip archive, if the tokio runtime is a current-thread one.
     #[instrument(skip(self, fs))]
-    pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
+    pub async fn and_extract<F>(self, fmt: PkgFmt, mut fs: F) -> Result<F>
     where
-        F: ExtractFs + Send + 'static,
+        F: ExtractFs + 'static,
     {
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
 
         let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
         let res = match fmt.decompose() {
-            PkgFmtDecomposed::Tar(fmt) => extract_tar_based_stream(&mut stream, fs, fmt).await,
-            PkgFmtDecomposed::Bin => extract_bin(&mut stream, fs, name).await,
-            PkgFmtDecomposed::CompressedBin(fmt) => {
-                extract_compressed_bin(&mut stream, fs, name, fmt).await
+            PkgFmtDecomposed::Tar(fmt) => {
+                extract_tar_based_stream(&mut stream, fs, fmt)
+                    .and_then(|fs| finish(fs, Ok(())))
+                    .await
             }
-            PkgFmtDecomposed::Zip => extract_zip(&mut stream, fs).await,
+            PkgFmtDecomposed::Bin => {
+                let res = extract_bin(&mut stream, &mut fs, &name).await;
+                finish(fs, res).await
+            }
+            PkgFmtDecomposed::CompressedBin(fmt) => {
+                let res = extract_compressed_bin(&mut stream, &mut fs, &name, fmt).await;
+                finish(fs, res).await
+            }
+            PkgFmtDecomposed::Zip => {
+                let res = extract_zip(&mut stream, &mut fs).await;
+                finish(fs, res).await
+            }
         };
 
         if has_data_verifier {

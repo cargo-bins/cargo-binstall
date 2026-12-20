@@ -6,7 +6,7 @@ use goblin::{
     error::Result as ParseResult,
     strtab::Strtab,
 };
-use memmap2::Mmap;
+use memmap2::MmapOptions;
 use tokio::task::spawn_blocking;
 
 use super::Incompatible;
@@ -22,10 +22,35 @@ use crate::{
 /// `path` is not an ELF file or can't be read.
 pub async fn check(path: &Path) -> Result<(), Incompatible> {
     let path = path.to_owned();
-    let needs = spawn_blocking(move || parse(&path, needs))
-        .await
-        .ok()
-        .flatten();
+    check_with(move || {
+        // Archives may hold FIFOs and device nodes: opening a FIFO would
+        // block, and opening a device can be an action of its own.
+        if !std::fs::metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let file = File::open(&path).ok()?;
+        let len = file.metadata().ok()?.len();
+        Some((file, 0, len))
+    })
+    .await
+}
+
+/// Check whether the executable stored in `file` at `offset`, `len`
+/// bytes long, can run on this system, see [`check`].
+pub async fn check_at(file: File, offset: u64, len: u64) -> Result<(), Incompatible> {
+    check_with(move || Some((file, offset, len))).await
+}
+
+async fn check_with(
+    open: impl FnOnce() -> Option<(File, u64, u64)> + Send + 'static,
+) -> Result<(), Incompatible> {
+    let needs = spawn_blocking(move || {
+        let (file, offset, len) = open()?;
+        parse(&file, offset, len, needs)
+    })
+    .await
+    .ok()
+    .flatten();
     let Some((probe, versions)) = needs.transpose()?.flatten() else {
         return Ok(());
     };
@@ -70,18 +95,18 @@ fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, GlibcVersions)>, Incom
     Ok(glibc_needs(elf).map(|versions| (probe, versions)))
 }
 
-/// Parse the ELF file at `path` with `f`, or `None` if it is not one or
-/// can't be read.
-fn parse<T>(path: &Path, f: impl FnOnce(&Elf<'_>) -> T) -> Option<T> {
-    // Archives may hold FIFOs and device nodes: opening a FIFO would
-    // block, and opening a device can be an action of its own.
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let file = File::open(path).ok()?;
+/// Parse the ELF file stored in `file` at `offset`, `len` bytes long,
+/// with `f`, or `None` if it is not one or can't be read.
+fn parse<T>(file: &File, offset: u64, len: u64, f: impl FnOnce(&Elf<'_>) -> T) -> Option<T> {
     // SAFETY: read-only mapping, only read by goblin's bounds-checked
     // parser.
-    let bytes = unsafe { Mmap::map(&file) }.ok()?;
+    let bytes = unsafe {
+        MmapOptions::new()
+            .offset(offset)
+            .len(len.try_into().ok()?)
+            .map(file)
+    }
+    .ok()?;
     Some(f(&parse_elf(&bytes).ok()?))
 }
 
@@ -231,6 +256,13 @@ mod tests {
         }
     }
 
+    /// Parse this test binary with `f`.
+    fn parse_exe<T>(f: impl FnOnce(&Elf<'_>) -> T) -> Option<T> {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let len = file.metadata().unwrap().len();
+        parse(&file, 0, len, f)
+    }
+
     /// This test binary runs, so it must pass the check.
     #[tokio::test]
     async fn own_executable_compatible() {
@@ -280,7 +312,7 @@ mod tests {
         );
 
         // A version that isn't numbered, like GLIBC_ABI_DT_RELR.
-        let needed = parse(&std::env::current_exe().unwrap(), |elf| {
+        let needed = parse_exe(|elf| {
             let needs = glibc_needs(elf).unwrap();
             let newest = needs.iter().max_by_key(|name| glibc_version(name)).unwrap();
             format!("{newest}\0")
@@ -291,9 +323,7 @@ mod tests {
             matches!(check(&exe).await, Err(Incompatible::Glibc { needed, .. }) if needed == "ABI")
         );
 
-        let interp = parse(&std::env::current_exe().unwrap(), interp)
-            .flatten()
-            .unwrap();
+        let interp = parse_exe(interp).flatten().unwrap();
         let exe = patched_exe(dir.path(), interp.as_bytes(), b"/nonexistent/ld.so");
         assert_eq!(
             check(&exe).await,
@@ -325,6 +355,31 @@ mod tests {
         assert!(check(&exe).await.is_err());
 
         let targets = crate::get_desired_targets(Some(vec![crate::TARGET.into()]));
-        targets.check_binary(&exe).await.unwrap();
+        let len = std::fs::metadata(&exe).unwrap().len();
+        targets
+            .check_binary(File::open(&exe).unwrap(), 0, len)
+            .await
+            .unwrap();
+    }
+
+    /// A binary stored in a larger file, at an offset that is not
+    /// page-aligned, is checked on its own bytes.
+    #[tokio::test]
+    #[cfg(target_env = "gnu")]
+    async fn stored_at_an_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let bad = std::fs::read(patched_exe(dir.path(), b"GLIBC_2.", b"GLIBC_9.")).unwrap();
+        let path = dir.path().join("arena");
+        std::fs::write(&path, [&b"x"[..], &bad, &good, b"trailer"].concat()).unwrap();
+        let at = |offset: usize, len: usize| {
+            check_at(File::open(&path).unwrap(), offset as u64, len as u64)
+        };
+
+        assert!(matches!(
+            at(1, bad.len()).await,
+            Err(Incompatible::Glibc { needed, .. }) if needed.starts_with("9.")
+        ));
+        at(1 + bad.len(), good.len()).await.unwrap();
     }
 }

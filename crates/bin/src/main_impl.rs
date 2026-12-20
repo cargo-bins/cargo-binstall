@@ -58,15 +58,6 @@ rustc-llvm-version: {rustc_llvm_version}"#
 
         let start = Instant::now();
 
-        // Each file extracted is held open until installed, so the soft limit
-        // is raised to the hard limit (on macOS and the BSDs, at most
-        // `kern.maxfilesperproc`, as more fails there).
-        #[cfg(unix)]
-        match rlimit::increase_nofile_limit(u64::MAX) {
-            Ok(limit) => debug!("open files limit: {limit}"),
-            Err(err) => debug!("failed to raise the open files limit: {err}"),
-        }
-
         let jobserver_client = LazyJobserverClient::new();
 
         let time_in_prompts = TimeInPrompts::default();

@@ -432,6 +432,7 @@ dependencies = [
  "bzip2",
  "compact_str",
  "flate2",
+ "futures-executor",
  "futures-util",
  "hickory-resolver",
  "httpdate",
@@ -823,7 +824,6 @@ dependencies = [
  "miette",
  "mimalloc",
  "ref-cast",
- "rlimit",
  "semver",
  "serde_json",
  "strum",
@@ -5716,15 +5716,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rlimit"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89be6f31978e7fb890f29af88b6040c1524cb9b254d20724190c2bb4d438d550"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6964,6 +6955,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "futures-util",
  "libc",
