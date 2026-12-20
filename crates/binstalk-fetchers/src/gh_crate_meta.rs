@@ -1,3 +1,4 @@
+use binstalk_bins::BinFile;
 use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
@@ -17,7 +18,7 @@ use url::Url;
 
 use crate::{
     Data, Extracted, Fetched, Found, InvalidPkgFmtError, RepoInfo, SignaturePolicy,
-    SignatureVerifier, TargetDataErased, common::*, fetch_context::PackageId,
+    SignatureVerifier, TargetDataErased, bin_files::bin_files, common::*, fetch_context::PackageId,
 };
 
 pub const FETCHER_GH_CRATE_META: &str = "GhCrateMeta";
@@ -859,14 +860,26 @@ impl GhCrateMetaFound {
     }
 }
 
-#[async_trait::async_trait]
-impl Found for GhCrateMetaFound {
+impl GhCrateMetaFound {
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>> {
         Ok(vec![Fetched {
             bin: self.resolved.bin.clone(),
             meta: self.target_meta(),
             extracted: self.extract(dst).await?,
         }])
+    }
+}
+
+#[async_trait::async_trait]
+impl Found for GhCrateMetaFound {
+    async fn fetch_bins(
+        &mut self,
+        dst: &Path,
+        install_path: &Path,
+        no_symlinks: bool,
+    ) -> Result<Vec<BinFile>> {
+        let packages = self.fetch_and_extract(dst).await?;
+        bin_files(self, packages, install_path, no_symlinks)
     }
 
     fn pkg_fmt(&self) -> PkgFmt {
@@ -965,8 +978,7 @@ impl PerBinFound {
     }
 }
 
-#[async_trait::async_trait]
-impl Found for PerBinFound {
+impl PerBinFound {
     /// Each package is extracted next to `dst-BIN`, see
     /// [`Extracted::extract_to`].
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>> {
@@ -983,6 +995,19 @@ impl Found for PerBinFound {
             packages.extend(found.fetch_and_extract(Path::new(&path)).await?);
         }
         Ok(packages)
+    }
+}
+
+#[async_trait::async_trait]
+impl Found for PerBinFound {
+    async fn fetch_bins(
+        &mut self,
+        dst: &Path,
+        install_path: &Path,
+        no_symlinks: bool,
+    ) -> Result<Vec<BinFile>> {
+        let packages = self.fetch_and_extract(dst).await?;
+        bin_files(self, packages, install_path, no_symlinks)
     }
 
     fn pkg_fmt(&self) -> PkgFmt {

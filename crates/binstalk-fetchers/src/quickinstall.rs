@@ -1,3 +1,4 @@
+use binstalk_bins::BinFile;
 use std::{borrow::Cow, path::Path, sync::Arc};
 
 use binstalk_downloader::remote::Method;
@@ -10,7 +11,7 @@ use url::Url;
 
 use crate::{
     Data, Extracted, Fetched, Found, InvalidSignature, SignaturePolicy, SignatureVerifier,
-    SigningAlgorithm, TargetDataErased, Verified, common::*,
+    SigningAlgorithm, TargetDataErased, Verified, bin_files::bin_files, common::*,
 };
 
 const BASE_URL: &str = "https://github.com/cargo-bins/cargo-quickinstall/releases/download";
@@ -313,8 +314,7 @@ impl QuickInstallFound {
     }
 }
 
-#[async_trait::async_trait]
-impl Found for QuickInstallFound {
+impl QuickInstallFound {
     async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>> {
         let response = self.response.take();
         // Its URLs are per crate, so it is not kept in `FetchContext`.
@@ -337,6 +337,19 @@ impl Found for QuickInstallFound {
         });
 
         ret
+    }
+}
+
+#[async_trait::async_trait]
+impl Found for QuickInstallFound {
+    async fn fetch_bins(
+        &mut self,
+        dst: &Path,
+        install_path: &Path,
+        no_symlinks: bool,
+    ) -> Result<Vec<BinFile>> {
+        let packages = self.fetch_and_extract(dst).await?;
+        bin_files(self, packages, install_path, no_symlinks)
     }
 
     fn pkg_fmt(&self) -> PkgFmt {

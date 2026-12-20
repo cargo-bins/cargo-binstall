@@ -1,8 +1,4 @@
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{io, path::Path, sync::Arc};
 
 use binstalk_downloader::download::ExtractedFiles;
 use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
@@ -11,11 +7,9 @@ use compact_str::CompactString;
 use crate::FetchContext;
 use binstalk_types::errors::Result;
 
-/// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
-/// extracted, maybe for other crates in the same package too.
+/// A package that a [`Found`](crate::Found) extracted, maybe for other crates in the same package too.
 #[derive(Debug)]
 pub struct Extracted {
-    dir: PathBuf,
     files: ExtractedFiles,
 }
 
@@ -53,12 +47,7 @@ impl Extracted {
         if res.is_ok() || context.keep_extracted {
             temp_dir.keep();
         }
-        res.map(|files| Self { dir, files })
-    }
-
-    /// Where it was extracted to.
-    pub fn dir(&self) -> &Path {
-        &self.dir
+        res.map(|files| Self { files })
     }
 
     pub fn files(&self) -> &ExtractedFiles {
@@ -66,8 +55,7 @@ impl Extracted {
     }
 }
 
-/// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
-/// fetched.
+/// A package that a [`Found`](crate::Found) fetched.
 #[derive(Debug)]
 pub struct Fetched {
     /// The binary it is the package of, when each binary is in its own

@@ -2,6 +2,7 @@
 
 use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
+use binstalk_bins::BinFile;
 use binstalk_downloader::remote::{HttpErrorExt, MirrorUnauthorized, StatusCode, parse_url};
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
@@ -38,7 +39,7 @@ mod fetch_context;
 pub use fetch_context::FetchContext;
 
 mod extracted;
-pub use extracted::{Extracted, Fetched};
+use extracted::{Extracted, Fetched};
 
 mod bin_files;
 
@@ -133,7 +134,7 @@ pub trait Fetcher: Send + Sync {
     /// Find the package, if it is available for download.
     ///
     /// This may look for multiple remote targets, and returns the best one,
-    /// which [`Found::fetch_and_extract`] downloads without additional work.
+    /// which [`Found::fetch_bins`] downloads without additional work.
     ///
     /// Must return `None` if no package is available, and reserve errors to
     /// fatal conditions only.
@@ -143,7 +144,7 @@ pub trait Fetcher: Send + Sync {
     /// and numbers and it also must be unique.
     ///
     /// It is used to create a temporary dir where it is used for
-    /// [`Found::fetch_and_extract`].
+    /// [`Found::fetch_bins`].
     fn fetcher_name(&self) -> &'static str;
 
     /// The strategy used by this fetcher
@@ -153,14 +154,27 @@ pub trait Fetcher: Send + Sync {
 /// A package [`Fetcher::find`] found.
 #[async_trait::async_trait]
 pub trait Found: Send + Sync {
-    /// Fetch the package and extract it to a new temporary directory next
-    /// to `dst`, named after it, unless it was extracted for another crate
-    /// already, see [`FetchContext`]: then that one is returned. See
-    /// [`Extracted::dir`] for where it is.
+    /// Fetch the package and find the binaries of [`Data::with_bins`] in
+    /// it, to be installed to `install_path`. A missing one is an error,
+    /// unless it is optional.
     ///
-    /// Returns one package, or one per binary when `pkg-url` contains
-    /// `{ bin }`, each next to `dst-BIN`.
-    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>>;
+    /// The package is extracted to a new temporary directory next to `dst`,
+    /// named after it, unless it was extracted for another crate already,
+    /// see [`FetchContext`]. When `pkg-url` contains `{ bin }`, there is one
+    /// package per binary, each next to `dst-BIN`.
+    ///
+    /// The bins of the same file in the package, such as a multicall binary
+    /// under several names, are added to one of them, see
+    /// [`binstalk_bins::link_bins`].
+    ///
+    /// Can return an empty `Vec` if all of them are optional and none is in
+    /// the package.
+    async fn fetch_bins(
+        &mut self,
+        dst: &Path,
+        install_path: &Path,
+        no_symlinks: bool,
+    ) -> Result<Vec<BinFile>>;
 
     /// Return the package format
     fn pkg_fmt(&self) -> PkgFmt;

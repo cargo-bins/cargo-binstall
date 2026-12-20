@@ -13,34 +13,23 @@ use tracing::{debug, error, warn};
 
 use crate::{Fetched, Found, TargetArchOverride};
 
-impl dyn Found + '_ {
-    /// Fetch the package, as [`Found::fetch_and_extract`] does, and find the
-    /// binaries of [`Data::with_bins`](crate::Data::with_bins) in it, to be
-    /// installed to `install_path`. A missing one is an error, unless it is
-    /// optional.
-    ///
-    /// The bins of the same file in the package, such as a multicall binary
-    /// under several names, are added to one of them, see
-    /// [`binstalk_bins::link_bins`].
-    ///
-    /// Can return an empty `Vec` if all of them are optional and none is in
-    /// the package.
-    pub async fn fetch_bins(
-        &mut self,
-        dst: &Path,
-        install_path: &Path,
-        no_symlinks: bool,
-    ) -> Result<Vec<BinFile>> {
-        let packages = self.fetch_and_extract(dst).await?;
-        debug!("packages = {packages:#?}");
+/// The bin files of `packages` that `found` fetched, see [`Found::fetch_bins`].
+pub(crate) fn bin_files(
+    found: &dyn Found,
+    packages: Vec<Fetched>,
+    install_path: &Path,
+    no_symlinks: bool,
+) -> Result<Vec<BinFile>> {
+    debug!("packages = {packages:#?}");
 
-        let mut bin_files = Vec::new();
-        for package in packages {
-            bin_files.extend(self.bin_files(package, install_path, no_symlinks)?);
-        }
-        Ok(bin_files)
+    let mut bin_files = Vec::new();
+    for package in packages {
+        bin_files.extend(found.bin_files(package, install_path, no_symlinks)?);
     }
+    Ok(bin_files)
+}
 
+impl dyn Found + '_ {
     /// The bin files of `package`, of the binaries of
     /// [`Data::with_bins`](crate::Data::with_bins) in it: all of them, or its
     /// own one.
