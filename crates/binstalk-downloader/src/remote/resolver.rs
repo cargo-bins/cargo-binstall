@@ -230,11 +230,14 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
     if encrypted {
         // Asked two at a time in this order, so each pair has DoT and DoH of different
         // providers, IPv4 first: a network that blocks port 853 or 443 is not taken for
-        // one that blocks both.
+        // one that blocks both. Where packets are dropped only the first pair is asked
+        // before the timeout, so if one provider is also unreachable this falls back to
+        // plain DNS; asking all four at once would double the encrypted queries.
         //
-        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back and set
-        // `NetworkConfig::connect_timeout` to `opts.timeout`: it bounds the DoH, DoQ and
-        // DoH3 connects that wait 5 s in 0.26. DoQ only once a listed provider serves it.
+        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back, as a third server of each
+        // pair, and set `NetworkConfig::connect_timeout` to `opts.timeout`: it bounds the
+        // DoT TCP, DoH, DoQ and DoH3 connects that wait 5 s in 0.26. DoQ only once a
+        // listed provider serves it.
         CLOUDFLARE
             .tls()
             .zip(GOOGLE.https())
@@ -242,6 +245,7 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
             .flat_map(|((a, b), (c, d))| [a, b, c, d])
             .for_each(|name_server| config.add_name_server(name_server));
         opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
+        opts.num_concurrent_reqs = 2;
         // One try: a DoH connect or a TLS handshake that gets no answer waits 5 s whatever
         // the timeout, and plain DNS is the retry.
         opts.attempts = 0;
@@ -610,15 +614,22 @@ mod tests {
     /// Each pair asked together has DoT and DoH of different providers, IPv4 first.
     #[test]
     fn public_encrypted_dns_pairs_dot_with_doh() {
-        let servers: Vec<String> = super::public_dns_configs(true)
-            .0
+        let (config, opts) = super::public_dns_configs(true);
+        assert_eq!(
+            opts.server_ordering_strategy,
+            super::ServerOrderingStrategy::UserProvidedOrder
+        );
+        assert_eq!(opts.num_concurrent_reqs, 2);
+        assert_eq!(opts.attempts, 0);
+
+        let servers: Vec<String> = config
             .name_servers()
             .iter()
-            .take(4)
             .map(|ns| format!("{} {:?}", ns.ip, ns.connections[0].protocol.to_protocol()))
             .collect();
+        assert_eq!(servers.len(), 16, "{servers:?}");
         assert_eq!(
-            servers,
+            servers[..4],
             [
                 "1.1.1.1 Tls",
                 "8.8.8.8 Https",
