@@ -1,52 +1,15 @@
 use std::{
     collections::{HashMap, hash_map::Entry as HashMapEntry},
     ffi::OsStr,
-    fs::File,
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use binstalk_types::LinkKind;
+use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use tempfile::NamedTempFile;
 
 use super::{EntryName, extract_fs::is_root};
-
-/// The content of a file of an extracted package: `len` bytes at `offset`
-/// of the file the whole package was extracted to.
-#[derive(Debug)]
-pub struct StoredFile {
-    /// The file every file of the package was written to, one after
-    /// another.
-    pub arena: Arc<NamedTempFile>,
-    pub offset: u64,
-    pub len: u64,
-}
-
-impl StoredFile {
-    /// A reader of the content, with a cursor of its own.
-    pub fn reader(&self) -> io::Result<io::Take<File>> {
-        let mut file = self.arena.reopen()?;
-        file.seek(SeekFrom::Start(self.offset))?;
-        Ok(file.take(self.len))
-    }
-
-    /// Write the content to `to`, which `io::copy` does in the kernel where
-    /// it can, e.g. with `copy_file_range` on Linux, which also shares the
-    /// blocks on btrfs and XFS where they line up.
-    pub fn copy_to(&self, to: &mut File) -> io::Result<()> {
-        // Where `io::copy` can't copy in the kernel, it copies 8 KiB at a
-        // time, or into the buffer of a `BufWriter`. Through one, it still
-        // copies in the kernel where it can.
-        let mut to = BufWriter::with_capacity(1 << 20, to);
-        let copied = io::copy(&mut self.reader()?, &mut to)?;
-        to.flush()?;
-        if copied != self.len {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(())
-    }
-}
 
 /// Symlinks followed in one lookup at most, as Linux does.
 const MAX_SYMLINKS: usize = 40;
@@ -55,19 +18,20 @@ const MAX_SYMLINKS: usize = 40;
 pub(super) enum ExtractedFilesEntry {
     /// A dir, named in the archive or with something in it.
     Dir,
-    /// A file, stored on disk in the file all files are written to.
-    File(Arc<StoredFile>),
+    /// A file, stored on disk as a temporary file, removed once it has no
+    /// name left, unless kept.
+    File(Arc<NamedTempFile>),
     /// Another name of a file, made by a hard link to it.
-    HardLink(Arc<StoredFile>),
+    HardLink(Arc<NamedTempFile>),
     /// A symlink to the entry at this path.
     Symlink(Box<Path>),
 }
 
 /// The tree of an extracted package.
 ///
-/// Only the content of files is on disk, one after another in a single
-/// temporary file in the dir extracted to, so dirs and symlinks are only
-/// here, and the lookups follow symlinks in it.
+/// Only files are on disk, each as a temporary file of its own in the dir
+/// extracted to, held open, so dirs and symlinks are only here, and the
+/// lookups follow symlinks in it.
 ///
 /// Paths looked up are relative to the root of the package, which is ".".
 #[derive(Debug)]
@@ -92,6 +56,8 @@ impl ExtractedFiles {
     /// file or symlink, as with a tar appended to. Anything else, such as a
     /// file in what is a file already, is an error.
     ///
+    /// A file replaced is removed from disk once it has no other name.
+    ///
     /// Returns about how many bytes of memory that takes up. On an error,
     /// some of the dirs may have been added already, so extraction stops
     /// there.
@@ -99,11 +65,9 @@ impl ExtractedFiles {
         let path = name.as_path();
         let target_len = match &entry {
             ExtractedFilesEntry::Symlink(target) => target.as_os_str().len() as u64,
-            // A file's place on disk is in the size of the entry, and a
-            // hard link shares it with another entry.
-            ExtractedFilesEntry::File(_)
-            | ExtractedFilesEntry::HardLink(_)
-            | ExtractedFilesEntry::Dir => 0,
+            ExtractedFilesEntry::File(file) => file.path().as_os_str().len() as u64,
+            // It shares its file with another entry.
+            ExtractedFilesEntry::HardLink(_) | ExtractedFilesEntry::Dir => 0,
         };
 
         // What is already there has its dirs added already.
@@ -202,7 +166,7 @@ impl ExtractedFiles {
     }
 
     /// The file `path` leads to, as stored on disk, following symlinks.
-    pub(super) fn stored_file(&self, path: &Path) -> Option<&Arc<StoredFile>> {
+    pub(super) fn stored_file(&self, path: &Path) -> Option<&Arc<NamedTempFile>> {
         match self.get_entry(path, true)?.1 {
             ExtractedFilesEntry::File(file) | ExtractedFilesEntry::HardLink(file) => Some(file),
             _ => None,
@@ -215,30 +179,29 @@ impl ExtractedFiles {
     }
 }
 
-impl ExtractedFiles {
-    /// Whether `path` is a dir, following symlinks.
-    pub fn has_dir(&self, path: &Path) -> bool {
+impl PackageFiles for ExtractedFiles {
+    fn has_dir(&self, path: &Path) -> bool {
         matches!(
             self.get_entry(path, true),
             Some((_, ExtractedFilesEntry::Dir))
         )
     }
 
-    /// The file `path`, or `None` if it is not one: the content it leads
-    /// to, following symlinks, which names of the same file share, and how
-    /// `path` itself is a link, if it is one.
-    ///
     /// As `lstat(2)` finds it: following symlinks only in the dirs it is in.
-    pub fn package_file(&self, path: &Path) -> Option<(&Arc<StoredFile>, Option<LinkKind>)> {
-        match self.get_entry(path, false)?.1 {
-            ExtractedFilesEntry::Dir => None,
-            ExtractedFilesEntry::File(file) => Some((file, None)),
-            ExtractedFilesEntry::HardLink(file) => Some((file, Some(LinkKind::HardLink))),
+    fn package_file(&self, path: &Path) -> Option<PackageFile> {
+        let (source, link_kind) = match self.get_entry(path, false)?.1 {
+            ExtractedFilesEntry::Dir => return None,
+            ExtractedFilesEntry::File(file) => (file, None),
+            ExtractedFilesEntry::HardLink(file) => (file, Some(LinkKind::HardLink)),
             // Its target is from the root already.
             ExtractedFilesEntry::Symlink(target) => {
-                Some((self.stored_file(target)?, Some(LinkKind::Symlink)))
+                (self.stored_file(target)?, Some(LinkKind::Symlink))
             }
-        }
+        };
+        Some(PackageFile {
+            source: source.clone(),
+            link_kind,
+        })
     }
 }
 
@@ -272,12 +235,7 @@ mod tests {
     fn file(n: usize) -> ExtractedFilesEntry {
         let mut file = NamedTempFile::new().unwrap();
         write!(file, "{n}").unwrap();
-        let len = file.as_file().metadata().unwrap().len();
-        ExtractedFilesEntry::File(Arc::new(StoredFile {
-            arena: Arc::new(file),
-            offset: 0,
-            len,
-        }))
+        ExtractedFilesEntry::File(Arc::new(file))
     }
 
     /// Files hold their place in the list. Symlinks whose
@@ -306,9 +264,9 @@ mod tests {
         files.add(&EntryName::new(Path::new(path)).unwrap(), entry)
     }
 
-    fn read(file: &StoredFile) -> String {
+    fn read(file: &NamedTempFile) -> String {
         let mut n = String::new();
-        file.reader().unwrap().read_to_string(&mut n).unwrap();
+        file.reopen().unwrap().read_to_string(&mut n).unwrap();
         n
     }
 
@@ -337,8 +295,8 @@ mod tests {
     /// The link kind and the stored file of `path`, as `package_file` gives
     /// them.
     fn package_file(files: &ExtractedFiles, path: &str) -> Option<(Option<LinkKind>, String)> {
-        let (source, link_kind) = files.package_file(Path::new(path))?;
-        Some((link_kind, read(source)))
+        let file = files.package_file(Path::new(path))?;
+        Some((file.link_kind, read(&file.source)))
     }
 
     #[test]

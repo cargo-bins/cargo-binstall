@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use binstalk_types::errors::{IntoExn, Result};
-use futures_util::io::{AsyncBufRead, AsyncReadExt};
+use futures_util::{
+    TryFutureExt,
+    io::{AsyncBufRead, AsyncReadExt},
+};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::warn;
 
@@ -14,9 +17,9 @@ use super::{
 
 /// Extracts each entry as it is visited, writing files straight from the
 /// decompressed stream.
-struct Extractor<'f, F>(&'f mut F);
+struct Extractor<F>(F);
 
-impl<F: ExtractFs> ZipVisitor for Extractor<'_, F> {
+impl<F: ExtractFs> ZipVisitor for Extractor<F> {
     async fn visit(&mut self, entry: &mut ZipEntry<'_>) -> Result<()> {
         let Some(name) = entry.name() else {
             warn!(
@@ -59,11 +62,11 @@ impl<F: ExtractFs> ZipVisitor for Extractor<'_, F> {
 }
 
 /// Extract the zip archive `reader` streams into `fs`.
-pub(super) async fn do_extract_zip<F: ExtractFs>(
+pub(super) fn do_extract_zip<F: ExtractFs>(
     reader: impl AsyncBufRead + Unpin + Send,
-    fs: &mut F,
-) -> Result<()> {
-    read_zip(reader, Extractor(fs)).await.map(drop)
+    fs: F,
+) -> impl Future<Output = Result<F>> {
+    read_zip(reader, Extractor(fs)).map_ok(|Extractor(fs)| fs)
 }
 
 #[cfg(unix)]
@@ -309,14 +312,7 @@ mod tests {
     }
 
     fn read(files: &ExtractedFiles, name: &str) -> Vec<u8> {
-        let mut data = Vec::new();
-        let mut reader = files
-            .stored_file(Path::new(name))
-            .unwrap()
-            .reader()
-            .unwrap();
-        std::io::Read::read_to_end(&mut reader, &mut data).unwrap();
-        data
+        fs::read(files.stored_file(Path::new(name)).unwrap().path()).unwrap()
     }
 
     #[test]

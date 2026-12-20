@@ -338,7 +338,7 @@ impl BinFile {
             .collect();
 
         let PackageFile { source, link_kind } = files
-            .package_file(&archive_source_path)?
+            .package_file(&archive_source_path)
             .ok_or_raise_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
 
         Ok(Self {
@@ -644,8 +644,8 @@ mod tests {
             (self.0)(path)
         }
 
-        fn package_file(&self, path: &Path) -> io::Result<Option<PackageFile>> {
-            Ok((self.1)(path))
+        fn package_file(&self, path: &Path) -> Option<PackageFile> {
+            (self.1)(path)
         }
     }
 

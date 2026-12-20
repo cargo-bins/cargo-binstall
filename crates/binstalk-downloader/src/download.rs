@@ -23,11 +23,10 @@ mod async_tar_visitor;
 use async_tar_visitor::extract_tar_based_stream_and_visit;
 pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
 
-mod arena;
 mod extractor;
 
 mod extracted_files;
-pub use extracted_files::{ExtractedFiles, StoredFile};
+pub use extracted_files::ExtractedFiles;
 
 mod zip_extraction;
 mod zip_reader;
@@ -53,8 +52,8 @@ pub struct UnpackLimitExceeded {
     pub limit: u64,
 }
 
-/// The archive has more files than an [`ExtractDir`] extracts, which is
-/// most likely a bomb.
+/// The archive has more files than an [`ExtractDir`] extracts, each of
+/// which is held open, which is most likely a bomb.
 #[derive(Debug, ThisError)]
 #[error(
     "Archive has more than {limit} files, refusing to extract further (possible decompression bomb)"

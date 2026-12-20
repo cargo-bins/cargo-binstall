@@ -33,7 +33,6 @@ where
     fs.write_file(name, &mut stream_reader(stream))
         .await
         .into_exn()?;
-    fs.finish().await.into_exn()?;
     Ok(fs)
 }
 
@@ -72,12 +71,11 @@ where
     };
 
     fs.write_file(name, &mut decoder).await.into_exn()?;
-    fs.finish().await.into_exn()?;
     Ok(fs)
 }
 
 /// Extract a zip archive as it is downloaded.
-pub async fn extract_zip<S, F>(stream: S, mut fs: F) -> Result<F>
+pub async fn extract_zip<S, F>(stream: S, fs: F) -> Result<F>
 where
     S: Stream<Item = Result<Bytes>> + Unpin + Send,
     F: ExtractFs,
@@ -88,13 +86,11 @@ where
     // it is `Send` in generic code.
     let reader: Box<dyn futures_util::io::AsyncBufRead + Unpin + Send + '_> =
         Box::new(stream.map_err(IntoIo::into_io).into_async_read());
-    do_extract_zip(reader, &mut fs).await?;
-    fs.finish().await.into_exn()?;
-    Ok(fs)
+    do_extract_zip(reader, fs).await
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar
-/// archive, on a blocking thread, then finish `fs` and give it back.
+/// archive.
 pub fn extract_tar_based_stream<S, F>(
     stream: S,
     fs: F,
@@ -146,7 +142,7 @@ where
 }
 
 /// Run `f` on a blocking thread, with the download as a reader and `fs` to
-/// write to, then finish `fs` and give it back.
+/// write to, and give `fs` back.
 fn extract_with_blocking_fs<S, F>(
     stream: S,
     mut fs: F,
@@ -158,7 +154,6 @@ where
 {
     extract_with_blocking_task(stream, move |rx| {
         f(StreamReadable::new(rx), &mut fs)?;
-        futures_executor::block_on(fs.finish())?;
         Ok(fs)
     })
 }
@@ -416,7 +411,7 @@ mod tests {
                 .unwrap()
                 .into_extracted_files();
             let bin = files.stored_file(Path::new("bin")).unwrap();
-            assert_eq!(bin.len, 4 << 20, "{fmt}");
+            assert_eq!(fs::metadata(bin.path()).unwrap().len(), 4 << 20, "{fmt}");
         }
     }
 

@@ -3,9 +3,9 @@
 //! what the archive holds.
 
 use std::{
-    fs,
+    fs::{self, File},
     future::Future,
-    io,
+    io::{self, Write},
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -13,13 +13,16 @@ use std::{
 
 use binstalk_types::errors::IntoIo;
 use normalize_path::NormalizePath;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tempfile::NamedTempFile;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    task::block_in_place,
+};
 use tracing::warn;
 
 use super::{
     UnpackBudget, UnpackLimit,
-    arena::BufArena,
-    extracted_files::{ExtractedFiles, ExtractedFilesEntry, StoredFile},
+    extracted_files::{ExtractedFiles, ExtractedFilesEntry},
 };
 
 /// The file system [`Download::and_extract`](super::Download::and_extract)
@@ -28,9 +31,9 @@ use super::{
 /// Entries, and what symlinks lead to, are named by an [`EntryName`], which
 /// is always inside the extraction root.
 ///
-/// The methods are called from async code, so only
-/// [`write_file`](Self::write_file) and [`finish`](Self::finish) may wait,
-/// and the others should only keep the tree in memory. An error made with
+/// The methods are called from async code, so the ones other than
+/// [`write_file`](Self::write_file) must not block, e.g. by keeping what they
+/// create in memory as [`ExtractDir`] does. An error made with
 /// [`into_io`](binstalk_types::errors::into_io) is returned as the error it
 /// wraps, e.g. [`UnpackLimitExceeded`](super::UnpackLimitExceeded).
 pub trait ExtractFs: Send {
@@ -55,23 +58,25 @@ pub trait ExtractFs: Send {
     /// (not what a symlink leads to), which is extracted already, replacing
     /// a file or symlink already there, as a tar hard link does.
     fn hard_link(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()>;
-
-    /// Called once the archive is extracted, to write what is left and wait
-    /// for it.
-    fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send {
-        async { Ok(()) }
-    }
 }
 
 /// [`ExtractFs`] for a directory on disk.
 ///
-/// The files are written one after another to a single temporary file in
-/// it, through a buffer in memory, and kept as where they are in it, so
-/// nothing in the archive decides where on disk anything goes. The tree the
-/// archive describes, with its dirs and symlinks, is kept in
+/// Only files are written to it, each as a temporary file of its own with a
+/// random name, held open and removed once it has no name in the archive
+/// left, so nothing in the archive decides where on disk anything goes. Files
+/// are created and written in [`block_in_place`], so writing panics on a
+/// current-thread tokio runtime. The
+/// tree the archive describes, with its dirs and symlinks, is kept in
 /// [`ExtractedFiles`] instead. What it writes, and keeps of that tree, is
-/// capped by an [`UnpackLimit`], and at most [`ExtractDir::MAX_FILES`] files
-/// are written, or extraction fails with [`TooManyFiles`](super::TooManyFiles).
+/// capped by an [`UnpackLimit`].
+///
+/// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
+/// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
+/// to extract with [`TooManyFiles`](super::TooManyFiles).
+/// That is more than the default soft limit on open files (1024 on Linux, 256
+/// on macOS), which a caller should raise, as cargo-binstall does with
+/// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
 #[derive(Debug)]
 pub struct ExtractDir {
     root: PathBuf,
@@ -80,16 +85,12 @@ pub struct ExtractDir {
     pub(super) max_files: NonZeroU32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
-    /// Made when the first file is written.
-    arena: Option<BufArena>,
+    /// What a file is read into before it is written, made with the first.
+    buf: Vec<u8>,
 }
 
 impl ExtractDir {
     /// How many files are written at most, far more than packages have.
-    ///
-    /// The tree's memory is charged to the unpack limit, but that is sized
-    /// for disk, so this keeps an archive of many empty files to a few MB.
-    /// The zip reader caps the entries it holds by it too.
     pub const MAX_FILES: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
     /// Extract to `root`, which is created when the first file is written,
@@ -103,18 +104,18 @@ impl ExtractDir {
             max_files: Self::MAX_FILES,
             budget: UnpackBudget::new(limit),
             extracted_files: ExtractedFiles::new(),
-            arena: None,
+            buf: Vec::new(),
         }
     }
 
-    /// Keep the file the files are written to, such as for `--no-cleanup`.
+    /// Keep the files written when they are dropped or replaced, such as for
+    /// `--no-cleanup`.
     pub fn keep(mut self, keep: bool) -> Self {
         self.keep = keep;
         self
     }
 
-    /// The tree of what was extracted, once [`ExtractFs::finish`] was
-    /// called.
+    /// The tree of what was extracted.
     pub fn into_extracted_files(self) -> ExtractedFiles {
         self.extracted_files
     }
@@ -222,41 +223,44 @@ impl ExtractFs for ExtractDir {
             }
             .into_io());
         }
+        let first = self.files_written == 0;
         self.files_written += 1;
-
-        if self.arena.is_none() {
-            let file = tokio::task::block_in_place(|| {
+        // A plain file, which `tempfile` would mark temporary on Windows,
+        // for the bin installed as a hard link to it.
+        let file = block_in_place(|| {
+            if first {
                 fs::create_dir_all(&self.root)?;
-                tempfile::Builder::new()
-                    .prefix(".extracted")
-                    .disable_cleanup(self.keep)
-                    .tempfile_in(&self.root)
-            })?;
-            self.arena = Some(BufArena::new(Arc::new(file)));
-        }
-        let Self { arena, budget, .. } = self;
-        let arena = arena.as_mut().expect("made above");
+            }
+            tempfile::Builder::new()
+                .disable_cleanup(self.keep)
+                .make_in(&self.root, |path| File::create_new(path))
+        })?;
 
-        let offset = arena.pos();
+        let Self { buf, budget, .. } = self;
+        buf.resize(1 << 20, 0);
+        let mut writer = budget.writer(file.as_file());
+        let mut filled = 0;
         loop {
-            // Straight into the buffer the file is written from, a bit at a
-            // time, as decompressors may take time in proportion to the
-            // whole buffer for each chunk of input (64 MiB at once from a
-            // zip entry took 37 s).
-            let spare = arena.spare()?;
-            let len = spare.len().min(1 << 16);
-            let n = content.read(&mut spare[..len]).await?;
+            // A bit at a time, as decompressors may take time in proportion
+            // to the whole buffer for each chunk of input (64 MiB at once
+            // from a zip entry took 37 s).
+            let end = buf.len().min(filled + (1 << 16));
+            let n = content.read(&mut buf[filled..end]).await?;
+            filled += n;
+            if filled == buf.len() || (n == 0 && filled > 0) {
+                block_in_place(|| writer.write_all(&buf[..filled]))?;
+                filled = 0;
+            }
             if n == 0 {
                 break;
             }
-            budget.take(n as u64)?;
-            arena.advance(n);
         }
-        let file = StoredFile {
-            arena: arena.file().clone(),
-            offset,
-            len: arena.pos() - offset,
-        };
+
+        // Held open only for reading, or a bin installed as a hard link to
+        // it can't be run while it is (ETXTBSY).
+        let (file, path) = file.into_parts();
+        drop(file);
+        let file = NamedTempFile::from_parts(File::open(&path)?, path);
 
         self.add(name, ExtractedFilesEntry::File(Arc::new(file)))
     }
@@ -284,13 +288,6 @@ impl ExtractFs for ExtractDir {
             }
         };
         self.add(name, entry)
-    }
-
-    async fn finish(&mut self) -> io::Result<()> {
-        match &mut self.arena {
-            Some(arena) => arena.finish(),
-            None => Ok(()),
-        }
     }
 }
 
@@ -350,10 +347,8 @@ pub(super) mod mem {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-
     use binstalk_types::{
-        LinkKind, TempDir,
+        LinkKind, PackageFiles, TempDir,
         errors::{FrameExt, IntoExn},
     };
 
@@ -373,21 +368,8 @@ mod tests {
         dir.write_file(&name(path), &mut &*data).await
     }
 
-    /// The tree, once what is written is.
-    async fn finish(mut dir: ExtractDir) -> ExtractedFiles {
-        dir.finish().await.unwrap();
-        dir.into_extracted_files()
-    }
-
     fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
-        let mut data = Vec::new();
-        let file = files.stored_file(Path::new(path)).unwrap();
-        file.reader().unwrap().read_to_end(&mut data).unwrap();
-        data
-    }
-
-    fn count(dir: &Path) -> usize {
-        fs::read_dir(dir).unwrap().count()
+        fs::read(files.stored_file(Path::new(path)).unwrap().path()).unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -400,31 +382,31 @@ mod tests {
         assert!(!root.exists());
 
         write(&mut dir, "d/f", b"x").await.unwrap();
-        assert_eq!(read(&finish(dir).await, "d/f"), b"x");
+        assert_eq!(read(&dir.into_extracted_files(), "d/f"), b"x");
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn one_file_is_written_inside_the_root() {
+    async fn only_plain_files_are_written_inside_the_root() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("out");
 
         let mut dir = extract_dir(&root);
         write(&mut dir, "a/./../b", b"x").await.unwrap();
-        write(&mut dir, "c", b"yz").await.unwrap();
         dir.create_dir(&name("d")).unwrap();
         dir.symlink(&name("l"), &name("b")).unwrap();
 
-        let files = finish(dir).await;
+        let files = dir.into_extracted_files();
         assert_eq!(read(&files, "b"), b"x");
-        assert_eq!(read(&files, "c"), b"yz");
-        assert!(Arc::ptr_eq(
-            files.stored_file(Path::new("l")).unwrap(),
-            files.stored_file(Path::new("b")).unwrap()
-        ));
+        assert_eq!(
+            files.stored_file(Path::new("l")).map(|file| file.path()),
+            files.stored_file(Path::new("b")).map(|file| file.path())
+        );
         assert!(files.get_dir(Path::new("d")).is_some());
 
-        assert_eq!(count(tmp.path()), 1);
-        assert_eq!(count(&root), 1);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        for entry in fs::read_dir(&root).unwrap() {
+            assert!(entry.unwrap().file_type().unwrap().is_file());
+        }
     }
 
     #[test]
@@ -449,34 +431,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn later_files_replace_earlier_ones() {
+    async fn replaced_files_are_removed() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
 
         write(&mut dir, "f", b"1").await.unwrap();
         write(&mut dir, "f", b"2").await.unwrap();
-        dir.symlink(&name("f"), &name("g")).unwrap();
-        write(&mut dir, "g", b"3").await.unwrap();
 
-        assert_eq!(read(&finish(dir).await, "f"), b"3");
+        dir.symlink(&name("f"), &name("g")).unwrap();
+
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        write(&mut dir, "g", b"3").await.unwrap();
+        assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
     }
 
-    /// Files are written through a buffer, so one larger than it, and the
-    /// files after it, land where they should.
+    /// A file larger than the buffer it is written through is whole.
     #[tokio::test(flavor = "multi_thread")]
-    async fn files_across_the_buffer_are_whole() {
+    async fn files_larger_than_the_buffer_are_whole() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
 
         let big: Vec<u8> = (0..(3 << 20) + 5).map(|n: u32| n as u8).collect();
-        write(&mut dir, "a", b"before").await.unwrap();
         write(&mut dir, "big", &big).await.unwrap();
-        write(&mut dir, "b", b"after").await.unwrap();
+        write(&mut dir, "small", b"x").await.unwrap();
 
-        let files = finish(dir).await;
-        assert_eq!(read(&files, "a"), b"before");
+        let files = dir.into_extracted_files();
         assert!(read(&files, "big") == big);
-        assert_eq!(read(&files, "b"), b"after");
+        assert_eq!(read(&files, "small"), b"x");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -497,25 +478,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_file_is_removed_when_dropped_unless_kept() {
+    async fn files_are_removed_when_dropped_unless_kept() {
         for keep in [false, true] {
             let tmp = TempDir::new().unwrap();
             let mut dir = extract_dir(tmp.path()).keep(keep);
             write(&mut dir, "f", b"1").await.unwrap();
             write(&mut dir, "f", b"2").await.unwrap();
-            drop(finish(dir).await);
-            assert_eq!(count(tmp.path()), usize::from(keep), "{keep}");
+            drop(dir.into_extracted_files());
+            let left = fs::read_dir(tmp.path()).unwrap().count();
+            assert_eq!(left, if keep { 2 } else { 0 }, "{keep}");
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_file_is_removed_after_an_error() {
-        let tmp = TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(1 << 20));
-        write(&mut dir, "a", &[1; 3 << 19]).await.unwrap_err();
-        dir.finish().await.unwrap();
-        drop(dir);
-        assert_eq!(count(tmp.path()), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -526,20 +498,21 @@ mod tests {
         dir.hard_link(&name("g"), &name("f")).unwrap();
         dir.hard_link(&name("h"), &name("g")).unwrap();
 
-        let files = finish(dir).await;
-        let (f, kind) = files.package_file(Path::new("f")).unwrap();
-        assert_eq!(kind, None);
+        let files = dir.into_extracted_files();
+        let f = files.package_file(Path::new("f")).unwrap();
+        assert_eq!(f.link_kind, None);
         for path in ["g", "h"] {
-            let (link, kind) = files.package_file(Path::new(path)).unwrap();
-            assert_eq!(kind, Some(LinkKind::HardLink), "{path}");
-            assert!(Arc::ptr_eq(link, f), "{path}");
+            let link = files.package_file(Path::new(path)).unwrap();
+            assert_eq!(link.link_kind, Some(LinkKind::HardLink), "{path}");
+            assert!(Arc::ptr_eq(&link.source, &f.source), "{path}");
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn hard_links_keep_their_file_when_a_name_is_replaced() {
+    async fn hard_links_share_a_file_until_it_has_no_name() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
+        let stored = || fs::read_dir(tmp.path()).unwrap().count();
 
         write(&mut dir, "f", b"1").await.unwrap();
         dir.symlink(&name("l"), &name("f")).unwrap();
@@ -548,12 +521,16 @@ mod tests {
         // Not a file extracted before.
         dir.hard_link(&name("x"), &name("missing")).unwrap();
         dir.hard_link(&name("g"), &name("g")).unwrap();
+        assert_eq!(stored(), 1);
 
+        // Its other name keeps it, and `h` is a symlink to `f` too.
         write(&mut dir, "f", b"2").await.unwrap();
+        assert_eq!(stored(), 2);
+        // Its last name does not.
         write(&mut dir, "g", b"3").await.unwrap();
+        assert_eq!(stored(), 2);
 
-        let files = finish(dir).await;
-        // `h` is a symlink to `f` too.
+        let files = dir.into_extracted_files();
         assert_eq!(read(&files, "h"), b"2");
         assert_eq!(read(&files, "g"), b"3");
         assert!(!files.has_file(Path::new("x")));
@@ -581,7 +558,7 @@ mod tests {
         let deep = "a/".repeat(2047) + "f";
         write(&mut dir, &deep, b"x").await.unwrap();
 
-        let files = finish(dir).await;
+        let files = dir.into_extracted_files();
         assert!(files.has_file(Path::new(&deep)));
     }
 }

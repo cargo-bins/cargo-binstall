@@ -1,6 +1,6 @@
 //! The files of an extracted package, as its bins are looked up in it.
 
-use std::{io, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use tempfile::NamedTempFile;
 
@@ -33,8 +33,5 @@ pub trait PackageFiles {
     /// The file `path`, or `None` if it is not one. Its
     /// [`PackageFile::source`] is what `path` leads to, following symlinks,
     /// and its [`PackageFile::link_kind`] is what `path` itself is.
-    ///
-    /// It fails if the file can't be put on disk, for packages that are not
-    /// stored a file per file.
-    fn package_file(&self, path: &Path) -> io::Result<Option<PackageFile>>;
+    fn package_file(&self, path: &Path) -> Option<PackageFile>;
 }

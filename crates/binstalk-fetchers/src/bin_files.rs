@@ -1,25 +1,14 @@
 //! The binaries to install from the packages a [`Found`] fetched.
 
-use std::{
-    borrow::Cow,
-    cell::RefCell,
-    collections::{BTreeSet, HashMap, hash_map::Entry},
-    fs::File,
-    io,
-    path::Path,
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::BTreeSet, path::Path};
 
-use binstalk_bins::{BinFile, PackageFile, PackageFiles};
-use binstalk_downloader::download::{ExtractedFiles, StoredFile};
+use binstalk_bins::{BinFile, PackageFiles};
 use binstalk_types::{
     errors::{FrameExt, Result, bail},
     message,
 };
 use itertools::Itertools;
 use leon::Template;
-use tempfile::NamedTempFile;
-use tokio::task::block_in_place;
 use tracing::{debug, error, warn};
 
 use crate::{Fetched, Found, TargetArchOverride};
@@ -32,10 +21,7 @@ impl dyn Found + '_ {
     ///
     /// The bins of the same file in the package, such as a multicall binary
     /// under several names, are added to one of them, see
-    /// [`binstalk_bins::link_bins`]. The file of each other bin is copied
-    /// out of the package to a temporary file of its own, next to it, so
-    /// that the package can be removed once no crate needs it any more,
-    /// see [`FetchContext::clear_packages`](crate::FetchContext::clear_packages).
+    /// [`binstalk_bins::link_bins`].
     ///
     /// Can return an empty `Vec` if all of them are optional and none is in
     /// the package.
@@ -57,7 +43,7 @@ impl dyn Found + '_ {
 
     /// The bin files of `package`, of the binaries of
     /// [`Data::with_bins`](crate::Data::with_bins) in it: all of them, or its
-    /// own one, copied out of the package in `block_in_place`.
+    /// own one.
     fn bin_files(
         &self,
         package: Fetched,
@@ -65,12 +51,7 @@ impl dyn Found + '_ {
         no_symlinks: bool,
     ) -> Result<Vec<BinFile>> {
         let data = self.data();
-        let extracted = &package.extracted;
-        let files = BinSources::new(
-            extracted.files(),
-            extracted.dir(),
-            data.context.keep_extracted,
-        );
+        let files = package.extracted.files();
 
         // `bin-dir` must use the same `{ target-arch }` as the URL the
         // package was found at.
@@ -95,12 +76,11 @@ impl dyn Found + '_ {
             .map(Cow::Borrowed)
             .unwrap_or_else(|| {
                 let sole_root_dir = files
-                    .files
                     .get_dir(Path::new("."))
                     .and_then(|names| names.exactly_one().ok())
                     .filter(|name| files.has_dir(Path::new(name)))
                     .and_then(|name| name.to_str());
-                binstalk_bins::infer_bin_dir_template(&bin_data, &files, sole_root_dir)
+                binstalk_bins::infer_bin_dir_template(&bin_data, files, sole_root_dir)
             });
         let template = Template::parse(&bin_dir)?;
 
@@ -117,14 +97,7 @@ impl dyn Found + '_ {
                 .get(bin.name.as_str())
                 .map(|bin_meta| &*bin_meta.aliases)
                 .unwrap_or_default();
-            let res = BinFile::new(
-                &bin_data,
-                &bin.name,
-                &template,
-                &files,
-                no_symlinks,
-                aliases,
-            );
+            let res = BinFile::new(&bin_data, &bin.name, &template, files, no_symlinks, aliases);
             let err = match res {
                 Ok(bin_file) => {
                     bin_files.push(bin_file);
@@ -171,64 +144,6 @@ But since it requires features {features}, this bin is ignored."
     }
 }
 
-/// The files of an extracted package, with the content of each file a bin
-/// is installed from copied to a temporary file of its own in `dir`, once,
-/// so that names of the same file share it.
-struct BinSources<'a> {
-    files: &'a ExtractedFiles,
-    dir: &'a Path,
-    keep: bool,
-    /// By the stored file they are a copy of.
-    copies: RefCell<HashMap<*const StoredFile, Arc<NamedTempFile>>>,
-}
-
-impl<'a> BinSources<'a> {
-    fn new(files: &'a ExtractedFiles, dir: &'a Path, keep: bool) -> Self {
-        Self {
-            files,
-            dir,
-            keep,
-            copies: RefCell::default(),
-        }
-    }
-}
-
-impl PackageFiles for BinSources<'_> {
-    fn has_dir(&self, path: &Path) -> bool {
-        self.files.has_dir(path)
-    }
-
-    fn package_file(&self, path: &Path) -> io::Result<Option<PackageFile>> {
-        let Some((stored, link_kind)) = self.files.package_file(path) else {
-            return Ok(None);
-        };
-        let source = match self.copies.borrow_mut().entry(Arc::as_ptr(stored)) {
-            Entry::Occupied(copy) => copy.get().clone(),
-            Entry::Vacant(entry) => {
-                let copy = block_in_place(|| copy_to_temp_file(stored, self.dir, self.keep))?;
-                entry.insert(Arc::new(copy)).clone()
-            }
-        };
-        Ok(Some(PackageFile { source, link_kind }))
-    }
-}
-
-/// A copy of `stored` in a temporary file in `dir`, kept if `keep`.
-fn copy_to_temp_file(stored: &StoredFile, dir: &Path, keep: bool) -> io::Result<NamedTempFile> {
-    // A plain file, which `tempfile` would mark temporary on Windows, for
-    // the bin installed as a hard link to it.
-    let mut file = tempfile::Builder::new()
-        .disable_cleanup(keep)
-        .make_in(dir, |path| File::create_new(path))?;
-    stored.copy_to(file.as_file_mut())?;
-
-    // Held open only for reading, or a bin installed as a hard link to it
-    // can't be run while it is (ETXTBSY).
-    let (file, path) = file.into_parts();
-    drop(file);
-    Ok(NamedTempFile::from_parts(File::open(&path)?, path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,13 +165,11 @@ mod tests {
     fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
         let tmp = binstalk_types::TempDir::new().unwrap();
         let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
-        let pkg = tmp.path().join("pkg");
-        let mut dir = ExtractDir::new(&pkg, UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
+        let rt = tokio::runtime::Runtime::new().unwrap();
         let write = |dir: &mut ExtractDir, path: &str, content: &[u8]| {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                dir.write_file(&name(path), &mut &*content).await.unwrap();
-                dir.finish().await.unwrap();
-            });
+            rt.block_on(dir.write_file(&name(path), &mut &*content))
+                .unwrap();
         };
         for file in ["multi", "cat"] {
             write(&mut dir, &format!("pkg-1.0/{file}"), b"bin");
@@ -276,7 +189,6 @@ mod tests {
             write(&mut dir, "pkg-1.0/multi", b"new");
         }
         let files = dir.into_extracted_files();
-        let files = BinSources::new(&files, &pkg, false);
 
         let data = bins::Data {
             name: "multicall",
@@ -300,9 +212,6 @@ mod tests {
             format!("{}[{}]", bin.base_name, links.format(", "))
         }
         let linked = bins::link_bins(bin_files.collect());
-        // The package, and a copy of each file installed from.
-        let copies = std::fs::read_dir(&pkg).unwrap().count() - 1;
-        assert_eq!(copies, linked.len());
         for bin in &linked {
             let content = std::fs::read(bin.source()).unwrap();
             let expected: &[u8] = if replace_multi && bin.base_name == "multi" {

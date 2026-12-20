@@ -122,13 +122,6 @@ impl FetchContext {
         self.packages.get(id)
     }
 
-    /// Drop the packages extracted so far, so that each is removed once the
-    /// crates in it have their bins, rather than at the end of the install.
-    /// A crate resolved after this extracts its package again.
-    pub fn clear_packages(&self) {
-        self.packages.0.write().unwrap().clear();
-    }
-
     #[cfg(test)]
     /// How many of github.com's asset lists were fetched.
     pub(crate) fn release_assets_pages_len(&self) -> usize {

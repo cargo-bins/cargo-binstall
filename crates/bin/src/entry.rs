@@ -365,8 +365,6 @@ pub fn install_crates(
                     Err(err) => errors.push(err),
                 }
             }
-            // Every crate has its bins.
-            binstall_opts.fetch_context.clear_packages();
 
             if resolution_fetches.is_empty() && resolution_sources.is_empty() {
                 return if let Some(err) = crate_errors(errors) {
@@ -432,8 +430,6 @@ pub fn install_crates(
                     }
                 }
             }
-            // Every crate has its bins.
-            binstall_opts.fetch_context.clear_packages();
 
             if resolution_fetches.is_empty() && resolution_sources.is_empty() {
                 debug!("Nothing to do");
