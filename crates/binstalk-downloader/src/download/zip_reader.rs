@@ -8,7 +8,8 @@
 //! every local file header must have a central directory entry and vice
 //! versa, the entry count must match, and nothing may follow the archive
 //! (`async_zip` also rejects zip-in-comment and a central directory not bound
-//! to the end record). Any disagreement is an error.
+//! to the end record). Any disagreement is an error, and so are two entries
+//! with the same name, as implementations disagree on which one wins.
 //!
 //! Symlinks are only known from the central directory (unix mode), so
 //! entries small enough to be one are held in memory until then, and visited
@@ -20,9 +21,10 @@
 //! the tar reader does, up to [`MAX_SKIPPED`] bytes in all.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
+    path::Path,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -40,7 +42,10 @@ use binstalk_types::{
 };
 use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor, copy, sink};
 
-use super::{TooManyFiles, extract_fs::ExtractDir};
+use super::{
+    TooManyFiles,
+    extract_fs::{EntryName, ExtractDir},
+};
 
 /// The longest symlink target, `PATH_MAX` on Linux (it is 1024 on macOS).
 pub(super) const MAX_LINK_TARGET: u64 = 1 << 12; // 4 KiB
@@ -95,15 +100,10 @@ impl ZipEntry<'_> {
     pub(super) fn entry_type(&self) -> ZipEntryType {
         self.entry_type
     }
-}
 
-impl AsyncRead for ZipEntry<'_> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.content).poll_read(cx, buf)
+    /// The decompressed content.
+    pub(super) fn reader(&mut self) -> &mut (dyn AsyncRead + Unpin + Send) {
+        self.content
     }
 }
 
@@ -168,26 +168,26 @@ fn zip_error(err: ZipError) -> Error {
     }
 }
 
-/// Read the zip archive `reader` streams, handing each entry to `visitor`:
-/// directories and larger files as they arrive, and the entries held until
-/// the central directory once the whole archive is known to be valid.
-pub(super) async fn read_zip(
+/// Read the zip archive `reader` streams, handing each entry to `visitor`
+/// once: directories and larger files as they arrive, and the entries held
+/// until the central directory once the whole archive is known to be valid.
+/// Returns `visitor`.
+pub(super) async fn read_zip<V: ZipVisitor>(
     mut reader: impl AsyncBufRead + Unpin + Send,
-    visitor: &mut impl ZipVisitor,
-) -> Result<()> {
-    let (locals, cd_offset) = read_local_entries(&mut reader, visitor).await?;
+    mut visitor: V,
+) -> Result<V> {
+    let (locals, cd_offset) = read_local_entries(&mut reader, &mut visitor).await?;
     let modes = check_central_directory(&mut reader, cd_offset, &locals).await?;
 
-    let is_symlink = |mode: Option<u32>| mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
-    for ((_, local), mode) in locals.iter().zip(&modes) {
-        if local.streamed && is_symlink(*mode) {
+    for ((_, local), mode) in locals.into_iter().zip(modes) {
+        let is_symlink = mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
+        if local.streamed && is_symlink {
             bail!(message!(
                 "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
                 String::from_utf8_lossy(&local.name)
             ));
         }
-    }
-    for ((_, local), mode) in locals.into_iter().zip(modes) {
+        // Not visited yet.
         let Some(Held { name, data }) = local.held else {
             continue;
         };
@@ -195,7 +195,7 @@ pub(super) async fn read_zip(
             .visit(&mut ZipEntry {
                 raw_name: &local.name,
                 name: name.as_deref(),
-                entry_type: if is_symlink(mode) {
+                entry_type: if is_symlink {
                     ZipEntryType::Symlink
                 } else {
                     ZipEntryType::Regular
@@ -204,7 +204,7 @@ pub(super) async fn read_zip(
             })
             .await?;
     }
-    Ok(())
+    Ok(visitor)
 }
 
 /// Read every entry from its local file header, verifying its CRC32 and
@@ -243,6 +243,9 @@ async fn read_local_entries(
         let utf8_name = header.filename().as_str().ok().map(str::to_owned);
         let name = String::from_utf8_lossy(&raw_name).into_owned();
         let dir = raw_name.ends_with(b"/");
+        if !dir {
+            kept.check_unique(utf8_name.as_deref())?;
+        }
 
         let mut content = Content {
             inner: entry.reader_mut(),
@@ -322,6 +325,8 @@ struct Kept {
     held: u32,
     /// How much of the entries the visitor did not read.
     skipped: u64,
+    /// The names of the entries other than directories.
+    names: HashSet<EntryName>,
 }
 
 impl Kept {
@@ -391,6 +396,22 @@ impl Kept {
         }
         self.skipped += skipped;
         Ok(held)
+    }
+
+    /// Fail on a second entry named `name`, as zip implementations disagree
+    /// on which one wins.
+    fn check_unique(&mut self, name: Option<&str>) -> Result<()> {
+        let Some(name) = name.and_then(|name| EntryName::new(Path::new(name))) else {
+            return Ok(());
+        };
+        self.size += size_of::<EntryName>() + name.as_path().as_os_str().len();
+        if !self.names.insert(name.clone()) {
+            bail!(message!(
+                "zip archive has two entries named {}",
+                name.as_path().display()
+            ));
+        }
+        Ok(())
     }
 
     /// Hold an entry that may be a symlink until the central directory says.

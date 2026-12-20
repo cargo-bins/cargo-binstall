@@ -1,23 +1,19 @@
 //! Extract a zip archive as it is downloaded, read by [`read_zip`].
 //!
-//! Since zip implementations disagree on which of two entries with the same
-//! name wins, such archives are rejected too.
-//!
 //! Unlike tar archives and single files, which are read on a blocking task,
-//! a zip archive is read in async code, so the fs is written to in
-//! [`block_in_place`], which needs a multi-thread runtime.
+//! a zip archive is read in async code, so files are written in
+//! [`block_in_place`], which panics on a current-thread runtime.
 
 use std::{
-    collections::HashSet,
     io,
     path::{Path, PathBuf},
 };
 
-use binstalk_types::{
-    errors::{IntoExn, Result, bail},
-    message,
+use binstalk_types::errors::{IntoExn, Result};
+use futures_util::{
+    TryFutureExt,
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt},
 };
-use futures_util::io::{AsyncBufRead, AsyncReadExt};
 use tokio::{
     runtime::Handle,
     task::{block_in_place, coop::unconstrained},
@@ -29,14 +25,11 @@ use super::{
     zip_reader::{ZipEntry, ZipEntryType, ZipVisitor, read_zip},
 };
 
-/// Extracts each entry as it is visited, writing to the fs in
+/// Extracts each entry as it is visited, writing files in
 /// [`block_in_place`], straight from the decompressed stream.
-struct Extractor<'f, F> {
-    fs: &'f mut F,
-    names: HashSet<EntryName>,
-}
+struct Extractor<F>(F);
 
-impl<F: ExtractFs + Send> ZipVisitor for Extractor<'_, F> {
+impl<F: ExtractFs + Send> ZipVisitor for Extractor<F> {
     async fn visit(&mut self, entry: &mut ZipEntry<'_>) -> Result<()> {
         let Some(name) = entry.name() else {
             warn!(
@@ -49,26 +42,17 @@ impl<F: ExtractFs + Send> ZipVisitor for Extractor<'_, F> {
             return Ok(());
         };
 
-        let entry_type = entry.entry_type();
-        if entry_type == ZipEntryType::Directory {
-            return block_in_place(|| self.fs.create_dir(&name)).into_exn();
-        }
-
-        if !self.names.insert(name.clone()) {
-            bail!(message!(
-                "zip archive has two entries named {}",
-                name.as_path().display()
-            ));
-        }
-
-        match entry_type {
+        // Only files are written to disk: dirs and symlinks are kept in
+        // memory.
+        match entry.entry_type() {
+            ZipEntryType::Directory => self.0.create_dir(&name).into_exn(),
             ZipEntryType::Symlink => {
                 let mut target = Vec::new();
-                entry.read_to_end(&mut target).await.into_exn()?;
+                entry.reader().read_to_end(&mut target).await.into_exn()?;
                 match path_from_bytes(target) {
                     Some(target) => {
                         if let Some(target) = name.resolve(&target) {
-                            block_in_place(|| self.fs.symlink(&name, &target)).into_exn()?;
+                            self.0.symlink(&name, &target).into_exn()?;
                         }
                     }
                     None => warn!(
@@ -78,9 +62,9 @@ impl<F: ExtractFs + Send> ZipVisitor for Extractor<'_, F> {
                 }
                 Ok(())
             }
-            _ => block_in_place(|| {
-                let mut content = BlockingRead(Handle::current(), entry);
-                self.fs.write_file(&name, &mut content)
+            ZipEntryType::Regular => block_in_place(|| {
+                let mut content = BlockingRead(Handle::current(), entry.reader());
+                self.0.write_file(&name, &mut content)
             })
             .into_exn(),
         }
@@ -90,7 +74,7 @@ impl<F: ExtractFs + Send> ZipVisitor for Extractor<'_, F> {
 /// Reads `self.1` in [`block_in_place`].
 struct BlockingRead<R>(Handle, R);
 
-impl<R: futures_util::io::AsyncRead + Unpin> io::Read for BlockingRead<R> {
+impl<R: AsyncRead + Unpin> io::Read for BlockingRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // The decompressor takes time in proportion to the whole buffer for
         // each chunk of input (64 MiB from `read_to_end` took 37 s), so
@@ -103,15 +87,11 @@ impl<R: futures_util::io::AsyncRead + Unpin> io::Read for BlockingRead<R> {
 }
 
 /// Extract the zip archive `reader` streams into `fs`.
-pub(super) async fn do_extract_zip<F: ExtractFs + Send>(
+pub(super) fn do_extract_zip<F: ExtractFs + Send>(
     reader: impl AsyncBufRead + Unpin + Send,
-    fs: &mut F,
-) -> Result<()> {
-    let mut extractor = Extractor {
-        fs,
-        names: HashSet::new(),
-    };
-    read_zip(reader, &mut extractor).await
+    fs: F,
+) -> impl Future<Output = Result<F>> {
+    read_zip(reader, Extractor(fs)).map_ok(|Extractor(fs)| fs)
 }
 
 #[cfg(unix)]
@@ -299,22 +279,6 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async { tokio::spawn(extract).await.unwrap() })
-    }
-
-    #[test]
-    fn current_thread_runtime_is_an_error() {
-        use binstalk_types::errors::FrameExt;
-
-        let zip = build_zip(&[TestEntry::file("a", b"a")]);
-        let err = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(super::super::extract_zip(chunks(&zip), MemFs::default()))
-            .unwrap_err();
-        assert!(
-            err.display_chain().to_string().contains("multi-thread"),
-            "{err:?}"
-        );
     }
 
     /// `<root>/out` is the extraction dir; anything else under `<root>` means
@@ -785,7 +749,10 @@ mod tests {
         // The download fails halfway through the file.
         let chunks = [
             Ok(bytes::Bytes::copy_from_slice(&zip[..50_000])),
-            Err(binstalk_types::errors::Exn::new(message!("connection reset")).into()),
+            Err(
+                binstalk_types::errors::Exn::new(binstalk_types::message!("connection reset"))
+                    .into(),
+            ),
         ];
         let err =
             extract_stream_to(futures_util::stream::iter(chunks), MemFs::default()).unwrap_err();

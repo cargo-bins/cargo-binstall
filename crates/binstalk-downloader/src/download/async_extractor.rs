@@ -3,14 +3,10 @@ use std::{future::Future, io, pin::Pin};
 use async_compression::tokio::bufread;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt};
-use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
-use binstalk_types::{
-    errors::{IntoExn, IntoIo, Result, bail},
-    message,
-};
+use binstalk_types::errors::{IntoExn, IntoIo, Result};
 
 use super::{
     CompressionFmt, TarBasedFmt,
@@ -72,20 +68,11 @@ where
     extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name)
 }
 
-/// Fail on a current-thread runtime, where zip extraction would panic: the
-/// fs is written to in `block_in_place`.
-pub(super) fn check_zip_runtime() -> Result<()> {
-    if Handle::current().runtime_flavor() == RuntimeFlavor::CurrentThread {
-        bail!(message!(
-            "extracting a zip archive needs a multi-thread tokio runtime"
-        ));
-    }
-    Ok(())
-}
-
 /// Extract a zip archive as it is downloaded.
 ///
-/// Needs a multi-thread tokio runtime, and fails on a current-thread one.
+/// # Panics
+///
+/// On a current-thread tokio runtime.
 pub fn extract_zip<S, F>(stream: S, fs: F) -> impl Future<Output = Result<F>>
 where
     S: Stream<Item = Result<Bytes>> + Unpin + Send,
@@ -93,16 +80,7 @@ where
 {
     debug!("Extracting from zip archive");
 
-    async move {
-        check_zip_runtime()?;
-        let mut fs = fs;
-        // Boxed, as the type of `into_io` in the future trips up the check
-        // that it is `Send` in generic code.
-        let reader: Box<dyn futures_util::io::AsyncBufRead + Unpin + Send + '_> =
-            Box::new(stream.map_err(IntoIo::into_io).into_async_read());
-        do_extract_zip(reader, &mut fs).await?;
-        Ok(fs)
-    }
+    do_extract_zip(stream.map_err(IntoIo::into_io).into_async_read(), fs)
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar

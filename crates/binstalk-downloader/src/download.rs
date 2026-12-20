@@ -371,17 +371,14 @@ impl Download<'_> {
     /// NOTE that this will only extract directories, regular files, symlinks
     /// and (from tar) hard links.
     ///
-    /// A zip archive needs a multi-thread tokio runtime, and fails on a
-    /// current-thread one.
+    /// # Panics
+    ///
+    /// On a zip archive, if the tokio runtime is a current-thread one.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
     where
         F: ExtractFs + Send + 'static,
     {
-        if fmt == PkgFmt::Zip {
-            // Before downloading anything.
-            check_zip_runtime()?;
-        }
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
 
