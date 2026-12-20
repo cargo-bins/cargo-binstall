@@ -12,7 +12,6 @@ use std::{
 };
 
 use binstalk_types::errors::IntoIo;
-use bytes::BufMut;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 use tokio::{
@@ -87,8 +86,7 @@ pub struct ExtractDir {
     pub(super) max_files: NonZeroU32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
-    /// What a file is read into before it is written. Its length is how
-    /// much of it was read into so far, the part that is initialised.
+    /// What a file is read into before it is written, made with the first.
     buf: Vec<u8>,
 }
 
@@ -235,7 +233,10 @@ impl ExtractFs for ExtractDir {
             ..
         } = self;
         const BUF_LEN: usize = 1 << 20;
-        buf.reserve_exact(BUF_LEN - buf.len());
+        if buf.is_empty() {
+            // Allocated zeroed, which takes no writes, unlike `resize`.
+            *buf = vec![0; BUF_LEN];
+        }
         let (mut file, mut filled) = (None, 0);
         // The file is created with the first full buffer, or at the end, so
         // that a small file takes one `block_in_place`.
@@ -244,17 +245,7 @@ impl ExtractFs for ExtractDir {
             // to the whole buffer for each chunk of input (64 MiB at once
             // from a zip entry took 37 s).
             let end = BUF_LEN.min(filled + (1 << 16));
-            // Into what earlier reads initialised, then into its spare
-            // capacity, which only readers that need it initialised zero,
-            // such as the zip entry's `Compat`: each byte at most once.
-            let init = buf.len();
-            let n = if filled < init {
-                content.read(&mut buf[filled..end.min(init)]).await?
-            } else {
-                content
-                    .read_buf(&mut (&mut *buf).limit(end - filled))
-                    .await?
-            };
+            let n = content.read(&mut buf[filled..end]).await?;
             filled += n;
             if filled < BUF_LEN && n > 0 {
                 continue;
