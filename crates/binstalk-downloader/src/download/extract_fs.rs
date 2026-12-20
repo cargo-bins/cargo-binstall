@@ -12,6 +12,7 @@ use std::{
 };
 
 use binstalk_types::errors::IntoIo;
+use bytes::BufMut;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 use tokio::{
@@ -232,18 +233,20 @@ impl ExtractFs for ExtractDir {
             buf,
             ..
         } = self;
-        buf.resize(1 << 20, 0);
-        let (mut file, mut filled) = (None, 0);
+        const BUF_LEN: usize = 1 << 20;
+        // Read into its spare capacity, which is never zeroed.
+        buf.clear();
+        buf.reserve_exact(BUF_LEN);
+        let mut file = None;
         // The file is created with the first full buffer, or at the end, so
         // that a small file takes one `block_in_place`.
         let file = loop {
             // A bit at a time, as decompressors may take time in proportion
             // to the whole buffer for each chunk of input (64 MiB at once
             // from a zip entry took 37 s).
-            let end = buf.len().min(filled + (1 << 16));
-            let n = content.read(&mut buf[filled..end]).await?;
-            filled += n;
-            if filled < buf.len() && n > 0 {
+            let room = (BUF_LEN - buf.len()).min(1 << 16);
+            let n = content.read_buf(&mut (&mut *buf).limit(room)).await?;
+            if buf.len() < BUF_LEN && n > 0 {
                 continue;
             }
             let done = block_in_place(|| {
@@ -252,7 +255,7 @@ impl ExtractFs for ExtractDir {
                     *files_written += 1;
                 }
                 let written = file.as_ref().expect("made above");
-                budget.writer(written.as_file()).write_all(&buf[..filled])?;
+                budget.writer(written.as_file()).write_all(buf)?;
                 if n > 0 {
                     return Ok(None);
                 }
@@ -262,7 +265,7 @@ impl ExtractFs for ExtractDir {
                 drop(file);
                 io::Result::Ok(Some(NamedTempFile::from_parts(File::open(&path)?, path)))
             })?;
-            filled = 0;
+            buf.clear();
             if let Some(file) = done {
                 break file;
             }
