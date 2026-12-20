@@ -381,11 +381,7 @@ impl Download<'_> {
 
         let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
         let res = match fmt.decompose() {
-            PkgFmtDecomposed::Tar(fmt) => {
-                extract_tar_based_stream(&mut stream, fs, fmt)
-                    .and_then(|fs| finish(fs, Ok(())))
-                    .await
-            }
+            PkgFmtDecomposed::Tar(fmt) => extract_tar_based_stream(&mut stream, fs, fmt).await,
             PkgFmtDecomposed::Bin => {
                 let res = extract_bin(&mut stream, &mut fs, &name).await;
                 finish(fs, res).await

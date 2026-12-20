@@ -113,6 +113,7 @@ where
 
     extract_with_blocking_fs(stream, fs, move |content, fs| {
         let mut tar = create_tar_decoder(content, fmt)?;
+        let mut buf = vec![0; 1 << 16];
 
         for entry in tar.entries()? {
             let mut entry = entry?;
@@ -122,7 +123,7 @@ where
             };
 
             match entry.header().entry_type() {
-                tar::EntryType::Regular => write_file_blocking(fs, &name, &mut entry)?,
+                tar::EntryType::Regular => write_file_blocking(fs, &name, &mut entry, &mut buf)?,
                 tar::EntryType::Directory => fs.create_dir(&name)?,
                 tar::EntryType::Symlink => {
                     let target = entry.link_name()?;
@@ -150,7 +151,7 @@ where
 }
 
 /// Run `f` on a blocking thread, with the download as a reader and `fs` to
-/// write to, and give `fs` back.
+/// write to, then [`finish`] `fs` and give it back.
 fn extract_with_blocking_fs<S, F>(
     stream: S,
     mut fs: F,
@@ -161,12 +162,15 @@ where
     F: ExtractFs + 'static,
 {
     extract_with_blocking_task(stream, move |rx| {
-        f(StreamReadable::new(rx), &mut fs)?;
-        Ok(fs)
+        let res = f(StreamReadable::new(rx), &mut fs);
+        // Also after an error, as `finish` documents.
+        let finished = futures_executor::block_on(fs.finish());
+        res.and(finished).map(|()| fs)
     })
 }
 
-/// [`ExtractFs::write_file`] of `content`, read on this blocking thread.
+/// [`ExtractFs::write_file`] of `content`, read on this blocking thread,
+/// with `buf` to read it into.
 ///
 /// A tar entry can't be sent to another thread, as the reader must be, so
 /// it is copied to the reader through a pipe. Both run here, outside of the
@@ -175,12 +179,15 @@ fn write_file_blocking<F: ExtractFs>(
     fs: &mut F,
     name: &EntryName,
     content: &mut dyn Read,
+    buf: &mut [u8],
 ) -> io::Result<()> {
-    let (mut reader, mut writer) = tokio::io::simplex(1 << 16);
+    let (mut reader, mut writer) = tokio::io::duplex(1 << 16);
+    // Owns `reader`, so that it is dropped once `write_file` returns, and a
+    // copy that is not read to its end fails instead of waiting forever.
+    let write = async move { fs.write_file(name, &mut reader).await };
     let copy = async move {
-        let mut buf = vec![0; 1 << 16];
         loop {
-            let n = content.read(&mut buf)?;
+            let n = content.read(buf)?;
             if n == 0 {
                 return writer.shutdown().await;
             }
@@ -189,11 +196,7 @@ fn write_file_blocking<F: ExtractFs>(
     };
     // The first error stops both, so the copy doesn't wait on a pipe that
     // is no longer read.
-    futures_executor::block_on(futures_util::future::try_join(
-        fs.write_file(name, &mut reader),
-        copy,
-    ))
-    .map(drop)
+    futures_executor::block_on(futures_util::future::try_join(write, copy)).map(drop)
 }
 
 #[cfg(test)]
@@ -220,15 +223,6 @@ mod tests {
     ) -> Result<F> {
         let res = extract_compressed_bin(stream, &mut fs, &name, fmt).await;
         finish(fs, res).await
-    }
-
-    async fn tar_based_stream<F: ExtractFs + 'static>(
-        stream: impl Stream<Item = Result<Bytes>> + Send + Unpin,
-        fs: F,
-        fmt: TarBasedFmt,
-    ) -> Result<F> {
-        let fs = extract_tar_based_stream(stream, fs, fmt).await?;
-        finish(fs, Ok(())).await
     }
 
     async fn bin_file<F: ExtractFs>(
@@ -352,6 +346,54 @@ mod tests {
     /// Room in the budget for the tree of what is extracted.
     const NAMES: u64 = 1024;
 
+    /// An [`ExtractFs`] that reads only the first 4 KiB of a file.
+    struct Prefix;
+
+    impl ExtractFs for Prefix {
+        fn create_dir(&mut self, _: &EntryName) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn write_file(
+            &mut self,
+            _: &EntryName,
+            content: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        ) -> io::Result<()> {
+            let mut head = [0; 4096];
+            tokio::io::AsyncReadExt::read_exact(content, &mut head).await?;
+            Ok(())
+        }
+
+        fn symlink(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn hard_link(&mut self, _: &EntryName, _: &EntryName) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A tar file not read to its end is an error, not a copy that waits
+    /// forever for it to be read.
+    #[tokio::test]
+    async fn tar_file_not_read_to_its_end_fails() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(512 << 10);
+        builder
+            .append_data(&mut header, "big", &[1; 512 << 10][..])
+            .unwrap();
+        let tar = builder.into_inner().unwrap();
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            extract_tar_based_stream(chunked(tar), Prefix, TarBasedFmt::Tar),
+        )
+        .await
+        .expect("the copy stops");
+        assert!(res.is_err());
+    }
+
     #[tokio::test]
     async fn tar_bomb_is_stopped() {
         // Two files of 1 MiB of zeros, so the cap covers the archive as a
@@ -372,7 +414,7 @@ mod tests {
         let path = dir.path().join("out");
 
         let dir = ExtractDir::new(&path, UnpackLimit::new((1 << 20) + (1 << 19))).keep(true);
-        let err = tar_based_stream(chunked(tgz.clone()), dir, TarBasedFmt::Tgz)
+        let err = extract_tar_based_stream(chunked(tgz.clone()), dir, TarBasedFmt::Tgz)
             .await
             .unwrap_err();
         assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
@@ -382,7 +424,7 @@ mod tests {
 
         fs::remove_dir_all(&path).unwrap();
         let dir = ExtractDir::new(&path, UnpackLimit::new((2 << 20) + NAMES));
-        let extracted = tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
+        let extracted = extract_tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
             .await
             .unwrap()
             .into_extracted_files();
@@ -412,7 +454,7 @@ mod tests {
         let tmp = binstalk_types::TempDir::new().unwrap();
         let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::DEFAULT);
         dir.max_files = std::num::NonZeroU32::new(2).unwrap();
-        let err = tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
+        let err = extract_tar_based_stream(chunked(tgz), dir, TarBasedFmt::Tgz)
             .await
             .unwrap_err();
         assert!(
@@ -466,7 +508,7 @@ mod tests {
         }
         let tar = builder.into_inner().unwrap();
 
-        let mem = tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
+        let mem = extract_tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
             .await
             .unwrap();
 
@@ -495,7 +537,7 @@ mod tests {
         }
         let tar = builder.into_inner().unwrap();
 
-        let mem = tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
+        let mem = extract_tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
             .await
             .unwrap();
 
@@ -528,7 +570,7 @@ mod tests {
         add(tar::EntryType::Fifo, "fifo", b"");
         let tar = builder.into_inner().unwrap();
 
-        let mem = tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
+        let mem = extract_tar_based_stream(chunked(tar), MemFs::default(), TarBasedFmt::Tar)
             .await
             .unwrap();
 

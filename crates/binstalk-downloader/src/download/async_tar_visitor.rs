@@ -120,14 +120,14 @@ where
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
     use futures_util::stream;
 
     /// A tar of a GNU sparse entry `sparse` with a 2^60 byte hole, then a
     /// file `after` holding `hi`.
-    pub(crate) fn sparse_tar() -> Vec<u8> {
+    fn sparse_tar() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::GNUSparse);
