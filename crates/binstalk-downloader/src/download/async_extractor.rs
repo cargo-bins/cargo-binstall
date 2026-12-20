@@ -72,6 +72,17 @@ where
     extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name)
 }
 
+/// Fail on a current-thread runtime, where zip extraction would panic: the
+/// fs is written to in `block_in_place`.
+pub(super) fn check_zip_runtime() -> Result<()> {
+    if Handle::current().runtime_flavor() == RuntimeFlavor::CurrentThread {
+        bail!(message!(
+            "extracting a zip archive needs a multi-thread tokio runtime"
+        ));
+    }
+    Ok(())
+}
+
 /// Extract a zip archive as it is downloaded.
 ///
 /// Needs a multi-thread tokio runtime, and fails on a current-thread one.
@@ -83,12 +94,7 @@ where
     debug!("Extracting from zip archive");
 
     async move {
-        // The fs is written to in `block_in_place`, which panics there.
-        if Handle::current().runtime_flavor() == RuntimeFlavor::CurrentThread {
-            bail!(message!(
-                "extracting a zip archive needs a multi-thread tokio runtime"
-            ));
-        }
+        check_zip_runtime()?;
         let mut fs = fs;
         // Boxed, as the type of `into_io` in the future trips up the check
         // that it is `Send` in generic code.

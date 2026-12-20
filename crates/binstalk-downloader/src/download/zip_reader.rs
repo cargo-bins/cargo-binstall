@@ -377,9 +377,12 @@ impl Kept {
         // Like the tar reader, read what the visitor left, to check it.
         let read = content.read;
         let left = MAX_SKIPPED - self.skipped;
-        copy((&mut *content).take(left + 1), &mut sink())
-            .await
-            .into_exn()?;
+        copy(
+            (&mut *content).take((left + 1).saturating_sub(unread)),
+            &mut sink(),
+        )
+        .await
+        .into_exn()?;
         let skipped = unread + (content.read - read);
         if skipped > left {
             bail!(message!(

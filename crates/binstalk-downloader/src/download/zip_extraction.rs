@@ -286,7 +286,15 @@ mod tests {
     /// Extract `zip` to `fs` the way it is downloaded: in small chunks, in a
     /// task on a worker thread.
     fn extract_to<F: ExtractFs + Send + 'static>(zip: &[u8], fs: F) -> Result<F> {
-        let extract = super::super::extract_zip(chunks(zip), fs);
+        extract_stream_to(chunks(zip), fs)
+    }
+
+    /// Extract the download `stream` to `fs` in a task on a worker thread.
+    fn extract_stream_to<F: ExtractFs + Send + 'static>(
+        stream: impl futures_util::Stream<Item = Result<bytes::Bytes>> + Unpin + Send + 'static,
+        fs: F,
+    ) -> Result<F> {
+        let extract = super::super::extract_zip(stream, fs);
         tokio::runtime::Builder::new_multi_thread()
             .build()
             .unwrap()
@@ -779,14 +787,8 @@ mod tests {
             Ok(bytes::Bytes::copy_from_slice(&zip[..50_000])),
             Err(binstalk_types::errors::Exn::new(message!("connection reset")).into()),
         ];
-        let err = tokio::runtime::Builder::new_multi_thread()
-            .build()
-            .unwrap()
-            .block_on(super::super::extract_zip(
-                futures_util::stream::iter(chunks),
-                MemFs::default(),
-            ))
-            .unwrap_err();
+        let err =
+            extract_stream_to(futures_util::stream::iter(chunks), MemFs::default()).unwrap_err();
         assert!(
             err.display_chain().to_string().contains("connection reset"),
             "{err:?}"

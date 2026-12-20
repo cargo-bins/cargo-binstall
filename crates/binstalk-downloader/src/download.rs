@@ -378,6 +378,10 @@ impl Download<'_> {
     where
         F: ExtractFs + Send + 'static,
     {
+        if fmt == PkgFmt::Zip {
+            // Before downloading anything.
+            check_zip_runtime()?;
+        }
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
 
