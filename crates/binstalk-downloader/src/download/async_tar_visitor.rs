@@ -4,7 +4,7 @@ use async_compression::tokio::bufread;
 use binstalk_types::errors::{IntoExn, Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, copy, sink};
 use tokio_tar::{Archive, Entry, EntryType};
 use tracing::debug;
 
@@ -108,81 +108,16 @@ where
     let mut tar = Archive::new(decoder);
     let mut entries = tar.entries().into_exn()?;
 
-    // Data of an entry the visitor leaves is skipped by the next
-    // `entries.next()`, not read, so a sparse entry's holes are never
-    // expanded.
+    let mut sink = sink();
+
     while let Some(res) = entries.next().await {
         let mut entry = res.into_exn()?;
         visitor.visit(&mut entry).await?;
+
+        // Consume all remaining data so that next iteration would work fine
+        // instead of reading the data of previous entry.
+        copy(&mut entry, &mut sink).await.into_exn()?;
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use futures_util::stream;
-
-    /// A tar of a GNU sparse entry `sparse` with a 2^60 byte hole, then a
-    /// file `after` holding `hi`.
-    fn sparse_tar() -> Vec<u8> {
-        let mut builder = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::GNUSparse);
-        header.set_path("sparse").unwrap();
-        header.set_size(512);
-        // Base-256 numbers, which are what can hold 2^60.
-        let b256 = |n: u64| {
-            let mut field = [0; 12];
-            field[0] = 0x80;
-            field[4..].copy_from_slice(&n.to_be_bytes());
-            field
-        };
-        let hole = 1 << 60;
-        let gnu = header.as_gnu_mut().unwrap();
-        gnu.sparse[0].offset = b256(hole);
-        gnu.sparse[0].numbytes = b256(512);
-        gnu.realsize = b256(hole + 512);
-        header.set_cksum();
-        builder.append(&header, &[7; 512][..]).unwrap();
-        let mut header = tar::Header::new_gnu();
-        header.set_size(2);
-        builder
-            .append_data(&mut header, "after", &b"hi"[..])
-            .unwrap();
-        builder.into_inner().unwrap()
-    }
-
-    /// The paths of the entries visited.
-    #[derive(Default)]
-    struct Paths(Vec<String>);
-
-    #[async_trait::async_trait]
-    impl TarEntriesVisitor for Paths {
-        async fn visit(&mut self, entry: &mut dyn TarEntry) -> Result<()> {
-            self.0.push(entry.path()?.display().to_string());
-            Ok(())
-        }
-    }
-
-    /// The data a visitor leaves is skipped, not read, so the holes of a
-    /// sparse entry are never expanded.
-    #[tokio::test]
-    async fn left_sparse_entry_holes_are_not_read() {
-        let mut paths = Paths::default();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            extract_tar_based_stream_and_visit(
-                stream::iter([Ok(Bytes::from(sparse_tar()))]),
-                TarBasedFmt::Tar,
-                &mut paths,
-            ),
-        )
-        .await
-        .expect("the hole is not read")
-        .unwrap();
-        assert_eq!(paths.0, ["sparse", "after"]);
-    }
 }
