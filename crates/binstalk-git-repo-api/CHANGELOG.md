@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.6.1...binstalk-git-repo-api-v0.7.0) - 2026-12-20
+
+### Other
+
+- return futures directly from async fns that wrap one await ([#2964](https://github.com/cargo-bins/cargo-binstall/pull/2964))
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+
 ## [0.6.1](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.6.0...binstalk-git-repo-api-v0.6.1) - 2026-12-12
 
 ### Added
