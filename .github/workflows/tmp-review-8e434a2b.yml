@@ -28,31 +28,4 @@ jobs:
         run: cargo run --release
         working-directory: probe-gai
         env:
-          PROBE_CYCLES: "5000"
-      - name: clippy all targets
-        run: cargo clippy --all-targets -- -D warnings -D clippy::all
-        working-directory: crates/binstalk-downloader
-      - name: CI job step 1
-        run: cargo test
-        working-directory: crates/binstalk-downloader
-      - name: CI job step 2 x10
-        run: |
-          for ($i = 0; $i -lt 10; $i++) {
-            cargo test --lib -- --ignored matches_getaddrinfo_hosts_file cancels_
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          }
-        working-directory: crates/binstalk-downloader
-      - name: other ignored online tests x3
-        run: |
-          for ($i = 0; $i -lt 3; $i++) {
-            cargo test --lib -- --ignored matches_getaddrinfo_online resolves_concurrently_online --nocapture
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          }
-        working-directory: crates/binstalk-downloader
-      - name: non-ignored resolver tests x10 multi-thread
-        run: |
-          for ($i = 0; $i -lt 10; $i++) {
-            cargo test --lib windows_resolver
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          }
-        working-directory: crates/binstalk-downloader
+          PROBE_CYCLES: "300000"
