@@ -53,6 +53,7 @@ jobs:
       has_detect_target_changed: ${{ steps.list-changed-files.outputs.has_detect_target_changed }}
       has_fs_lock_changed: ${{ steps.list-changed-files.outputs.has_fs_lock_changed }}
       has_atomic_file_install_changed: ${{ steps.list-changed-files.outputs.has_atomic_file_install_changed }}
+      has_binstalk_downloader_changed: ${{ steps.list-changed-files.outputs.has_binstalk_downloader_changed }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,10 +82,12 @@ jobs:
           has_detect_target_changed="$(echo "$crates_changed" | grep -q detect-targets && echo true || echo false)"
           has_fs_lock_changed="$(echo "$crates_changed" | grep -q fs-lock && echo true || echo false)"
           has_atomic_file_install_changed="$(echo "$crates_changed" | grep -q atomic-file-install && echo true || echo false)"
+          has_binstalk_downloader_changed="$(echo "$crates_changed" | grep -q binstalk-downloader && echo true || echo false)"
           echo "crates_changed=${crates_changed//$'\n'/ }" | tee -a "$GITHUB_OUTPUT"
           echo "has_detect_target_changed=$has_detect_target_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_fs_lock_changed=$has_fs_lock_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_atomic_file_install_changed=$has_atomic_file_install_changed" | tee -a "$GITHUB_OUTPUT"
+          echo "has_binstalk_downloader_changed=$has_binstalk_downloader_changed" | tee -a "$GITHUB_OUTPUT"
 
   unit-tests:
     needs: changed-files
@@ -677,6 +680,31 @@ jobs:
         # and build quite a few unused dependencies.
         working-directory: crates/atomic-file-install
 
+  # The unit-tests job runs on Linux only; this runs binstalk-downloader's
+  # tests on Windows, where `--dns system` uses its own resolver.
+  binstalk-downloader-windows-test:
+    needs: changed-files
+    if: needs.changed-files.outputs.has_binstalk_downloader_changed == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.event_name != 'merge_group' }}
+      - name: Test binstalk-downloader
+        run: cargo test
+        # Set working directory here, otherwise `cargo` would download
+        # and build quite a few unused dependencies.
+        working-directory: crates/binstalk-downloader
+      - name: Add a hosts file entry for the resolver test
+        run: Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.42 binstall-hosts-test.example"
+      - name: Test the resolver against the hosts file
+        run: cargo test --lib -- --ignored matches_getaddrinfo_hosts_file
+        working-directory: crates/binstalk-downloader
+
   fs-lock-cross-check:
     needs: changed-files
     if: needs.changed-files.outputs.has_fs_lock_changed == 'true'
@@ -783,6 +811,7 @@ jobs:
       - detect-targets-fex-test
       - detect-targets-android-check
       - atomic-file-install-windows-test
+      - binstalk-downloader-windows-test
       - artifactory-mirror
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest

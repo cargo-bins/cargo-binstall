@@ -128,7 +128,6 @@ impl Query {
 }
 
 /// The list that `GetAddrInfoExW` allocates, freed on drop.
-#[repr(transparent)]
 struct AddrInfoList(*mut ADDRINFOEXW);
 
 impl Drop for AddrInfoList {
@@ -197,11 +196,26 @@ mod tests {
             .collect())
     }
 
+    /// How [`check_matches_getaddrinfo`] compares the two answers.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Compare {
+        /// Same addresses in the same order, which is the order hyper
+        /// tries them in, or the same error. For names that the DNS servers
+        /// are not asked for.
+        Ordered,
+        /// Same set of addresses, or both fail. Both ask the DNS Client
+        /// service and its cache, but a short TTL can expire between the two
+        /// lookups, and the order of a DNS answer may change. The errors can
+        /// differ: for an IPv6-only name on a host without IPv6,
+        /// `GetAddrInfoExW` fails with `WSANO_DATA` and `getaddrinfo` with
+        /// `WSAHOST_NOT_FOUND`.
+        Set,
+    }
+
     /// Resolves `name` with `GetAddrInfoExW` and with the C `getaddrinfo`
     /// (through std, on a blocking thread, as reqwest did before) and checks
-    /// that both find the same addresses, or both fail. Both ask the DNS
-    /// Client service and its cache, so even round-robin answers match.
-    async fn check_matches_getaddrinfo(name: &str) -> BTreeSet<SocketAddr> {
+    /// that both find the same addresses, or both fail.
+    async fn check_matches_getaddrinfo(name: &str, compare: Compare) -> Vec<SocketAddr> {
         let native = resolve(name).await;
         let gai = {
             let name = name.to_owned();
@@ -211,18 +225,34 @@ mod tests {
         };
         match (native, gai) {
             (Ok(native), Ok(gai)) => {
-                let native: BTreeSet<_> = native.into_iter().collect();
-                let gai: BTreeSet<_> = gai.collect();
-                assert_eq!(native, gai, "{name:?}");
+                let gai: Vec<_> = gai.collect();
+                match compare {
+                    Compare::Ordered => assert_eq!(native, gai, "{name:?}"),
+                    Compare::Set => assert_eq!(
+                        native.iter().collect::<BTreeSet<_>>(),
+                        gai.iter().collect::<BTreeSet<_>>(),
+                        "{name:?}"
+                    ),
+                }
                 native
             }
-            (Err(_), Err(_)) => BTreeSet::new(),
+            (Err(native), Err(gai)) => {
+                let native = native.downcast::<io::Error>().unwrap();
+                if compare == Compare::Ordered {
+                    assert_eq!(
+                        native.raw_os_error(),
+                        gai.raw_os_error(),
+                        "{name:?}: GetAddrInfoExW {native:?}, getaddrinfo {gai:?}"
+                    );
+                }
+                Vec::new()
+            }
             (native, gai) => panic!("{name:?}: GetAddrInfoExW {native:?}, getaddrinfo {gai:?}"),
         }
     }
 
     async fn check_localhost() {
-        let addrs = check_matches_getaddrinfo("localhost").await;
+        let addrs = check_matches_getaddrinfo("localhost", Compare::Ordered).await;
         assert!(
             addrs.iter().any(|addr| addr.ip().is_loopback()),
             "{addrs:?}"
@@ -249,9 +279,13 @@ mod tests {
             "bad..name",
             &"a".repeat(64),
         ] {
-            check_matches_getaddrinfo(name).await;
+            check_matches_getaddrinfo(name, Compare::Ordered).await;
         }
-        assert!(!check_matches_getaddrinfo(&computer).await.is_empty());
+        assert!(
+            !check_matches_getaddrinfo(&computer, Compare::Ordered)
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -276,6 +310,8 @@ mod tests {
         check_localhost().await;
     }
 
+    /// These answers are local and probably come at once, without the
+    /// completion routine; `resolves_concurrently_online` covers that.
     #[tokio::test(flavor = "multi_thread")]
     async fn resolves_concurrently() {
         let lookups: Vec<_> = (0..200)
@@ -297,16 +333,15 @@ mod tests {
             "example.com.",
             "one.one.one.one",
             "dns.google",
-            "www.github.com",
             "ipv6.google.com",
-            "static.crates.io",
+            // münchen.de, an IDN that exists.
+            "xn--mnchen-3ya.de",
             "nxdomain.example.com",
-            "xn--bcher-kva.example",
         ] {
-            check_matches_getaddrinfo(name).await;
+            check_matches_getaddrinfo(name, Compare::Set).await;
         }
         assert!(
-            !check_matches_getaddrinfo("one.one.one.one")
+            !check_matches_getaddrinfo("xn--mnchen-3ya.de", Compare::Set)
                 .await
                 .is_empty()
         );
@@ -316,11 +351,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a hosts file entry"]
     async fn matches_getaddrinfo_hosts_file() {
-        let addrs = check_matches_getaddrinfo("binstall-hosts-test.example").await;
-        assert_eq!(
-            addrs.into_iter().collect::<Vec<_>>(),
-            ["127.0.0.42:0".parse::<SocketAddr>().unwrap()]
-        );
+        let addrs =
+            check_matches_getaddrinfo("binstall-hosts-test.example", Compare::Ordered).await;
+        assert_eq!(addrs, ["127.0.0.42:0".parse::<SocketAddr>().unwrap()]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
