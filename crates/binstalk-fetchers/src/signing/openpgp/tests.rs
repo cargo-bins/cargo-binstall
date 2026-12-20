@@ -927,14 +927,9 @@ fn published_revocations() {
         // Made by the subkey.
         let sig = sign_at(&secret, Timestamp::now());
         assert!(accepted(&unrevoked, &sig, &[]));
-        let revoked_by = |revoked: &SignedPublicKey| {
-            let revoked = armored(revoked);
-            if verifiable {
-                verifier(&unrevoked, &sig, &[&revoked]).is_err()
-            } else {
-                accepted(&unrevoked, &sig, &[&revoked])
-            }
-        };
+        // Whether the revocations in `revoked` are applied.
+        let applied =
+            |revoked: &SignedPublicKey| verifier(&unrevoked, &sig, &[&armored(revoked)]).is_err();
 
         let mut revoked = cert.clone();
         let mut config = revocation(key, SignatureType::KeyRevocation);
@@ -943,7 +938,7 @@ fn published_revocations() {
             .sign_key(key, &Password::empty(), &cert.primary_key)
             .unwrap();
         revoked.details.revocation_signatures.push(revocation_sig);
-        assert!(revoked_by(&revoked), "{hash:?}");
+        assert_eq!(applied(&revoked), verifiable, "{hash:?}");
 
         let mut revoked = cert.clone();
         let mut config = revocation(key, SignatureType::SubkeyRevocation);
@@ -958,7 +953,7 @@ fn published_revocations() {
             )
             .unwrap();
         revoked_subkey.signatures.push(revocation_sig);
-        assert!(revoked_by(&revoked), "{hash:?}");
+        assert_eq!(applied(&revoked), verifiable, "{hash:?}");
     }
 }
 

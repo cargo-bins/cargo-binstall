@@ -408,13 +408,13 @@ fn checked_revocation(
     let verified = verify_revocation(revocation, primary, subkey);
     if !verified {
         let key = subkey.map_or_else(|| primary.fingerprint(), |subkey| subkey.fingerprint());
-        let (algorithm, hash) = revocation
-            .config()
-            .map(|config| (config.pub_alg, config.hash_alg))
-            .unzip();
+        let made_with = fmt::from_fn(|f| match revocation.config() {
+            Some(config) => write!(f, " ({:?} over {:?})", config.pub_alg, config.hash_alg),
+            None => Ok(()),
+        });
         warn!(
-            "Ignoring a revocation of OpenPGP key {key:X} where its owner publishes it \
-             ({algorithm:?} over {hash:?}): it can't be verified"
+            "Ignoring a revocation of OpenPGP key {key:X} where its owner publishes it{made_with}: \
+             it can't be verified"
         );
     }
     verified
