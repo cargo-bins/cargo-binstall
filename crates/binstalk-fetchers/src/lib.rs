@@ -264,8 +264,15 @@ pub struct Data {
 #[derive(Clone, Debug)]
 pub struct BinInfo {
     pub name: CompactString,
-    /// Whether the binary may be missing, e.g. if it has `required-features`.
-    pub optional: bool,
+    /// The binary's `required-features`: if any, it may be missing.
+    pub required_features: Vec<CompactString>,
+}
+
+impl BinInfo {
+    /// Whether the binary may be missing, as it has `required-features`.
+    pub fn optional(&self) -> bool {
+        !self.required_features.is_empty()
+    }
 }
 
 impl Data {

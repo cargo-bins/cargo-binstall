@@ -34,7 +34,8 @@ impl dyn Found + '_ {
     /// under several names, are added to one of them, see
     /// [`binstalk_bins::link_bins`]. The file of each other bin is copied
     /// out of the package to a temporary file of its own, next to it, so
-    /// that the package can be removed once no crate needs it any more.
+    /// that the package can be removed once no crate needs it any more,
+    /// see [`FetchContext::clear_packages`](crate::FetchContext::clear_packages).
     ///
     /// Can return an empty `Vec` if all of them are optional and none is in
     /// the package.
@@ -161,7 +162,7 @@ impl FoundInfo {
             };
 
             let bin_name = &bin.name;
-            if !bin.optional {
+            if !bin.optional() {
                 error!(
                     "When resolving {name} bin {bin_name} is not found. \
 This binary is not optional so it must be included in the archive, please contact with \
@@ -169,9 +170,10 @@ upstream to fix this issue."
                 );
                 return Err(err);
             }
+            let features = bin.required_features.iter().format(",");
             warn!(
                 "When resolving {name} bin {bin_name} is not found. \
-But since it requires features, this bin is ignored."
+But since it requires features {features}, this bin is ignored."
             );
         }
 

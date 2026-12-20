@@ -123,7 +123,11 @@ async fn resolve_inner(
         .filter(|bin| is_requested(&opts.bins, bin))
         .map(|bin| BinInfo {
             name: bin.name.as_str().into(),
-            optional: !bin.required_features.is_empty(),
+            required_features: bin
+                .required_features
+                .iter()
+                .map(|feature| feature.as_str().into())
+                .collect(),
         })
         .collect();
 

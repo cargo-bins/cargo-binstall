@@ -522,7 +522,7 @@ impl GhCrateMeta {
                     fetcher: Arc::clone(self),
                     resolved,
                 });
-            } else if bin.optional {
+            } else if bin.optional() {
                 missing_optional.push(&bin.name);
             } else {
                 debug!(
@@ -1622,7 +1622,7 @@ mod test {
                 bins.iter()
                     .map(|&name| BinInfo {
                         name: name.into(),
-                        optional: false,
+                        required_features: Vec::new(),
                     })
                     .collect(),
             );
