@@ -559,7 +559,7 @@ pub struct Args {
     /// `BINSTALL_DNS` environment variable.
     ///
     /// `hickory` is only available when cargo-binstall was built with the `trust-dns` feature
-    /// (enabled by default, but left out of the macOS and Windows release binaries); without it
+    /// (enabled by default on Linux release binaries); without it
     /// `system` is the only resolver.
     #[clap(
         help_heading = "Options",
