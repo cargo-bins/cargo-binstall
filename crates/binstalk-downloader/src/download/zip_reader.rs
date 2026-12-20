@@ -181,7 +181,9 @@ pub(super) async fn read_zip<V: ZipVisitor>(
 
     for ((_, local), mode) in locals.into_iter().zip(modes) {
         let is_symlink = mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
-        // Not visited yet.
+        // The others were visited as they arrived, as regular files or
+        // dirs, and `check_central_directory` rejected the archive if any of
+        // them is a symlink.
         let Some(Held { name, data }) = local.held else {
             continue;
         };
@@ -374,15 +376,9 @@ impl Kept {
         }
 
         // Like the tar reader, read what the visitor left, to check it.
-        let read = content.read;
         let left = MAX_SKIPPED - self.skipped;
-        copy(
-            (&mut *content).take((left + 1).saturating_sub(unread)),
-            &mut sink(),
-        )
-        .await
-        .into_exn()?;
-        let skipped = unread + (content.read - read);
+        let rest = (&mut *content).take((left + 1).saturating_sub(unread));
+        let skipped = unread + copy(rest, &mut sink()).await.into_exn()?;
         if skipped > left {
             bail!(message!(
                 "zip entries decompress to more than {MAX_SKIPPED} bytes that are not extracted, at {name}"
