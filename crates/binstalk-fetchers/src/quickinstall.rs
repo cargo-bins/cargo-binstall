@@ -1,6 +1,6 @@
-use binstalk_bins::BinFile;
 use std::{borrow::Cow, path::Path, sync::Arc};
 
+use binstalk_bins::BinFile;
 use binstalk_downloader::remote::Method;
 use binstalk_types::cargo_toml_binstall::{
     GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy,

@@ -1,6 +1,6 @@
-use binstalk_bins::BinFile;
 use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
+use binstalk_bins::BinFile;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgSigning, SigningAlgorithm, Strategy},

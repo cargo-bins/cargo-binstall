@@ -7,7 +7,8 @@ use compact_str::CompactString;
 use crate::FetchContext;
 use binstalk_types::errors::Result;
 
-/// A package that a [`Found`](crate::Found) extracted, maybe for other crates in the same package too.
+/// A package that a [`Found`](crate::Found) extracted, maybe for other crates
+/// in the same package too.
 #[derive(Debug)]
 pub struct Extracted {
     files: ExtractedFiles,
