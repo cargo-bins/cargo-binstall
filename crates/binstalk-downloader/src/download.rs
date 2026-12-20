@@ -373,7 +373,9 @@ impl Download<'_> {
     ///
     /// # Panics
     ///
-    /// With an [`ExtractDir`], if the tokio runtime is a current-thread one.
+    /// On a zip archive or a single file written to an [`ExtractDir`], if the
+    /// tokio runtime is a current-thread one. A tar archive is written from
+    /// a blocking thread.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
     where

@@ -64,12 +64,13 @@ pub trait ExtractFs: Send {
 ///
 /// Only files are written to it, each as a temporary file of its own with a
 /// random name, held open and removed once it has no name in the archive
-/// left, so nothing in the archive decides where on disk anything goes. Files
-/// are created and written in [`block_in_place`], so writing panics on a
-/// current-thread tokio runtime. The
+/// left, so nothing in the archive decides where on disk anything goes. The
 /// tree the archive describes, with its dirs and symlinks, is kept in
 /// [`ExtractedFiles`] instead. What it writes, and keeps of that tree, is
 /// capped by an [`UnpackLimit`].
+///
+/// Files are created and written in [`block_in_place`], which panics when
+/// called from async code on a current-thread tokio runtime.
 ///
 /// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
 /// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
