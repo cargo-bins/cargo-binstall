@@ -1,8 +1,8 @@
 use binstalk_types::errors::Result;
 #[cfg(feature = "__tls")]
 use reqwest::tls;
-#[cfg(all(feature = "rustls", feature = "hickory-dns"))]
-use rustls_crate::pki_types::{CertificateDer, pem::PemObject};
+#[cfg(feature = "__tls")]
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 
 #[derive(Clone, Debug)]
 pub struct Certificate {
@@ -44,20 +44,10 @@ impl Certificate {
         #[cfg(not(feature = "__tls"))]
         return Ok(Vec::new());
 
-        // Split here, to keep each certificate's DER too.
-        #[cfg(all(feature = "rustls", feature = "hickory-dns"))]
-        return CertificateDer::pem_slice_iter(pem.as_ref())
+        #[cfg(feature = "__tls")]
+        CertificateDer::pem_slice_iter(pem.as_ref())
             .map(|der| Self::from_der(der?))
-            .collect();
-
-        #[cfg(all(
-            feature = "__tls",
-            not(all(feature = "rustls", feature = "hickory-dns"))
-        ))]
-        Ok(tls::Certificate::from_pem_bundle(pem.as_ref())?
-            .into_iter()
-            .map(|reqwest| Self { reqwest })
-            .collect())
+            .collect()
     }
 }
 

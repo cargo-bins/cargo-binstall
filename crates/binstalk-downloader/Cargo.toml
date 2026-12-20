@@ -69,6 +69,8 @@ hickory-resolver = { version = "0.26.1", optional = true, features = [
 ] }
 once_cell = { version = "1.18.0", optional = true }
 rustls-crate = { package = "rustls", version = "0.23.49", default-features = false, optional = true }
+# Splits PEM bundles, keeping the DER for DoT. reqwest parses with it too.
+rustls-pki-types = { version = "1.14.0", optional = true }
 # The same version as reqwest, for the same DoT and HTTPS certificate checks.
 rustls-platform-verifier = { version = "0.7.1", optional = true }
 url = "2.5.8"
@@ -99,7 +101,7 @@ zlib-rs = ["flate2/zlib-rs"]
 
 # Dummy feature, enabled if rustls or native-tls is enabled.
 # Used to avoid compilation error when no feature is enabled.
-__tls = []
+__tls = ["rustls-pki-types"]
 
 rustls = [
     "__tls",
