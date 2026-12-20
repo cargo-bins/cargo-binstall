@@ -86,7 +86,8 @@ pub struct ExtractDir {
     pub(super) max_files: NonZeroU32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
-    /// What a file is read into before it is written, made with the first.
+    /// What a file is read into before it is written, allocated by the
+    /// first [`ExtractFs::write_file`].
     buf: Vec<u8>,
 }
 
@@ -234,7 +235,8 @@ impl ExtractFs for ExtractDir {
         } = self;
         const BUF_LEN: usize = 1 << 20;
         if buf.is_empty() {
-            // Allocated zeroed, which takes no writes, unlike `resize`.
+            // Zeroed by the allocator, at most once per `ExtractDir`, and for
+            // free when it maps fresh pages.
             *buf = vec![0; BUF_LEN];
         }
         let (mut file, mut filled) = (None, 0);
