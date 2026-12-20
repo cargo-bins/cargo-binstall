@@ -3551,6 +3551,7 @@ dependencies = [
  "rand 0.10.5",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "thiserror 2.0.21",
  "time",
  "tinyvec",

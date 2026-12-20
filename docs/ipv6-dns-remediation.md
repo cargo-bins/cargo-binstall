@@ -299,16 +299,18 @@ fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
 
 Every nameserver (salvaged, from `read_system_conf`, Windows, public) is plain UDP/TCP,
 and `Resolvers::new` adds DoT to it and builds the resolver with
-`OpportunisticEncryption::Enabled` and a TLS config that skips certificate verification.
-hickory then probes DoT in the background (RFC 9539) and switches to it once it answers;
-where the server does not serve DoT it silently stays on plaintext. Without
+`OpportunisticEncryption::Enabled`. hickory then probes DoT in the background (RFC 9539)
+and switches to it once it answers; where the server does not serve DoT it silently stays
+on plaintext. Without
 `OpportunisticEncryption::Enabled` hickory always picks UDP and never tries a listed
 encrypted transport, and it only ever probes the first encrypted transport, so DoT is the
 only one added. The probe runs in the background and nothing persists between runs, so
 the first lookups of every run still go over UDP.
 
-Certificates are not verified, per RFC 9539 §4.6.3.4: the nameserver is named by IP, so
-there is no PKI name to verify against. This does not weaken the plaintext baseline.
+Unlike RFC 9539 §4.6.3.4, certificates are verified (`rustls-platform-verifier`, as for
+reqwest) against the nameserver's IP: public resolvers such as Cloudflare, Google and
+Quad9 name their IPs in their certificates, so DoT to them resists active attackers too,
+and a nameserver whose certificate does not (most routers and ISPs) stays on plaintext.
 Covered by the `nameservers_get_dot` unit test.
 
 ### 5.2 Public-DNS fallback — DONE

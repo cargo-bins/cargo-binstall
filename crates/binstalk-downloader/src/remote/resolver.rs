@@ -65,9 +65,9 @@ struct Resolvers {
 
 impl Resolvers {
     /// The nameservers are upgraded to DoT when a background probe finds them serving it
-    /// (RFC 9539 opportunistic encryption); without that, hickory never tries a nameserver's
-    /// encrypted transports while UDP is listed. As the RFC requires, the certificate is not
-    /// verified: there is no name to verify it against.
+    /// with a certificate valid for their IP (RFC 9539 opportunistic encryption, but
+    /// verified, which public resolvers such as Cloudflare's and Google's pass); without
+    /// that, hickory never tries a nameserver's encrypted transports while UDP is listed.
     fn new(
         config: ResolverConfig,
         mut opts: ResolverOpts,
@@ -76,8 +76,7 @@ impl Resolvers {
         opts.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
 
         let config = with_encrypted_transports(config);
-        let mut tls = TlsConfig::new()?;
-        tls.insecure_skip_verify();
+        let tls = TlsConfig::new()?;
         let builder = |validate| {
             let mut builder =
                 TokioAsyncResolver::builder_with_config(config.clone(), Default::default())
