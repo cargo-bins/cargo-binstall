@@ -325,8 +325,13 @@ features, which are already enabled in this workspace. Covered by the
 > encrypted transports when the resolver is built with
 > `OpportunisticEncryption::Enabled` (and a TLS config that skips verification); without
 > it hickory always picks UDP. `Resolvers::new` now enables both for every system
-> nameserver, and `with_encrypted_transports` adds DoT/DoQ to system nameservers read by
-> hickory's `read_system_conf` (macOS, Windows fallback).
+> nameserver, and `with_encrypted_transports` adds DoT/DoQ to the nameservers that list
+> none (macOS `read_system_conf`, Windows). hickory only probes the first encrypted
+> transport, DoT, so DoQ is never used for system nameservers. The probe runs in the
+> background from the first UDP lookup and nothing persists between runs, so the first
+> lookups of every run (index.crates.io, and their DNSSEC validation) still go over UDP.
+> The validating and the plain resolver probe separately: two TLS handshakes per
+> nameserver per run.
 
 ### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE
 
@@ -344,9 +349,11 @@ stays 750ms so a blocked transport fails fast. Covered by the
 > starts with a random SRTT, and `diversify_batch` puts a plain server into the first
 > batch, so plain DNS raced the encrypted transports. Worse, hickory had no trusted roots
 > (no `webpki-roots` / `rustls-platform-verifier` feature), so every encrypted handshake
-> failed. The fallback is now two resolvers: encrypted public DNS (DoT, DoH, DoQ, DoH3,
-> verified with the platform verifier), and plain public DNS only when that fails with
-> anything but "no such records".
+> failed. The fallback is now two resolvers: encrypted public DNS (DoT, DoH, DoH3,
+> verified with the platform verifier; Cloudflare and Google serve no DoQ), and plain
+> public DNS only when that fails with anything but "no such records". The encrypted one
+> gets a single try, since a QUIC connect without an answer waits 5 s, and after it times
+> out once the rest of the run uses plain DNS only.
 
 ### 5.3 Leave `ip_strategy` alone
 
