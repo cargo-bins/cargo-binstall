@@ -17,8 +17,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::sync::oneshot;
 use windows_sys::Win32::{
     Networking::WinSock::{
-        ADDRINFOEXW, AF_INET, AF_INET6, AF_UNSPEC, FreeAddrInfoExW, GetAddrInfoExW, IPPROTO_TCP,
-        NS_DNS, SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, WSA_IO_PENDING, WSAStartup,
+        ADDRINFOEXW, AF_INET, AF_INET6, AF_UNSPEC, FreeAddrInfoExW, GetAddrInfoExW, NS_DNS,
+        SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, WSA_IO_PENDING, WSAStartup,
     },
     System::IO::OVERLAPPED,
 };
@@ -49,13 +49,20 @@ struct Query {
     overlapped: OVERLAPPED,
     name: Vec<u16>,
     hints: ADDRINFOEXW,
-    result: *mut ADDRINFOEXW,
+    result: AddrInfoList,
     answer: oneshot::Sender<Answer>,
 }
 
 /// Starts the lookup of `name`. The lookup is not cancelled if the receiver
 /// is dropped: the DNS Client service times it out on its own.
 fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
+    if name.contains('\0') {
+        // The wide string would end there and another name be resolved.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host name contains a NUL byte",
+        ));
+    }
     wsa_startup()?;
 
     let (answer, receiver) = oneshot::channel();
@@ -63,14 +70,15 @@ fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
         // SAFETY: plain C structs, all zeros is their initial value.
         overlapped: unsafe { zeroed() },
         name: name.encode_utf16().chain([0]).collect(),
+        // Like std: any address family, and `SOCK_STREAM` so that each address
+        // comes once instead of once per socket type.
         hints: ADDRINFOEXW {
             ai_family: AF_UNSPEC.into(),
             ai_socktype: SOCK_STREAM,
-            ai_protocol: IPPROTO_TCP,
             // SAFETY: as above.
             ..unsafe { zeroed() }
         },
-        result: null_mut(),
+        result: AddrInfoList(null_mut()),
         answer,
     }));
 
@@ -84,7 +92,7 @@ fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
             NS_DNS,
             null(),
             &raw const (*query).hints,
-            &raw mut (*query).result,
+            &raw mut (*query).result.0,
             null(),
             (&raw mut (*query).overlapped).cast_const(),
             Some(completed),
@@ -110,16 +118,25 @@ impl Query {
     fn finish(self, error: i32) {
         let answer = if error == 0 {
             // SAFETY: `GetAddrInfoExW` succeeded, so `result` is its list.
-            Ok(unsafe { socket_addrs(self.result) })
+            Ok(unsafe { socket_addrs(self.result.0) })
         } else {
             Err(io::Error::from_raw_os_error(error))
         };
-        if !self.result.is_null() {
-            // SAFETY: allocated by `GetAddrInfoExW`, freed only here.
-            unsafe { FreeAddrInfoExW(self.result) };
-        }
         // An error means that the lookup was dropped: nobody wants the answer.
         let _ = self.answer.send(answer);
+    }
+}
+
+/// The list that `GetAddrInfoExW` allocates, freed on drop.
+#[repr(transparent)]
+struct AddrInfoList(*mut ADDRINFOEXW);
+
+impl Drop for AddrInfoList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: allocated by `GetAddrInfoExW`, and only freed here.
+            unsafe { FreeAddrInfoExW(self.0) };
+        }
     }
 }
 
@@ -167,21 +184,45 @@ fn wsa_startup() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{str::FromStr, time::Duration};
+    use std::{collections::BTreeSet, net::ToSocketAddrs, str::FromStr, time::Duration};
 
     use super::*;
 
-    async fn resolve(
-        name: &str,
-    ) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+    async fn resolve(name: &str) -> Result<Vec<SocketAddr>, BoxError> {
         Ok(WindowsResolver
             .resolve(Name::from_str(name).unwrap())
             .await?
             .collect())
     }
 
+    /// Resolves `name` with `GetAddrInfoExW` and with the C `getaddrinfo`
+    /// (through std, on a blocking thread, as reqwest did before) and checks
+    /// that both find the same addresses, or both fail. Both ask the DNS
+    /// Client service and its cache, so even round-robin answers match.
+    async fn check_matches_getaddrinfo(name: &str) -> BTreeSet<SocketAddr> {
+        let native = resolve(name).await;
+        let gai = {
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || (name.as_str(), 0).to_socket_addrs())
+                .await
+                .unwrap()
+        };
+        match (native, gai) {
+            (Ok(native), Ok(gai)) => {
+                let native: BTreeSet<_> = native.into_iter().collect();
+                let gai: BTreeSet<_> = gai.collect();
+                assert_eq!(native, gai, "{name:?}");
+                native
+            }
+            (Err(_), Err(_)) => BTreeSet::new(),
+            (native, gai) => panic!("{name:?}: GetAddrInfoExW {native:?}, getaddrinfo {gai:?}"),
+        }
+    }
+
     async fn check_localhost() {
-        let addrs = resolve("localhost").await.unwrap();
+        let addrs = check_matches_getaddrinfo("localhost").await;
         assert!(
             addrs.iter().any(|addr| addr.ip().is_loopback()),
             "{addrs:?}"
@@ -194,17 +235,35 @@ mod tests {
         check_localhost().await;
     }
 
-    /// Unlike `localhost`, this goes to the DNS servers, so the call is usually
-    /// pending (`survives_dropped_lookups` asks for another name).
     #[tokio::test]
-    #[ignore = "needs network access"]
-    async fn resolves_public_name() {
-        assert!(!resolve("example.net").await.unwrap().is_empty());
+    async fn matches_getaddrinfo_offline() {
+        let computer = std::env::var("COMPUTERNAME").unwrap();
+        for name in [
+            "127.0.0.1",
+            "::1",
+            "LOCALHOST",
+            "localhost.",
+            computer.as_str(),
+            "",
+            "does-not-exist.invalid",
+            "bad..name",
+            &"a".repeat(64),
+        ] {
+            check_matches_getaddrinfo(name).await;
+        }
+        assert!(!check_matches_getaddrinfo(&computer).await.is_empty());
     }
 
     #[tokio::test]
     async fn fails_on_unknown_name() {
         resolve("does-not-exist.invalid").await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn refuses_nul_in_name() {
+        let err = resolve("localhost\0.example.com").await.unwrap_err();
+        let err = err.downcast::<io::Error>().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
@@ -215,5 +274,69 @@ mod tests {
         // The completion routines run after the lookups are gone.
         tokio::time::sleep(Duration::from_secs(1)).await;
         check_localhost().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolves_concurrently() {
+        let lookups: Vec<_> = (0..200)
+            .map(|i| tokio::spawn(resolve(if i % 2 == 0 { "localhost" } else { "::1" })))
+            .collect();
+        for lookup in lookups {
+            assert!(!lookup.await.unwrap().unwrap().is_empty());
+        }
+    }
+
+    /// Unlike `localhost`, these go to the DNS servers, so the calls are
+    /// usually pending.
+    #[tokio::test]
+    #[ignore = "needs network access"]
+    async fn matches_getaddrinfo_online() {
+        for name in [
+            "example.net",
+            "EXAMPLE.ORG",
+            "example.com.",
+            "one.one.one.one",
+            "dns.google",
+            "www.github.com",
+            "ipv6.google.com",
+            "static.crates.io",
+            "nxdomain.example.com",
+            "xn--bcher-kva.example",
+        ] {
+            check_matches_getaddrinfo(name).await;
+        }
+        assert!(
+            !check_matches_getaddrinfo("one.one.one.one")
+                .await
+                .is_empty()
+        );
+    }
+
+    /// Needs `127.0.0.42 binstall-hosts-test.example` in the hosts file.
+    #[tokio::test]
+    #[ignore = "needs a hosts file entry"]
+    async fn matches_getaddrinfo_hosts_file() {
+        let addrs = check_matches_getaddrinfo("binstall-hosts-test.example").await;
+        assert_eq!(
+            addrs.into_iter().collect::<Vec<_>>(),
+            ["127.0.0.42:0".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs network access"]
+    async fn resolves_concurrently_online() {
+        let names = [
+            "example.com",
+            "example.net",
+            "example.org",
+            "one.one.one.one",
+        ];
+        let lookups: Vec<_> = (0..200)
+            .map(|i| tokio::spawn(resolve(names[i % names.len()])))
+            .collect();
+        for lookup in lookups {
+            assert!(!lookup.await.unwrap().unwrap().is_empty());
+        }
     }
 }
