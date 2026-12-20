@@ -62,7 +62,7 @@ pub(super) fn resumable_stream(
         .get(ETAG)
         .or_else(|| headers.get(LAST_MODIFIED))
         .cloned();
-    let budget = budget_for(headers);
+    let max_budget = budget_for(headers);
 
     let state = Resumable {
         client,
@@ -71,7 +71,8 @@ pub(super) fn resumable_stream(
         read: 0,
         len,
         validator,
-        budget,
+        budget: max_budget,
+        max_budget,
         spent_at: 0,
     };
 
@@ -127,6 +128,8 @@ struct Resumable {
     /// old one.
     validator: Option<HeaderValue>,
     budget: u8,
+    /// What progress refills the budget to, see [`budget_for`].
+    max_budget: u8,
     /// `read` when the budget was last spent, to tell progress from a stall.
     spent_at: u64,
 }
@@ -137,7 +140,7 @@ impl Resumable {
     async fn resume(&mut self) -> bool {
         let made_progress = self.read > self.spent_at;
         self.spent_at = self.read;
-        if !spend(&mut self.budget, made_progress) {
+        if !spend(&mut self.budget, self.max_budget, made_progress) {
             error!(url = %self.url, "download cannot be continued; out of attempts");
             return false;
         }
@@ -200,11 +203,11 @@ fn budget_for(headers: &HeaderMap) -> u8 {
     }
 }
 
-/// Take one from the budget, refilling it first if the transfer has moved on
-/// since the last attempt. Returns whether there was one to take.
-fn spend(budget: &mut u8, made_progress: bool) -> bool {
+/// Take one from the budget, refilling it to `max` first if the transfer has
+/// moved on since the last attempt. Returns whether there was one to take.
+fn spend(budget: &mut u8, max: u8, made_progress: bool) -> bool {
     if made_progress {
-        *budget = MAX_RESUMES;
+        *budget = max;
     }
     if *budget == 0 {
         return false;
@@ -251,7 +254,9 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 mod tests {
     use super::*;
 
-    use std::num::NonZeroU16;
+    use std::{cell::Cell, iter, num::NonZeroU16, pin::pin};
+
+    use futures_util::future::{self, Either};
 
     use crate::{download::Download, test_server::TestServer};
 
@@ -394,6 +399,278 @@ mod tests {
         assert_eq!(server.requests().await.len(), 1);
     }
 
+    /// What the server does with a request after the first.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        /// The rest from the offset asked for, cut after `cut` bytes if any.
+        Rest {
+            cut: Option<usize>,
+        },
+        /// A `206` from `by` bytes before or after the offset asked for.
+        Elsewhere {
+            by: isize,
+        },
+        /// A `206` without `Content-Range`.
+        NoRange,
+        /// The whole body again with a `200`, or the body it has changed to.
+        Whole {
+            changed: bool,
+        },
+        Status(u16),
+        /// The connection closed without an answer.
+        Close,
+    }
+
+    impl Answer {
+        fn is_good(self) -> bool {
+            matches!(self, Self::Rest { .. })
+        }
+    }
+
+    /// A download from a server that cuts the first body after `cut` bytes
+    /// and then answers with `answers`, one per connection, then no more.
+    #[derive(Debug)]
+    struct Case {
+        body: Vec<u8>,
+        cut: usize,
+        accept_ranges: Option<&'static str>,
+        etag: bool,
+        answers: Vec<Answer>,
+    }
+
+    /// The offset of `bytes=<offset>-` in the `Range` of `request`.
+    fn range_start(request: &str) -> usize {
+        request
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("range: bytes=")?
+                    .strip_suffix('-')?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Serve `case`, counting the requests in `requests`.
+    async fn serve(listener: tokio::net::TcpListener, case: &Case, requests: &Cell<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let len = case.body.len();
+        let changed: Vec<u8> = case.body.iter().map(|b| b ^ 0xff).collect();
+        let mut extra = String::new();
+        if let Some(accept_ranges) = case.accept_ranges {
+            extra += &format!("Accept-Ranges: {accept_ranges}\r\n");
+        }
+        if case.etag {
+            extra += "ETag: \"v1\"\r\n";
+        }
+
+        let first = (format!("200 OK\r\n{extra}"), &case.body[..], Some(case.cut));
+        let answers = case.answers.iter().map(Some);
+        for answer in iter::once(None).chain(answers) {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            requests.set(requests.get() + 1);
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let offset = range_start(&String::from_utf8_lossy(&request)).min(len);
+
+            let (head, body, cut) = match answer {
+                None => first.clone(),
+                Some(Answer::Rest { cut }) => (
+                    format!(
+                        "206 Partial Content\r\nContent-Range: bytes {offset}-{}/{len}\r\n",
+                        len - 1
+                    ),
+                    &case.body[offset..],
+                    *cut,
+                ),
+                Some(Answer::Elsewhere { by }) => {
+                    let start = offset.saturating_add_signed(*by).min(len - 1);
+                    (
+                        format!(
+                            "206 Partial Content\r\nContent-Range: bytes {start}-{}/{len}\r\n",
+                            len - 1
+                        ),
+                        &case.body[start..],
+                        None,
+                    )
+                }
+                Some(Answer::NoRange) => {
+                    ("206 Partial Content\r\n".into(), &case.body[offset..], None)
+                }
+                Some(Answer::Whole { changed: false }) => {
+                    ("200 OK\r\n".into(), &case.body[..], None)
+                }
+                Some(Answer::Whole { changed: true }) => ("200 OK\r\n".into(), &changed[..], None),
+                Some(Answer::Status(status)) => (format!("{status} Oops\r\n"), &[][..], None),
+                Some(Answer::Close) => continue,
+            };
+            let head = format!(
+                "HTTP/1.1 {head}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let body = &body[..cut.unwrap_or(body.len()).min(body.len())];
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.shutdown().await;
+        }
+    }
+
+    /// What downloading a [`Case`] gave.
+    struct Downloaded {
+        read: Vec<u8>,
+        ok: bool,
+        requests: usize,
+    }
+
+    async fn download(case: &Case) -> Downloaded {
+        use futures_util::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let requests = Cell::new(0);
+        let server = serve(listener, case, &requests);
+        let client = async {
+            let client = test_client();
+            let response = client.get(url.clone()).send(true).await.unwrap();
+            let mut stream = pin!(resumable_stream(client, url, response));
+            let mut read = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(chunk) => read.extend_from_slice(&chunk),
+                    Err(_) => return (read, false),
+                }
+            }
+            (read, true)
+        };
+        let (client, server) = (pin!(client), pin!(server));
+        // The server stops once out of answers, so a client asking for more
+        // is refused, and is dropped once the client stops asking.
+        let (read, ok) = match future::select(client, server).await {
+            Either::Left((downloaded, _)) => downloaded,
+            Either::Right(((), client)) => client.await,
+        };
+        Downloaded {
+            read,
+            ok,
+            requests: requests.get(),
+        }
+    }
+
+    /// A xorshift generator, so that a run is the same on every platform.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        /// Where a body of `len` bytes is cut, if it is, often before its
+        /// first byte, so that the download does not move.
+        fn cut(&mut self, len: usize) -> Option<usize> {
+            match self.below(4) {
+                0 => None,
+                1 => Some(0),
+                _ => Some(self.below(len + 1)),
+            }
+        }
+
+        fn case(&mut self) -> Case {
+            let len = self.below(4096) + 1;
+            let body = (0..len).map(|_| self.below(256) as u8).collect();
+            // No more than one break in a row is allowed per answer.
+            let n = self.below(MAX_RESUMES as usize + 1);
+            let answers = if self.below(2) == 0 {
+                // A server that sends what it is asked for, often nothing
+                // before breaking again, and all of it in the end.
+                (1..=n)
+                    .map(|i| Answer::Rest {
+                        cut: (i < n).then(|| [0, self.below(len + 1)][self.below(2)]),
+                    })
+                    .collect()
+            } else {
+                (0..n)
+                    .map(|_| match self.below(12) {
+                        0..6 => Answer::Rest { cut: self.cut(len) },
+                        6 => Answer::Elsewhere {
+                            by: [-1, 1, -100, 100][self.below(4)],
+                        },
+                        7 => Answer::NoRange,
+                        8 => Answer::Whole {
+                            changed: self.below(2) == 0,
+                        },
+                        9 => Answer::Status([404, 416, 500][self.below(3)]),
+                        _ => Answer::Close,
+                    })
+                    .collect()
+            };
+            Case {
+                body,
+                cut: self.below(len + 1),
+                accept_ranges: [None, Some("bytes"), Some("none")][self.below(3)],
+                etag: self.below(2) == 0,
+                answers,
+            }
+        }
+    }
+
+    /// Whatever the server answers, what is read is the body or the start of
+    /// it, followed by an error unless it is the whole body. And a server
+    /// that only ever sends the rest it is asked for, with ranges allowed and
+    /// fewer breaks in a row than are allowed, is downloaded in full.
+    #[tokio::test]
+    async fn a_resumed_download_is_the_body_or_an_error() {
+        let cases: Vec<_> = (1..=300u64)
+            .map(|seed| Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)).case())
+            .collect();
+        // At once, as each continuation waits half a second.
+        let runs = cases.iter().map(download);
+        let results = futures_util::future::join_all(runs).await;
+
+        let (mut finished, mut could) = (0, 0);
+        for (seed, (case, Downloaded { read, ok, requests })) in
+            (1..).zip(cases.iter().zip(results))
+        {
+            let context = || {
+                format!(
+                    "seed {seed}: {case:?}, read {} bytes, ok {ok}, {requests} requests",
+                    read.len()
+                )
+            };
+            assert!(case.body.starts_with(&read), "{}", context());
+            assert_eq!(ok, read == case.body, "{}", context());
+
+            let can_finish = case.accept_ranges != Some("none")
+                && case.answers.iter().all(|answer| answer.is_good())
+                && case
+                    .answers
+                    .last()
+                    .is_some_and(|answer| matches!(answer, Answer::Rest { cut: None }));
+            if can_finish {
+                assert!(ok, "{}", context());
+                could += 1;
+            }
+            // Not asked for more.
+            if case.accept_ranges == Some("none") {
+                assert_eq!(requests, 1, "{}", context());
+            }
+            finished += usize::from(ok);
+        }
+        eprintln!("{finished} of {} finished, {could} had to", cases.len());
+    }
+
     #[test]
     fn partial_content_continuing_at_the_offset_splices() {
         let range = header("bytes 4096-8191/8192");
@@ -465,9 +742,9 @@ mod tests {
     fn consecutive_failures_exhaust_the_budget() {
         let mut budget = MAX_RESUMES;
         for _ in 0..MAX_RESUMES {
-            assert!(spend(&mut budget, false));
+            assert!(spend(&mut budget, MAX_RESUMES, false));
         }
-        assert!(!spend(&mut budget, false));
+        assert!(!spend(&mut budget, MAX_RESUMES, false));
     }
 
     #[test]
@@ -476,13 +753,13 @@ mod tests {
         // long as each continuation delivers something.
         let mut budget = MAX_RESUMES;
         for _ in 0..MAX_RESUMES * 3 {
-            assert!(spend(&mut budget, true));
+            assert!(spend(&mut budget, MAX_RESUMES, true));
         }
         // and once it stops moving, it still runs out
         for _ in 0..MAX_RESUMES - 1 {
-            assert!(spend(&mut budget, false));
+            assert!(spend(&mut budget, MAX_RESUMES, false));
         }
-        assert!(!spend(&mut budget, false));
+        assert!(!spend(&mut budget, MAX_RESUMES, false));
     }
 
     #[test]
@@ -490,6 +767,8 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_RANGES, header("none"));
         assert_eq!(budget_for(&headers), 0);
+        // Not even once the body has moved on.
+        assert!(!spend(&mut 0, 0, true));
     }
 
     #[test]
