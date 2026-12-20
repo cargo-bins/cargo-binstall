@@ -70,6 +70,8 @@ hickory-resolver = { version = "0.26.1", optional = true, features = [
 ] }
 once_cell = { version = "1.18.0", optional = true }
 rustls-crate = { package = "rustls", version = "0.23.49", default-features = false, optional = true }
+# The same version as reqwest, for the same DoT and HTTPS certificate checks.
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 url = "2.5.8"
 zeroize = "1.9.1"
 
@@ -111,9 +113,9 @@ rustls = [
     "hickory-resolver?/https-aws-lc-rs",
     "hickory-resolver?/quic-aws-lc-rs",
     "hickory-resolver?/h3-aws-lc-rs",
-    # Trusted roots for DoT; without it every handshake fails. reqwest uses the same verifier.
-    "hickory-resolver?/rustls-platform-verifier",
+    # DoT trusts the same roots as reqwest, with the same verifier.
     "rustls-crate",
+    "rustls-platform-verifier",
 ]
 native-tls = ["__tls", "native-tls-crate", "reqwest/native-tls"]
 

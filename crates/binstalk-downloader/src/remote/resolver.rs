@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -12,10 +12,10 @@ use std::{
 use std::io;
 
 use hickory_resolver::{
-    TlsConfig, TokioResolver as TokioAsyncResolver,
+    TokioResolver as TokioAsyncResolver,
     config::{
         CLOUDFLARE, ConnectionConfig, GOOGLE, LookupIpStrategy, NameServerConfig,
-        OpportunisticEncryption, QUAD9, ResolverConfig, ResolverOpts,
+        OpportunisticEncryption, ResolverConfig, ResolverOpts, ServerGroup,
     },
     lookup_ip::LookupIp,
     net::{DnsError, NetError, tls::default_provider},
@@ -29,17 +29,43 @@ use hickory_resolver::{
 use hickory_resolver::system_conf;
 use once_cell::sync::OnceCell;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use rustls_crate::{
+    ClientConfig, DEFAULT_VERSIONS, RootCertStore, SupportedProtocolVersion,
+    pki_types::CertificateDer, version::TLS13,
+};
+use rustls_platform_verifier::Verifier;
 use tracing::{debug, instrument, warn};
 
 #[cfg(windows)]
 use netdev::Interface;
 
-use super::HickoryDnsError;
+use super::{HickoryDnsError, TLSVersion};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-#[derive(Debug, Default, Clone)]
-pub struct TrustDnsResolver(Arc<OnceCell<Arc<Resolvers>>>);
+#[derive(Debug, Clone)]
+pub struct TrustDnsResolver(Arc<Shared>);
+
+#[derive(Debug)]
+struct Shared {
+    resolvers: OnceCell<Arc<Resolvers>>,
+    /// As for reqwest, so that DoT trusts the same roots and TLS versions as HTTPS.
+    min_tls: TLSVersion,
+    root_certificates: Vec<CertificateDer<'static>>,
+}
+
+impl TrustDnsResolver {
+    pub(super) fn new(
+        min_tls: TLSVersion,
+        root_certificates: Vec<CertificateDer<'static>>,
+    ) -> Self {
+        Self(Arc::new(Shared {
+            resolvers: OnceCell::new(),
+            min_tls,
+            root_certificates,
+        }))
+    }
+}
 
 /// Lax DNSSEC: names are resolved without validation, and each name is validated once per
 /// run in the background, so validation never delays or fails a lookup. A bogus answer is
@@ -72,22 +98,11 @@ impl Resolvers {
         config: ResolverConfig,
         mut opts: ResolverOpts,
         trust_anchor: Arc<TrustAnchors>,
+        tls: ClientConfig,
     ) -> Result<Self, BoxError> {
         opts.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
 
         let config = with_encrypted_transports(config);
-        let tls = match TlsConfig::new() {
-            Ok(tls) => tls.config,
-            // No system CA certificates (reqwest may still have --root-certificates): DoT
-            // probes then fail verification and the nameservers stay on UDP/TCP.
-            Err(err) => {
-                debug!("No CA certificates for DoT: {err}");
-                rustls_crate::ClientConfig::builder_with_provider(Arc::new(default_provider()))
-                    .with_safe_default_protocol_versions()?
-                    .with_root_certificates(rustls_crate::RootCertStore::empty())
-                    .with_no_client_auth()
-            }
-        };
         let builder = |validate| {
             let mut builder =
                 TokioAsyncResolver::builder_with_config(config.clone(), Default::default())
@@ -164,7 +179,8 @@ impl Resolve for TrustDnsResolver {
         Box::pin(async move {
             let resolver = resolver
                 .0
-                .get_or_try_init(new_resolver)
+                .resolvers
+                .get_or_try_init(|| new_resolver(&resolver.0))
                 .map_err(HickoryDnsError::new)?;
 
             let lookup = resolver
@@ -183,6 +199,20 @@ impl Resolve for TrustDnsResolver {
     }
 }
 
+/// Quad9's unfiltered service: unlike hickory's `QUAD9` (9.9.9.9), it does not answer
+/// NXDOMAIN for domains on threat feeds, so all public nameservers answer alike. It still
+/// validates DNSSEC, and Quad9's certificate names these IPs too.
+const QUAD9_UNFILTERED: ServerGroup<'static> = ServerGroup {
+    ips: &[
+        IpAddr::V4(Ipv4Addr::new(9, 9, 9, 10)),
+        IpAddr::V4(Ipv4Addr::new(149, 112, 112, 10)),
+        IpAddr::V6(Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0x10)),
+        IpAddr::V6(Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0xfe, 0x10)),
+    ],
+    server_name: "dns10.quad9.net",
+    path: "/dns-query",
+};
+
 /// Public DNS (Cloudflare, Google and Quad9), used as a last resort when no usable system
 /// nameserver can be obtained. Upgraded to DoT by opportunistic encryption, like the
 /// system nameservers.
@@ -193,7 +223,7 @@ fn public_dns_configs() -> (ResolverConfig, ResolverOpts) {
     // TODO: also list DoQ, DoH3 and DoH (all served by Quad9, DoH3/DoH by Cloudflare, DoH
     // by Google) once hickory's opportunistic encryption supports DoH/DoH3 (0.26 only DoT
     // and DoQ) and probes the next encrypted transport when one fails (0.26 only the first).
-    [CLOUDFLARE, GOOGLE, QUAD9]
+    [CLOUDFLARE, GOOGLE, QUAD9_UNFILTERED]
         .iter()
         .flat_map(|provider| provider.udp_and_tcp())
         .for_each(|name_server| config.add_name_server(name_server));
@@ -357,13 +387,55 @@ fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
     Ok((config, opts))
 }
 
-#[instrument]
-fn new_resolver() -> Result<Arc<Resolvers>, BoxError> {
+#[instrument(skip_all)]
+fn new_resolver(shared: &Shared) -> Result<Arc<Resolvers>, BoxError> {
     let (config, opts) = get_configs()?;
 
     debug!("Resolver configuration complete");
 
-    Ok(Arc::new(Resolvers::new(config, opts, Default::default())?))
+    let tls = dot_tls_config(shared.min_tls, &shared.root_certificates)?;
+    Ok(Arc::new(Resolvers::new(
+        config,
+        opts,
+        Default::default(),
+        tls,
+    )?))
+}
+
+/// The TLS config for DoT, built like reqwest's: the platform verifier, which also trusts
+/// `--root-certificates`, and the same minimum TLS version.
+fn dot_tls_config(
+    min_tls: TLSVersion,
+    root_certificates: &[CertificateDer<'static>],
+) -> Result<ClientConfig, BoxError> {
+    let provider = Arc::new(default_provider());
+    let versions: &[&SupportedProtocolVersion] = if min_tls >= TLSVersion::TLS_1_3 {
+        &[&TLS13]
+    } else {
+        DEFAULT_VERSIONS
+    };
+    #[cfg(not(target_os = "android"))]
+    let verifier =
+        Verifier::new_with_extra_roots(root_certificates.iter().cloned(), provider.clone());
+    // Like reqwest, which refuses extra roots on Android.
+    #[cfg(target_os = "android")]
+    let verifier = {
+        let _ = root_certificates;
+        Verifier::new(provider.clone())
+    };
+    let builder = ClientConfig::builder_with_provider(provider).with_protocol_versions(versions)?;
+    let builder = match verifier {
+        Ok(verifier) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier)),
+        // No CA certificates at all: DoT probes then fail verification and the nameservers
+        // stay on UDP/TCP.
+        Err(err) => {
+            debug!("No CA certificates for DoT: {err}");
+            builder.with_root_certificates(RootCertStore::empty())
+        }
+    };
+    Ok(builder.with_no_client_auth())
 }
 
 #[cfg(windows)]
@@ -539,7 +611,7 @@ mod dnssec_tests {
     };
     use tokio::net::UdpSocket;
 
-    use super::Resolvers;
+    use super::{Resolvers, TLSVersion, dot_tls_config};
 
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
@@ -599,7 +671,8 @@ mod dnssec_tests {
         });
 
         let config = ResolverConfig::from_parts(None, search, vec![name_server]);
-        let resolvers = Resolvers::new(config, opts, Arc::new(trust_anchor)).unwrap();
+        let tls = dot_tls_config(TLSVersion::TLS_1_2, &[]).unwrap();
+        let resolvers = Resolvers::new(config, opts, Arc::new(trust_anchor), tls).unwrap();
         (resolvers, queries)
     }
 
