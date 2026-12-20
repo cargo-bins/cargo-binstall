@@ -42,7 +42,6 @@ reqwest = { version = "0.13.1", features = [
     "stream",
     "zstd",
     "gzip",
-    "brotli",
     "deflate",
     "socks",
 ], default-features = false }

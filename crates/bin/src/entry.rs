@@ -31,7 +31,6 @@ use binstalk_manifests::{
 };
 use binstalk_types::TempDir;
 use compact_str::{CompactString, format_compact};
-use file_format::FileFormat;
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
 use semver::{Version, VersionReq};
@@ -466,30 +465,35 @@ pub fn install_crates(
 }
 
 fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
-    use std::io::{Read, Seek};
+    use std::io::Read;
 
+    const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----";
+
+    // Only the head decides the type: the rest of a file that is not a
+    // certificate is never read.
     let mut file = fs::File::open(path).or_raise_io()?;
-    let file_format = FileFormat::from_reader(&mut file).or_raise_io()?;
+    let mut buffer = Vec::with_capacity(PEM.len());
+    (&mut file)
+        .take(PEM.len() as u64)
+        .read_to_end(&mut buffer)
+        .or_raise_io()?;
 
-    let open_cert = match file_format {
-        FileFormat::PemCertificate => Certificate::from_pem,
-        FileFormat::DerCertificate => Certificate::from_der,
-        _ => {
-            warn!(
-                "Unable to load {}: Expected pem or der certificate but found {file_format}",
-                path.display()
-            );
+    // PEM starts with its armor line, DER with the SEQUENCE header of a
+    // certificate (256 bytes or more).
+    let open_cert = if buffer.starts_with(PEM) {
+        Certificate::from_pem
+    } else if buffer.starts_with(b"\x30\x82") {
+        Certificate::from_der
+    } else {
+        warn!(
+            "Unable to load {}: Expected pem or der certificate",
+            path.display()
+        );
 
-            return Ok(None);
-        }
+        return Ok(None);
     };
 
-    // Move file back to its head
-    file.rewind().or_raise_io()?;
-
-    let mut buffer = Vec::with_capacity(200);
     file.read_to_end(&mut buffer).or_raise_io()?;
-
     open_cert(&buffer).or_raise_err(Exit::Fetch).map(Some)
 }
 
