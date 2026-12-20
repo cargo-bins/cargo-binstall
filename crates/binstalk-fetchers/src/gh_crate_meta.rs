@@ -693,11 +693,7 @@ impl GhCrateMetaFound {
         }
     }
 
-    async fn download_and_extract(
-        &self,
-        response: Option<GetResponse>,
-        dst: PathBuf,
-    ) -> Result<ExtractedFiles> {
+    async fn download_and_extract(&mut self, dst: PathBuf) -> Result<ExtractedFiles> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
             // Only GitHub release assets can have any.
@@ -808,7 +804,9 @@ impl GhCrateMetaFound {
                 .download_artifact(artifact_url.clone())
                 .await?
                 .with_data_verifier(&mut data_verifier),
-            _ => response
+            _ => resolved
+                .response
+                .take()
                 .map(Download::from)
                 .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
                 .with_data_verifier(&mut data_verifier),
@@ -850,18 +848,15 @@ impl GhCrateMetaFound {
 }
 
 impl GhCrateMetaFound {
-    /// Fetch and extract it next to `dst`, unless it was for another crate,
-    /// with `response` if any.
-    async fn extract(&self, response: Option<GetResponse>, dst: &Path) -> Result<Arc<Extracted>> {
+    /// Fetch and extract it next to `dst`, unless it was for another crate.
+    async fn extract(&mut self, dst: &Path) -> Result<Arc<Extracted>> {
         let id = self.package_id()?;
         let context = Arc::clone(&self.fetcher.data.context);
         context
             .package(&id)
             .get_or_try_init(|| {
-                Extracted::extract_to(&context, dst, move |dir| {
-                    self.download_and_extract(response, dir)
-                })
-                .map_ok(Arc::new)
+                Extracted::extract_to(&context, dst, |dir| self.download_and_extract(dir))
+                    .map_ok(Arc::new)
             })
             .await
             .cloned()
@@ -870,35 +865,17 @@ impl GhCrateMetaFound {
 
 impl GhCrateMetaFound {
     fn fetch_and_extract<'a>(
-        &'a self,
-        response: Option<GetResponse>,
+        &'a mut self,
         dst: &'a Path,
     ) -> impl Future<Output = Result<Vec<Fetched>>> + 'a {
         let (bin, meta) = (self.resolved.bin.clone(), self.target_meta());
-        self.extract(response, dst).map_ok(|extracted| {
+        self.extract(dst).map_ok(|extracted| {
             vec![Fetched {
                 bin,
                 meta,
                 extracted,
             }]
         })
-    }
-
-    fn bin_files(
-        &self,
-        packages: Vec<Fetched>,
-        install_path: &Path,
-        no_symlinks: bool,
-    ) -> Result<Vec<BinFile>> {
-        let fetcher = &self.fetcher;
-        bin_files(
-            &fetcher.data,
-            &fetcher.target_data,
-            self.resolved.target_arch,
-            packages,
-            install_path,
-            no_symlinks,
-        )
     }
 }
 
@@ -909,10 +886,18 @@ impl Found for GhCrateMetaFound {
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
-        let response = self.resolved.response.take();
-        let this = &*self;
-        this.fetch_and_extract(response, dst)
-            .map(move |packages| this.bin_files(packages?, install_path, no_symlinks))
+        let (fetcher, target_arch) = (Arc::clone(&self.fetcher), self.resolved.target_arch);
+        self.fetch_and_extract(dst)
+            .map(move |packages| {
+                bin_files(
+                    &fetcher.data,
+                    &fetcher.target_data,
+                    target_arch,
+                    packages?,
+                    install_path,
+                    no_symlinks,
+                )
+            })
             .boxed()
     }
 
@@ -998,14 +983,10 @@ impl PerBinFound {
 
 impl PerBinFound {
     /// Each package is extracted next to `dst-BIN`, see
-    /// [`Extracted::extract_to`], with its response in `responses`.
-    async fn fetch_and_extract(
-        &self,
-        responses: Vec<Option<GetResponse>>,
-        dst: &Path,
-    ) -> Result<Vec<Fetched>> {
+    /// [`Extracted::extract_to`].
+    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>> {
         let mut packages = Vec::with_capacity(self.0.len());
-        for (found, response) in self.0.iter().zip(responses) {
+        for found in &mut self.0 {
             let bin = found
                 .resolved
                 .bin
@@ -1014,7 +995,7 @@ impl PerBinFound {
             let mut path = dst.as_os_str().to_owned();
             path.push("-");
             path.push(bin);
-            packages.extend(found.fetch_and_extract(response, Path::new(&path)).await?);
+            packages.extend(found.fetch_and_extract(Path::new(&path)).await?);
         }
         Ok(packages)
     }
@@ -1027,12 +1008,19 @@ impl Found for PerBinFound {
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
-        let responses = (self.0.iter_mut())
-            .map(|found| found.resolved.response.take())
-            .collect();
-        let this = &*self;
-        this.fetch_and_extract(responses, dst)
-            .map(move |packages| this.first().bin_files(packages?, install_path, no_symlinks))
+        let first = self.first();
+        let (fetcher, target_arch) = (Arc::clone(&first.fetcher), first.resolved.target_arch);
+        self.fetch_and_extract(dst)
+            .map(move |packages| {
+                bin_files(
+                    &fetcher.data,
+                    &fetcher.target_data,
+                    target_arch,
+                    packages?,
+                    install_path,
+                    no_symlinks,
+                )
+            })
             .boxed()
     }
 
