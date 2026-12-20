@@ -5,7 +5,7 @@ use binstalk_downloader::remote::Method;
 use binstalk_types::cargo_toml_binstall::{
     GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
 use tracing::{error, info, trace};
 use url::Url;
@@ -298,7 +298,7 @@ impl QuickInstallFound {
             .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
             .with_data_verifier(&mut data_verifier)
             .and_extract(
-                self.pkg_fmt(),
+                PkgFmt::Tgz,
                 ExtractDir::new(dst, fetcher.client.unpack_limit())
                     .keep(fetcher.data.context.keep_extracted),
             )
@@ -316,28 +316,29 @@ impl QuickInstallFound {
 }
 
 impl QuickInstallFound {
-    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>> {
-        let response = self.response.take();
+    fn fetch_and_extract<'a>(
+        &'a self,
+        response: Option<GetResponse>,
+        dst: &'a Path,
+    ) -> impl Future<Output = Result<Vec<Fetched>>> + 'a {
         // Its URLs are per crate, so it is not kept in `FetchContext`.
-        let ret = Extracted::extract_to(&self.fetcher.data.context, dst, async |dir| {
+        Extracted::extract_to(&self.fetcher.data.context, dst, async move |dir| {
             self.download_and_extract(response, dir).await
         })
-        .await
-        .map(|extracted| {
-            vec![Fetched {
-                bin: None,
-                meta: self.target_meta(),
-                extracted: Arc::new(extracted),
-            }]
-        });
-
-        self.fetcher.clone().send_report(match &ret {
-            Ok(_) => Status::InstalledFromTarball,
-            Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
-            Err(_) => Status::AttemptingInstall,
-        });
-
-        ret
+        .map(|ret| {
+            self.fetcher.clone().send_report(match &ret {
+                Ok(_) => Status::InstalledFromTarball,
+                Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
+                Err(_) => Status::AttemptingInstall,
+            });
+            ret.map(|extracted| {
+                vec![Fetched {
+                    bin: None,
+                    meta: self.target_meta(),
+                    extracted: Arc::new(extracted),
+                }]
+            })
+        })
     }
 }
 
@@ -348,19 +349,27 @@ impl Found for QuickInstallFound {
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
-        Box::pin(async move {
-            let packages = self.fetch_and_extract(dst).await?;
-            bin_files(self, packages, install_path, no_symlinks)
-        })
-    }
-
-    fn pkg_fmt(&self) -> PkgFmt {
-        PkgFmt::Tgz
+        let response = self.response.take();
+        let this = &*self;
+        this.fetch_and_extract(response, dst)
+            .map(move |packages| {
+                let fetcher = &this.fetcher;
+                // Its URL has no `{ target-arch }` alias.
+                bin_files(
+                    &fetcher.data,
+                    &fetcher.target_data,
+                    None,
+                    packages?,
+                    install_path,
+                    no_symlinks,
+                )
+            })
+            .boxed()
     }
 
     fn target_meta(&self) -> PkgMeta {
         let mut meta = self.fetcher.target_data.meta.clone();
-        meta.pkg_fmt = Some(self.pkg_fmt());
+        meta.pkg_fmt = Some(PkgFmt::Tgz);
         meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
         meta
     }
@@ -371,14 +380,6 @@ impl Found for QuickInstallFound {
 
     fn target(&self) -> &str {
         &self.fetcher.target_data.target
-    }
-
-    fn target_data(&self) -> &Arc<TargetDataErased> {
-        &self.fetcher.target_data
-    }
-
-    fn data(&self) -> &Arc<Data> {
-        &self.fetcher.data
     }
 
     fn source_name(&self) -> CompactString {

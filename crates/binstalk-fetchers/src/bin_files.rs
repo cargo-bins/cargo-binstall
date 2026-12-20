@@ -1,4 +1,5 @@
-//! The binaries to install from the packages a [`Found`] fetched.
+//! The binaries to install from the packages a [`Found`](crate::Found)
+//! fetched.
 
 use std::{borrow::Cow, collections::BTreeSet, path::Path};
 
@@ -11,11 +12,17 @@ use itertools::Itertools;
 use leon::Template;
 use tracing::{debug, error, warn};
 
-use crate::{Fetched, Found, TargetArchOverride};
+use crate::{Data, Fetched, TargetArchOverride, TargetDataErased};
 
-/// The bin files of `packages` that `found` fetched, see [`Found::fetch_bins`].
+/// The bin files of `packages`, fetched for `data` and `target_data`, see
+/// [`Found::fetch_bins`](crate::Found::fetch_bins).
+///
+/// `target_arch` is the name `{ target-arch }` was rendered as in their URL,
+/// see [`TargetArchOverride`].
 pub(crate) fn bin_files(
-    found: &dyn Found,
+    data: &Data,
+    target_data: &TargetDataErased,
+    target_arch: Option<&str>,
     packages: Vec<Fetched>,
     install_path: &Path,
     no_symlinks: bool,
@@ -24,113 +31,118 @@ pub(crate) fn bin_files(
 
     let mut bin_files = Vec::new();
     for package in packages {
-        bin_files.extend(found.bin_files(package, install_path, no_symlinks)?);
+        bin_files.extend(package_bin_files(
+            data,
+            target_data,
+            target_arch,
+            package,
+            install_path,
+            no_symlinks,
+        )?);
     }
     Ok(bin_files)
 }
 
-impl dyn Found + '_ {
-    /// The bin files of `package`, of the binaries of
-    /// [`Data::with_bins`](crate::Data::with_bins) in it: all of them, or its
-    /// own one.
-    fn bin_files(
-        &self,
-        package: Fetched,
-        install_path: &Path,
-        no_symlinks: bool,
-    ) -> Result<Vec<BinFile>> {
-        let data = self.data();
-        let files = package.extracted.files();
+/// The bin files of `package`, of the binaries of [`Data::with_bins`] in it:
+/// all of them, or its own one.
+fn package_bin_files(
+    data: &Data,
+    target_data: &TargetDataErased,
+    target_arch: Option<&str>,
+    package: Fetched,
+    install_path: &Path,
+    no_symlinks: bool,
+) -> Result<Vec<BinFile>> {
+    let files = package.extracted.files();
 
-        // `bin-dir` must use the same `{ target-arch }` as the URL the
-        // package was found at.
-        let target_related_info = TargetArchOverride {
-            values: &self.target_data().target_related_info,
-            target_arch: self.resolved_target_arch(),
-        };
-        let bin_data = binstalk_bins::Data {
-            name: &data.name,
-            target: self.target(),
-            version: &data.version,
-            repo: data.repo.as_deref(),
-            meta: package.meta,
-            install_path,
-            target_related_info: &target_related_info,
-        };
+    // `bin-dir` must use the same `{ target-arch }` as the URL the
+    // package was found at.
+    let target_related_info = TargetArchOverride {
+        values: &target_data.target_related_info,
+        target_arch,
+    };
+    let bin_data = binstalk_bins::Data {
+        name: &data.name,
+        target: &target_data.target,
+        version: &data.version,
+        repo: data.repo.as_deref(),
+        meta: package.meta,
+        install_path,
+        target_related_info: &target_related_info,
+    };
 
-        let bin_dir = bin_data
+    let bin_dir = bin_data
+        .meta
+        .bin_dir
+        .as_deref()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| {
+            let sole_root_dir = files
+                .get_dir(Path::new("."))
+                .and_then(|names| names.exactly_one().ok())
+                .filter(|name| files.has_dir(Path::new(name)))
+                .and_then(|name| name.to_str());
+            binstalk_bins::infer_bin_dir_template(&bin_data, files, sole_root_dir)
+        });
+    let template = Template::parse(&bin_dir)?;
+
+    let name = &data.name;
+    let bins = data
+        .bins
+        .iter()
+        .filter(|bin| package.bin.as_deref().is_none_or(|name| name == bin.name));
+    let mut bin_files = Vec::with_capacity(data.bins.len());
+    for bin in bins {
+        let aliases = bin_data
             .meta
-            .bin_dir
-            .as_deref()
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| {
-                let sole_root_dir = files
-                    .get_dir(Path::new("."))
-                    .and_then(|names| names.exactly_one().ok())
-                    .filter(|name| files.has_dir(Path::new(name)))
-                    .and_then(|name| name.to_str());
-                binstalk_bins::infer_bin_dir_template(&bin_data, files, sole_root_dir)
-            });
-        let template = Template::parse(&bin_dir)?;
+            .binary
+            .get(bin.name.as_str())
+            .map(|bin_meta| &*bin_meta.aliases)
+            .unwrap_or_default();
+        let res = BinFile::new(&bin_data, &bin.name, &template, files, no_symlinks, aliases);
+        let err = match res {
+            Ok(bin_file) => {
+                bin_files.push(bin_file);
+                continue;
+            }
+            Err(err)
+                if matches!(
+                    err.find::<binstalk_bins::Error>(),
+                    Some(binstalk_bins::Error::BinFileNotFound(_))
+                ) =>
+            {
+                err
+            }
+            Err(err) => return Err(err),
+        };
 
-        let name = &data.name;
-        let bins = data
-            .bins
-            .iter()
-            .filter(|bin| package.bin.as_deref().is_none_or(|name| name == bin.name));
-        let mut bin_files = Vec::with_capacity(data.bins.len());
-        for bin in bins {
-            let aliases = bin_data
-                .meta
-                .binary
-                .get(bin.name.as_str())
-                .map(|bin_meta| &*bin_meta.aliases)
-                .unwrap_or_default();
-            let res = BinFile::new(&bin_data, &bin.name, &template, files, no_symlinks, aliases);
-            let err = match res {
-                Ok(bin_file) => {
-                    bin_files.push(bin_file);
-                    continue;
-                }
-                Err(err)
-                    if matches!(
-                        err.find::<binstalk_bins::Error>(),
-                        Some(binstalk_bins::Error::BinFileNotFound(_))
-                    ) =>
-                {
-                    err
-                }
-                Err(err) => return Err(err),
-            };
-
-            let bin_name = &bin.name;
-            if !bin.optional() {
-                error!(
-                    "When resolving {name} bin {bin_name} is not found. \
+        let bin_name = &bin.name;
+        if !bin.optional() {
+            error!(
+                "When resolving {name} bin {bin_name} is not found. \
 This binary is not optional so it must be included in the archive, please contact with \
 upstream to fix this issue."
-                );
-                return Err(err);
-            }
-            let features = bin.required_features.iter().format(",");
-            warn!(
-                "When resolving {name} bin {bin_name} is not found. \
-But since it requires features {features}, this bin is ignored."
             );
+            return Err(err);
         }
-
-        let mut source_set = BTreeSet::new();
-        for bin in &bin_files {
-            if !source_set.insert(&bin.archive_source_path) {
-                bail!(message!(
-                    "bin-dir configuration provided generates duplicate source path: {}",
-                    bin.archive_source_path.display()
-                ));
-            }
-        }
-
-        Ok(binstalk_bins::link_bins(bin_files))
+        let features = bin.required_features.iter().format(",");
+        warn!(
+            "When resolving {name} bin {bin_name} is not found. \
+But since it requires features {features}, this bin is ignored."
+        );
     }
+
+    let mut source_set = BTreeSet::new();
+    for bin in &bin_files {
+        if !source_set.insert(&bin.archive_source_path) {
+            bail!(message!(
+                "bin-dir configuration provided generates duplicate source path: {}",
+                bin.archive_source_path.display()
+            ));
+        }
+    }
+
+    Ok(binstalk_bins::link_bins(bin_files))
 }
 
 #[cfg(test)]

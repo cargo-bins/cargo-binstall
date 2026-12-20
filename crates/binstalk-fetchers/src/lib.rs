@@ -175,9 +175,6 @@ pub trait Found: Send + Sync {
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>>;
 
-    /// Return the package format
-    fn pkg_fmt(&self) -> PkgFmt;
-
     /// Return finalized target meta.
     fn target_meta(&self) -> PkgMeta;
 
@@ -190,21 +187,6 @@ pub trait Found: Send + Sync {
     /// Return the target of the package
     fn target(&self) -> &str;
 
-    fn target_data(&self) -> &Arc<TargetDataErased>;
-
-    /// What the fetcher that found it was made with.
-    fn data(&self) -> &Arc<Data>;
-
-    /// The name `{ target-arch }` was rendered as in the package's URL, if
-    /// [`Fetcher::find`] picked an alias rather than the name from
-    /// [`TargetData::target_related_info`].
-    ///
-    /// Templates rendered for the package, such as `bin-dir`, should use it
-    /// too, see [`TargetArchOverride`].
-    fn resolved_target_arch(&self) -> Option<&str> {
-        None
-    }
-
     /// How [`Fetcher::find`] found the package, worth trying first next time,
     /// see [`Data::with_pkg_url_hint`].
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
@@ -212,12 +194,15 @@ pub trait Found: Send + Sync {
     }
 }
 
-/// [`leon::Values`] that gives `target-arch` from
-/// [`Found::resolved_target_arch`] when it is set, and everything else
-/// from `values`.
-pub struct TargetArchOverride<'a> {
-    pub values: &'a dyn leon::Values,
-    pub target_arch: Option<&'a str>,
+/// [`leon::Values`] that gives `target-arch` from `target_arch` when it is
+/// set, and everything else from `values`.
+pub(crate) struct TargetArchOverride<'a> {
+    pub(crate) values: &'a dyn leon::Values,
+    /// The name `{ target-arch }` was rendered as in the package's URL, if
+    /// [`Fetcher::find`] picked an alias rather than the name from
+    /// [`TargetData::target_related_info`]. Templates rendered for the
+    /// package, such as `bin-dir`, use it too.
+    pub(crate) target_arch: Option<&'a str>,
 }
 
 impl leon::Values for TargetArchOverride<'_> {
