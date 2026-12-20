@@ -241,17 +241,6 @@ mod tests {
         extract_stream_to(chunks(zip), fs)
     }
 
-    /// Extract the download `stream` to `fs`, then finish it, as
-    /// `Download::and_extract` does.
-    async fn extract_and_finish<F: ExtractFs>(
-        stream: impl futures_util::Stream<Item = Result<bytes::Bytes>> + Unpin + Send,
-        mut fs: F,
-    ) -> Result<F> {
-        let res = super::super::extract_zip(stream, &mut fs).await;
-        let finished = fs.finish().await;
-        res.and(finished.into_exn()).map(|()| fs)
-    }
-
     /// Extract the download `stream` to `fs` in a task on a worker thread.
     fn extract_stream_to<F: ExtractFs + 'static>(
         stream: impl futures_util::Stream<Item = Result<bytes::Bytes>> + Unpin + Send + 'static,
@@ -260,7 +249,11 @@ mod tests {
         tokio::runtime::Builder::new_multi_thread()
             .build()
             .unwrap()
-            .block_on(async { tokio::spawn(extract_and_finish(stream, fs)).await.unwrap() })
+            .block_on(async {
+                tokio::spawn(super::super::extract_zip(stream, fs))
+                    .await
+                    .unwrap()
+            })
     }
 
     /// Nothing blocks, so a current-thread runtime does too.
@@ -272,7 +265,7 @@ mod tests {
         let files = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(extract_and_finish(chunks(&zip), dir))
+            .block_on(super::super::extract_zip(chunks(&zip), dir))
             .unwrap()
             .into_extracted_files();
         assert_eq!(read(&files, "a"), b"a");

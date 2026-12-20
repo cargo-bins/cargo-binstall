@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Write the download as the single file `name` in `fs`.
-pub async fn extract_bin<S, F>(stream: S, fs: &mut F, name: &EntryName) -> Result<()>
+pub async fn extract_bin<S, F>(stream: S, mut fs: F, name: &EntryName) -> Result<F>
 where
     S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs,
@@ -32,17 +32,19 @@ where
 
     fs.write_file(name, &mut stream_reader(stream))
         .await
-        .into_exn()
+        .into_exn()?;
+    fs.finish().await.into_exn()?;
+    Ok(fs)
 }
 
 /// Decompress a single binary that was compressed without an archive around
 /// it, and write it as [`extract_bin`] does.
 pub async fn extract_compressed_bin<S, F>(
     stream: S,
-    fs: &mut F,
+    mut fs: F,
     name: &EntryName,
     fmt: CompressionFmt,
-) -> Result<()>
+) -> Result<F>
 where
     S: Stream<Item = Result<Bytes>> + Send + Unpin,
     F: ExtractFs,
@@ -69,11 +71,13 @@ where
         CompressionFmt::Zst => decoder!(ZstdDecoder),
     };
 
-    fs.write_file(name, &mut decoder).await.into_exn()
+    fs.write_file(name, &mut decoder).await.into_exn()?;
+    fs.finish().await.into_exn()?;
+    Ok(fs)
 }
 
 /// Extract a zip archive as it is downloaded.
-pub async fn extract_zip<S, F>(stream: S, fs: &mut F) -> Result<()>
+pub async fn extract_zip<S, F>(stream: S, mut fs: F) -> Result<F>
 where
     S: Stream<Item = Result<Bytes>> + Unpin + Send,
     F: ExtractFs,
@@ -84,22 +88,13 @@ where
     // it is `Send` in generic code.
     let reader: Box<dyn futures_util::io::AsyncBufRead + Unpin + Send + '_> =
         Box::new(stream.map_err(IntoIo::into_io).into_async_read());
-    do_extract_zip(reader, fs).await
-}
-
-/// Finish `fs` after `res`, the result of extracting to it, and give it
-/// back if both are `Ok`.
-///
-/// Also after an error, so that the write in flight is done before `fs` is
-/// dropped. If this future is dropped instead, that write holds its own
-/// handle to the file, which is removed after it.
-pub async fn finish<F: ExtractFs>(mut fs: F, res: Result<()>) -> Result<F> {
-    let finished = fs.finish().await;
-    res.and(finished.into_exn()).map(|()| fs)
+    do_extract_zip(reader, &mut fs).await?;
+    fs.finish().await.into_exn()?;
+    Ok(fs)
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar
-/// archive, on a blocking thread, then [`finish`] `fs` and give it back.
+/// archive, on a blocking thread, then finish `fs` and give it back.
 pub fn extract_tar_based_stream<S, F>(
     stream: S,
     fs: F,
@@ -151,7 +146,7 @@ where
 }
 
 /// Run `f` on a blocking thread, with the download as a reader and `fs` to
-/// write to, then [`finish`] `fs` and give it back.
+/// write to, then finish `fs` and give it back.
 fn extract_with_blocking_fs<S, F>(
     stream: S,
     mut fs: F,
@@ -162,10 +157,9 @@ where
     F: ExtractFs + 'static,
 {
     extract_with_blocking_task(stream, move |rx| {
-        let res = f(StreamReadable::new(rx), &mut fs);
-        // Also after an error, as `finish` documents.
-        let finished = futures_executor::block_on(fs.finish());
-        res.and(finished).map(|()| fs)
+        f(StreamReadable::new(rx), &mut fs)?;
+        futures_executor::block_on(fs.finish())?;
+        Ok(fs)
     })
 }
 
@@ -215,25 +209,6 @@ mod tests {
     use binstalk_types::errors::{Exn, FrameExt};
     use futures_util::stream;
 
-    async fn compressed_bin<F: ExtractFs>(
-        stream: impl Stream<Item = Result<Bytes>> + Send + Unpin,
-        mut fs: F,
-        name: EntryName,
-        fmt: CompressionFmt,
-    ) -> Result<F> {
-        let res = extract_compressed_bin(stream, &mut fs, &name, fmt).await;
-        finish(fs, res).await
-    }
-
-    async fn bin_file<F: ExtractFs>(
-        stream: impl Stream<Item = Result<Bytes>> + Send + Unpin,
-        mut fs: F,
-        name: EntryName,
-    ) -> Result<F> {
-        let res = extract_bin(stream, &mut fs, &name).await;
-        finish(fs, res).await
-    }
-
     fn compress(fmt: CompressionFmt, data: &[u8]) -> Vec<u8> {
         match fmt {
             CompressionFmt::Gz => {
@@ -282,10 +257,10 @@ mod tests {
         let content: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
 
         for fmt in FMTS {
-            let mem = compressed_bin(
+            let mem = extract_compressed_bin(
                 chunked(compress(fmt, &content)),
                 MemFs::default(),
-                EntryName::new(Path::new("bin-mycrate")).unwrap(),
+                &EntryName::new(Path::new("bin-mycrate")).unwrap(),
                 fmt,
             )
             .await
@@ -305,7 +280,7 @@ mod tests {
             let mut data = compress(fmt, b"hello, ");
             data.extend(compress(fmt, b"world"));
 
-            let mem = compressed_bin(chunked(data), MemFs::default(), bin(), fmt)
+            let mem = extract_compressed_bin(chunked(data), MemFs::default(), &bin(), fmt)
                 .await
                 .unwrap();
 
@@ -323,7 +298,7 @@ mod tests {
             let mut data = compress(fmt, &[0x42; 4096]);
             data.truncate(data.len() / 2);
 
-            compressed_bin(chunked(data), MemFs::default(), bin(), fmt)
+            extract_compressed_bin(chunked(data), MemFs::default(), &bin(), fmt)
                 .await
                 .unwrap_err();
         }
@@ -332,10 +307,10 @@ mod tests {
     #[tokio::test]
     async fn uncompressed_data_is_an_error() {
         for fmt in FMTS {
-            compressed_bin(
+            extract_compressed_bin(
                 chunked(b"\x7fELF not compressed".to_vec()),
                 MemFs::default(),
-                bin(),
+                &bin(),
                 fmt,
             )
             .await
@@ -475,7 +450,7 @@ mod tests {
             let (failed, ok) = (tmp.path().join("failed"), tmp.path().join("ok"));
 
             let dir = ExtractDir::new(&failed, UnpackLimit::new(1 << 20)).keep(true);
-            let err = compressed_bin(chunked(data.clone()), dir, bin(), fmt)
+            let err = extract_compressed_bin(chunked(data.clone()), dir, &bin(), fmt)
                 .await
                 .unwrap_err();
             assert!(
@@ -486,7 +461,7 @@ mod tests {
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
             let dir = ExtractDir::new(&ok, UnpackLimit::new((4 << 20) + NAMES));
-            let files = compressed_bin(chunked(data), dir, bin(), fmt)
+            let files = extract_compressed_bin(chunked(data), dir, &bin(), fmt)
                 .await
                 .unwrap()
                 .into_extracted_files();
@@ -587,7 +562,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_error_waits_for_the_writer() {
+    async fn stream_error_removes_the_arena() {
         let dir = binstalk_types::TempDir::new().unwrap();
         let chunks = stream::iter([
             Ok(Bytes::from(vec![1; 1 << 20])),
@@ -596,9 +571,10 @@ mod tests {
         ]);
 
         let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);
-        bin_file(chunks, out, bin()).await.unwrap_err();
+        extract_bin(chunks, out, &bin()).await.unwrap_err();
 
-        // Nothing writes to `bin` any more, so it was dropped, and removed.
+        // Removed with `out`, though a write may still be in flight: that
+        // write has a handle of its own.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

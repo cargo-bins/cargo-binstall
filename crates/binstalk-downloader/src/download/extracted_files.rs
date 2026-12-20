@@ -270,7 +270,7 @@ mod tests {
 
     /// A file holding `n`, which `stored_file` reads back.
     fn file(n: usize) -> ExtractedFilesEntry {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut file = NamedTempFile::new().unwrap();
         write!(file, "{n}").unwrap();
         let len = file.as_file().metadata().unwrap().len();
         ExtractedFilesEntry::File(Arc::new(StoredFile {

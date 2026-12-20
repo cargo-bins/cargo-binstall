@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
     fs::File,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -16,19 +16,18 @@ use binstalk_types::{
     errors::{FrameExt, Result, bail},
     message,
 };
-use compact_str::CompactString;
 use itertools::Itertools;
 use leon::Template;
 use tempfile::NamedTempFile;
-use tokio::task::spawn_blocking;
 use tracing::{debug, error, warn};
 
-use crate::{Data, Fetched, Found, TargetArchOverride, TargetDataErased};
+use crate::{Fetched, Found, TargetArchOverride};
 
 impl dyn Found + '_ {
     /// Fetch the package, as [`Found::fetch_and_extract`] does, and find the
-    /// binaries of [`Data::with_bins`] in it, to be installed to
-    /// `install_path`. A missing one is an error, unless it is optional.
+    /// binaries of [`Data::with_bins`](crate::Data::with_bins) in it, to be
+    /// installed to `install_path`. A missing one is an error, unless it is
+    /// optional.
     ///
     /// The bins of the same file in the package, such as a multicall binary
     /// under several names, are added to one of them, see
@@ -48,62 +47,44 @@ impl dyn Found + '_ {
         let packages = self.fetch_and_extract(dst).await?;
         debug!("packages = {packages:#?}");
 
-        let found = FoundInfo {
-            data: self.data().clone(),
-            target: self.target().into(),
-            target_data: self.target_data().clone(),
-            target_arch: self.resolved_target_arch().map(Into::into),
-            install_path: install_path.into(),
-            no_symlinks,
-        };
-        // Copying the files is blocking.
-        spawn_blocking(move || {
-            let mut bin_files = Vec::new();
-            for package in packages {
-                bin_files.extend(found.bin_files(package)?);
-            }
-            Ok(bin_files)
-        })
-        .await
-        .map_err(io::Error::from)?
+        let mut bin_files = Vec::new();
+        for package in packages {
+            bin_files.extend(self.bin_files(package, install_path, no_symlinks)?);
+        }
+        Ok(bin_files)
     }
-}
 
-/// What [`dyn Found::fetch_bins`] needs of it, owned to find the binaries
-/// on a blocking thread.
-struct FoundInfo {
-    data: Arc<Data>,
-    target: CompactString,
-    target_data: Arc<TargetDataErased>,
-    target_arch: Option<CompactString>,
-    install_path: PathBuf,
-    no_symlinks: bool,
-}
-
-impl FoundInfo {
-    /// The bin files of `package`, of the binaries of [`Data::with_bins`]
-    /// in it: all of them, or its own one.
-    fn bin_files(&self, package: Fetched) -> Result<Vec<BinFile>> {
+    /// The bin files of `package`, of the binaries of
+    /// [`Data::with_bins`](crate::Data::with_bins) in it: all of them, or its
+    /// own one. Copying them out of the package blocks, as installing them
+    /// does.
+    fn bin_files(
+        &self,
+        package: Fetched,
+        install_path: &Path,
+        no_symlinks: bool,
+    ) -> Result<Vec<BinFile>> {
+        let data = self.data();
         let extracted = &package.extracted;
         let files = BinSources::new(
             extracted.files(),
             extracted.dir(),
-            self.data.context.keep_extracted,
+            data.context.keep_extracted,
         );
 
         // `bin-dir` must use the same `{ target-arch }` as the URL the
         // package was found at.
         let target_related_info = TargetArchOverride {
-            values: &self.target_data.target_related_info,
-            target_arch: self.target_arch.as_deref(),
+            values: &self.target_data().target_related_info,
+            target_arch: self.resolved_target_arch(),
         };
         let bin_data = binstalk_bins::Data {
-            name: &self.data.name,
-            target: &self.target,
-            version: &self.data.version,
-            repo: self.data.repo.as_deref(),
+            name: &data.name,
+            target: self.target(),
+            version: &data.version,
+            repo: data.repo.as_deref(),
             meta: package.meta,
-            install_path: &self.install_path,
+            install_path,
             target_related_info: &target_related_info,
         };
 
@@ -123,13 +104,12 @@ impl FoundInfo {
             });
         let template = Template::parse(&bin_dir)?;
 
-        let name = &self.data.name;
-        let bins = self
-            .data
+        let name = &data.name;
+        let bins = data
             .bins
             .iter()
             .filter(|bin| package.bin.as_deref().is_none_or(|name| name == bin.name));
-        let mut bin_files = Vec::with_capacity(self.data.bins.len());
+        let mut bin_files = Vec::with_capacity(data.bins.len());
         for bin in bins {
             let aliases = bin_data
                 .meta
@@ -142,7 +122,7 @@ impl FoundInfo {
                 &bin.name,
                 &template,
                 &files,
-                self.no_symlinks,
+                no_symlinks,
                 aliases,
             );
             let err = match res {

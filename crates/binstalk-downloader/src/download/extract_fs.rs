@@ -235,7 +235,7 @@ impl ExtractFs for ExtractDir {
             })
             .await
             .map_err(io::Error::other)??;
-            self.arena = Some(BufArena::new(Arc::new(file)));
+            self.arena = Some(BufArena::new(Arc::new(file))?);
         }
         let Self { arena, budget, .. } = self;
         let arena = arena.as_mut().expect("made above");

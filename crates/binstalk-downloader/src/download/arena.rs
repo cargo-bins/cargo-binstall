@@ -1,7 +1,7 @@
 //! [`BufArena`]: the file the files of an archive are written to, one after
 //! another, through memory.
 
-use std::{io::Write, mem, sync::Arc};
+use std::{fs::File, io::Write, mem, sync::Arc};
 
 use tempfile::NamedTempFile;
 use tokio::task::{JoinHandle, spawn_blocking};
@@ -20,6 +20,9 @@ const BUF: usize = 1 << 20; // 1 MiB
 #[derive(Debug)]
 pub(super) struct BufArena {
     file: Arc<NamedTempFile>,
+    /// A handle of its own to `file` for the writes, so that `file` is
+    /// removed as soon as it is dropped, even with a write in flight.
+    out: Arc<File>,
     buf: Vec<u8>,
     /// How much of `buf` is written to.
     filled: usize,
@@ -30,14 +33,15 @@ pub(super) struct BufArena {
 }
 
 impl BufArena {
-    pub(super) fn new(file: Arc<NamedTempFile>) -> Self {
-        Self {
+    pub(super) fn new(file: Arc<NamedTempFile>) -> io::Result<Self> {
+        Ok(Self {
+            out: Arc::new(file.as_file().try_clone()?),
             file,
             buf: vec![0; BUF],
             filled: 0,
             base: 0,
             in_flight: None,
-        }
+        })
     }
 
     pub(super) fn file(&self) -> &Arc<NamedTempFile> {
@@ -77,11 +81,11 @@ impl BufArena {
             None => vec![0; BUF],
         };
         let full = mem::replace(&mut self.buf, next);
-        let (filled, file) = (self.filled, self.file.clone());
+        let (filled, out) = (self.filled, self.out.clone());
         // Only one write is in flight at a time, and each goes after the
         // last, so the file's own cursor places it.
         self.in_flight = Some(spawn_blocking(move || {
-            file.as_file().write_all(&full[..filled])?;
+            (&*out).write_all(&full[..filled])?;
             Ok(full)
         }));
         self.base += filled as u64;
@@ -108,7 +112,7 @@ mod tests {
     #[tokio::test]
     async fn bytes_go_where_pos_says() {
         let file = Arc::new(NamedTempFile::new().unwrap());
-        let mut arena = BufArena::new(file.clone());
+        let mut arena = BufArena::new(file.clone()).unwrap();
         let data: Vec<u8> = (0..3 * BUF + 7).map(|n| n as u8).collect();
 
         let mut left = &data[..];
