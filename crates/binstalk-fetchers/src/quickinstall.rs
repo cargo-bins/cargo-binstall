@@ -184,7 +184,7 @@ impl QuickInstall {
         Ok(Some(Box::new(QuickInstallFound {
             fetcher: self,
             verifier,
-            response: Some(response),
+            response: Some(Box::new(response)),
         }) as Box<dyn Found>))
     }
 
@@ -284,13 +284,13 @@ struct QuickInstallFound {
     verifier: SignatureVerifier,
     /// The response to the GET that found the package, its body unread,
     /// which `fetch_and_extract` downloads instead of asking again.
-    response: Option<GetResponse>,
+    response: Option<Box<GetResponse>>,
 }
 
 impl QuickInstallFound {
     async fn download_and_extract(
         &self,
-        response: Option<GetResponse>,
+        response: Option<Box<GetResponse>>,
         dst: PathBuf,
     ) -> Result<ExtractedFiles> {
         let fetcher = &self.fetcher;
@@ -298,7 +298,7 @@ impl QuickInstallFound {
         debug!(url=%fetcher.package_url, dst=%dst.display(), "Downloading package");
         let mut data_verifier = self.verifier.data_verifier();
         let files = response
-            .map(Download::from)
+            .map(|response| Download::from(*response))
             .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
             .with_data_verifier(&mut data_verifier)
             .and_extract(
@@ -322,7 +322,7 @@ impl QuickInstallFound {
 impl QuickInstallFound {
     fn fetch_and_extract<'a>(
         &'a self,
-        response: Option<GetResponse>,
+        response: Option<Box<GetResponse>>,
         dst: &'a Path,
     ) -> impl Future<Output = Result<Vec<Fetched>>> + 'a {
         // Its URLs are per crate, so it is not kept in `FetchContext`.
