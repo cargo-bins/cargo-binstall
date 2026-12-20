@@ -2,16 +2,16 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fmt, fs, io, iter, mem,
+    fmt, io, iter, mem,
     path::{self, Component, Path, PathBuf},
     sync::Arc,
 };
 
 use atomic_file_install::{
-    atomic_hard_link_file, atomic_hard_link_file_noclobber, atomic_install, atomic_symlink_file,
+    atomic_hard_link_file, atomic_hard_link_file_noclobber, atomic_symlink_file,
     atomic_symlink_file_noclobber,
 };
-pub use binstalk_types::{LinkKind, PackageFile, PackageFiles, StoredFile};
+pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use binstalk_types::{
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, OptionExt, Result, bail},
@@ -20,7 +20,7 @@ use compact_str::{CompactString, format_compact};
 use itertools::Itertools;
 use leon::Template;
 use normalize_path::NormalizePath;
-use tempfile::TempPath;
+use tempfile::NamedTempFile;
 use thiserror::Error as ThisError;
 use tracing::debug;
 
@@ -231,8 +231,8 @@ pub fn infer_bin_dir_template(
 
 pub struct BinFile {
     pub base_name: CompactString,
-    /// The binary, stored in the extracted package.
-    source: Arc<StoredFile>,
+    /// The binary, on disk.
+    source: Arc<NamedTempFile>,
     /// Where the binary is in the package.
     pub archive_source_path: PathBuf,
     pub dest: PathBuf,
@@ -338,7 +338,7 @@ impl BinFile {
             .collect();
 
         let PackageFile { source, link_kind } = files
-            .package_file(&archive_source_path)
+            .package_file(&archive_source_path)?
             .ok_or_raise_else(|| Error::BinFileNotFound((&*archive_source_path).into()))?;
 
         Ok(Self {
@@ -389,30 +389,18 @@ impl BinFile {
         }))
     }
 
-    /// The binary, stored in the extracted package.
-    pub fn source(&self) -> &StoredFile {
-        &self.source
+    /// Where the binary is on disk.
+    pub fn source(&self) -> &Path {
+        self.source.path()
     }
 
-    /// A copy of the binary, executable, next to `dest`, so that it is
-    /// moved there by a rename. Removed when dropped if it is not moved.
-    fn pre_install_bin(&self) -> Result<TempPath> {
-        let dir = self.dest.parent().unwrap_or(Path::new("."));
-        // Not `tempfile_in`, which marks the file temporary on Windows, and
-        // a rename keeps that.
-        let mut temp = tempfile::Builder::new()
-            .prefix(".binstall")
-            .make_in(dir, |path| fs::File::create_new(path))?;
-        debug!(
-            "Copying '{}' from the extracted package to '{}'",
-            self.archive_source_path.display(),
-            temp.path().display()
-        );
-        self.source.copy_to(temp.as_file_mut())?;
+    fn pre_install_bin(&self) -> Result<&Path> {
         #[cfg(unix)]
-        temp.as_file()
+        self.source
+            .as_file()
             .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-        Ok(temp.into_temp_path())
+
+        Ok(self.source())
     }
 
     /// How the binary is a link in the package, if it is one.
@@ -447,36 +435,35 @@ impl BinFile {
 
     /// Install the binary, then the bins that are links to it.
     ///
-    /// The binary is copied out of the extracted package, which may be
-    /// installed by other crates in the same package too.
+    /// The source is left where it is, as it may be installed by other
+    /// crates in the same package too.
     pub fn install_bin(&self) -> Result<()> {
-        // Removed when dropped, if `atomic_install` copied it instead of
-        // moving it.
-        let temp = self.pre_install_bin()?;
+        let source = self.pre_install_bin()?;
 
         debug!(
-            "Atomically install file '{}' to '{}'",
+            "Atomically install file '{}' from '{}' to '{}'",
             self.archive_source_path.display(),
+            source.display(),
             self.dest.display()
         );
 
-        atomic_install(&temp, &self.dest)?;
+        atomic_hard_link_file(source, &self.dest)?;
 
         self.install_links(atomic_symlink_file, atomic_hard_link_file, "")
     }
 
     /// Like [`BinFile::install_bin`], failing if anything installed exists.
     pub fn install_bin_noclobber(&self) -> Result<()> {
-        let temp = self.pre_install_bin()?;
+        let source = self.pre_install_bin()?;
 
         debug!(
-            "Installing file '{}' to '{}' only if dst not exists",
+            "Installing file '{}' from '{}' to '{}' only if dst not exists",
             self.archive_source_path.display(),
+            source.display(),
             self.dest.display()
         );
 
-        temp.persist_noclobber(&self.dest)
-            .map_err(io::Error::from)?;
+        atomic_hard_link_file_noclobber(source, &self.dest)?;
 
         self.install_links(
             atomic_symlink_file_noclobber,
@@ -635,19 +622,16 @@ mod tests {
         res.as_ref().err()?.find()
     }
 
-    /// The file at `path`, if there is one, else an empty file, stored
-    /// after a byte of another file.
-    fn source_file(path: &Path) -> Arc<StoredFile> {
-        use std::io::Write;
-
-        let content = std::fs::read(path).unwrap_or_default();
-        let mut arena = tempfile::NamedTempFile::new().unwrap();
-        arena.write_all(b"x").unwrap();
-        arena.write_all(&content).unwrap();
-        Arc::new(StoredFile {
-            arena: Arc::new(arena),
-            offset: 1,
-            len: content.len() as u64,
+    /// The file at `path`, which is kept, if there is one, else an empty
+    /// temporary file.
+    fn source_file(path: &Path) -> Arc<NamedTempFile> {
+        Arc::new(match std::fs::File::open(path) {
+            Ok(file) => {
+                let mut path = tempfile::TempPath::try_from_path(path).unwrap();
+                path.disable_cleanup(true);
+                NamedTempFile::from_parts(file, path)
+            }
+            Err(_) => NamedTempFile::new().unwrap(),
         })
     }
 
@@ -660,8 +644,8 @@ mod tests {
             (self.0)(path)
         }
 
-        fn package_file(&self, path: &Path) -> Option<PackageFile> {
-            (self.1)(path)
+        fn package_file(&self, path: &Path) -> io::Result<Option<PackageFile>> {
+            Ok((self.1)(path))
         }
     }
 
@@ -674,7 +658,7 @@ mod tests {
     }
 
     /// A file of its own, `source`.
-    fn package_file(source: Arc<StoredFile>) -> PackageFile {
+    fn package_file(source: Arc<NamedTempFile>) -> PackageFile {
         PackageFile {
             source,
             link_kind: None,
@@ -1165,7 +1149,7 @@ mod tests {
         fn package_bin(
             install: &Path,
             name: &str,
-            source: &Arc<StoredFile>,
+            source: &Arc<NamedTempFile>,
             kind: Option<LinkKind>,
         ) -> BinFile {
             BinFile::new(
@@ -1195,8 +1179,8 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let install = Path::new("install");
-            let a = &source_file(Path::new("/nonexistent"));
-            let b = &source_file(Path::new("/nonexistent"));
+            let a = &Arc::new(NamedTempFile::new().unwrap());
+            let b = &Arc::new(NamedTempFile::new().unwrap());
             let bins = link_bins(vec![
                 package_bin(install, "ls", a, Some(LinkKind::Symlink)),
                 package_bin(install, "cp", a, Some(LinkKind::HardLink)),
@@ -1220,10 +1204,7 @@ mod tests {
         #[test]
         #[cfg(unix)]
         fn links_are_installed_as_links() {
-            use std::{
-                fs,
-                os::unix::fs::{MetadataExt, PermissionsExt},
-            };
+            use std::{fs, os::unix::fs::MetadataExt};
 
             let tmp = binstalk_types::TempDir::new().unwrap();
             let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
@@ -1263,15 +1244,8 @@ mod tests {
 
                 install_bin(&multi).unwrap();
 
-                // A copy of the package's file, executable, with no temp
-                // file left behind.
-                assert_eq!(fs::read(install.join("multi")).unwrap(), b"bin", "{i}");
-                let mode = fs::metadata(install.join("multi"))
-                    .unwrap()
-                    .permissions()
-                    .mode();
-                assert_eq!(mode & 0o777, 0o755, "{i}");
-                assert_eq!(fs::read_dir(&install).unwrap().count(), 5, "{i}");
+                // A hard link to the package's file, the first time, too.
+                assert_eq!(ino(&install.join("multi")), ino(&pkg.join("multi")), "{i}");
                 for name in ["ls", "cat", "rm", "cp"] {
                     assert_eq!(fs::read(install.join(name)).unwrap(), b"bin", "{name} {i}");
                     assert_eq!(

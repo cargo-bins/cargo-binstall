@@ -1,14 +1,52 @@
 use std::{
     collections::{HashMap, hash_map::Entry as HashMapEntry},
     ffi::OsStr,
-    io,
+    fs::File,
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use binstalk_types::{LinkKind, PackageFile, PackageFiles, StoredFile};
+use binstalk_types::LinkKind;
+use tempfile::NamedTempFile;
 
 use super::{EntryName, extract_fs::is_root};
+
+/// The content of a file of an extracted package: `len` bytes at `offset`
+/// of the file the whole package was extracted to.
+#[derive(Debug)]
+pub struct StoredFile {
+    /// The file every file of the package was written to, one after
+    /// another.
+    pub arena: Arc<NamedTempFile>,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl StoredFile {
+    /// A reader of the content, with a cursor of its own.
+    pub fn reader(&self) -> io::Result<io::Take<File>> {
+        let mut file = self.arena.reopen()?;
+        file.seek(SeekFrom::Start(self.offset))?;
+        Ok(file.take(self.len))
+    }
+
+    /// Write the content to `to`, which `io::copy` does in the kernel where
+    /// it can, e.g. with `copy_file_range` on Linux, which also shares the
+    /// blocks on btrfs and XFS where they line up.
+    pub fn copy_to(&self, to: &mut File) -> io::Result<()> {
+        // Where `io::copy` can't copy in the kernel, it copies 8 KiB at a
+        // time, or into the buffer of a `BufWriter`. Through one, it still
+        // copies in the kernel where it can.
+        let mut to = BufWriter::with_capacity(1 << 20, to);
+        let copied = io::copy(&mut self.reader()?, &mut to)?;
+        to.flush()?;
+        if copied != self.len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
 
 /// Symlinks followed in one lookup at most, as Linux does.
 const MAX_SYMLINKS: usize = 40;
@@ -177,29 +215,30 @@ impl ExtractedFiles {
     }
 }
 
-impl PackageFiles for ExtractedFiles {
-    fn has_dir(&self, path: &Path) -> bool {
+impl ExtractedFiles {
+    /// Whether `path` is a dir, following symlinks.
+    pub fn has_dir(&self, path: &Path) -> bool {
         matches!(
             self.get_entry(path, true),
             Some((_, ExtractedFilesEntry::Dir))
         )
     }
 
+    /// The file `path`, or `None` if it is not one: the content it leads
+    /// to, following symlinks, which names of the same file share, and how
+    /// `path` itself is a link, if it is one.
+    ///
     /// As `lstat(2)` finds it: following symlinks only in the dirs it is in.
-    fn package_file(&self, path: &Path) -> Option<PackageFile> {
-        let (source, link_kind) = match self.get_entry(path, false)?.1 {
-            ExtractedFilesEntry::Dir => return None,
-            ExtractedFilesEntry::File(file) => (file, None),
-            ExtractedFilesEntry::HardLink(file) => (file, Some(LinkKind::HardLink)),
+    pub fn package_file(&self, path: &Path) -> Option<(&Arc<StoredFile>, Option<LinkKind>)> {
+        match self.get_entry(path, false)?.1 {
+            ExtractedFilesEntry::Dir => None,
+            ExtractedFilesEntry::File(file) => Some((file, None)),
+            ExtractedFilesEntry::HardLink(file) => Some((file, Some(LinkKind::HardLink))),
             // Its target is from the root already.
             ExtractedFilesEntry::Symlink(target) => {
-                (self.stored_file(target)?, Some(LinkKind::Symlink))
+                Some((self.stored_file(target)?, Some(LinkKind::Symlink)))
             }
-        };
-        Some(PackageFile {
-            source: source.clone(),
-            link_kind,
-        })
+        }
     }
 }
 
@@ -298,8 +337,8 @@ mod tests {
     /// The link kind and the stored file of `path`, as `package_file` gives
     /// them.
     fn package_file(files: &ExtractedFiles, path: &str) -> Option<(Option<LinkKind>, String)> {
-        let file = files.package_file(Path::new(path))?;
-        Some((file.link_kind, read(&file.source)))
+        let (source, link_kind) = files.package_file(Path::new(path))?;
+        Some((link_kind, read(source)))
     }
 
     #[test]

@@ -362,6 +362,10 @@ impl Found for QuickInstallFound {
         &self.fetcher.target_data
     }
 
+    fn data(&self) -> &Arc<Data> {
+        &self.fetcher.data
+    }
+
     fn source_name(&self) -> CompactString {
         CompactString::from("QuickInstall")
     }

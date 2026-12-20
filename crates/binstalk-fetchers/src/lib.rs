@@ -40,6 +40,8 @@ pub use fetch_context::FetchContext;
 mod extracted;
 pub use extracted::{Extracted, Fetched};
 
+mod bin_files;
+
 use gh_crate_meta::hosting::RepositoryHost;
 
 static DEFAULT_GH_API_RETRY_DURATION: Duration = Duration::from_secs(1);
@@ -176,6 +178,9 @@ pub trait Found: Send + Sync {
     fn target(&self) -> &str;
 
     fn target_data(&self) -> &Arc<TargetDataErased>;
+
+    /// What the fetcher that found it was made with.
+    fn data(&self) -> &Arc<Data>;
 
     /// The name `{ target-arch }` was rendered as in the package's URL, if
     /// [`Fetcher::find`] picked an alias rather than the name from

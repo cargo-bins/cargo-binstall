@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_types::{StoredFile, errors::IntoIo};
+use binstalk_types::errors::IntoIo;
 use normalize_path::NormalizePath;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::warn;
@@ -19,7 +19,7 @@ use tracing::warn;
 use super::{
     UnpackBudget, UnpackLimit,
     arena::BufArena,
-    extracted_files::{ExtractedFiles, ExtractedFilesEntry},
+    extracted_files::{ExtractedFiles, ExtractedFilesEntry, StoredFile},
 };
 
 /// The file system [`Download::and_extract`](super::Download::and_extract)
@@ -356,7 +356,7 @@ mod tests {
     use std::io::Read;
 
     use binstalk_types::{
-        LinkKind, PackageFiles, TempDir,
+        LinkKind, TempDir,
         errors::{FrameExt, IntoExn},
     };
 
@@ -530,12 +530,12 @@ mod tests {
         dir.hard_link(&name("h"), &name("g")).unwrap();
 
         let files = finish(dir).await;
-        let f = files.package_file(Path::new("f")).unwrap();
-        assert_eq!(f.link_kind, None);
+        let (f, kind) = files.package_file(Path::new("f")).unwrap();
+        assert_eq!(kind, None);
         for path in ["g", "h"] {
-            let link = files.package_file(Path::new(path)).unwrap();
-            assert_eq!(link.link_kind, Some(LinkKind::HardLink), "{path}");
-            assert!(Arc::ptr_eq(&link.source, &f.source), "{path}");
+            let (link, kind) = files.package_file(Path::new(path)).unwrap();
+            assert_eq!(kind, Some(LinkKind::HardLink), "{path}");
+            assert!(Arc::ptr_eq(link, f), "{path}");
         }
     }
 

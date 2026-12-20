@@ -911,6 +911,10 @@ impl Found for GhCrateMetaFound {
         &self.fetcher.target_data
     }
 
+    fn data(&self) -> &Arc<Data> {
+        &self.fetcher.data
+    }
+
     fn source_name(&self) -> CompactString {
         let url = &self.resolved.url;
         if let Some(domain) = url.domain() {
@@ -1008,6 +1012,10 @@ impl Found for PerBinFound {
 
     fn target_data(&self) -> &Arc<TargetDataErased> {
         self.first().target_data()
+    }
+
+    fn data(&self) -> &Arc<Data> {
+        self.first().data()
     }
 
     fn source_name(&self) -> CompactString {

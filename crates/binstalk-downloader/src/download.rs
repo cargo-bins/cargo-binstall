@@ -27,7 +27,7 @@ mod arena;
 mod extractor;
 
 mod extracted_files;
-pub use extracted_files::ExtractedFiles;
+pub use extracted_files::{ExtractedFiles, StoredFile};
 
 mod zip_extraction;
 mod zip_reader;
