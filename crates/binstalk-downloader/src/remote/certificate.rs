@@ -1,5 +1,7 @@
 use binstalk_types::errors::Result;
 #[cfg(feature = "__tls")]
+use binstalk_types::errors::ResultExt;
+#[cfg(feature = "__tls")]
 use reqwest::tls;
 #[cfg(feature = "__tls")]
 use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -46,7 +48,7 @@ impl Certificate {
 
         #[cfg(feature = "__tls")]
         CertificateDer::pem_slice_iter(pem.as_ref())
-            .map(|der| Self::from_der(der?))
+            .map(|der| Self::from_der(der.or_raise_simple_msg("invalid certificate encoding")?))
             .collect()
     }
 }

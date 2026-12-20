@@ -99,8 +99,8 @@ pkg-config = ["zstd/pkg-config"]
 zlib-ng = ["flate2/zlib-ng"]
 zlib-rs = ["flate2/zlib-rs"]
 
-# Dummy feature, enabled if rustls or native-tls is enabled.
-# Used to avoid compilation error when no feature is enabled.
+# Enabled if rustls or native-tls is enabled, for the code both share,
+# and to avoid a compilation error when neither is enabled.
 __tls = ["rustls-pki-types"]
 
 rustls = [
