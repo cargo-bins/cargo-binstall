@@ -695,9 +695,9 @@ mod tests {
 
     #[test]
     fn entries_not_extracted_are_bounded_too() {
-        let data = vec![0; MAX_SKIPPED as usize / 2];
+        // Each on its own: an entry is only read to get past it.
+        let data = vec![0; MAX_SKIPPED as usize + MAX_LINK_TARGET as usize + 1];
         let sb = Sandbox::new();
-
         let files = sb
             .extract(&[
                 TestEntry::file("../a", &data),
@@ -707,15 +707,12 @@ mod tests {
             .unwrap();
         assert_eq!(read(&files, "ok"), b"ok");
 
-        let zip = build_zip(&[
-            TestEntry::file("../a", &data),
-            TestEntry::file("../b", &data),
-            // Too large to be held, so its head is read before the visitor
-            // skips it.
-            TestEntry::file("../c", &[0; MAX_LINK_TARGET as usize + 1]),
-        ]);
+        let zip = build_zip(&[TestEntry::file(
+            "../a",
+            &[0; MAX_SKIPPED as usize + MAX_LINK_TARGET as usize + 2],
+        )]);
         let err = extract_err(&Sandbox::new(), &zip);
-        assert!(err.contains("zip entries decompress to more than"), "{err}");
+        assert!(err.contains("bytes that are not extracted"), "{err}");
     }
 
     #[test]

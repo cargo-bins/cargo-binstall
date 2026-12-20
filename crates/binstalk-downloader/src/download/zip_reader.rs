@@ -18,7 +18,7 @@
 //! symlink is rejected.
 //!
 //! What the visitor does not read of an entry is read here, to check it, like
-//! the tar reader does, up to [`MAX_SKIPPED`] bytes in all.
+//! the tar reader does, up to [`MAX_SKIPPED`] bytes per entry.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -40,6 +40,7 @@ use binstalk_types::{
     errors::{Error, Exn, IntoExn, Result, bail, from_io},
     message,
 };
+use compact_str::CompactString;
 use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor, copy, sink};
 
 use super::{
@@ -59,8 +60,8 @@ pub(super) const MAX_HELD: usize = if cfg!(test) {
     1 << 26 // 64 MiB
 };
 
-/// How much the entries, or what of them, that the visitor does not read may
-/// decompress to in all. They are only read to get past and check them.
+/// How much of an entry the visitor did not read may decompress to. It is
+/// only read to get past and check it.
 pub(super) const MAX_SKIPPED: u64 = if cfg!(test) {
     1 << 16 // 64 KiB
 } else {
@@ -143,7 +144,7 @@ pub(super) trait ZipVisitor: Send {
 
 /// An entry held until the central directory.
 struct Held {
-    name: Option<String>,
+    name: Option<CompactString>,
     data: Vec<u8>,
 }
 
@@ -236,7 +237,7 @@ async fn read_local_entries(
         };
         let data_descriptor = header.data_descriptor();
         let raw_name = header.filename().as_bytes().to_vec();
-        let utf8_name = header.filename().as_str().ok().map(str::to_owned);
+        let utf8_name = header.filename().as_str().ok().map(CompactString::from);
         let name = String::from_utf8_lossy(&raw_name).into_owned();
         let dir = raw_name.ends_with(b"/");
         if !dir {
@@ -319,8 +320,6 @@ struct Kept {
     /// About how much memory `locals` takes.
     size: usize,
     held: u32,
-    /// How much of the entries the visitor did not read.
-    skipped: u64,
     /// The names of the entries other than directories.
     names: HashSet<EntryName>,
 }
@@ -334,12 +333,10 @@ impl Kept {
         raw_name: &[u8],
         name: &str,
         dir: bool,
-        utf8_name: Option<String>,
+        utf8_name: Option<CompactString>,
         visitor: &mut impl ZipVisitor,
     ) -> Result<Option<Held>> {
         let mut held = None;
-        // What the visitor did not read of what was read before it.
-        let mut unread = 0;
         if dir {
             if content.read(&mut [0]).await.into_exn()? != 0 {
                 bail!(message!("zip directory {name} has content"));
@@ -362,29 +359,24 @@ impl Kept {
             if head.len() as u64 <= MAX_LINK_TARGET {
                 held = Some(self.hold(head, utf8_name)?);
             } else {
-                let mut head = Cursor::new(head);
                 visitor
                     .visit(&mut ZipEntry {
                         raw_name,
                         name: utf8_name.as_deref(),
                         entry_type: ZipEntryType::Regular,
-                        content: &mut (&mut head).chain(&mut *content),
+                        content: &mut Cursor::new(head).chain(&mut *content),
                     })
                     .await?;
-                unread = head.get_ref().len() as u64 - head.position();
             }
         }
 
         // Like the tar reader, read what the visitor left, to check it.
-        let left = MAX_SKIPPED - self.skipped;
-        let rest = (&mut *content).take((left + 1).saturating_sub(unread));
-        let skipped = unread + copy(rest, &mut sink()).await.into_exn()?;
-        if skipped > left {
+        let rest = (&mut *content).take(MAX_SKIPPED + 1);
+        if copy(rest, &mut sink()).await.into_exn()? > MAX_SKIPPED {
             bail!(message!(
-                "zip entries decompress to more than {MAX_SKIPPED} bytes that are not extracted, at {name}"
+                "zip entry {name} decompresses to more than {MAX_SKIPPED} bytes that are not extracted"
             ));
         }
-        self.skipped += skipped;
         Ok(held)
     }
 
@@ -406,7 +398,7 @@ impl Kept {
     }
 
     /// Hold an entry that may be a symlink until the central directory says.
-    fn hold(&mut self, mut data: Vec<u8>, name: Option<String>) -> Result<Held> {
+    fn hold(&mut self, mut data: Vec<u8>, name: Option<CompactString>) -> Result<Held> {
         // Bounded by count too, so that an archive of more files than are
         // extracted fails right away, however small they are.
         self.held += 1;
@@ -416,7 +408,7 @@ impl Kept {
             });
         }
         data.shrink_to_fit();
-        self.size += data.capacity() + name.as_ref().map_or(0, String::len);
+        self.size += data.capacity() + name.as_ref().map_or(0, CompactString::len);
         Ok(Held { name, data })
     }
 
