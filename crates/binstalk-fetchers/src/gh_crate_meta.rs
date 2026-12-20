@@ -1,4 +1,9 @@
-use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    fmt, iter,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use binstalk_bins::BinFile;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
@@ -691,7 +696,7 @@ impl GhCrateMetaFound {
     async fn download_and_extract(
         &self,
         response: Option<GetResponse>,
-        dst: &Path,
+        dst: PathBuf,
     ) -> Result<ExtractedFiles> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
@@ -810,7 +815,7 @@ impl GhCrateMetaFound {
         }
         .and_extract(
             resolved.pkg_fmt,
-            ExtractDir::new(dst, fetcher.client.unpack_limit())
+            ExtractDir::new(&dst, fetcher.client.unpack_limit())
                 .keep(fetcher.data.context.keep_extracted),
         )
         .await?
@@ -853,8 +858,8 @@ impl GhCrateMetaFound {
         context
             .package(&id)
             .get_or_try_init(|| {
-                Extracted::extract_to(&context, dst, async move |dir| {
-                    self.download_and_extract(response, dir).await
+                Extracted::extract_to(&context, dst, move |dir| {
+                    self.download_and_extract(response, dir)
                 })
                 .map_ok(Arc::new)
             })

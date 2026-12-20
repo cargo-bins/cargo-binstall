@@ -1,4 +1,8 @@
-use std::{borrow::Cow, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use binstalk_bins::BinFile;
 use binstalk_downloader::remote::Method;
@@ -287,7 +291,7 @@ impl QuickInstallFound {
     async fn download_and_extract(
         &self,
         response: Option<GetResponse>,
-        dst: &Path,
+        dst: PathBuf,
     ) -> Result<ExtractedFiles> {
         let fetcher = &self.fetcher;
 
@@ -299,7 +303,7 @@ impl QuickInstallFound {
             .with_data_verifier(&mut data_verifier)
             .and_extract(
                 PkgFmt::Tgz,
-                ExtractDir::new(dst, fetcher.client.unpack_limit())
+                ExtractDir::new(&dst, fetcher.client.unpack_limit())
                     .keep(fetcher.data.context.keep_extracted),
             )
             .await?
@@ -322,8 +326,8 @@ impl QuickInstallFound {
         dst: &'a Path,
     ) -> impl Future<Output = Result<Vec<Fetched>>> + 'a {
         // Its URLs are per crate, so it is not kept in `FetchContext`.
-        Extracted::extract_to(&self.fetcher.data.context, dst, async move |dir| {
-            self.download_and_extract(response, dir).await
+        Extracted::extract_to(&self.fetcher.data.context, dst, move |dir| {
+            self.download_and_extract(response, dir)
         })
         .map(|ret| {
             self.fetcher.clone().send_report(match &ret {

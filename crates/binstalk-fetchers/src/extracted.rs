@@ -1,4 +1,8 @@
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use binstalk_downloader::download::ExtractedFiles;
 use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
@@ -23,11 +27,14 @@ impl Extracted {
     /// cancelled one. One that extracted is removed with the install's temp
     /// dir, or, file by file, once its [`ExtractedFiles`] is dropped, unless
     /// `extract` keeps them as well.
-    pub(crate) async fn extract_to(
+    pub(crate) async fn extract_to<F>(
         context: &FetchContext,
         dst: &Path,
-        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles>,
-    ) -> Result<Self> {
+        extract: impl FnOnce(PathBuf) -> F,
+    ) -> Result<Self>
+    where
+        F: Future<Output = Result<ExtractedFiles>>,
+    {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
@@ -43,8 +50,7 @@ impl Extracted {
             },
             None => TempDir::with_prefix_in(name, parent),
         }?;
-        let dir = temp_dir.path().join(name);
-        let res = extract(&dir).await;
+        let res = extract(temp_dir.path().join(name)).await;
         if res.is_ok() || context.keep_extracted {
             temp_dir.keep();
         }
