@@ -321,6 +321,13 @@ produce (plain UDP/TCP only); see the note in §5.1. Requires hickory's `__tls`/
 features, which are already enabled in this workspace. Covered by the
 `salvaged_nameservers_use_opportunistic_encryption` unit test.
 
+> **Update:** the upgrade never happened, because hickory only probes a nameserver's
+> encrypted transports when the resolver is built with
+> `OpportunisticEncryption::Enabled` (and a TLS config that skips verification); without
+> it hickory always picks UDP. `Resolvers::new` now enables both for every system
+> nameserver, and `with_encrypted_transports` adds DoT/DoQ to system nameservers read by
+> hickory's `read_system_conf` (macOS, Windows fallback).
+
 ### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE
 
 Implemented. hickory queries fallback servers in config order, two at a time
@@ -332,6 +339,14 @@ The TCP-based encrypted transports traverse UDP-blocking networks, encrypted DNS
 preferred for privacy, and plain DNS remains the universal last resort. Per-query timeout
 stays 750ms so a blocked transport fails fast. Covered by the
 `public_dns_fallback_orders_transports_for_reachability` unit test.
+
+> **Update:** in hickory 0.26 the cold-start order is not the config order: each server
+> starts with a random SRTT, and `diversify_batch` puts a plain server into the first
+> batch, so plain DNS raced the encrypted transports. Worse, hickory had no trusted roots
+> (no `webpki-roots` / `rustls-platform-verifier` feature), so every encrypted handshake
+> failed. The fallback is now two resolvers: encrypted public DNS (DoT, DoH, DoQ, DoH3,
+> verified with the platform verifier), and plain public DNS only when that fails with
+> anything but "no such records".
 
 ### 5.3 Leave `ip_strategy` alone
 
