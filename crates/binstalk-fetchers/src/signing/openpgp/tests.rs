@@ -887,6 +887,57 @@ fn published_revocations() {
             assert!(verifier(pubkey, &made(60), other).is_err());
         }
     }
+
+    // Revocations of a v6 key, and ones by keys or over hashes too weak for
+    // package signatures, apply too: a forged one could only stop installs.
+    use KeyVersion::{V4, V6};
+    let subkey = generate(
+        "weak-subkey",
+        V4,
+        KeyType::Ed25519Legacy,
+        Some(KeyType::Ed25519Legacy),
+    );
+    let with_subkey = |secret: &SignedSecretKey| {
+        let mut secret = secret.clone();
+        secret.secret_subkeys = subkey.secret_subkeys.clone();
+        secret
+    };
+    let cases = [
+        (
+            generate("v6-revoked", V6, KeyType::Ed25519, Some(KeyType::Ed25519)),
+            HashAlgorithm::Sha256,
+        ),
+        (with_subkey(&f.rsa3072.secret), HashAlgorithm::Sha1),
+        (with_subkey(&f.rsa1024.secret), HashAlgorithm::Sha256),
+        (with_subkey(&f.dsa1024.secret), HashAlgorithm::Sha1),
+    ];
+    for (secret, hash) in cases {
+        let key = &secret.primary_key;
+        let cert = secret.to_public_key();
+        let unrevoked = armored(&cert);
+        // Made by the subkey.
+        let sig = sign_at(&secret, Timestamp::now());
+        assert!(accepted(&unrevoked, &sig, &[]));
+
+        let mut revoked = cert.clone();
+        let mut config = revocation(key, SignatureType::KeyRevocation);
+        config.hash_alg = hash;
+        let revocation_sig = config
+            .sign_key(key, &Password::empty(), &cert.primary_key)
+            .unwrap();
+        revoked.details.revocation_signatures.push(revocation_sig);
+        assert!(verifier(&unrevoked, &sig, &[&armored(&revoked)]).is_err());
+
+        let mut revoked = cert.clone();
+        let mut config = revocation(key, SignatureType::SubkeyRevocation);
+        config.hash_alg = hash;
+        let subkey = &mut revoked.public_subkeys[0];
+        let revocation_sig = config
+            .sign_subkey_binding(key, &cert.primary_key, &Password::empty(), &subkey.key)
+            .unwrap();
+        subkey.signatures.push(revocation_sig);
+        assert!(verifier(&unrevoked, &sig, &[&armored(&revoked)]).is_err());
+    }
 }
 
 /// The keys that could have made the signature are looked up, and the

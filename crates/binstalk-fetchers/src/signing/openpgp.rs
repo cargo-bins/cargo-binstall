@@ -375,7 +375,7 @@ fn add_revocations(cert: &mut SignedPublicKey, other: &[SignedPublicKey]) {
         .iter()
         .filter(|o| o.fingerprint() == fingerprint)
         .flat_map(|o| &o.details.revocation_signatures)
-        .filter(|s| verify_revocation(s, primary_key, None));
+        .filter(|s| checked_revocation(s, primary_key, None));
     cert.details
         .revocation_signatures
         .extend(revocations.cloned());
@@ -387,15 +387,42 @@ fn add_revocations(cert: &mut SignedPublicKey, other: &[SignedPublicKey]) {
             .flat_map(|o| &o.public_subkeys)
             .filter(|o| o.key.fingerprint() == fingerprint)
             .flat_map(|o| &o.signatures)
-            .filter(|s| verify_revocation(s, primary_key, Some(&subkey.key)));
+            .filter(|s| {
+                s.typ() == Some(SignatureType::SubkeyRevocation)
+                    && checked_revocation(s, primary_key, Some(&subkey.key))
+            });
         subkey.signatures.extend(revocations.cloned());
     }
 }
 
+/// [`verify_revocation`], warning about a revocation that doesn't verify: it
+/// is ignored, but the key may have made it with an algorithm or hash that
+/// can't be checked.
+fn checked_revocation(
+    revocation: &Signature,
+    primary: &PublicKey,
+    subkey: Option<&PublicSubkey>,
+) -> bool {
+    let verified = verify_revocation(revocation, primary, subkey);
+    if !verified {
+        let key = subkey.map_or_else(|| primary.fingerprint(), |subkey| subkey.fingerprint());
+        warn!(
+            "Ignoring a revocation of OpenPGP key {key:X} where its owner publishes it: it can't be verified"
+        );
+    }
+    verified
+}
+
 /// Whether `revocation` revokes `primary`, or its `subkey`, and was made by
-/// `primary`: rPGP's `Signature::verify_key` and `verify_subkey_binding`,
-/// but verified with [`verify`], so that LTO can still leave out rPGP's
-/// crypto.
+/// `primary`, as rPGP's `Signature::verify_key` and `verify_subkey_binding`
+/// check, but verified with [`verify`], so that LTO can still leave out
+/// rPGP's crypto. Unlike package signatures, revocations by RSA and DSA keys
+/// under 2048 bits, and over SHA-1 or SHA-224, are accepted: a forged one
+/// could only stop installs, and a weak key is the one most worth revoking.
+/// Hashes and curves aws-lc has no verifier for (RSA with SHA-224 or SHA-3,
+/// some ECDSA pairs) can't be checked. Unlike `verify_subkey_binding`, a
+/// subkey revocation must name the primary key as its issuer, if it names
+/// one.
 fn verify_revocation(
     revocation: &Signature,
     primary: &PublicKey,
@@ -408,7 +435,7 @@ fn verify_revocation(
     let (Some(config), Some(bytes)) = (revocation.config(), revocation.signature()) else {
         return false;
     };
-    if config.typ != typ || !may_be_made_by(revocation, primary) {
+    if config.typ != typ || !issued_by(revocation, primary) {
         return false;
     }
     let Ok(mut hasher) = config.hash_alg.new_hasher() else {
@@ -421,7 +448,7 @@ fn verify_revocation(
         .and_then(|()| subkey.map_or(Some(()), |subkey| hash_key(&mut hasher, subkey)));
     hashed
         .and_then(|()| finish_hash(revocation, hasher))
-        .and_then(|hash| verify(primary, config.hash_alg, &hash, bytes))
+        .and_then(|hash| verify(primary, config.hash_alg, &hash, bytes, true))
         .is_some()
 }
 
@@ -487,15 +514,21 @@ fn signing_keys(cert: &SignedPublicKey, made: Timestamp) -> impl Iterator<Item =
 trait Key: KeyDetails {}
 impl<K: KeyDetails> Key for K {}
 
-/// Whether `key` could have made `signature`: the algorithms and versions
-/// (v6 or not) match, and so does the issuer named in it, if any. RSA and DSA
-/// keys under 2048 bits are never trusted.
+/// Whether `key` could have made `signature`, see [`issued_by`]. RSA and
+/// DSA keys under 2048 bits are never trusted.
 fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
     match key.public_params() {
         PublicParams::RSA(params) if rsa_bits(params) < 2048 => return false,
         PublicParams::DSA(params) if params.key.components().p().bits() < 2048 => return false,
         _ => {}
     }
+    issued_by(signature, key)
+}
+
+/// Whether `signature` may be by `key`, whatever its size: the algorithms
+/// and versions (v6 or not) match, and so does the issuer named in it, if
+/// any.
+fn issued_by(signature: &Signature, key: &dyn Key) -> bool {
     let fingerprints = signature.issuer_fingerprint();
     let key_ids = signature.issuer_key_id();
     signature.config().is_some_and(|c| {
@@ -514,7 +547,7 @@ fn may_be_made_by(signature: &Signature, key: &dyn Key) -> bool {
 /// aws-lc has no RSA with SHA-3, nor some ECDSA curve and hash pairs.
 fn verifiable(key: &dyn Key, hash: HashAlgorithm) -> bool {
     match key.public_params() {
-        PublicParams::RSA(_) => rsa_parameters(hash).is_some(),
+        PublicParams::RSA(_) => rsa_parameters(hash, false).is_some(),
         PublicParams::ECDSA(params) => ecdsa_algorithm(params, hash).is_some(),
         _ => true,
     }
@@ -726,7 +759,7 @@ impl OpenPgpDataVerifier<'_> {
                 signing_keys(cert, made(signature))
                     .find(|k| {
                         may_be_made_by(signature, *k)
-                            && verify(*k, config.hash_alg, &hash, bytes).is_some()
+                            && verify(*k, config.hash_alg, &hash, bytes, false).is_some()
                     })
                     .map(|k| (cert, k))
             });
@@ -778,11 +811,19 @@ impl OpenPgpDataVerifier<'_> {
 /// Ed25519 and ML-DSA-65 are verified with aws-lc, which binstall already
 /// links, and the algorithms aws-lc lacks (DSA, Ed448, SLH-DSA) with rPGP's
 /// function for each, so that the binary has one copy of the common
-/// algorithms. `check_signature` already refused hashes under 256 bits,
-/// which rPGP checks too, and `may_be_made_by` the RSA and ECDSA ones aws-lc
-/// lacks. Keys are read from rPGP's own encoding of them, as it writes
-/// them for fingerprints anyway.
-fn verify(key: &dyn Key, hash: HashAlgorithm, hashed: &[u8], sig: &SignatureBytes) -> Option<()> {
+/// algorithms. For package signatures, `check_signature` already refused
+/// hashes under 256 bits, which rPGP checks too, and `may_be_made_by` the
+/// RSA and ECDSA ones aws-lc lacks. With `legacy`, for revocations, RSA keys
+/// of 1024 bits and up and SHA-1 and SHA-224 are verified too, see
+/// [`verify_revocation`]. Keys are read from rPGP's own encoding of them, as
+/// it writes them for fingerprints anyway.
+fn verify(
+    key: &dyn Key,
+    hash: HashAlgorithm,
+    hashed: &[u8],
+    sig: &SignatureBytes,
+    legacy: bool,
+) -> Option<()> {
     use pgp::crypto;
 
     let mpis = <&[Mpi]>::try_from(sig).unwrap_or_default();
@@ -790,6 +831,8 @@ fn verify(key: &dyn Key, hash: HashAlgorithm, hashed: &[u8], sig: &SignatureByte
     let digest = || {
         use aws_lc_rs::digest::{self, Digest};
         let algorithm = match hash {
+            HashAlgorithm::Sha1 if legacy => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+            HashAlgorithm::Sha224 if legacy => &digest::SHA224,
             HashAlgorithm::Sha256 => &digest::SHA256,
             HashAlgorithm::Sha384 => &digest::SHA384,
             HashAlgorithm::Sha512 => &digest::SHA512,
@@ -807,7 +850,7 @@ fn verify(key: &dyn Key, hash: HashAlgorithm, hashed: &[u8], sig: &SignatureByte
             let [sig] = mpis else { return None };
             // OpenPGP allows signatures shorter than the modulus.
             let pad = n.len().checked_sub(sig.len())?;
-            UnparsedPublicKey::new(rsa_parameters(hash)?, der_sequence(n, e)?)
+            UnparsedPublicKey::new(rsa_parameters(hash, legacy)?, der_sequence(n, e)?)
                 .verify_digest(&digest()?, &[&vec![0; pad][..], sig.as_ref()].concat())
                 .is_ok()
         }
@@ -874,14 +917,18 @@ fn verify(key: &dyn Key, hash: HashAlgorithm, hashed: &[u8], sig: &SignatureByte
 }
 
 /// The aws-lc RSA PKCS #1 v1.5 parameters for a `hash` digest, for keys of
-/// 2048 to 8192 bits.
-fn rsa_parameters(hash: HashAlgorithm) -> Option<&'static aws::RsaParameters> {
-    match hash {
-        HashAlgorithm::Sha256 => Some(&aws::RSA_PKCS1_2048_8192_SHA256),
-        HashAlgorithm::Sha384 => Some(&aws::RSA_PKCS1_2048_8192_SHA384),
-        HashAlgorithm::Sha512 => Some(&aws::RSA_PKCS1_2048_8192_SHA512),
-        _ => None,
-    }
+/// 2048 to 8192 bits, or with `legacy` of 1024 to 8192 bits (aws-lc has no
+/// SHA-224 ones, nor SHA-384 ones for 1024 bits).
+fn rsa_parameters(hash: HashAlgorithm, legacy: bool) -> Option<&'static aws::RsaParameters> {
+    Some(match (hash, legacy) {
+        (HashAlgorithm::Sha1, true) => &aws::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
+        (HashAlgorithm::Sha256, true) => &aws::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+        (HashAlgorithm::Sha512, true) => &aws::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
+        (HashAlgorithm::Sha256, _) => &aws::RSA_PKCS1_2048_8192_SHA256,
+        (HashAlgorithm::Sha384, _) => &aws::RSA_PKCS1_2048_8192_SHA384,
+        (HashAlgorithm::Sha512, _) => &aws::RSA_PKCS1_2048_8192_SHA512,
+        _ => return None,
+    })
 }
 
 /// The aws-lc algorithm verifying ECDSA signatures by `params` over a `hash`
