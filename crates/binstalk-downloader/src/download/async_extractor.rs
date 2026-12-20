@@ -99,7 +99,7 @@ pub async fn finish<F: ExtractFs>(mut fs: F, res: Result<()>) -> Result<F> {
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar
-/// archive, on a blocking thread, and give `fs` back.
+/// archive, on a blocking thread, then [`finish`] `fs` and give it back.
 pub fn extract_tar_based_stream<S, F>(
     stream: S,
     fs: F,
@@ -375,8 +375,8 @@ mod tests {
 
     /// A tar file not read to its end is an error, not a copy that waits
     /// forever for it to be read.
-    #[tokio::test]
-    async fn tar_file_not_read_to_its_end_fails() {
+    #[test]
+    fn tar_file_not_read_to_its_end_fails() {
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
         header.set_size(512 << 10);
@@ -385,13 +385,15 @@ mod tests {
             .unwrap();
         let tar = builder.into_inner().unwrap();
 
-        let res = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            extract_tar_based_stream(chunked(tar), Prefix, TarBasedFmt::Tar),
-        )
-        .await
-        .expect("the copy stops");
-        assert!(res.is_err());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = rt.block_on(async {
+            let extract = extract_tar_based_stream(chunked(tar), Prefix, TarBasedFmt::Tar);
+            tokio::time::timeout(std::time::Duration::from_secs(10), extract).await
+        });
+        // Not waiting for a copy that hangs, so that the test fails.
+        rt.shutdown_background();
+        let err = res.expect("the copy stops").err().expect("an error");
+        assert!(format!("{err:?}").contains("broken pipe"), "{err:?}");
     }
 
     #[tokio::test]
