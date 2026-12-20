@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.16.0...binstalk-downloader-v0.17.0) - 2026-12-20
+
+### Added
+
+- *(downloader)* resolve with async GetAddrInfoExW on Windows ([#3001](https://github.com/cargo-bins/cargo-binstall/pull/3001))
+- *(downloader)* re-enable DNSSEC validation in lax mode, skip it where the DNS server serves none (WSL) ([#2951](https://github.com/cargo-bins/cargo-binstall/pull/2951))
+- *(openpgp)* check expiry against the package's upload time ([#2940](https://github.com/cargo-bins/cargo-binstall/pull/2940))
+- Install bins of one file in the package as symlinks or hard links ([#2930](https://github.com/cargo-bins/cargo-binstall/pull/2930))
+- *(binstalk-downloader)* Extract tar hard links ([#2931](https://github.com/cargo-bins/cargo-binstall/pull/2931))
+
+### Fixed
+
+- *(downloader)* actually use DoT via opportunistic encryption ([#2998](https://github.com/cargo-bins/cargo-binstall/pull/2998))
+- *(bin)* load every certificate of a root certificate bundle ([#2997](https://github.com/cargo-bins/cargo-binstall/pull/2997))
+
+### Other
+
+- switch zip extraction to Astral's async_zip fork ([#2730](https://github.com/cargo-bins/cargo-binstall/pull/2730))
+- shrink the release binary by ~263 KiB ([#2994](https://github.com/cargo-bins/cargo-binstall/pull/2994))
+- return futures directly from async fns that wrap one await ([#2964](https://github.com/cargo-bins/cargo-binstall/pull/2964))
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+- [**breaking**] DataVerifier only takes the data in; signatures verify in one extract_verified() ([#2944](https://github.com/cargo-bins/cargo-binstall/pull/2944))
+- Extract each file to a NamedTempFile, held open until installed ([#2934](https://github.com/cargo-bins/cargo-binstall/pull/2934))
+
 ## [0.16.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.15.0...binstalk-downloader-v0.16.0) - 2026-12-12
 
 ### Added

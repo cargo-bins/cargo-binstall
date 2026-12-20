@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v1.0.17...atomic-file-install-v2.0.0) - 2026-12-20
+
+### Added
+
+- Install bins of one file in the package as symlinks or hard links ([#2930](https://github.com/cargo-bins/cargo-binstall/pull/2930))
+
+### Fixed
+
+- *(atomic-file-install)* Install over a running exe on Windows without leftovers ([#2938](https://github.com/cargo-bins/cargo-binstall/pull/2938))
+
+### Other
+
+- Extract each file to a NamedTempFile, held open until installed ([#2934](https://github.com/cargo-bins/cargo-binstall/pull/2934))
+
 ## [1.0.17](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v1.0.16...atomic-file-install-v1.0.17) - 2026-12-12
 
 ### Other

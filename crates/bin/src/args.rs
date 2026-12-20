@@ -553,13 +553,14 @@ pub struct Args {
     /// background, without delaying the lookup, and may warn about answers that fail validation;
     /// validation is skipped when the nameservers serve no DNSSEC records or it times out. It
     /// does not protect against forged answers (HTTPS certificate checks do). `system` uses the
-    /// operating system's resolver (`getaddrinfo`)
+    /// operating system's resolver (`getaddrinfo`, or `GetAddrInfoExW` on Windows)
     /// instead, which helps on hosts where hickory-dns cannot resolve names, for example behind
     /// some VPNs or in containers that rely on NSS. The value can also be set with the
     /// `BINSTALL_DNS` environment variable.
     ///
     /// `hickory` is only available when cargo-binstall was built with the `trust-dns` feature
-    /// (enabled by default); without it `system` is the only resolver.
+    /// (enabled by default on Linux release binaries); without it
+    /// `system` is the only resolver.
     #[clap(
         help_heading = "Options",
         long,

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.13](https://github.com/cargo-bins/cargo-binstall/compare/cargo-toml-workspace-v7.0.12...cargo-toml-workspace-v7.0.13) - 2026-12-20
+
+### Other
+
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+
 ## [7.0.12](https://github.com/cargo-bins/cargo-binstall/compare/cargo-toml-workspace-v7.0.11...cargo-toml-workspace-v7.0.12) - 2026-11-21
 
 ### Other

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.13.0...binstalk-types-v0.14.0) - 2026-12-20
+
+### Added
+
+- *(signing)* let a signature require GitHub attestations too ([#2929](https://github.com/cargo-bins/cargo-binstall/pull/2929))
+- verify OpenPGP (GnuPG) signatures of packages ([#2827](https://github.com/cargo-bins/cargo-binstall/pull/2827))
+
+### Other
+
+- return futures directly from async fns that wrap one await ([#2964](https://github.com/cargo-bins/cargo-binstall/pull/2964))
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+- Extract each file to a NamedTempFile, held open until installed ([#2934](https://github.com/cargo-bins/cargo-binstall/pull/2934))
+
 ## [0.13.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.12.0...binstalk-types-v0.13.0) - 2026-12-12
 
 ### Added

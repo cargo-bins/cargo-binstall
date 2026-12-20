@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-file-install"
-version = "1.0.17"
+version = "2.0.0"
 dependencies = [
  "reflink-copy",
  "tempfile",
@@ -371,7 +371,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "binstalk"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "binstalk-bins",
  "binstalk-downloader",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-bins"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "atomic-file-install",
  "binstalk-types",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-downloader"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "astral-tokio-tar",
  "astral_async_zip",
@@ -444,6 +444,9 @@ dependencies = [
  "percent-encoding",
  "reqwest",
  "resolv-conf",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "tempfile",
@@ -453,6 +456,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "windows-sys 0.101.0",
  "zeroize",
  "zip",
  "zstd",
@@ -460,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-fetchers"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -497,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-git-repo-api"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "binstalk-downloader",
  "binstalk-types",
@@ -518,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-manifests"
-version = "0.19.15"
+version = "0.20.0"
 dependencies = [
  "binstalk-types",
  "compact_str",
@@ -541,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-registry"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "base16",
@@ -569,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "binstalk-types"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cargo-platform",
  "castaway",
@@ -852,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-toml-workspace"
-version = "7.0.12"
+version = "7.0.13"
 dependencies = [
  "cargo_toml",
  "compact_str",
@@ -1723,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "detect-targets"
-version = "0.1.100"
+version = "0.1.101"
 dependencies = [
  "goblin",
  "guess_host_triple",
