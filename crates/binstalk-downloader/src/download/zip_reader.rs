@@ -35,7 +35,7 @@ use async_zip::{
     error::ZipError,
 };
 use binstalk_types::{
-    errors::{Error, Exn, IntoExn, Result, ResultExt, bail, from_io},
+    errors::{Error, Exn, IntoExn, Result, bail, from_io},
     message,
 };
 use futures_util::io::{AsyncBufRead, AsyncRead, AsyncReadExt, Cursor, copy, sink};
@@ -241,6 +241,8 @@ async fn read_local_entries(
         let data_descriptor = header.data_descriptor();
         let raw_name = header.filename().as_bytes().to_vec();
         let utf8_name = header.filename().as_str().ok().map(str::to_owned);
+        let name = String::from_utf8_lossy(&raw_name).into_owned();
+        let dir = raw_name.ends_with(b"/");
 
         let mut content = Content {
             inner: entry.reader_mut(),
@@ -254,21 +256,20 @@ async fn read_local_entries(
             },
         };
         let held = kept
-            .read_entry(&mut content, &raw_name, utf8_name, visitor)
+            .read_entry(&mut content, &raw_name, &name, dir, utf8_name, visitor)
             .await?;
 
-        let name = String::from_utf8_lossy(&raw_name);
         let size = content.read;
         if size > content.limit {
             bail!(message!(
                 "zip entry {name} is larger than its local file header says"
             ));
         }
-        let reader = entry.reader_mut();
+        let entry_reader = entry.reader_mut();
         let actual = Sizes {
-            crc32: reader.compute_hash(),
+            crc32: entry_reader.compute_hash(),
             size,
-            compressed_size: reader.bytes_read(),
+            compressed_size: entry_reader.bytes_read(),
         };
         let (descriptor, next) = entry.done().await.map_err(zip_error)?;
         zip = next;
@@ -279,7 +280,7 @@ async fn read_local_entries(
         });
         check_sizes(&name, expected, data_descriptor, descriptor, &actual)?;
 
-        let streamed = held.is_none() && !name.ends_with('/');
+        let streamed = held.is_none() && !dir;
         kept.keep(
             file_offset,
             Local {
@@ -303,15 +304,13 @@ fn entry_error(err: ZipError, offset: u64) -> Error {
         err,
         ZipError::CompressionNotSupported(_) | ZipError::FeatureNotSupported(_)
     );
-    Err::<(), _>(zip_error(err))
-        .or_raise_else(|| {
-            if unsupported {
-                message!("the zip entry at offset {offset} uses a format not supported yet")
-            } else {
-                message!("cannot read the zip entry at offset {offset}")
-            }
+    zip_error(err)
+        .raise(if unsupported {
+            message!("the zip entry at offset {offset} uses a format not supported yet")
+        } else {
+            message!("cannot read the zip entry at offset {offset}")
         })
-        .unwrap_err()
+        .into()
 }
 
 /// What is kept of the entries until the central directory.
@@ -332,12 +331,15 @@ impl Kept {
         &mut self,
         content: &mut Content<impl AsyncRead + Unpin + Send>,
         raw_name: &[u8],
+        name: &str,
+        dir: bool,
         utf8_name: Option<String>,
         visitor: &mut impl ZipVisitor,
     ) -> Result<Option<Held>> {
-        let name = String::from_utf8_lossy(raw_name);
         let mut held = None;
-        if raw_name.ends_with(b"/") {
+        // What the visitor did not read of what was read before it.
+        let mut unread = 0;
+        if dir {
             if content.read(&mut [0]).await.into_exn()? != 0 {
                 bail!(message!("zip directory {name} has content"));
             }
@@ -359,14 +361,16 @@ impl Kept {
             if head.len() as u64 <= MAX_LINK_TARGET {
                 held = Some(self.hold(head, utf8_name)?);
             } else {
+                let mut head = Cursor::new(head);
                 visitor
                     .visit(&mut ZipEntry {
                         raw_name,
                         name: utf8_name.as_deref(),
                         entry_type: ZipEntryType::Regular,
-                        content: &mut Cursor::new(head).chain(&mut *content),
+                        content: &mut (&mut head).chain(&mut *content),
                     })
                     .await?;
+                unread = head.get_ref().len() as u64 - head.position();
             }
         }
 
@@ -376,7 +380,7 @@ impl Kept {
         copy((&mut *content).take(left + 1), &mut sink())
             .await
             .into_exn()?;
-        let skipped = content.read - read;
+        let skipped = unread + (content.read - read);
         if skipped > left {
             bail!(message!(
                 "zip entries decompress to more than {MAX_SKIPPED} bytes that are not extracted, at {name}"

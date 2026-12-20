@@ -370,6 +370,9 @@ impl Download<'_> {
     ///
     /// NOTE that this will only extract directories, regular files, symlinks
     /// and (from tar) hard links.
+    ///
+    /// A zip archive needs a multi-thread tokio runtime, and fails on a
+    /// current-thread one.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
     where

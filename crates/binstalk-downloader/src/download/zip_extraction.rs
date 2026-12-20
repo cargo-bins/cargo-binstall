@@ -2,6 +2,10 @@
 //!
 //! Since zip implementations disagree on which of two entries with the same
 //! name wins, such archives are rejected too.
+//!
+//! Unlike tar archives and single files, which are read on a blocking task,
+//! a zip archive is read in async code, so the fs is written to in
+//! [`block_in_place`], which needs a multi-thread runtime.
 
 use std::{
     collections::HashSet,
@@ -270,19 +274,39 @@ mod tests {
         out
     }
 
-    /// Extract `zip` to `fs` the way it is downloaded, in small chunks.
-    fn extract_to<F: ExtractFs + Send + 'static>(zip: &[u8], fs: F) -> Result<F> {
+    /// The download of `zip`, in small chunks.
+    fn chunks(zip: &[u8]) -> impl futures_util::Stream<Item = Result<bytes::Bytes>> + use<> {
         let chunks: Vec<_> = zip
             .chunks(1000)
             .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
             .collect();
+        futures_util::stream::iter(chunks)
+    }
+
+    /// Extract `zip` to `fs` the way it is downloaded: in small chunks, in a
+    /// task on a worker thread.
+    fn extract_to<F: ExtractFs + Send + 'static>(zip: &[u8], fs: F) -> Result<F> {
+        let extract = super::super::extract_zip(chunks(zip), fs);
         tokio::runtime::Builder::new_multi_thread()
             .build()
             .unwrap()
-            .block_on(super::super::extract_zip(
-                futures_util::stream::iter(chunks),
-                fs,
-            ))
+            .block_on(async { tokio::spawn(extract).await.unwrap() })
+    }
+
+    #[test]
+    fn current_thread_runtime_is_an_error() {
+        use binstalk_types::errors::FrameExt;
+
+        let zip = build_zip(&[TestEntry::file("a", b"a")]);
+        let err = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(super::super::extract_zip(chunks(&zip), MemFs::default()))
+            .unwrap_err();
+        assert!(
+            err.display_chain().to_string().contains("multi-thread"),
+            "{err:?}"
+        );
     }
 
     /// `<root>/out` is the extraction dir; anything else under `<root>` means
@@ -711,7 +735,9 @@ mod tests {
         let zip = build_zip(&[
             TestEntry::file("../a", &data),
             TestEntry::file("../b", &data),
-            TestEntry::file("../c", &data),
+            // Too large to be held, so its head is read before the visitor
+            // skips it.
+            TestEntry::file("../c", &[0; MAX_LINK_TARGET as usize + 1]),
         ]);
         let err = extract_err(&Sandbox::new(), &zip);
         assert!(err.contains("zip entries decompress to more than"), "{err}");
@@ -837,8 +863,15 @@ mod tests {
                     }
                     let files = files.unwrap_or_else(|err| panic!("{case}: {err:?}"));
 
-                    let bin = if stream { "tool-1.0" } else { "tool" };
-                    assert_eq!(read(&files, &format!("pkg/bin/{bin}")), big, "{case}");
+                    assert_eq!(read(&files, "pkg/bin/tool-1.0"), big, "{case}");
+                    if !stream {
+                        // A symlink to it, not a copy.
+                        let file = |name| files.stored_file(Path::new(name)).unwrap();
+                        assert!(
+                            std::sync::Arc::ptr_eq(file("pkg/bin/tool"), file("pkg/bin/tool-1.0")),
+                            "{case}"
+                        );
+                    }
                     assert_eq!(
                         read(&files, "pkg/README"),
                         b"small enough to be held until the central directory",
