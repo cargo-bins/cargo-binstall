@@ -671,7 +671,7 @@ mod tests {
             r#"cfg(all(target_env = "gnu", not(any(unix, binstall_host_glibc_has = "2.36"))))"#: {},
         }))
         .unwrap();
-        assert!(negated.host_glibc_versions().is_err());
+        assert_eq!(negated.host_glibc_versions(), Err("2.36"));
     }
 
     #[test]
