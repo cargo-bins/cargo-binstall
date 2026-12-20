@@ -4,19 +4,19 @@
 
 use std::{
     fs::{self, File},
-    future::{Future, poll_fn},
+    future::Future,
     io::{self, Write},
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
-    pin::Pin,
     sync::Arc,
 };
 
 use binstalk_types::errors::IntoIo;
+use bytes::BufMut;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt},
     task::block_in_place,
 };
 use tracing::warn;
@@ -249,25 +249,10 @@ impl ExtractFs for ExtractDir {
             let n = if filled < init {
                 content.read(&mut buf[filled..end.min(init)]).await?
             } else {
-                // Past what is initialised, read into uninitialised memory,
-                // and keep what the reader initialised: a reader that needs
-                // it initialised zeroes it, such as the zip entry's `Compat`.
-                let spare = &mut buf.spare_capacity_mut()[..end - init];
-                let addr = spare.as_ptr().addr();
-                let mut read_buf = ReadBuf::uninit(spare);
-                poll_fn(|cx| Pin::new(&mut *content).poll_read(cx, &mut read_buf)).await?;
-                // As in tokio's `read_buf`: the reader may swap the buffer.
-                assert_eq!(
-                    read_buf.initialized().as_ptr().addr(),
-                    addr,
-                    "the buffer was swapped"
-                );
-                let (n, len) = (read_buf.filled().len(), read_buf.initialized().len());
-                // SAFETY: `ReadBuf` guarantees that the first `len` bytes of
-                // `spare`, right after the first `init` of `buf`, are
-                // initialised.
-                unsafe { buf.set_len(init + len) };
-                n
+                // Past what is initialised, into its spare capacity, which
+                // only readers that need it initialised zero, such as the zip
+                // entry's `Compat`.
+                content.read_buf(&mut (&mut *buf).limit(end - init)).await?
             };
             filled += n;
             if filled < BUF_LEN && n > 0 {
@@ -505,12 +490,11 @@ mod tests {
         assert_eq!(read(&files, "small"), b"x");
     }
 
-    /// A reader that needs its buffer initialised, as the zip entry's
-    /// `Compat`, zeroes each byte of it at most once, however little it
-    /// reads at a time.
+    /// What a reader initialised of the buffer, as the zip entry's `Compat`
+    /// zeroes it, is kept for the next file, which zeroes none of it again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_buffer_is_zeroed_at_most_once() {
-        /// Reads one byte of `data` at a time, after it zeroes what is not
+    async fn the_buffer_stays_initialised_across_files() {
+        /// Reads as much of `data` as fits, after it zeroes what is not
         /// initialised of the buffer, which it counts.
         struct Zeroing<'a> {
             data: &'a [u8],
@@ -519,16 +503,15 @@ mod tests {
 
         impl AsyncRead for Zeroing<'_> {
             fn poll_read(
-                mut self: Pin<&mut Self>,
+                mut self: std::pin::Pin<&mut Self>,
                 _: &mut std::task::Context<'_>,
-                buf: &mut ReadBuf<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
             ) -> std::task::Poll<io::Result<()>> {
                 self.zeroed += buf.capacity() - buf.initialized().len();
                 buf.initialize_unfilled();
-                if let Some((byte, rest)) = self.data.split_first() {
-                    buf.put_slice(&[*byte]);
-                    self.data = rest;
-                }
+                let (read, rest) = self.data.split_at(buf.remaining().min(self.data.len()));
+                buf.put_slice(read);
+                self.data = rest;
                 std::task::Poll::Ready(Ok(()))
             }
         }
@@ -536,7 +519,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
         let data: Vec<u8> = (0..200_000).map(|n: u32| n as u8).collect();
-        let mut zeroed = 0;
+        let mut zeroed = Vec::new();
         for name in ["a", "b"] {
             let mut reader = Zeroing {
                 data: &data,
@@ -545,10 +528,11 @@ mod tests {
             dir.write_file(&self::name(name), &mut reader)
                 .await
                 .unwrap();
-            zeroed += reader.zeroed;
+            zeroed.push(reader.zeroed);
         }
-        // Up to the 64 KiB read size past the end, and nothing for `b`.
-        assert_eq!(zeroed, 4 << 16);
+        // Four 64 KiB reads and the one that finds the end of `a`, then only
+        // that last one for `b`.
+        assert_eq!(zeroed, [5 << 16, 1 << 16]);
 
         let files = dir.into_extracted_files();
         assert!(read(&files, "a") == data);
