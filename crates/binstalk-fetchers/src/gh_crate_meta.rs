@@ -57,7 +57,7 @@ struct Resolved {
     /// [`PkgUrlHint::pkg_url`].
     pkg_url: Arc<str>,
     /// The response to the GET that found `url`, its body unread, which
-    /// `fetch_and_extract` downloads instead of asking again.
+    /// `fetch_bins` takes and downloads instead of asking again.
     response: Option<Box<GetResponse>>,
     /// The binary it is the package of, if each binary is in its own
     /// package, see [`Fetched::bin`].

@@ -283,7 +283,7 @@ struct QuickInstallFound {
     fetcher: Arc<QuickInstall>,
     verifier: SignatureVerifier,
     /// The response to the GET that found the package, its body unread,
-    /// which `fetch_and_extract` downloads instead of asking again.
+    /// which `fetch_bins` takes and downloads instead of asking again.
     response: Option<Box<GetResponse>>,
 }
 

@@ -252,7 +252,8 @@ impl ExtractFs for ExtractDir {
             } else {
                 // Past what earlier reads filled, into its spare capacity,
                 // which readers that need it initialised, such as the zip
-                // entry's `Compat`, zero on each read.
+                // entry's `Compat`, zero on each read: a cost accepted for the
+                // first zip file, until the buffer is filled once.
                 content.read_buf(&mut (&mut *buf).limit(end - init)).await?
             };
             filled += n;
@@ -495,7 +496,7 @@ mod tests {
     /// which reads into it without zeroing it, even with a reader that zeroes
     /// what is not initialised, as the zip entry's `Compat` does.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_buffer_stays_initialised_across_files() {
+    async fn the_buffer_stays_filled_across_files() {
         /// Reads as much of `data` as fits, after it zeroes what is not
         /// initialised of the buffer, which it counts.
         struct Zeroing<'a> {

@@ -1,4 +1,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// For the boxed `Found::fetch_bins` futures, see rust-lang/rust#159228.
+#![recursion_limit = "256"]
 
 use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
