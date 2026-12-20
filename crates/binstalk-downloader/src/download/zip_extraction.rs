@@ -393,15 +393,18 @@ mod tests {
     #[test]
     fn duplicate_entries_are_an_error() {
         // Parsers disagree on which of the two wins.
+        let big = [0; MAX_LINK_TARGET as usize + 1];
         for entries in [
             [TestEntry::file("x", b"1"), TestEntry::file("x", b"2")],
             [TestEntry::file("x", b"1"), TestEntry::file("a/../x", b"2")],
             [TestEntry::symlink("x", "t"), TestEntry::file("x", b"2")],
             [TestEntry::file("x", b"1"), TestEntry::symlink("x", "t")],
+            // Streamed as they arrive.
+            [TestEntry::file("x", &big), TestEntry::file("x", &big)],
         ] {
             let sb = Sandbox::new();
-            assert!(sb.extract(&entries).is_err());
-            sb.assert_out_is_empty();
+            let err = extract_err(&sb, &build_zip(&entries));
+            assert!(err.contains("zip archive has two entries named x"), "{err}");
         }
     }
 

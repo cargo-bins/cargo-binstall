@@ -181,12 +181,6 @@ pub(super) async fn read_zip<V: ZipVisitor>(
 
     for ((_, local), mode) in locals.into_iter().zip(modes) {
         let is_symlink = mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
-        if local.streamed && is_symlink {
-            bail!(message!(
-                "zip symlink {} has a target longer than {MAX_LINK_TARGET} bytes",
-                String::from_utf8_lossy(&local.name)
-            ));
-        }
         // Not visited yet.
         let Some(Held { name, data }) = local.held else {
             continue;
@@ -401,11 +395,12 @@ impl Kept {
     /// Fail on a second entry named `name`, as zip implementations disagree
     /// on which one wins.
     fn check_unique(&mut self, name: Option<&str>) -> Result<()> {
-        let Some(name) = name.and_then(|name| EntryName::new(Path::new(name))) else {
+        // Without the warning the visitor gives such names.
+        let Some(name) = name.and_then(|name| EntryName::normalize(Path::new(name))) else {
             return Ok(());
         };
         self.size += size_of::<EntryName>() + name.as_path().as_os_str().len();
-        if !self.names.insert(name.clone()) {
+        if let Some(name) = self.names.replace(name) {
             bail!(message!(
                 "zip archive has two entries named {}",
                 name.as_path().display()
@@ -549,7 +544,13 @@ async fn check_central_directory(
                     }
                 }
 
-                modes[index] = entry.unix_permissions();
+                let mode = entry.unix_permissions();
+                if local.streamed && mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK) {
+                    bail!(message!(
+                        "zip symlink {name} has a target longer than {MAX_LINK_TARGET} bytes"
+                    ));
+                }
+                modes[index] = mode;
             }
             Entry::EndOfCentralDirectoryRecord {
                 record, extensible, ..

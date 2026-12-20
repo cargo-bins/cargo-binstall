@@ -26,7 +26,11 @@ use super::{
 /// Entries, and what symlinks lead to, are named by an [`EntryName`], which
 /// is always inside the extraction root.
 ///
-/// The methods are called on a blocking thread. An error made with
+/// [`write_file`](Self::write_file) and [`hard_link`](Self::hard_link) are
+/// called where they may block. For a zip archive, [`create_dir`](Self::create_dir)
+/// and [`symlink`](Self::symlink) are called in async code, so they must not
+/// block, e.g. by keeping what they create in memory as [`ExtractDir`] does.
+/// An error made with
 /// [`into_io`](binstalk_types::errors::into_io) is returned as the error it
 /// wraps, e.g. [`UnpackLimitExceeded`](super::UnpackLimitExceeded).
 pub trait ExtractFs {
