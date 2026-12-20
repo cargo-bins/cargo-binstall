@@ -1,0 +1,58 @@
+name: tmp review 8e434a2b
+on: push
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: hosts entries
+        run: |
+          Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.42 binstall-hosts-test.example"
+          Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "127.0.0.43 binstall-dup.example"
+          Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "::1 binstall-dup.example"
+          Get-Content "$env:SystemRoot\System32\drivers\etc\hosts" | Select-Object -Last 5
+          [System.Environment]::OSVersion.Version
+      - name: probe
+        run: cargo run --release
+        working-directory: probe-gai
+        env:
+          PROBE_CYCLES: "5000"
+      - name: clippy all targets
+        run: cargo clippy --all-targets -- -D warnings -D clippy::all
+        working-directory: crates/binstalk-downloader
+      - name: CI job step 1
+        run: cargo test
+        working-directory: crates/binstalk-downloader
+      - name: CI job step 2 x10
+        run: |
+          for ($i = 0; $i -lt 10; $i++) {
+            cargo test --lib -- --ignored matches_getaddrinfo_hosts_file cancels_
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+        working-directory: crates/binstalk-downloader
+      - name: other ignored online tests x3
+        run: |
+          for ($i = 0; $i -lt 3; $i++) {
+            cargo test --lib -- --ignored matches_getaddrinfo_online resolves_concurrently_online --nocapture
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+        working-directory: crates/binstalk-downloader
+      - name: non-ignored resolver tests x10 multi-thread
+        run: |
+          for ($i = 0; $i -lt 10; $i++) {
+            cargo test --lib windows_resolver
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+        working-directory: crates/binstalk-downloader
