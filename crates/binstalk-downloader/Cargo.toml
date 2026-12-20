@@ -110,6 +110,9 @@ rustls = [
     "hickory-resolver?/https-aws-lc-rs",
     "hickory-resolver?/quic-aws-lc-rs",
     "hickory-resolver?/h3-aws-lc-rs",
+    # Without it hickory's DoT/DoH/DoQ/DoH3 have no trusted roots, so every
+    # handshake fails. reqwest uses the same verifier.
+    "hickory-resolver?/rustls-platform-verifier",
 ]
 native-tls = ["__tls", "native-tls-crate", "reqwest/native-tls"]
 
