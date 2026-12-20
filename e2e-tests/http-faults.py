@@ -43,10 +43,10 @@ with HttpsServer(serve_dir, routes) as server:
             "--force", "--manifest-path", "manifests/signing-Cargo.toml", "--no-confirm",
             "--strategies", "crate-meta-data", "--skip-signatures", "--targets", target,
             "--pkg-url", f"{server.url}/{name}", *args, "signing-test", **kwargs,
-        ).returncode
+        )
 
     def expect_failure(name, *args):
-        exit_code = install(name, *args, check=False)
+        exit_code = install(name, *args, check=False).returncode
         assert exit_code == 94, f"Expected {name} to fail with exit code 94, got {exit_code}"
 
     def requests_for(name):
@@ -98,10 +98,29 @@ with HttpsServer(serve_dir, routes) as server:
     # A server that accepts the request and never answers it, and one that
     # stops sending partway through the body: given up on after
     # `--http-timeout` (or `CARGO_HTTP_TIMEOUT`) instead of waiting forever,
-    # then retried, and installed.
-    install("silent.tar", "--http-timeout", "2")
+    # then retried, and installed. The timeout also covers setting up the
+    # connection, so it leaves room for that on a busy or emulated runner.
+    # The wait counts towards the resolution timeout, so that is raised past
+    # it.
+    timeout = 15
+    output = install(
+        "silent.tar", "--http-timeout", str(timeout), "--maximum-resolution-timeout", "120",
+        capture=True,
+    ).stdout
     assert len(requests_for("silent.tar")) == 2
+    # Given up on after --http-timeout, not the 30 s default. Timed with
+    # cargo-binstall's own clock, which adds the retry and the install to the
+    # wait but not starting the process: from outside, the same install has
+    # taken 50 to 95 s under Rosetta on a busy runner, while cargo-binstall
+    # was done in 16 s.
+    done_in = re.search(r"Done in ([0-9.]+)s$", output, re.MULTILINE)
+    assert done_in, "No `Done in N s` in the output of silent.tar"
+    took = float(done_in[1])
+    assert timeout <= took < 30, f"silent.tar took {took} s"
 
-    install("stalled.tar", env={"CARGO_HTTP_TIMEOUT": "2"})
+    install(
+        "stalled.tar", "--maximum-resolution-timeout", "120",
+        env={"CARGO_HTTP_TIMEOUT": str(timeout)},
+    )
     assert_resumed("stalled.tar")
     assert len(requests_for("stalled.tar")) == 2

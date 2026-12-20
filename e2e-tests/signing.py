@@ -86,7 +86,7 @@ with HttpsServer(serve_dir) as server:
     manifest = "manifests/signing-ssh-Cargo.toml"
     result = install("ssh.tar", capture=True)
     assert "Verified signature for package 'signing-test': ssh-ed25519 key SHA256:" in result.stdout
-    assert "Package 'signing-test' is signed with an Ed25519 key;" in result.stdout
+    assert "Package 'signing-test' is signed with an Ed25519 key SHA256:" in result.stdout
     install("ssh.tar", "--only-signed")
     expect_failure("SSH signature does not match the package", "ssh-tampered.tar")
     # A minisign signature is not an SSH signature.
@@ -114,6 +114,9 @@ with open(os.path.join(dual_dir, "tampered.tar"), "wb") as f:
     f.write(package + b"tampered")
 shutil.copy("signing/signing-test.tar.minisig2", os.path.join(dual_dir, "tampered.tar.minisig2"))
 shutil.copy("signing/signing-test.tar.sig", os.path.join(dual_dir, "tampered.tar.sig"))
+# Signed with the Ed25519 key where the SLH-DSA one is expected.
+shutil.copy("signing/signing-test.tar", os.path.join(dual_dir, "wrong-key.tar"))
+shutil.copy("signing/signing-test.tar.sig", os.path.join(dual_dir, "wrong-key.tar.minisig2"))
 
 with HttpsServer(dual_dir) as server:
 
@@ -136,3 +139,4 @@ with HttpsServer(dual_dir) as server:
     )
     expect_dual_failure("classic-only.tar.minisig2: HTTP status client error (404", "classic-only.tar")
     expect_dual_failure("Failed to verify signature", "tampered.tar")
+    expect_dual_failure("Signature does not match the package's public key", "wrong-key.tar")

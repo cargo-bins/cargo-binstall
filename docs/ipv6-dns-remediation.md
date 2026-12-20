@@ -1,6 +1,6 @@
 # IPv6 / DNS Remediation Plan
 
-**Status:** implemented (§5.1 option 1) and verified on an affected host; salvage parser refactored to use `resolv_conf` crate (PR #2579), with follow-up fixes to retain best-effort salvage on malformed `resolv.conf` lines, to log all (not just the first) parse errors at debug, and to apply opportunistic encryption to salvaged nameservers (§5.1.1)
+**Status:** implemented (§5.1 option 1) and verified on an affected host; salvage parser refactored to use `resolv_conf` crate (PR #2579), with follow-up fixes to retain best-effort salvage on malformed `resolv.conf` lines, to log all (not just the first) parse errors at debug, and to apply opportunistic encryption to salvaged nameservers (§5.1.1); the macOS and Windows release binaries no longer use hickory at all (§5.1.2), so this only matters there for builds from source
 **Scope:** restore `cargo-binstall` DNS resolution on macOS hosts where the failure
 manifests as an IPv6-related error. Other (non-IPv6) failures are out of scope.
 
@@ -241,8 +241,8 @@ plus `read_system_configs` (reads `/etc/resolv.conf` and calls the former). Uses
 of a hand-rolled line scanner. Filters `ScopedIp::V6(_, Some(_))` entries (scoped
 link-local) and propagates all other resolver options (`domain`, `search`, `ndots`,
 `timeout`, `attempts`, `edns0`) so a salvaged config carries the same options hickory would
-have built from a clean parse. The one intentional difference is the per-nameserver
-transport set, described in §5.1.1.
+have built from a clean parse, and plain UDP/TCP nameservers like it (encryption is
+added for every nameserver, §5.1.1).
 
 Important correction after the initial refactor: `resolv_conf::Config::parse()` is
 fail-fast, so using it directly reintroduced an all-or-nothing failure mode for malformed
@@ -295,43 +295,49 @@ fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
 }
 ```
 
-### 5.1.1 Salvaged nameservers use opportunistic encryption — DONE
+### 5.1.1 Opportunistic encryption for all nameservers — DONE
 
-Salvaged nameservers are built with `NameServerConfig::opportunistic_encryption(ip)`
-rather than `udp_and_tcp(ip)`. This attaches DNS-over-TLS and DNS-over-QUIC connections
-alongside the plaintext UDP/TCP ones, so a salvaged resolver opportunistically upgrades to
-encrypted DNS where the server supports it (many ISP resolvers do) and silently stays on
-plaintext where it does not. It is the same privacy preference §5.2 applies to the
-public-DNS fallback, extended to system nameservers.
+Every nameserver (salvaged, from `read_system_conf`, Windows, public) is plain UDP/TCP,
+and `Resolvers::new` adds DoT to it and builds the resolver with
+`OpportunisticEncryption::Enabled`. hickory then probes DoT in the background (RFC 9539)
+and switches to it once it answers; where the server does not serve DoT it silently stays
+on plaintext. Without `OpportunisticEncryption::Enabled` hickory always picks UDP and
+never tries a listed encrypted transport, and it only ever probes the first encrypted
+transport, so DoT is the only one added. The probe runs in the background and nothing
+persists between runs, so the first lookups of every run still go over UDP.
 
-Two properties of hickory's `opportunistic_encryption` matter here:
+Unlike RFC 9539 §4.6.3.4, certificates are verified against the nameserver's IP, with
+the same TLS settings as reqwest (`rustls-platform-verifier` plus `--root-certificates`,
+and the minimum TLS version): public resolvers such as Cloudflare, Google and Quad9 name
+their IPs in their certificates, so DoT to them cannot be intercepted (blocking port 853
+still keeps binstall on plaintext), and a nameserver whose certificate does not (most
+routers and ISPs) stays on plaintext. Without system CA certificates only
+`--root-certificates` are trusted, and without either every nameserver stays on plaintext.
+Covered by the `nameservers_get_dot` unit test.
 
-- **Connection order is plaintext-first** (`udp`, `tcp`, then `tls`, `quic`), the inverse
-  of the public-DNS fallback's encrypted-first ordering in §5.2. That is deliberate:
-  salvaged servers are typically the LAN/ISP resolver and are reachable over plaintext, so
-  there is no firewall-traversal problem to solve — plaintext-first keeps the common path
-  fast and treats encryption as a best-effort upgrade.
-- **TLS/QUIC peer certificates are not verified**, per RFC 9539 §4.6.3.4 (opportunistic
-  encryption uses the nameserver IP as the TLS server name; there is no PKI name to verify
-  against). This is the spec-mandated behaviour for opportunistic encryption and does not
-  weaken the plaintext baseline.
+### 5.1.2 macOS and Windows releases use the OS resolver — DONE
 
-This is a deliberate divergence from what a clean `read_system_conf()` parse would
-produce (plain UDP/TCP only); see the note in §5.1. Requires hickory's `__tls`/`__quic`
-features, which are already enabled in this workspace. Covered by the
-`salvaged_nameservers_use_opportunistic_encryption` unit test.
+On macOS and Windows the nameserver IPs hickory reads (`State:/Network/Global/DNS`, the
+default adapter's DNS servers) are only part of the system's DNS configuration. Asking them
+directly bypasses mDNSResponder and the DNS Client service: the OS DNS cache, encrypted DNS
+configured in the OS (macOS profiles and DDR, Windows 11 DoH) and VPN split DNS
+(`/etc/resolver`, NRPT, VPN adapters that are not the default one). Windows Zero Trust DNS
+even blocks connections to the addresses hickory finds. So the macOS and Windows release
+builds leave out the `trust-dns` feature, which makes `--dns system` (`getaddrinfo`, or the
+asynchronous `GetAddrInfoExW` on Windows) the only resolver there. Builds from source keep
+hickory.
 
-### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE
+### 5.2 Public-DNS fallback — DONE
 
-Implemented. hickory queries fallback servers in config order, two at a time
-(`ServerOrderingStrategy::QueryStatistics` with `num_concurrent_reqs == 2`), until it has
-RTT statistics — so the cold-start config order decides which transports are attempted
-first. The old order led with DoQ/DoH3 (UDP-based, frequently firewalled) and placed
-plain DNS last. Reordered to: DoT (853/tcp) → DoH (443/tcp) → DoQ → DoH3 → plain UDP/TCP.
-The TCP-based encrypted transports traverse UDP-blocking networks, encrypted DNS is still
-preferred for privacy, and plain DNS remains the universal last resort. Per-query timeout
-stays 750ms so a blocked transport fails fast. Covered by the
-`public_dns_fallback_orders_transports_for_reachability` unit test.
+The public fallback is plain UDP/TCP of Cloudflare, Google and Quad9, upgraded to DoT
+like any other nameserver (§5.1.1), with a 750ms per-query timeout. Quad9 is its
+unfiltered service (9.9.9.10): the default 9.9.9.9 answers NXDOMAIN for domains on its
+threat feeds, so such a domain would fail only on the lookups that go to Quad9. 9.9.9.10
+validates DNSSEC like the others (since 2026-06), and Quad9's certificate names its IPs
+too. It used to list DoT, DoH, DoQ and DoH3 before plain DNS, but in hickory 0.26 that
+did not work: the cold-start order is not the config order (random initial SRTT, and
+`diversify_batch` puts a plain server in the first batch), hickory had no trusted roots
+so every encrypted handshake failed, and a dead QUIC/H3 server stalls a lookup for 5 s.
 
 ### 5.3 Leave `ip_strategy` alone
 
@@ -357,13 +363,8 @@ Pure-function target: `configs_from_resolv_conf(resolv_conf::Config) -> Option<(
    without failing the whole parse (handled by `resolv_conf::Config::parse_with_errors`).
 5. **Resolver options extracted:** `ndots`, `timeout`, `attempts`, `edns0` match
    the values in the `options` line.
-6. **Salvaged nameservers use opportunistic encryption** (§5.1.1): a salvaged config's
-   per-nameserver transport set matches `NameServerConfig::opportunistic_encryption`
-   (plaintext UDP/TCP plus DoT/DoQ), confirming the wiring survives
-   `ResolverConfig::from_parts`.
-7. **Public-DNS fallback transport ordering** (§5.2):
-   `public_dns_fallback_orders_transports_for_reachability` asserts the fallback leads
-   with DoT and ends with plain DNS, with an aggressive per-query timeout.
+6. **Opportunistic encryption** (§5.1.1): `nameservers_get_dot` asserts a salvaged
+   nameserver gets UDP, TCP and DoT, and nothing else.
 
 Integration-level (best-effort, network-gated, not in CI default): with hickory enabled,
 a resolver built from a config containing only the salvaged IPv4 nameserver resolves
@@ -386,7 +387,7 @@ a resolver built from a config containing only the salvaged IPv4 nameserver reso
 - [x] `ip_strategy` remains `Ipv4AndIpv6`.
 
 Implemented: §5.1 option 1 (skip scoped entries), §5.1.1 (opportunistic encryption for
-salvaged nameservers) and §5.2 (public-DNS fallback transport ordering). Blocked: §5.1
+all nameservers) and §5.2 (public-DNS fallback). Blocked: §5.1
 option 2 (honour link-local servers via scope id) — not
 possible with hickory-resolver 0.26.1, see §5.1 for the dependency limitation and the
 `--no-default-features` workaround for the IPv6-only-LAN case.
@@ -412,8 +413,8 @@ possible with hickory-resolver 0.26.1, see §5.1 for the dependency limitation a
   (`fe80::…%en0`) crashing `read_system_conf()` and taking the usable IPv4 nameserver
   with it. Fixed by salvaging parseable nameservers (§5.1 option 1), verified on an
   affected host.
-- Fragile public-DNS fallback ordering. Fixed by leading with firewall-traversable
-  encrypted transports (§5.2).
+- Fragile public-DNS fallback ordering. Now plain DNS upgraded to DoT by opportunistic
+  encryption (§5.2).
 
 Both fixes live in `crates/binstalk-downloader`, which is a **first-party** member of
 this workspace (`repository = cargo-bins/cargo-binstall`, consumed by path) — i.e. this

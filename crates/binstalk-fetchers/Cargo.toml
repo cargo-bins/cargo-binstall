@@ -1,6 +1,6 @@
 [package]
 name = "binstalk-fetchers"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 
 description = "The binstall fetchers"
@@ -12,43 +12,47 @@ license = "GPL-3.0-only"
 
 [dependencies]
 async-trait = "0.1.88"
-aws-lc-rs = { version = "1.19.0", optional = true, default-features = false, features = [
+# `unstable` for `PqdsaVerifier::verify_with_context` (SSH's ML-DSA hybrid
+# keys). Pinned, as unstable APIs are not covered by semver; dependabot bumps
+# it. It doesn't change the bundled aws-lc build; with a system AWS-LC, it
+# needs AWS-LC 5.7.0 or newer.
+aws-lc-rs = { version = "=1.20.0", optional = true, default-features = false, features = [
     "aws-lc-sys",
     "prebuilt-nasm",
+    "unstable",
 ] }
-binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", default-features = false }
-binstalk-git-repo-api = { version = "0.6.1", path = "../binstalk-git-repo-api" }
-binstalk-types = { version = "0.13.0", path = "../binstalk-types" }
+binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false }
+binstalk-git-repo-api = { version = "0.7.0", path = "../binstalk-git-repo-api" }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
+# The version sigstore-verify uses, to build it once.
+der = { version = "0.7.10", optional = true, features = ["alloc"] }
 digest = { version = "0.10.7", optional = true }
 directories = { version = "6.0.0", optional = true }
 either = "1.11.0"
-futures-util = { version = "0.3.30", optional = true }
+futures-util = "0.3.30"
 httpdate = { version = "1.0.2", optional = true }
 jiff = { version = "1.0.1", optional = true, default-features = false, features = ["std"] }
 itertools = "0.15.0"
 leon = "3.0.0"
 leon-macros = "1.0.1"
-miette = "7.0.0"
 minisign-verify = "0.3.2"
-pgp = { version = "0.21.1", optional = true, default-features = false, features = ["pqc"] }
-rsa = { version = "0.9.10", optional = true, default-features = false }
-serde_json = { version = "1.0.149", optional = true }
+pgp = { version = "0.22.1", optional = true, default-features = false, features = ["pqc"] }
+serde_json = { version = "1.0.149", optional = true, features = ["raw_value"] }
+# To read the TUF caches of cosign and `gh` like a TUF repository: bump
+# together with sigstore-verify.
+sigstore-tuf = { version = "0.18.0", default-features = false, optional = true }
 # Its `tuf` feature updates the trusted roots, through binstall's own
 # reqwest client.
 sigstore-verify = { version = "0.18.0", default-features = false, features = [
     "aws-lc-rs",
     "tuf",
 ], optional = true }
-signature = { version = "3.0.0", optional = true, default-features = false }
+# Only parses: aws-lc verifies.
 ssh-key = { version = "0.7.0", optional = true, default-features = false, features = [
     "std",
-    "ed25519",
-    "p256",
-    "p384",
-    "p521",
-    "rsa",
+    "ecdsa",
     "mldsa44-ed25519",
 ] }
 strum = "0.28.0"
@@ -61,12 +65,22 @@ tracing = "0.1.43"
 url = "2.5.8"
 
 [dev-dependencies]
-binstalk-bins = { version = "0.10.0", path = "../binstalk-bins" }
-binstalk-downloader = { version = "0.16.0", path = "../binstalk-downloader", features = [
+binstalk-bins = { version = "0.11.0", path = "../binstalk-bins" }
+binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", features = [
     "__test-server",
 ] }
 # The rand version rPGP takes, to make test keys.
 rand = "0.8.5"
+# To make test keys and signatures.
+ssh-key = { version = "0.7.0", default-features = false, features = [
+    "std",
+    "ed25519",
+    "p256",
+    "p384",
+    "p521",
+    "rsa",
+    "mldsa44-ed25519",
+] }
 tempfile = "3.5.0"
 
 [features]
@@ -79,18 +93,27 @@ quickinstall = []
 github-attestations = ["sigstore-signing"]
 
 # Verify OpenPGP (GnuPG) signatures of packages.
-openpgp-signing = ["dep:pgp", "dep:digest", "dep:futures-util", "dep:httpdate", "dep:jiff", "dep:rsa"]
+openpgp-signing = [
+    "dep:aws-lc-rs",
+    "dep:der",
+    "dep:pgp",
+    "dep:digest",
+    "dep:httpdate",
+    "dep:jiff",
+]
 
 # Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
 sigstore-signing = [
     "dep:aws-lc-rs",
     "dep:directories",
     "dep:serde_json",
+    "dep:jiff",
+    "dep:sigstore-tuf",
     "dep:sigstore-verify",
 ]
 
 # Verify SSH signatures (sshsig) of packages.
-ssh-signing = ["dep:signature", "dep:ssh-key"]
+ssh-signing = ["dep:aws-lc-rs", "dep:ssh-key"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

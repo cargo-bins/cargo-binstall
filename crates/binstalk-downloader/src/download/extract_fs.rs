@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use binstalk_types::errors::IntoIo;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
 use tracing::warn;
@@ -25,15 +26,20 @@ use super::{
 /// Entries, and what symlinks lead to, are named by an [`EntryName`], which
 /// is always inside the extraction root.
 ///
-/// The methods are called on a blocking thread. An error made with
-/// `io::Error::other(DownloadError::UnpackLimitExceeded { .. })` is returned
-/// as that [`DownloadError`](super::DownloadError).
+/// [`write_file`](Self::write_file) and [`hard_link`](Self::hard_link) are
+/// called where they may block. For a zip archive, [`create_dir`](Self::create_dir)
+/// and [`symlink`](Self::symlink) are called in async code, so they must not
+/// block, e.g. by keeping what they create in memory as [`ExtractDir`] does.
+/// An error made with
+/// [`into_io`](binstalk_types::errors::into_io) is returned as the error it
+/// wraps, e.g. [`UnpackLimitExceeded`](super::UnpackLimitExceeded).
 pub trait ExtractFs {
     /// Create the directory `name`, with its parents.
     fn create_dir(&mut self, name: &EntryName) -> io::Result<()>;
 
     /// Create the file `name`, with its parents, replacing a file or symlink
-    /// already there, and fill it with `content`.
+    /// already there, and fill it with `content`, read to its end (zip
+    /// extraction fails otherwise).
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()>;
 
     /// Create `name` as a symlink to `target`, as [`EntryName::resolve`]
@@ -45,10 +51,6 @@ pub trait ExtractFs {
     /// (not what a symlink leads to), which is extracted already, replacing
     /// a file or symlink already there, as a tar hard link does.
     fn hard_link(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()>;
-
-    /// Copy `content` to an unnamed temporary file outside the extracted tree,
-    /// for an archive that has to be read out of order.
-    fn spool(&mut self, content: &mut dyn Read) -> io::Result<File>;
 }
 
 /// [`ExtractFs`] for a directory on disk.
@@ -62,7 +64,7 @@ pub trait ExtractFs {
 ///
 /// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
 /// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
-/// to extract with [`DownloadError::TooManyFiles`](super::DownloadError::TooManyFiles).
+/// to extract with [`TooManyFiles`](super::TooManyFiles).
 /// That is more than the default soft limit on open files (1024 on Linux, 256
 /// on macOS), which a caller should raise, as cargo-binstall does with
 /// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
@@ -200,9 +202,10 @@ impl ExtractFs for ExtractDir {
 
     fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
         if self.files_written == self.max_files.get() {
-            return Err(io::Error::other(super::DownloadError::TooManyFiles {
+            return Err(super::TooManyFiles {
                 limit: self.max_files.get(),
-            }));
+            }
+            .into_io());
         }
         if self.files_written == 0 {
             fs::create_dir_all(&self.root)?;
@@ -249,18 +252,6 @@ impl ExtractFs for ExtractDir {
             }
         };
         self.add(name, entry)
-    }
-
-    fn spool(&mut self, content: &mut dyn Read) -> io::Result<File> {
-        // The spool is written to disk too, and reqwest has already undone any
-        // `Content-Encoding`, so it is counted like the files extracted from it.
-        let mut spool =
-            io::BufWriter::with_capacity(64 << 10, self.budget.writer(tempfile::tempfile()?));
-        io::copy(content, &mut spool)?;
-        Ok(spool
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)?
-            .into_inner())
     }
 }
 
@@ -311,18 +302,15 @@ pub(super) mod mem {
             );
             Ok(())
         }
-
-        fn spool(&mut self, content: &mut dyn Read) -> io::Result<File> {
-            let mut spool = tempfile::tempfile()?;
-            io::copy(content, &mut spool)?;
-            Ok(spool)
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use binstalk_types::{LinkKind, PackageFiles, TempDir};
+    use binstalk_types::{
+        LinkKind, PackageFiles, TempDir,
+        errors::{FrameExt, IntoExn},
+    };
 
     use super::*;
 
@@ -426,8 +414,8 @@ mod tests {
         }
         let err = dir.write_file(&name("3"), &mut &b""[..]).unwrap_err();
         assert!(matches!(
-            err.downcast::<crate::download::DownloadError>(),
-            Ok(crate::download::DownloadError::TooManyFiles { limit: 3 })
+            err.into_exn().find::<crate::download::TooManyFiles>(),
+            Some(crate::download::TooManyFiles { limit: 3 })
         ));
     }
 
@@ -488,15 +476,6 @@ mod tests {
         assert_eq!(read(&files, "h"), b"2");
         assert_eq!(read(&files, "g"), b"3");
         assert!(!files.has_file(Path::new("x")));
-    }
-
-    #[test]
-    fn files_and_spool_share_the_budget() {
-        let tmp = TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(10));
-
-        dir.spool(&mut &[0; 6][..]).unwrap();
-        dir.write_file(&name("f"), &mut &[0; 5][..]).unwrap_err();
     }
 
     #[test]

@@ -14,13 +14,9 @@
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
 
-use std::sync::OnceLock;
-
 use aws_lc_rs::digest;
-use binstalk_downloader::{download::DataVerifier, remote};
-use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiError, GhRelease};
-use bytes::Bytes;
-use serde_json::Value;
+use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiErrorExt, GhRelease};
+use serde_json::value::RawValue;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
     trust_root::{SigstoreInstance, TrustedRoot},
@@ -29,8 +25,13 @@ use sigstore_verify::{
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
-use super::sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle};
-use crate::{FetchError, gh_api_rate_limit_wait};
+use super::{
+    Verified,
+    hashing::Hashing,
+    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
+};
+use crate::gh_api_rate_limit_wait;
+use binstalk_types::errors::{FrameExt, Result};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
 const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -43,53 +44,54 @@ const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/"
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
     is_repo_private: bool,
+    gh_api_client: GhApiClient,
     /// Whether the package must have an attestation. If not, it is only
     /// checked if it has any.
     required: bool,
-    digest: OnceLock<Sha256Hash>,
+}
+
+/// Parse `bundle` from bytes, as `sigstore` does: one copy of the parser.
+fn parse_bundle(bundle: &RawValue) -> Result<Bundle, String> {
+    serde_json::from_slice(bundle.get().as_bytes())
+        .map_err(|err| format!("malformed bundle: {err}"))
 }
 
 impl GithubAttestationsVerifier {
-    pub fn new(release: GhRelease, is_repo_private: bool, required: bool) -> Self {
+    pub fn new(
+        release: GhRelease,
+        is_repo_private: bool,
+        gh_api_client: &GhApiClient,
+        required: bool,
+    ) -> Self {
         Self {
             release,
             is_repo_private,
+            gh_api_client: gh_api_client.clone(),
             required,
-            digest: OnceLock::new(),
         }
     }
 
-    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
-        Box::new(DigestRecorder {
-            digest: &self.digest,
-            context: Some(digest::Context::new(&digest::SHA256)),
-        })
+    pub fn data_verifier(&self) -> GithubAttestationsDataVerifier<'_> {
+        Hashing::new(self, &digest::SHA256)
     }
 
-    /// Verify the attestations of the downloaded data, returning what
+    /// Verify the attestations of the data with `digest`, returning what
     /// attested it, or `None` if none is required and it has none.
-    pub async fn verify(
-        &self,
-        gh_api_client: &GhApiClient,
-        client: &remote::Client,
-    ) -> Result<Option<String>, FetchError> {
-        let digest = self
-            .digest
-            .get()
-            .expect("the data verifier must be validated before verify()");
+    async fn verify(&self, digest: &Sha256Hash) -> Result<Option<String>> {
+        let gh_api_client = &self.gh_api_client;
+        // The fetcher's own client: GhApiClient is built from it.
+        let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
         let bundles = loop {
             match gh_api_client
-                .get_attestations::<Value>(repo, &digest.to_hex(), self.is_repo_private)
+                .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
                 .await
             {
-                Err(GhApiError::RateLimit { retry_after }) => {
-                    match gh_api_rate_limit_wait(retry_after) {
-                        Some(wait) => sleep(wait).await,
-                        None => break Err(GhApiError::RateLimit { retry_after }),
-                    }
-                }
+                Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
+                    Some(wait) => sleep(wait).await,
+                    None => break Err(err),
+                },
                 res => break res,
             }
         };
@@ -97,11 +99,12 @@ impl GithubAttestationsVerifier {
             Ok(bundles) => bundles,
             Err(err) if !self.required => {
                 warn!(
-                    "Failed to look up the GitHub attestations of the package, so they are not checked: {err}"
+                    "Failed to look up the GitHub attestations of the package, so they are not checked: {}",
+                    err.display_chain()
                 );
                 return Ok(None);
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         };
         if bundles.is_empty() {
             if !self.required {
@@ -121,7 +124,7 @@ impl GithubAttestationsVerifier {
                     " (or is private: that needs a GitHub token)"
                 }
             );
-            return Err(FetchError::MissingSignature);
+            return Err(crate::missing_signature());
         }
 
         // Only reported if no bundle is accepted: a repository can have other
@@ -129,8 +132,7 @@ impl GithubAttestationsVerifier {
         let mut reasons = Vec::new();
         for bundle in bundles {
             let attested_by = async {
-                let bundle: Bundle = serde_json::from_value(bundle)
-                    .map_err(|err| format!("malformed bundle: {err}"))?;
+                let bundle = parse_bundle(&bundle)?;
                 let root = trusted_root(&bundle, client).await?;
                 self.attested_by(&bundle, digest, root)
             };
@@ -143,14 +145,13 @@ impl GithubAttestationsVerifier {
             }
         }
 
-        error!(
+        Err(crate::invalid_signature(&format_args!(
             "None of the {} GitHub attestations of the package is valid and made by {}/{}: {}",
             reasons.len(),
             repo.owner,
             repo.repo,
             reasons.join("; ")
-        );
-        Err(FetchError::InvalidSignature)
+        )))
     }
 
     /// Verify `bundle` against `root` and check that it was made for this
@@ -242,30 +243,33 @@ impl GithubAttestationsVerifier {
     }
 }
 
-struct DigestRecorder<'a> {
-    digest: &'a OnceLock<Sha256Hash>,
-    context: Option<digest::Context>,
-}
+pub type GithubAttestationsDataVerifier<'a> = Hashing<'a, GithubAttestationsVerifier>;
 
-impl DataVerifier for DigestRecorder<'_> {
-    fn update(&mut self, data: &Bytes) {
-        if let Some(context) = &mut self.context {
-            context.update(data);
-        }
-    }
-
-    /// The digest is checked by [`GithubAttestationsVerifier::verify`].
-    fn validate(&mut self) -> bool {
-        if let Some(context) = self.context.take() {
-            let _ = self.digest.set(sha256(context));
-        }
-        true
+impl GithubAttestationsDataVerifier<'_> {
+    /// Look up the attestations of the data and verify them.
+    /// `None` if none is required and the package has none.
+    pub async fn finish(self) -> Result<Option<Verified>> {
+        let (verifier, digest) = self.into_parts();
+        let attested_by = verifier.verify(&sha256(digest)).await?;
+        Ok(attested_by.map(|info| Verified {
+            info,
+            // Keyless: the signer picks no key to warn about.
+            weak_key: None,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        num::{NonZeroU16, NonZeroU64},
+    };
+
+    use binstalk_downloader::remote::Client;
     use binstalk_git_repo_api::gh_api_client::GhRepo;
+
+    use serde_json::Value;
 
     use super::{super::sigstore_common::instance, *};
 
@@ -275,17 +279,31 @@ mod tests {
     const ATTESTATIONS: &str = include_str!("../../tests/github-attestations/v1.28.0.json");
     const DIGEST: &str = "dad3d904258f50b0cc5ac34e6a6e8cefbada8bf65ab3da063faa1d6b534ad28a";
 
-    fn bundles() -> Vec<Value> {
-        let response: Value = serde_json::from_str(ATTESTATIONS).unwrap();
-        response["attestations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|attestation| attestation["bundle"].clone())
+    /// The bundles of [`ATTESTATIONS`], raw as `get_attestations` returns
+    /// them.
+    fn bundles() -> Vec<Box<RawValue>> {
+        type Object = HashMap<String, Box<RawValue>>;
+        let mut response: Object = serde_json::from_str(ATTESTATIONS).unwrap();
+        let attestations: Vec<Object> =
+            serde_json::from_str(response.remove("attestations").unwrap().get()).unwrap();
+        attestations
+            .into_iter()
+            .map(|mut attestation| attestation.remove("bundle").unwrap())
             .collect()
     }
 
     fn verifier(owner: &str, repo: &str, tag: &str) -> GithubAttestationsVerifier {
+        // Never used: the tests check bundles without looking them up.
+        let client = Client::new(
+            "binstall-test",
+            None,
+            false,
+            Default::default(),
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+            [],
+        )
+        .unwrap();
         GithubAttestationsVerifier::new(
             GhRelease {
                 repo: GhRepo {
@@ -295,6 +313,7 @@ mod tests {
                 tag: tag.into(),
             },
             false,
+            &GhApiClient::new(client, None),
             true,
         )
     }
@@ -305,8 +324,11 @@ mod tests {
 
     /// [`GithubAttestationsVerifier::attested_by`], with the trusted root
     /// embedded in Binstall.
-    fn attested_by(verifier: GithubAttestationsVerifier, bundle: Value) -> Result<String, String> {
-        let bundle: Bundle = serde_json::from_value(bundle).unwrap();
+    fn attested_by(
+        verifier: GithubAttestationsVerifier,
+        bundle: Box<RawValue>,
+    ) -> Result<String, String> {
+        let bundle = parse_bundle(&bundle).unwrap();
         let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
         verifier.attested_by(&bundle, &digest(), &root)
     }
@@ -379,13 +401,19 @@ mod tests {
     /// embedded roots share no CA or timestamp authority.
     #[test]
     fn instance_swap() {
-        let [mut release, mut provenance] = bundles().try_into().unwrap();
+        let [mut release, mut provenance] = bundles()
+            .iter()
+            .map(|bundle| serde_json::from_str::<Value>(bundle.get()).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
         let tlog = std::mem::replace(
             &mut provenance["verificationMaterial"]["tlogEntries"],
             serde_json::json!([]),
         );
         release["verificationMaterial"]["tlogEntries"] = tlog;
         for (bundle, instance) in [(release, "PublicGood"), (provenance, "GitHub")] {
+            let bundle = RawValue::from_string(bundle.to_string()).unwrap();
             let err = attested_by(verifier("cargo-bins", "cargo-binstall", "v1.28.0"), bundle)
                 .unwrap_err();
             assert!(err.starts_with(&format!("{instance} instance: ")), "{err}");
@@ -396,7 +424,7 @@ mod tests {
     fn other_digest() {
         let digest = Sha256Hash::new([0; 32]);
         for bundle in bundles() {
-            let bundle: Bundle = serde_json::from_value(bundle).unwrap();
+            let bundle = parse_bundle(&bundle).unwrap();
             let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
             verifier("cargo-bins", "cargo-binstall", "v1.28.0")
                 .attested_by(&bundle, &digest, &root)

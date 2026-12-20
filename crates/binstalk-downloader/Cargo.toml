@@ -3,13 +3,20 @@ name = "binstalk-downloader"
 description = "The binstall toolkit for downloading and extracting file"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-downloader"
-version = "0.16.0"
+version = "0.17.0"
 rust-version = "1.88.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
+astral_async_zip = { version = "0.0.24", features = [
+    "deflate-read",
+    "deflate64-read",
+    "bzip2-read",
+    "zstd-read",
+    "xz-read",
+] }
 async-trait = "0.1.88"
 async-compression = { version = "0.4.29", features = [
     "gzip",
@@ -19,22 +26,15 @@ async-compression = { version = "0.4.29", features = [
     "tokio",
 ] }
 base64 = "0.23.1"
-binstalk-types = { version = "0.13.0", path = "../binstalk-types" }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
 bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"
 flate2 = { version = "1.1.8", default-features = false }
-futures-util = "0.3.30"
+futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 percent-encoding = "2.3.2"
-rc-zip-sync = { version = "4.3.5", features = [
-    "deflate",
-    "bzip2",
-    "deflate64",
-    "lzma",
-    "zstd",
-] }
 reqwest = { version = "0.13.1", features = [
     "http2",
     "charset",
@@ -42,7 +42,6 @@ reqwest = { version = "0.13.1", features = [
     "stream",
     "zstd",
     "gzip",
-    "brotli",
     "deflate",
     "socks",
 ], default-features = false }
@@ -69,6 +68,11 @@ hickory-resolver = { version = "0.26.1", optional = true, features = [
     "dnssec-aws-lc-rs",
 ] }
 once_cell = { version = "1.18.0", optional = true }
+rustls-crate = { package = "rustls", version = "0.23.49", default-features = false, optional = true }
+# Splits PEM bundles, keeping the DER for DoT. reqwest parses with it too.
+rustls-pki-types = { version = "1.14.0", optional = true }
+# The same version as reqwest, for the same DoT and HTTPS certificate checks.
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 url = "2.5.8"
 zeroize = "1.9.1"
 
@@ -95,9 +99,9 @@ pkg-config = ["zstd/pkg-config"]
 zlib-ng = ["flate2/zlib-ng"]
 zlib-rs = ["flate2/zlib-rs"]
 
-# Dummy feature, enabled if rustls or native-tls is enabled.
-# Used to avoid compilation error when no feature is enabled.
-__tls = []
+# Enabled if rustls or native-tls is enabled, for the code both share,
+# and to avoid a compilation error when neither is enabled.
+__tls = ["rustls-pki-types"]
 
 rustls = [
     "__tls",
@@ -110,6 +114,9 @@ rustls = [
     "hickory-resolver?/https-aws-lc-rs",
     "hickory-resolver?/quic-aws-lc-rs",
     "hickory-resolver?/h3-aws-lc-rs",
+    # DoT trusts the same roots as reqwest, with the same verifier.
+    "rustls-crate",
+    "rustls-platform-verifier",
 ]
 native-tls = ["__tls", "native-tls-crate", "reqwest/native-tls"]
 
@@ -140,6 +147,10 @@ resolv-conf = { version = "0.7.6", optional = true }
 
 [target."cfg(windows)".dependencies]
 netdev = { version = "0.48.0", optional = true }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
@@ -155,3 +166,10 @@ tokio = { version = "1.52.3", features = [
     "net",
     "io-util",
 ], default-features = false }
+time = "0.3.55"
+zip = { version = "9.10.0", default-features = false, features = [
+    "deflate-flate2",
+    "bzip2",
+    "zstd",
+    "xz",
+] }

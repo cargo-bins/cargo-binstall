@@ -9,17 +9,19 @@
 //! [Sigstore]: https://www.sigstore.dev/
 
 use aws_lc_rs::digest;
-use binstalk_downloader::{download::DataVerifier, remote};
-use bytes::Bytes;
+use binstalk_downloader::remote;
 use sigstore_verify::{
     VerificationPolicy,
     trust_root::TrustedRoot,
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
-use tracing::error;
 
-use super::sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle};
-use crate::FetchError;
+use super::{
+    Verified,
+    hashing::Hashing,
+    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
+};
+use binstalk_types::errors::Result;
 
 pub struct SigstoreVerifier {
     bundle: Bundle,
@@ -35,11 +37,12 @@ impl SigstoreVerifier {
         identity: String,
         issuer: String,
         client: &remote::Client,
-    ) -> Result<Self, FetchError> {
+    ) -> Result<Self> {
         let bundle = Self::parse(bundle)?;
         let root = trusted_root(&bundle, client).await.map_err(|err| {
-            error!("No trusted root for the Sigstore bundle: {err}");
-            FetchError::InvalidSignature
+            crate::invalid_signature(&format_args!(
+                "No trusted root for the Sigstore bundle: {err}"
+            ))
         })?;
         Ok(Self {
             bundle,
@@ -49,68 +52,66 @@ impl SigstoreVerifier {
         })
     }
 
-    fn parse(bundle: &[u8]) -> Result<Bundle, FetchError> {
+    fn parse(bundle: &[u8]) -> Result<Bundle> {
         let bundle: Bundle = serde_json::from_slice(bundle).map_err(|err| {
-            error!("Signature file is not a valid Sigstore bundle: {err}");
-            FetchError::InvalidSignature
+            crate::invalid_signature(&format_args!(
+                "Signature file is not a valid Sigstore bundle: {err}"
+            ))
         })?;
         if let SignatureContent::DsseEnvelope(envelope) = &bundle.content {
             let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
                 .map_err(|err| {
-                    error!("Sigstore bundle has a malformed in-toto statement: {err}");
-                    FetchError::InvalidSignature
+                    crate::invalid_signature(&format_args!(
+                        "Sigstore bundle has a malformed in-toto statement: {err}"
+                    ))
                 })?;
             let predicate_type = statement.predicate_type;
             if predicate_type != SLSA_PROVENANCE {
-                error!(
+                return Err(crate::invalid_signature(&format_args!(
                     "Sigstore bundle is an attestation of {predicate_type:?}, not SLSA provenance ({SLSA_PROVENANCE})"
-                );
-                return Err(FetchError::InvalidSignature);
+                )));
             }
         }
         Ok(bundle)
     }
 
-    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
-        Box::new(SigstoreDataVerifier {
-            verifier: self,
-            context: Some(digest::Context::new(&digest::SHA256)),
-        })
+    pub fn data_verifier(&self) -> SigstoreDataVerifier<'_> {
+        Hashing::new(self, &digest::SHA256)
     }
 
     pub fn info(&self) -> String {
         format!("Sigstore signature by {} ({})", self.identity, self.issuer)
     }
 
-    fn verify(&self, digest: &Sha256Hash) -> bool {
+    fn verify(&self, digest: &Sha256Hash) -> Result<()> {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
         verify_bundle(&self.bundle, digest, policy, self.root)
-            .inspect_err(|err| error!("Sigstore bundle does not verify: {err}"))
-            .is_ok()
+            .map(|_| ())
+            .map_err(|err| {
+                crate::invalid_signature(&format_args!("Sigstore bundle does not verify: {err}"))
+            })
     }
 }
 
-struct SigstoreDataVerifier<'a> {
-    verifier: &'a SigstoreVerifier,
-    context: Option<digest::Context>,
-}
+pub type SigstoreDataVerifier<'a> = Hashing<'a, SigstoreVerifier>;
 
-impl DataVerifier for SigstoreDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        if let Some(context) = &mut self.context {
-            context.update(data);
-        }
-    }
-
-    fn validate(&mut self) -> bool {
-        self.context
-            .take()
-            .is_some_and(|context| self.verifier.verify(&sha256(context)))
+impl SigstoreDataVerifier<'_> {
+    pub fn finish(self) -> Result<Verified> {
+        let (verifier, digest) = self.into_parts();
+        verifier.verify(&sha256(digest))?;
+        Ok(Verified {
+            info: verifier.info(),
+            // Keyless: the signer picks no key to warn about.
+            weak_key: None,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use binstalk_downloader::download::DataVerifier;
+    use bytes::Bytes;
+
     use super::{super::sigstore_common::instance, *};
 
     /// `cosign sign-blob --bundle` of `cosign-v3-blob.txt`, from
@@ -132,11 +133,7 @@ mod tests {
     }
 
     /// A verifier with the trusted root embedded in Binstall.
-    fn verifier(
-        bundle: &[u8],
-        identity: &str,
-        issuer: &str,
-    ) -> Result<SigstoreVerifier, FetchError> {
+    fn verifier(bundle: &[u8], identity: &str, issuer: &str) -> Result<SigstoreVerifier> {
         let bundle = SigstoreVerifier::parse(bundle)?;
         let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
         Ok(SigstoreVerifier {
@@ -153,7 +150,7 @@ mod tests {
         let (a, b) = data.split_at(data.len() / 2);
         data_verifier.update(&Bytes::copy_from_slice(a));
         data_verifier.update(&Bytes::copy_from_slice(b));
-        data_verifier.validate()
+        data_verifier.finish().is_ok()
     }
 
     #[test]
@@ -180,8 +177,8 @@ mod tests {
             "dad3d904258f50b0cc5ac34e6a6e8cefbada8bf65ab3da063faa1d6b534ad28a",
         )
         .unwrap();
-        assert!(verifier.verify(&digest));
-        assert!(!verifier.verify(&Sha256Hash::new([0; 32])));
+        assert!(verifier.verify(&digest).is_ok());
+        assert!(verifier.verify(&Sha256Hash::new([0; 32])).is_err());
         assert!(!verify(&bundle, identity, issuer, b"tampered"));
     }
 

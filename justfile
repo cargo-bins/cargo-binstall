@@ -11,7 +11,9 @@ glibc-version := env_var_or_default("GLIBC_VERSION", "")
 use-auditable := env_var_or_default("JUST_USE_AUDITABLE", "")
 timings := env_var_or_default("JUST_TIMINGS", "")
 build-std := env_var_or_default("JUST_BUILD_STD", "")
+prebuilt-std := env_var_or_default("JUST_PREBUILT_STD", "")
 enable-h3 := env_var_or_default("JUST_ENABLE_H3", "")
+glibc-sysroot := env_var_or_default("JUST_GLIBC_SYSROOT", "")
 cargo-nextest-additional-args := env_var_or_default("CARGO_NEXTEST_ADDITIONAL_ARGS", "")
 
 export BINSTALL_LOG_LEVEL := if env_var_or_default("RUNNER_DEBUG", "0") == "1" { "debug" } else { "info" }
@@ -43,13 +45,6 @@ output-profile-folder := if for-release != "" { "release" } else { "debug" }
 output-folder := "target" / target / output-profile-folder
 output-path := output-folder / output-filename
 
-# which tool to use for compiling
-cargo-bin := if use-auditable != "" {
-    "cargo-auditable auditable"
-} else {
-    cargo
-}
-
 # cargo compile options
 cargo-profile := if for-release != "" { "release" } else { "dev" }
 
@@ -58,14 +53,167 @@ ci-or-no := if ci != "" { "ci" } else { "noci" }
 
 # In release builds in CI, build the std library ourselves so it uses our
 # compile profile, and optimise panic messages out with immediate abort.
-cargo-buildstd := if build-std != "" {
+nightly-buildstd := if build-std != "" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else if target == "x86_64h-apple-darwin" {
     " -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort"
 } else { "" }
 
-# In musl release builds in CI, statically link gcclibs.
-rustc-gcclibs := if (cargo-profile / ci-or-no / target-libc) == "release/ci/musl" {
+# Release builds build std here, on stable rustc with `RUSTC_BOOTSTRAP=1`
+# for `-Z build-std`, so that std gets our release profile (opt-level z,
+# `panic = "abort"`, so no landing pads) instead of the prebuilt std's.
+# Set JUST_PREBUILT_STD to build as before, with the prebuilt std (and on
+# Linux and macOS with unwind tables), e.g. if a new rustc breaks build-std.
+# RUSTC_BOOTSTRAP has two side effects: crates that probe the compiler
+# (proc-macro2, anyhow, thiserror) use unstable APIs, and
+# `cfg(target_feature)` lists unstable target features (on armv7,
+# crypto-bigint then uses 64-bit words).
+#
+# Linux release builds also leave out unwind tables to save size: with
+# `panic = "abort"` nothing unwinds. The prebuilt std keeps them in every
+# function through LTO. Apple targets don't default to unwind tables, so on
+# macOS building std is what removes them. Windows keeps them: its targets
+# require them (SEH, stack walking), and rustc refuses to turn them off.
+#
+# What it costs on Linux and macOS: after a panic, RUST_BACKTRACE shows no
+# frames (the stripped binaries show no names anyway, and std is built
+# without its `backtrace` feature, see below); debuggers still unwind with
+# the `.full` packages' debug info.
+release-buildstd := if nightly-buildstd != "" { ""
+    } else if prebuilt-std != "" { ""
+    } else if (cargo-profile / target-os) =~ "^release/(linux|macos|windows)$" { "true"
+    } else { "" }
+no-unwind-tables := if target-os == "windows" { "" } else { release-buildstd }
+
+# When std is built here, also:
+# - build it with the optimize_for_size feature: smaller, slower code for
+#   sorting and number formatting/parsing. The explicit feature list leaves
+#   out std's default `backtrace` feature on Linux and macOS, so
+#   RUST_BACKTRACE does nothing there. Windows keeps it: its unwind tables
+#   stay anyway, and its symbolizer (dbghelp, which finds names in the
+#   `.full` package's pdb) is part of Windows.
+# - trim paths: std's source paths go back to `/rustc/<hash>/library`
+#   (build-std otherwise embeds the builder's rustup path) and dependencies'
+#   to `/cargo/registry/<hash>/..`, also in compiler diagnostics.
+# JUST_PREBUILT_STD turns these off too.
+std-features := if target-os == "windows" { "backtrace,optimize_for_size" } else { "optimize_for_size" }
+cargo-buildstd := if release-buildstd != "" {
+    " -Z build-std=std,panic_abort -Z build-std-features=" + std-features + " -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
+} else { nightly-buildstd }
+rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
+# Release builds link with rustup's rust-lld (see rust-lld below) instead
+# of zig's linker (cargo-zigbuild), link.exe or Apple's ld, which can't read
+# rustc's bitcode (zig's LLVM is older than rustc's). The C dependencies
+# are compiled to bitcode too, except on aarch64 macOS (see cflags-lld and
+# linker-plugin-lto):
+# - gnu with JUST_GLIBC_SYSROOT (CI sets it to a CentOS 7 glibc 2.17 sysroot,
+#   see .github/scripts/centos7-sysroot.sh).
+# - musl with JUST_USE_CARGO_ZIGBUILD; rustup ships musl's crt objects,
+#   libc.a and libunwind.a (link-self-contained). zig cc still compiles the
+#   C dependencies.
+# - windows, as lld-link (rust-lld -flavor link). clang-cl compiles the C
+#   dependencies instead of cl.exe, and the MSVC libraries are the same as
+#   link.exe's.
+# - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
+#   the link (SDK, libSystem) and compiles the C dependencies.
+# The binaries get smaller, mostly from:
+# - rust-lld optimising rustc's fat-LTO bitcode once more
+#   (`-C linker-plugin-lto`)
+# - LLVM knobs tuned for size for that LTO (lld-mllvm below)
+# - identical code folding (`--icf=safe`; on Windows rustc already passes
+#   `/OPT:REF,ICF`)
+# - on Linux, lld's `-O2` (string tail merging)
+# Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
+# backtrace), like any Rust gnu binary.
+# Gnu needs clang and Windows clang-cl on the build host.
+glibc-sysroot-build := if glibc-sysroot == "" { ""
+    } else if (cargo-profile / target-libc) != "release/gnu" { ""
+    } else if no-unwind-tables == "" {
+        error("JUST_GLIBC_SYSROOT needs the build-std release build without unwind tables: unset JUST_PREBUILT_STD and JUST_BUILD_STD (in CI, also drop the gnu sysroot step and build gnu with cargo-zigbuild again)")
+    } else { "true" }
+musl-lld-build := if (no-unwind-tables / target-libc / use-cargo-zigbuild) =~ "^true/musl/." { "true" } else { "" }
+windows-lld-build := if (release-buildstd / target-os) == "true/windows" { "true" } else { "" }
+macos-lld-build := if (no-unwind-tables / target-os) == "true/macos" { "true" } else { "" }
+lld-build := if (glibc-sysroot-build + musl-lld-build + windows-lld-build + macos-lld-build) != "" { "true" } else { "" }
+
+# zig links x86_64, aarch64 and armv7 musl binaries as static non-PIE
+# executables (ET_EXEC) even though rustc compiles position-independent
+# code, so they never had ASLR. Compile them for that directly: pointers in
+# constant data then need no relocations, and `.data.rel.ro` becomes plain
+# `.rodata`; on x86_64, rust-lld would otherwise link a static PIE. zig
+# links riscv64 as a static PIE, but rustc can't (its riscv64gc musl target
+# has no static-PIE support) and defaults it to dynamic linking, so riscv64
+# now loses ASLR like the others.
+rustc-musl-static := if musl-lld-build != "" { " -C relocation-model=static -C target-feature=+crt-static" } else { "" }
+
+# JUST_GLIBC_RELR, with a glibc 2.36 sysroot (CI: .github/scripts/debian-sysroot.sh),
+# packs relative relocations as RELR (`-z pack-relative-relocs`), which is
+# smaller than the glibc 2.17 build.
+# lld then makes the binary need GLIBC_ABI_DT_RELR, i.e. glibc 2.36, so it
+# ships as a separate `-glibc2.36` package that only binstall versions
+# checking for that pick (see the overrides in crates/bin/Cargo.toml).
+glibc-relr := env_var_or_default("JUST_GLIBC_RELR", "")
+package-suffix := if glibc-relr != "" { "-glibc2.36" } else { "" }
+
+# C dependencies (aws-lc, zstd, liblzma) leave out unwind tables too:
+# nothing unwinds through them, and their `.debug_frame` stays in the debug
+# info. Not on Windows: its x64 and arm64 ABIs require unwind info
+# (`.pdata`/`.xdata`) for SEH and stack walking, for C as for Rust (see
+# no-unwind-tables).
+# A CFLAGS_<target_with_underscores> (and with JUST_GLIBC_SYSROOT or on
+# Windows, CC_<target_with_underscores>) of your own is replaced; CFLAGS and
+# TARGET_CFLAGS still apply.
+# JUST_PREBUILT_STD keeps them.
+#
+# On armv7, also compile everything (std, our crates and the C dependencies)
+# to Thumb-2 instead of A32 instructions, which is much smaller. Every
+# ARMv7-A core runs Thumb-2. `-Zllvm-target-feature` is the replacement for
+# `-C target-feature=+thumb-mode`, which rustc is phasing out (rust#162235);
+# it needs std built with it, so armv7 runs with JUST_FOR_RELEASE but without
+# build-std (check, clippy, unit-tests) fail, and so do build scripts' rustc
+# probes for the target: e.g. num-traits, rustix and thiserror take their
+# fallbacks for newer std APIs (same size). zig cc ignores `-mthumb`, so it
+# gets clang's target feature instead; that doesn't define `__thumb__` /
+# `__thumb2__`, so C code that checks those (e.g. for inline asm) sees A32.
+thumb := if (no-unwind-tables / target) =~ "^true/armv7-" { "true" } else { "" }
+rustc-thumb := if thumb != "" { " -Zllvm-target-feature=+thumb-mode" } else { "" }
+cflags-thumb := if thumb == "" { ""
+    } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
+    } else { " -mthumb" }
+# With rust-lld (see lld-build), C is compiled to bitcode (`-flto`, see
+# linker-plugin-lto), except on aarch64 macOS: Apple's clang marks every C
+# function there to probe the stack by calling `___chkstk_darwin` (in large
+# frames), which LLVM's arm64 backend can't do, so rust-lld's LTO aborts
+# ("Unsupported stack probing method").
+cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
+    } else if musl-lld-build != "" { " -flto"
+    } else if (macos-lld-build / target-arch) == "true/arm64" { " -fno-lto"
+    } else if macos-lld-build != "" { " -flto"
+    } else { "" }
+cflags := if windows-lld-build != "" { "-flto"
+    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld }
+cc := if glibc-sysroot-build != "" { "clang"
+    } else if windows-lld-build != "" { "clang-cl"
+    } else { "" }
+cargo-env := if release-buildstd == "" { "" } else {
+    "env RUSTC_BOOTSTRAP=1 " + (if (no-unwind-tables + windows-lld-build) == "" { "" } else {
+        "CFLAGS_" + replace(target, "-", "_") + "='" + cflags + "' " + (if cc != "" {
+            "CC_" + replace(target, "-", "_") + "=" + cc + " "
+        } else { "" })
+    })
+}
+
+# which tool to use for compiling
+cargo-bin := cargo-env + (if use-auditable != "" {
+    "cargo-auditable auditable"
+} else {
+    cargo
+})
+
+# In musl release builds in CI that rust-lld doesn't link (see lld-build),
+# statically link gcclibs.
+rustc-gcclibs := if musl-lld-build != "" { ""
+} else if (cargo-profile / ci-or-no / target-libc) == "release/ci/musl" {
     if use-cargo-zigbuild != "" { "-C link-arg=-static-libgcc" } else { " -C link-arg=-lgcc -C link-arg=-static-libgcc" }
 } else { "" }
 
@@ -73,7 +221,13 @@ rustc-gcclibs := if (cargo-profile / ci-or-no / target-libc) == "release/ci/musl
 cargo-no-default-features := if default-features == "false" { " --no-default-features"
     } else if default-features == "true" { ""
     } else if (cargo-profile / ci-or-no) == "dev/ci" { " --no-default-features"
+    } else if (cargo-profile / ci-or-no) == "release/ci" { " --no-default-features"
     } else { "" }
+
+# macOS and Windows releases resolve names with the OS resolver (`--dns system`),
+# which, unlike hickory-dns, uses the OS DNS cache, the OS encrypted DNS and VPN /
+# per-domain DNS rules.
+trust-dns-feature := if target-os =~ "^(macos|windows)$" { "" } else { "trust-dns," }
 
 support-pkg-config := if target == target-host {
     if target-os == "linux" { "true" } else { "" }
@@ -82,7 +236,7 @@ support-pkg-config := if target == target-host {
 h3-features := if enable-h3 != "" { ",http3" } else { "" }
 cargo-features := trim_end_match(if override-features != "" { override-features + h3-features
     } else if (cargo-profile / ci-or-no) == "dev/ci" { "git,rustls,fancy-with-backtrace,zstd-thin,log_max_level_debug,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + (if support-pkg-config != "" { ",pkg-config" } else { "" }) + h3-features + extra-features
-    } else if (cargo-profile / ci-or-no) == "release/ci" { "git,static,rustls,trust-dns,fancy-no-backtrace,zstd-thin,log_release_max_level_debug,cross-lang-fat-lto,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + h3-features + extra-features
+    } else if (cargo-profile / ci-or-no) == "release/ci" { "git,static,rustls," + trust-dns-feature + "fancy-no-backtrace,zstd-thin,log_release_max_level_debug,cross-lang-fat-lto,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + h3-features + extra-features
     } else if extra-features != "" { extra-features + h3-features
     } else if enable-h3 != "" { "http3"
     } else { ""
@@ -106,49 +260,118 @@ cargo-debuginfo := if for-release == "" { ""
 # **DISABLED because it's buggy**
 rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 
-# Use rust-lld that is bundled with rustup to speedup linking
-# and support for icf=safe.
-#
-# -Zgcc-ld=lld uses the rust-lld that is bundled with rustup.
-#
-# TODO: There is ongoing effort to stabilise this and we will need to update
-# this once it is merged.
-# https://github.com/rust-lang/compiler-team/issues/510
-#
-# If cargo-zigbuild is used, then it will provide the lld linker.
-# This option is disabled on windows since it not supported.
-rust-lld := "" #if use-cargo-zigbuild != "" {
-#""
-#} else {
-#" -C link-arg=-fuse-ld=lld"
-#}
-
-# ICF: link-time identical code folding
-#
-# On windows it works out of the box.
-rustc-icf := if for-release != "" {
-    if target-os == "windows" {
-        " -C link-arg=-Wl,--icf=safe"
-     } else if target-os == "linux" {
-        ""
-     } else {
-        ""
-    }
+# LLVM options that make release binaries smaller, tuned with full
+# x86_64-unknown-linux-gnu builds:
+# - apply-ext-tsp-for-size: size-aware basic block layout
+# - disable-machine-licm: don't hoist loop-invariant machine code
+# - disable-lsr: no loop strength reduction
+# - tail-merge-size=2: merge shorter common tails
+# - min-jump-table-entries=6: no jump tables for small switches. AArch64
+#   and RISC-V ignore it and read their own option.
+# All of them are codegen options, so they go wherever codegen runs. With
+# linker-plugin-lto (the rust-lld builds), rustc only emits bitcode and
+# rust-lld's LTO does the codegen, so they go to rust-lld through lld-mllvm,
+# which sets min-jump-table-entries per architecture, and not to rustc.
+# Otherwise they go to rustc. Each rustc process applies
+# them to every crate, including those built at opt-level 3 for speed
+# (zlib-rs, miniz_oxide); their inflate speed on x86_64 stayed the same.
+# In rustc's own LTO, lowering the inliner thresholds made the binary bigger.
+# Re-check the options on LLVM upgrades: an unknown option fails the build at
+# cargo's first rustc call, and an option can also silently stop doing
+# anything.
+llvm-codegen-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2"
+min-jump-table-entries := if target =~ "^aarch64" {
+    "-aarch64-min-jump-table-entries"
+} else if target =~ "^riscv" {
+    "-riscv-min-jump-table-entries"
 } else {
-    ""
+    "-min-jump-table-entries"
 }
+llvm-size-opts := llvm-codegen-size-opts + " " + min-jump-table-entries + "=6"
 
-# Only enable linker-plugin-lto for release
-# Also disable this on windows since it uses msvc.
+# Link with rustup's rust-lld (see lld-build): its LLVM is rustc's, so it can
+# read rustc's bitcode (linker-plugin-lto below). Musl runs it directly, with
+# rustup's crt objects and libc (`link-self-contained=yes`). Gnu needs the
+# sysroot's glibc and crt objects, so clang drives the link there (and
+# compiles the C dependencies, see linker-plugin-lto). Windows runs it as lld-link, which takes only
+# the `-mllvm` knobs below (rustc already passes `/OPT:REF,ICF`). macOS runs
+# it as ld64.lld under cc, through .github/scripts/macos-linker.sh (see
+# there), with ICF and the `-mllvm` knobs.
 #
-# Temporarily disable this on linux due to mismatch llvm version
-# } else if target-os == "linux" {
-#     "-C linker-plugin-lto "
-linker-plugin-lto := if for-release == "" {
-    ""
+# The `-mllvm` knobs apply to rust-lld's LTO: the codegen options of
+# llvm-size-opts (above), a lower inline call penalty, which makes
+# rust-lld's LTO smaller (unlike rustc's own), and less loop alignment.
+# The rest was tuned per architecture on its musl build (macOS and Windows
+# x86_64 use the x86_64 set):
+# - inline-threshold: how much the inliner may grow the code
+# - min-jump-table-entries: see llvm-size-opts
+# - jump-threading-threshold=10: duplicate fewer blocks to thread jumps
+# - enable-global-merge-func: turn functions that differ only in constants
+#   into thunks around copies that take the constants as parameters; lld's
+#   ICF then folds the identical copies. Without ICF (32-bit Arm, see
+#   lld-icf) the binary gets bigger, so armv7 uses enable-merge-functions,
+#   which merges only identical functions, instead.
+# - enable-misched=false: no machine instruction scheduling before register
+#   allocation, so the code keeps a more regular order that compresses
+#   better. Wide out-of-order cores reorder anyway, but in-order cores
+#   (Cortex-A53/A55, the SiFive U74 of most RISC-V boards) lose speed in
+#   hot loops, the C dependencies' included (zstd and xz decoding are in
+#   rust-lld's LTO too): llvm-mca's static estimate for the hot decode
+#   loops is clearly slower on both, not measured on hardware.
+# - x86-br-merging-base-cost=0: merge fewer conditions into one branch.
+# - vectorize-slp=false: no SLP vectorizer, which rustc doesn't run at
+#   opt-level z either. In rust-lld's LTO for x86_64 macOS it produced
+#   invalid IR with a higher inline threshold (LLVM 23), failing the link.
+lld-mllvm := llvm-codegen-size-opts + " -inline-call-penalty=10 -align-loops=1" + (if target =~ "^aarch64" {
+    " -inline-threshold=10 " + min-jump-table-entries + "=6 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
+} else if target =~ "^x86_64" {
+    " -inline-threshold=15 " + min-jump-table-entries + "=13 -jump-threading-threshold=10 -enable-global-merge-func -x86-br-merging-base-cost=0 -vectorize-slp=false"
+} else if target =~ "^riscv" {
+    " -inline-threshold=15 " + min-jump-table-entries + "=10 -enable-global-merge-func -enable-misched=false"
 } else {
-    ""
-}
+    " -inline-threshold=10 " + min-jump-table-entries + "=6 -enable-merge-functions"
+})
+# rustc tells rust-lld's LTO the CPU but not the target's features; on
+# riscv64gc that prints a "Hard-float 'd' ABI" warning, and functions LTO
+# creates without features could get the soft-float ABI.
+# (Gnu passes lld-args through clang's `-Wl,`, which splits them at commas,
+# and has no riscv64 sysroot, so this is musl only.)
+lld-mattr := if (musl-lld-build / target) =~ "^true/riscv64gc-" { " -plugin-opt=-mattr=+m,+a,+f,+d,+c,+zicsr,+zifencei" } else { "" }
+# No ICF on 32-bit Arm (or x86): their relocations are REL (the addend sits
+# in the instruction or data word), which LLD 23's ICF ignores when the
+# target is in a mergeable section (llvm/llvm-project#32772, #138764). It
+# then folds code and data that refer to different constants, e.g. two
+# `type_id`s, which made clap abort in an armv7 musl build with many LTO
+# objects. Fixed in LLD 24 (llvm/llvm-project#249038): re-enable ICF there
+# once rustup's rust-lld has it.
+lld-icf := if target =~ "^(arm|thumb|i[3-6]86)" { "" } else { "--icf=safe " }
+lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+rust-lld := if glibc-sysroot-build != "" {
+    " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
+        + (if glibc-relr != "" { " -C link-arg=-Wl,-z,pack-relative-relocs" } else { "" })
+        + replace_regex(" " + lld-args, " ", " -C link-arg=-Wl,")
+} else if musl-lld-build != "" {
+    " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
+} else if macos-lld-build != "" {
+    " -C linker=" + justfile_directory() / ".github/scripts/macos-linker.sh" + " -C link-arg=-Wl,--icf=safe" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
+} else if windows-lld-build != "" {
+    " -C linker=rust-lld -C linker-flavor=lld-link" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-mllvm:-")
+} else { "" }
+
+# rustc emits its fat-LTO module as bitcode, and rust-lld optimises it once
+# more before codegen, together with the C dependencies' bitcode (cflags has
+# `-flto`, which merges them into that module; cc-rs alone would pick
+# `-flto=thin`). That needs the C compiler's LLVM major version to be no
+# newer than rustc's, or rust-lld can't read the C bitcode and the link
+# fails; then pin the C compiler (zig comes from zigbuild-requirements.txt)
+# or set `-fno-lto` for that target in cflags-lld.
+linker-plugin-lto := if lld-build != "" { " -C linker-plugin-lto" } else { "" }
+
+# llvm-size-opts for rustc's codegen; with linker-plugin-lto rust-lld does
+# the codegen and gets them through lld-mllvm instead.
+rustc-llvm-args := if for-release == "" { ""
+    } else if linker-plugin-lto != "" { ""
+    } else { replace_regex(" " + llvm-size-opts, " -", " -C llvm-args=-") }
 
 target-glibc-ver-postfix := if glibc-version != "" {
     if use-cargo-zigbuild != "" {
@@ -160,7 +383,7 @@ target-glibc-ver-postfix := if glibc-version != "" {
     ""
 }
 
-toolchain-name := if cargo-buildstd != "" { "nightly" } else { "stable" }
+toolchain-name := if nightly-buildstd != "" { "nightly" } else { "stable" }
 cargo-nightly-args := if toolchain-name == "nightly" {
     " -Zprofile-hint-mostly-unused"
 } else {
@@ -169,7 +392,7 @@ cargo-nightly-args := if toolchain-name == "nightly" {
 
 cargo-check-args := (" --target ") + (target) + (target-glibc-ver-postfix) + (cargo-buildstd) + (if extra-build-args != "" { " " + extra-build-args } else { "" })
 cargo-build-args := (if for-release != "" { " --release" } else { "" }) + cargo-nightly-args + (cargo-check-args) + (cargo-no-default-features) + (if cargo-features != "" { " --features " + cargo-features } else { "" }) + (if timings != "" { " --timings" } else { "" }) + cargo-debuginfo
-export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-icf) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
+export RUSTFLAGS := (linker-plugin-lto) + (rustc-gcclibs) + (rustc-miropt) + (rust-lld) + (rustc-unwind-tables) + (rustc-thumb) + (rustc-musl-static) + (rustc-llvm-args) + (if enable-h3 != "" { " --cfg reqwest_unstable" } else { "" })
 
 
 # libblocksruntime-dev provides compiler-rt
@@ -201,13 +424,14 @@ print-rustflags:
     @echo "$RUSTFLAGS"
 
 build: print-env
+    {{ if glibc-relr != "" { if glibc-sysroot-build == "" { error("JUST_GLIBC_RELR needs a Linux gnu release build with JUST_GLIBC_SYSROOT") } else { "" } } else { "" } }}
     {{cargo-bin}} build {{cargo-build-args}}
 
 check: print-env
     {{cargo-bin}} check {{cargo-build-args}} --profile check-only
     {{cargo-bin}} check -p binstalk-downloader --no-default-features --profile check-only
     {{cargo-bin}} check -p cargo-binstall --no-default-features --features rustls {{cargo-check-args}} --profile check-only
-    cargo-hack hack check -p binstalk-downloader \
+    {{cargo-env}}cargo-hack hack check -p binstalk-downloader \
         --feature-powerset \
         --include-features default,json \
         --profile check-only \
@@ -221,8 +445,17 @@ get-output file outdir=".":
 get-binary outdir=".": (get-output output-filename outdir)
     -chmod +x {{ outdir / output-filename }}
 
+# The binary under test detects its host with `$CARGO -vV` first, which
+# answers for the machine running the tests. Linux targets of another
+# architecture run emulated: use cargo-zigbuild there, whose `-vV` fails, so
+# that detection falls back to what the emulated binary sees, and which can
+# cross-compile for the tests that install from source.
+e2e-cargo := if target-os != "linux" { cargo
+    } else if replace_regex(target, "-.*", "") == replace_regex(target-host, "-.*", "") { cargo
+    } else { "cargo-zigbuild" }
+
 e2e-test file *arguments:
-    bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
+    CARGO={{e2e-cargo}} bash e2e-tests/run_tests.sh {{file}} {{output-path}} {{arguments}}
 
 e2e-test-live: (e2e-test "live")
 e2e-test-subcrate: (e2e-test "subcrate")
@@ -313,7 +546,7 @@ update-help-md: print-env
 # Regenerate the `<!-- BEGIN generated:... -->` sections of SUPPORT.md from the
 # crates' source, through binstalk-fetchers' `support_md` test.
 update-support-md: print-env
-    UPDATE_DOCS=1 cargo test -p binstalk-fetchers --lib support_md
+    BINSTALL_UPDATE_DOCS=1 cargo test -p binstalk-fetchers --lib support_md
 
 # Regenerate the README download table from release-packages.yml.
 update-readme-download-table:
@@ -365,6 +598,10 @@ split-debuginfo bin:
 package-prepare: build package-dir
     just get-binary packages/prep
     just get-output cargo-binstall.dSYM packages/prep
+    # The dSYM must hold the Rust code's line tables, not only the C
+    # dependencies' (dsymutil succeeds either way, e.g. if it can't find
+    # ld64.lld's LTO objects; see .github/scripts/macos-linker.sh).
+    dwarfdump --debug-line packages/prep/cargo-binstall.dSYM | grep '\.rs"' >/dev/null
 
     just get-output detect-wasi{{output-ext}} packages/prep
     just get-output detect-wasi.dSYM packages/prep
@@ -417,14 +654,22 @@ lipo-prepare: package-dir
     rm -rf packages/prep/{arm64,x64}
 
 
+# The plain packages, which installs and self-upgrades download, are
+# compressed harder than `gzip -9`/`zip -9`, for smaller downloads: zopfli
+# (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
+# for the macOS zips. Both are still plain gzip/zip that every tool reads.
+# The .full packages, which carry the large debug files, keep -9. Locally,
+# this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
 [linux]
 package: package-prepare
-    cd packages/prep && tar cv {{output-filename}} | gzip -9 > "../cargo-binstall-{{target}}.tgz"
-    cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}.full.tgz"
+    cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}{{package-suffix}}.tgz"
+    tar tvzf "packages/cargo-binstall-{{target}}{{package-suffix}}.tgz" | grep -q '^-rwx'
+    cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}{{package-suffix}}.full.tgz"
 
 [macos]
 package: package-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-{{target}}.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.full.zip" *
 
 [windows]
@@ -434,7 +679,8 @@ package: package-prepare
 
 [macos]
 package-lipo: lipo-prepare
-    cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # assuming x64 and arm64 packages are already built, extract and lipo them
@@ -457,7 +703,8 @@ repackage-lipo: package-dir
     ./packages/prep/{{output-filename}} -vV
 
     rm -rf packages/prep/{arm64,x64}
-    cd packages/prep && zip -9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
+    unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
 # Merge the per-arch dSYM bundles of an extracted .full package into a

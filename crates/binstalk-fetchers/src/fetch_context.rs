@@ -13,11 +13,9 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     hash::Hash,
-    path::Path,
     sync::{Arc, RwLock},
 };
 
-use binstalk_downloader::download::ExtractedFiles;
 use binstalk_git_repo_api::{
     gh_api_client::{GhRelease, ReleaseArtifacts, ReleaseAssetsPage},
     git_refs::RepoTags,
@@ -32,7 +30,9 @@ use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
 };
 
-use crate::{Extracted, FetchError, RepoInfo};
+use crate::{Extracted, RepoInfo};
+#[cfg(test)]
+use binstalk_types::errors::FrameExt;
 
 /// Shared by the fetchers of all crates resolved together, through
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
@@ -124,30 +124,12 @@ impl FetchContext {
         self.asset_lists.get(listing)
     }
 
-    /// Extract the package `id` with `extract`, unless it was
-    /// extracted for another crate already, or is being extracted: then
-    /// that one is returned once ready.
-    ///
-    /// If extracting it for another crate failed, it is tried again. See
-    /// [`Extracted::extract_to`] for where it is extracted to.
-    pub(crate) async fn extract_once<F>(
-        &self,
-        id: PackageId,
-        dst: &Path,
-        extract: F,
-    ) -> Result<Arc<Extracted>, FetchError>
-    where
-        F: AsyncFnOnce(&Path) -> Result<ExtractedFiles, FetchError>,
-    {
-        self.packages
-            .get(&id)
-            .get_or_try_init(async || {
-                Extracted::extract_to(self, dst, extract)
-                    .await
-                    .map(Arc::new)
-            })
-            .await
-            .cloned()
+    /// Where the package `id` is kept once extracted, so that it is
+    /// extracted once for every crate in it: the first to get here extracts
+    /// it, see [`Extracted::extract_to`], and the others wait for that one.
+    /// If extracting it for one crate fails, the next tries again.
+    pub(crate) fn package(&self, id: &PackageId) -> Arc<OnceCell<Arc<Extracted>>> {
+        self.packages.get(id)
     }
 
     #[cfg(test)]
@@ -173,7 +155,7 @@ impl FetchContext {
     }
 }
 
-/// What [`FetchContext::extract_once`] extracts: two packages with the same id
+/// What [`FetchContext::package`] keeps packages by: two packages with the same id
 /// extract to the same files, and only after the same verification, so a
 /// package checked against a signing key isn't given to a crate that would
 /// check it against another key or not at all.
@@ -261,6 +243,25 @@ impl<K: Eq + Hash, V: Default> Cells<K, V> {
 mod test {
     use super::*;
 
+    use std::path::Path;
+
+    use binstalk_downloader::download::ExtractedFiles;
+    use binstalk_types::errors::Result;
+    use futures_util::TryFutureExt;
+
+    async fn extract_once(
+        context: &FetchContext,
+        id: PackageId,
+        dst: &Path,
+        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles>,
+    ) -> Result<Arc<Extracted>> {
+        context
+            .package(&id)
+            .get_or_try_init(|| Extracted::extract_to(context, dst, extract).map_ok(Arc::new))
+            .await
+            .cloned()
+    }
+
     #[test]
     fn test_tags_failed() {
         let mut tags = Tags::default();
@@ -290,22 +291,22 @@ mod test {
             .build()
             .unwrap();
         rt.block_on(async {
-            let err = context
-                .extract_once(id.clone(), &dst, async |dir| {
-                    std::fs::create_dir(dir).unwrap();
-                    std::fs::write(dir.join("partial"), b"x").unwrap();
-                    Err(FetchError::MissingSignature)
-                })
-                .await
-                .unwrap_err();
-            assert!(matches!(err, FetchError::MissingSignature), "{err:?}");
+            let err = extract_once(&context, id.clone(), &dst, async |dir| {
+                std::fs::create_dir(dir).unwrap();
+                std::fs::write(dir.join("partial"), b"x").unwrap();
+                Err(crate::missing_signature())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), "No signature present", "{err:?}");
 
             // Not cached: the next crate tries again.
-            let err = context
-                .extract_once(id, &dst, async |_| Err(FetchError::InvalidSignature))
-                .await
-                .unwrap_err();
-            assert!(matches!(err, FetchError::InvalidSignature), "{err:?}");
+            let err = extract_once(&context, id, &dst, async |_| {
+                Err(crate::invalid_signature(&"test"))
+            })
+            .await
+            .unwrap_err();
+            assert!(err.contains::<crate::InvalidSignature>(), "{err:?}");
         });
         // Waits for the removals on the blocking pool.
         drop(rt);
@@ -330,13 +331,12 @@ mod test {
                     signing: None,
                     github_attestations: GithubAttestations::No,
                 };
-                context
-                    .extract_once(id, &dst, async |dir| {
-                        std::fs::create_dir(dir).unwrap();
-                        tx.send(()).unwrap();
-                        std::future::pending().await
-                    })
-                    .await
+                extract_once(&context, id, &dst, async |dir| {
+                    std::fs::create_dir(dir).unwrap();
+                    tx.send(()).unwrap();
+                    std::future::pending().await
+                })
+                .await
             });
             rx.await.unwrap();
             task.abort();

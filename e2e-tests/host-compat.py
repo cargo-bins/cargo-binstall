@@ -15,7 +15,16 @@ import subprocess
 import sys
 import tempfile
 
-from lib.e2e import HttpsServer, binstall, write_tar
+from lib.e2e import HttpsServer, binstall, build_target, write_tar
+
+# The fixtures are binaries of this host's architecture, which cargo-binstall
+# only checks when it is built for that architecture too, and not when it runs
+# through an emulator such as qemu-user.
+arch = platform.machine()
+binstall_target = build_target()
+if not binstall_target.startswith(f"{arch}-"):
+    print(f"cargo-binstall is built for {binstall_target}, not for this {arch} host, skipping")
+    sys.exit(0)
 
 true_bin = os.path.realpath(shutil.which("true"))
 with open(true_bin, "rb") as f:
@@ -52,7 +61,6 @@ def installed_data(root):
         return f.read()
 
 
-arch = platform.machine()
 gnu = f"{arch}-unknown-linux-gnu"
 musl = f"{arch}-unknown-linux-musl"
 

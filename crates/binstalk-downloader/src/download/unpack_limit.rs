@@ -20,7 +20,9 @@
 
 use std::io::{self, Write};
 
-use super::DownloadError;
+use binstalk_types::errors::IntoIo;
+
+use super::UnpackLimitExceeded;
 
 /// How many bytes extracting a download may write to disk, plus what it keeps
 /// in memory of the package's layout.
@@ -77,7 +79,7 @@ impl UnpackBudget {
     }
 
     fn exceeded(&self) -> io::Error {
-        io::Error::other(DownloadError::UnpackLimitExceeded { limit: self.limit })
+        UnpackLimitExceeded { limit: self.limit }.into_io()
     }
 }
 
@@ -108,20 +110,17 @@ impl<W: Write> Write for LimitedWriter<'_, W> {
     }
 }
 
-impl<W> LimitedWriter<'_, W> {
-    pub(crate) fn into_inner(self) -> W {
-        self.inner
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use binstalk_types::errors::{FrameExt, IntoExn};
+
     use super::*;
 
     fn limit_of(err: io::Error) -> u64 {
-        match err.downcast::<DownloadError>() {
-            Ok(DownloadError::UnpackLimitExceeded { limit }) => limit,
-            other => panic!("unexpected error {other:?}"),
+        let err = err.into_exn();
+        match err.find::<UnpackLimitExceeded>() {
+            Some(&UnpackLimitExceeded { limit }) => limit,
+            None => panic!("unexpected error {err:?}"),
         }
     }
 

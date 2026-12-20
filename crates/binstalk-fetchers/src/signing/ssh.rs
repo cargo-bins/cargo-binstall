@@ -1,19 +1,25 @@
 //! [sshsig] signatures, as made by `ssh-keygen -Y sign -n file`, verified
-//! with [`ssh_key`].
+//! with aws-lc; [`ssh_key`] only parses them.
 //!
 //! [sshsig]: https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig
 
-use binstalk_downloader::download::DataVerifier;
-use bytes::Bytes;
-use signature::Verifier;
-use ssh_key::{
-    EcdsaCurve, HashAlg, PublicKey, Signature, SshSig,
-    public::{KeyData, RsaPublicKey},
-    sha2::{Sha256, Sha512, digest::DynDigest},
+use aws_lc_rs::{
+    digest,
+    signature::{
+        ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, ECDSA_P521_SHA512_FIXED, ED25519,
+        ML_DSA_44, ParsedPublicKey, PqdsaVerifier, RSA_PKCS1_2048_8192_SHA256,
+        RSA_PKCS1_2048_8192_SHA512, RsaPublicKeyComponents, UnparsedPublicKey,
+    },
 };
-use tracing::{error, trace};
+use ssh_key::{
+    Algorithm, EcdsaCurve, HashAlg, PublicKey, Signature, SshSig,
+    encoding::Decoder,
+    public::{KeyData, RsaPublicKey},
+};
+use tracing::trace;
 
-use crate::FetchError;
+use super::{Verified, hashing::Hashing, weak_key::WeakKey};
+use binstalk_types::errors::Result;
 
 /// The namespace binstall accepts. `ssh-keygen` documents `file` as the
 /// namespace for signing files, and checking it stops a signature made for
@@ -27,38 +33,39 @@ pub struct SshVerifier {
 }
 
 impl SshVerifier {
-    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self, FetchError> {
+    pub fn new(pubkey: &str, signature: &[u8]) -> Result<Self> {
         trace!(key=?pubkey, "parsing ssh public key");
         let key = PublicKey::from_openssh(pubkey.trim()).map_err(|err| {
-            error!("Package public key is not a valid OpenSSH public key: {err}");
-            FetchError::InvalidSignature
+            crate::invalid_signature(&format_args!(
+                "Package public key is not a valid OpenSSH public key: {err}"
+            ))
         })?;
 
         trace!(?signature, "parsing ssh signature");
         let pem = rewrap(signature);
         let signature = SshSig::from_pem(pem.as_deref().unwrap_or(signature)).map_err(|err| {
-            error!("Signature file is not a valid SSH signature: {err}");
-            FetchError::InvalidSignature
+            crate::invalid_signature(&format_args!(
+                "Signature file is not a valid SSH signature: {err}"
+            ))
         })?;
 
         if signature.public_key() != key.key_data() {
-            error!("Signature was made by a different SSH key than the package's public key");
-            return Err(FetchError::InvalidSignature);
+            return Err(crate::invalid_signature(
+                &"Signature was made by a different SSH key than the package's public key",
+            ));
         }
         if signature.namespace() != NAMESPACE {
-            error!(
+            return Err(crate::invalid_signature(&format_args!(
                 "Signature has namespace {:?}, expected \"file\" (`ssh-keygen -Y sign -n file`)",
                 signature.namespace()
-            );
-            return Err(FetchError::InvalidSignature);
+            )));
         }
 
         if !matches!(signature.hash_alg(), HashAlg::Sha256 | HashAlg::Sha512) {
-            error!(
+            return Err(crate::invalid_signature(&format_args!(
                 "Signature uses unsupported hash algorithm {}",
                 signature.hash_alg()
-            );
-            return Err(FetchError::InvalidSignature);
+            )));
         }
 
         let mut sig = signature.signature().clone();
@@ -66,23 +73,34 @@ impl SshVerifier {
             KeyData::Ed25519(_) | KeyData::Ecdsa(_) | KeyData::MlDsa44Ed25519(_) => (),
             KeyData::Rsa(rsa) => {
                 let bits = rsa_bits(rsa);
-                // The `rsa` crate verifies keys of at most 8192 bits.
+                // aws-lc verifies keys of 2048 to 8192 bits.
                 if !(2048..=8192).contains(&bits) {
-                    error!("RSA key has {bits} bits, only 2048 to 8192 are supported");
-                    return Err(FetchError::InvalidSignature);
+                    return Err(crate::invalid_signature(&format_args!(
+                        "RSA key has {bits} bits, only 2048 to 8192 are supported"
+                    )));
+                }
+                if sig.algorithm() == (Algorithm::Rsa { hash: None }) {
+                    return Err(crate::invalid_signature(
+                        &"ssh-rsa (SHA-1) signatures are not supported",
+                    ));
                 }
                 // Like OpenSSH, left-pad a signature shorter than the modulus.
                 let (len, data) = (bits.div_ceil(8), sig.as_bytes());
                 if data.len() < len {
                     let mut padded = vec![0; len - data.len()];
                     padded.extend_from_slice(data);
-                    sig = Signature::new(sig.algorithm(), padded)
-                        .map_err(|_| FetchError::InvalidSignature)?;
+                    sig = Signature::new(sig.algorithm(), padded).map_err(|err| {
+                        crate::invalid_signature(&format_args!(
+                            "Signature file is not a valid SSH signature: {err}"
+                        ))
+                    })?;
                 }
             }
             _ => {
-                error!("Unsupported SSH key type {}", key.algorithm());
-                return Err(FetchError::InvalidSignature);
+                return Err(crate::invalid_signature(&format_args!(
+                    "Unsupported SSH key type {}",
+                    key.algorithm()
+                )));
             }
         }
 
@@ -93,22 +111,23 @@ impl SshVerifier {
         })
     }
 
-    pub fn data_verifier(&self) -> Box<dyn DataVerifier + '_> {
-        let hasher: Box<dyn DynDigest + Send + Sync> = match self.hash_alg {
-            HashAlg::Sha256 => Box::new(Sha256::default()),
+    pub fn data_verifier(&self) -> SshDataVerifier<'_> {
+        let algorithm = match self.hash_alg {
+            HashAlg::Sha256 => &digest::SHA256,
             // `new` only accepts SHA-256 and SHA-512.
-            _ => Box::new(Sha512::default()),
+            _ => &digest::SHA512,
         };
-        Box::new(SshDataVerifier {
-            verifier: self,
-            hasher: Some(hasher),
-        })
+        Hashing::new(self, algorithm)
     }
 
     /// What is weak about the key, if anything, and what to use instead.
     pub fn weak_key(&self) -> Option<String> {
-        weak_key(self.key.key_data())
-            .map(|weak| format!("{weak} key; a P-384, P-521 or post-quantum key is recommended"))
+        weak_key(self.key.key_data()).map(|weak| {
+            weak.warning(
+                self.key.fingerprint(HashAlg::Sha256),
+                "a P-384, P-521 or post-quantum",
+            )
+        })
     }
 
     pub fn info(&self) -> String {
@@ -120,7 +139,7 @@ impl SshVerifier {
     }
 
     /// Verify the signature over the message whose hash is `message_hash`.
-    fn verify(&self, message_hash: &[u8]) -> bool {
+    fn verify(&self, message_hash: &[u8]) -> Result<()> {
         // What sshsig signs: the magic, then namespace, reserved (signed
         // empty whatever the signature holds, as OpenSSH does), hash
         // algorithm and message hash as SSH strings.
@@ -135,12 +154,93 @@ impl SshVerifier {
             signed.extend_from_slice(field);
         }
 
-        let result = self.key.key_data().verify(&signed, &self.signature);
-        if let Err(err) = &result {
-            error!("SSH signature does not match the package: {err}");
-        }
-        result.is_ok()
+        verify(self.key.key_data(), &signed, &self.signature)
+            .ok_or_else(|| crate::invalid_signature(&"SSH signature does not match the package"))
     }
+}
+
+/// Verifies with aws-lc: `ssh-key` only parses, so that LTO drops its
+/// RustCrypto verifiers.
+fn verify(key: &KeyData, message: &[u8], signature: &Signature) -> Option<()> {
+    let sig = signature.as_bytes();
+    match (key, signature.algorithm()) {
+        (KeyData::Ed25519(key), Algorithm::Ed25519) => {
+            UnparsedPublicKey::new(&ED25519, key.as_ref())
+                .verify(message, sig)
+                .ok()
+        }
+        (KeyData::Ecdsa(key), Algorithm::Ecdsa { curve }) if curve == key.curve() => {
+            // `r` and `s` as mpints, which aws-lc takes padded to the
+            // curve's size.
+            let (algorithm, size) = match curve {
+                EcdsaCurve::NistP256 => (&ECDSA_P256_SHA256_FIXED, 32),
+                EcdsaCurve::NistP384 => (&ECDSA_P384_SHA384_FIXED, 48),
+                EcdsaCurve::NistP521 => (&ECDSA_P521_SHA512_FIXED, 66),
+            };
+            // Room for the largest, P-521.
+            let mut fixed = [0; 2 * 66];
+            let fixed = &mut fixed[..2 * size];
+            let mut reader = Decoder::from_bytes(sig).ok()?;
+            for int in fixed.chunks_exact_mut(size) {
+                reader.read_mpint_bytes(int).ok()?;
+            }
+            reader.finish(()).ok()?;
+            UnparsedPublicKey::new(algorithm, key.as_sec1_bytes())
+                .verify(message, fixed)
+                .ok()
+        }
+        (KeyData::Rsa(key), Algorithm::Rsa { hash }) => {
+            let params = match hash? {
+                HashAlg::Sha256 => &RSA_PKCS1_2048_8192_SHA256,
+                HashAlg::Sha512 => &RSA_PKCS1_2048_8192_SHA512,
+                _ => return None,
+            };
+            let (n, e) = (key.n().as_bytes(), key.e().as_bytes());
+            RsaPublicKeyComponents { n, e }
+                .verify(params, message, sig)
+                .ok()
+        }
+        (KeyData::MlDsa44Ed25519(key), Algorithm::MlDsa44Ed25519) => {
+            verify_mldsa44_ed25519(&key.to_bytes(), message, sig)
+        }
+        _ => None,
+    }
+}
+
+/// ML-DSA-44 key and signature sizes, from FIPS 204.
+const MLDSA44_KEY: usize = 1312;
+const MLDSA44_SIGNATURE: usize = 2420;
+
+/// Both halves of the hybrid must verify, each over the same message
+/// representative `M'`, as [draft-ietf-sshm-composite-sigs] specifies:
+///
+/// ```text
+/// M' = "CompositeAlgorithmSignatures2025" || label || 0 || SHA-512(message)
+/// ```
+///
+/// where the 0 is the length of the empty context SSH uses. ML-DSA-44 also
+/// takes the label as its FIPS 204 context.
+///
+/// [draft-ietf-sshm-composite-sigs]: https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-01.html
+fn verify_mldsa44_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> Option<()> {
+    const LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+    let representative = [
+        &b"CompositeAlgorithmSignatures2025"[..],
+        LABEL,
+        &[0],
+        digest::digest(&digest::SHA512, message).as_ref(),
+    ]
+    .concat();
+    let (mldsa_key, ed25519_key) = key.split_at_checked(MLDSA44_KEY)?;
+    let (mldsa_sig, ed25519_sig) = signature.split_at_checked(MLDSA44_SIGNATURE)?;
+    let mldsa_key = ParsedPublicKey::new(&ML_DSA_44, mldsa_key).ok()?;
+    PqdsaVerifier::new(&mldsa_key)
+        .ok()?
+        .verify_with_context(&representative, LABEL, mldsa_sig)
+        .ok()?;
+    UnparsedPublicKey::new(&ED25519, ed25519_key)
+        .verify(&representative, ed25519_sig)
+        .ok()
 }
 
 /// OpenSSH reads any line wrapping, `ssh-key` only the 70 columns that
@@ -172,36 +272,27 @@ fn rsa_bits(rsa: &RsaPublicKey) -> usize {
     }
 }
 
-/// What `key` is, if it is an Ed25519, P-256 or under 3072-bit RSA key: such
-/// keys are accepted with a warning.
-fn weak_key(key: &KeyData) -> Option<String> {
+/// What is weak about `key`, if anything: such keys are accepted with a
+/// warning.
+fn weak_key(key: &KeyData) -> Option<WeakKey> {
     match key {
-        KeyData::Ed25519(_) => Some("an Ed25519".into()),
-        KeyData::Ecdsa(ecdsa) => (ecdsa.curve() == EcdsaCurve::NistP256).then(|| "a P-256".into()),
-        KeyData::Rsa(rsa) => {
-            let bits = rsa_bits(rsa);
-            (bits < 3072).then(|| format!("a {bits}-bit RSA"))
-        }
+        KeyData::Ed25519(_) => Some(WeakKey::Ed25519),
+        KeyData::Ecdsa(ecdsa) => (ecdsa.curve() == EcdsaCurve::NistP256).then_some(WeakKey::P256),
+        KeyData::Rsa(rsa) => WeakKey::rsa(rsa_bits(rsa)),
         _ => None,
     }
 }
 
-struct SshDataVerifier<'a> {
-    verifier: &'a SshVerifier,
-    hasher: Option<Box<dyn DynDigest + Send + Sync>>,
-}
+pub type SshDataVerifier<'a> = Hashing<'a, SshVerifier>;
 
-impl DataVerifier for SshDataVerifier<'_> {
-    fn update(&mut self, data: &Bytes) {
-        if let Some(hasher) = &mut self.hasher {
-            hasher.update(data);
-        }
-    }
-
-    fn validate(&mut self) -> bool {
-        self.hasher
-            .take()
-            .is_some_and(|hasher| self.verifier.verify(&hasher.finalize()))
+impl SshDataVerifier<'_> {
+    pub fn finish(self) -> Result<Verified> {
+        let (verifier, digest) = self.into_parts();
+        verifier.verify(digest.as_ref())?;
+        Ok(Verified {
+            info: verifier.info(),
+            weak_key: verifier.weak_key(),
+        })
     }
 }
 
@@ -214,6 +305,8 @@ mod tests {
         sync::LazyLock,
     };
 
+    use binstalk_downloader::download::DataVerifier;
+    use bytes::Bytes;
     use ssh_key::{
         Algorithm, LineEnding,
         encoding::{Decode, Decoder, Encode},
@@ -295,14 +388,14 @@ mod tests {
         (key, sig.as_bytes())
     }
 
-    fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool, FetchError> {
+    fn verify(key: &str, signature: &[u8], message: &[u8]) -> Result<bool> {
         let verifier = SshVerifier::new(key, signature)?;
         let mut data_verifier = verifier.data_verifier();
         // Feed in two chunks to exercise the streaming path.
         let (a, b) = message.split_at(message.len() / 2);
         data_verifier.update(&Bytes::copy_from_slice(a));
         data_verifier.update(&Bytes::copy_from_slice(b));
-        Ok(data_verifier.validate())
+        Ok(data_verifier.finish().is_ok())
     }
 
     const VALID: &[&str] = &[
@@ -477,9 +570,9 @@ mod tests {
             let key = PublicKey::from_openssh(fixture(name).0.trim()).unwrap();
             weak_key(key.key_data())
         };
-        assert_eq!(weak("ed25519").as_deref(), Some("an Ed25519"));
-        assert_eq!(weak("ecdsa256").as_deref(), Some("a P-256"));
-        assert_eq!(weak("rsa1024").as_deref(), Some("a 1024-bit RSA"));
+        assert_eq!(weak("ed25519"), Some(WeakKey::Ed25519));
+        assert_eq!(weak("ecdsa256"), Some(WeakKey::P256));
+        assert_eq!(weak("rsa1024"), Some(WeakKey::Rsa(1024)));
         for name in ["ecdsa384", "ecdsa521", "rsa"] {
             assert_eq!(weak(name), None, "{name}");
         }

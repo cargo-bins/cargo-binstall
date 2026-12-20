@@ -1,13 +1,18 @@
-use std::{fs::File, path::Path};
+use std::{collections::BTreeSet, fs::File, path::Path};
 
-use goblin::elf::Elf;
+use goblin::{
+    container::Ctx,
+    elf::{Dynamic, Elf, ProgramHeader, SectionHeader, VerneedSection, program_header::PT_INTERP},
+    error::Result as ParseResult,
+    strtab::Strtab,
+};
 use memmap2::Mmap;
 use tokio::task::spawn_blocking;
 
 use super::Incompatible;
 use crate::{
     TARGET,
-    probe::{Probe, find},
+    probe::{GlibcVersions, Probe, find, probes},
 };
 
 /// Check whether the executable at `path` can run on this system, see
@@ -17,45 +22,52 @@ use crate::{
 /// `path` is not an ELF file or can't be read.
 pub async fn check(path: &Path) -> Result<(), Incompatible> {
     let path = path.to_owned();
-    spawn_blocking(move || check_blocking(&path))
+    let needs = spawn_blocking(move || parse(&path, needs))
         .await
-        .unwrap_or(Ok(()))
+        .ok()
+        .flatten();
+    let Some((probe, versions)) = needs.transpose()?.flatten() else {
+        return Ok(());
+    };
+    // The loader decides, from the same versions in a probe of our own:
+    // the binary itself is never run.
+    let Ok(Ok(out)) = probe.run_needing(&versions).await else {
+        return Ok(());
+    };
+    let versions: Vec<&str> = versions.iter().collect();
+    match missing_glibc(&String::from_utf8_lossy(&out.stderr), &versions) {
+        #[allow(deprecated)]
+        Some(missing) => Err(Incompatible::Glibc {
+            needed: missing.strip_prefix("GLIBC_").unwrap_or(missing).to_owned(),
+            available: String::new(),
+        }),
+        None => Ok(()),
+    }
 }
 
-fn check_blocking(path: &Path) -> Result<(), Incompatible> {
+/// The probe for the loader of `elf` and the glibc versions it needs
+/// from `libc.so.6`, if there are any to check.
+fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, GlibcVersions)>, Incompatible> {
     // A static binary has no loader: target detection already established
     // that the kernel runs it.
-    let Some((machine, Some(interp), needed)) = parse(path, |elf| {
-        (elf.header.e_machine, interp(elf), needed_glibc(elf))
-    }) else {
-        return Ok(());
+    let Some(interp) = interp(elf) else {
+        return Ok(None);
     };
     // A foreign binary may run under an emulator that looks up its loader
-    // and libraries in a sysroot of its own.
-    if Some(machine) != find(TARGET).map(Probe::e_machine) {
-        return Ok(());
-    }
-    if matches!(Path::new(&interp).try_exists(), Ok(false)) {
+    // in a sysroot of its own.
+    let native = Some(elf.header.e_machine) == find(TARGET).map(Probe::e_machine);
+    if native && matches!(Path::new(&interp).try_exists(), Ok(false)) {
         return Err(Incompatible::Loader { interp });
     }
-
-    // glibc installs `libc.so.6` next to its loader.
-    let Some(needed) = needed else {
-        return Ok(());
-    };
-    let Some(libc) = std::fs::canonicalize(&interp)
-        .ok()
-        .and_then(|loader| Some(loader.parent()?.join("libc.so.6")))
+    // Only a loader from the probe table is ever run, never one the binary
+    // names.
+    let Some(probe) = probes()
+        .iter()
+        .find(|probe| probe.matches(elf.is_64, elf.little_endian, elf.header.e_machine, &interp))
     else {
-        return Ok(());
+        return Ok(None);
     };
-    match parse(&libc, available_glibc).flatten() {
-        Some(available) if available < needed => Err(Incompatible::Glibc {
-            needed: display(needed),
-            available: display(available),
-        }),
-        _ => Ok(()),
-    }
+    Ok(glibc_needs(elf).map(|versions| (probe, versions)))
 }
 
 /// Parse the ELF file at `path` with `f`, or `None` if it is not one or
@@ -70,7 +82,37 @@ fn parse<T>(path: &Path, f: impl FnOnce(&Elf<'_>) -> T) -> Option<T> {
     // SAFETY: read-only mapping, only read by goblin's bounds-checked
     // parser.
     let bytes = unsafe { Mmap::map(&file) }.ok()?;
-    Some(f(&Elf::parse(&bytes).ok()?))
+    Some(f(&parse_elf(&bytes).ok()?))
+}
+
+/// Like [`Elf::parse`], but only the parts [`needs`] reads: the loader,
+/// the dynamic string table and the version needs. The symbol and
+/// relocation tables of a large binary are never read, and the linker
+/// drops goblin's code for them.
+fn parse_elf(bytes: &[u8]) -> ParseResult<Elf<'_>> {
+    let header = Elf::parse_header(bytes)?;
+    let mut elf = Elf::lazy_parse(header)?;
+    let ctx = Ctx::new(header.container()?, header.endianness()?);
+
+    elf.program_headers =
+        ProgramHeader::parse(bytes, header.e_phoff as usize, header.e_phnum as usize, ctx)?;
+    // As in `Elf::parse`: the last one, without its NUL.
+    elf.interpreter = elf
+        .program_headers
+        .iter()
+        .rfind(|ph| ph.p_type == PT_INTERP && ph.p_filesz != 0)
+        .and_then(|ph| {
+            let interp = bytes.get(ph.p_offset as usize..)?;
+            std::str::from_utf8(interp.get(..(ph.p_filesz - 1) as usize)?).ok()
+        });
+    elf.dynamic = Dynamic::parse(bytes, &elf.program_headers, ctx)?;
+    if let Some(dynamic) = &elf.dynamic {
+        elf.dynstrtab = Strtab::parse(bytes, dynamic.info.strtab, dynamic.info.strsz, 0)?;
+    }
+    let section_headers =
+        SectionHeader::parse(bytes, header.e_shoff as usize, header.e_shnum as usize, ctx)?;
+    elf.verneed = VerneedSection::parse(bytes, &section_headers, ctx)?;
+    Ok(elf)
 }
 
 fn interp(elf: &Elf<'_>) -> Option<String> {
@@ -88,38 +130,45 @@ fn glibc_version(name: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-/// The newest glibc version `elf` requires, if any.
-fn needed_glibc(elf: &Elf<'_>) -> Option<[u32; 3]> {
-    elf.verneed
-        .iter()
-        .flat_map(|section| section.iter())
+/// The versions `elf` requires from libc.so.6, e.g. `GLIBC_2.39` or
+/// `GLIBC_ABI_DT_RELR`, or `None` if there are none, or if one can't be
+/// read or isn't like glibc's.
+fn glibc_needs(elf: &Elf<'_>) -> Option<GlibcVersions> {
+    let mut needs = BTreeSet::new();
+    for need in elf.verneed.iter().flat_map(|section| section.iter()) {
         // Other glibc libraries define versions libc.so.6 doesn't, e.g.
         // libm.so.6's GLIBC_2.40 in glibc 2.40.
-        .filter(|need| elf.dynstrtab.get_at(need.vn_file) == Some("libc.so.6"))
-        .filter_map(|need| {
-            need.iter()
-                // A weak version is only required if available.
-                .filter(|aux| aux.vna_flags & goblin::elf::symver::VER_FLG_WEAK == 0)
-                .filter_map(|aux| glibc_version(elf.dynstrtab.get_at(aux.vna_name)?))
-                .max()
-        })
-        .max()
-}
-
-/// The newest glibc version the library `elf` defines, if any.
-fn available_glibc(elf: &Elf<'_>) -> Option<[u32; 3]> {
-    elf.verdef
-        .iter()
-        .flat_map(|section| section.iter())
-        .filter_map(|def| glibc_version(elf.dynstrtab.get_at(def.iter().next()?.vda_name)?))
-        .max()
-}
-
-fn display([major, minor, patch]: [u32; 3]) -> String {
-    match patch {
-        0 => format!("{major}.{minor}"),
-        _ => format!("{major}.{minor}.{patch}"),
+        if elf.dynstrtab.get_at(need.vn_file) != Some("libc.so.6") {
+            continue;
+        }
+        for aux in need.iter() {
+            // A weak version is only required if available.
+            if aux.vna_flags & goblin::elf::symver::VER_FLG_WEAK != 0 {
+                continue;
+            }
+            let name = elf.dynstrtab.get_at(aux.vna_name)?;
+            if !GlibcVersions::is_glibc_like(name) {
+                return None;
+            }
+            needs.insert(name);
+            // Stop early: the bound also limits the work here.
+            if needs.len() > GlibcVersions::MAX {
+                return None;
+            }
+        }
     }
+    GlibcVersions::new(needs.into_iter().map(str::to_owned).collect())
+}
+
+/// The newest numbered version of `versions` that glibc's loader reported
+/// missing in `stderr`, or else another missing one, e.g.
+/// `GLIBC_ABI_DT_RELR`.
+fn missing_glibc<'a>(stderr: &str, versions: &[&'a str]) -> Option<&'a str> {
+    stderr
+        .lines()
+        .filter_map(|line| line.split_once("version `")?.1.split_once("' not found"))
+        .filter_map(|(name, _)| versions.iter().find(|version| **version == name).copied())
+        .max_by_key(|name| glibc_version(name))
 }
 
 #[cfg(test)]
@@ -136,8 +185,50 @@ mod tests {
         assert!(glibc_version("GLIBC_2.9") < glibc_version("GLIBC_2.10"));
         assert!(glibc_version("GLIBC_2.2") < glibc_version("GLIBC_2.2.5"));
         assert!(glibc_version("GLIBC_2.2.5") < glibc_version("GLIBC_2.3"));
-        assert_eq!(display([2, 39, 0]), "2.39");
-        assert_eq!(display([2, 2, 5]), "2.2.5");
+    }
+
+    #[test]
+    fn loader_messages() {
+        let stderr = "./p: /lib/libc.so.6: version `GLIBC_2.40' not found (required by ./p)\n\
+                      ./p: /lib/libc.so.6: version `GLIBC_ABI_DT_RELR' not found (required by ./p)\n\
+                      ./p: /lib/libc.so.6: version `GLIBC_2.39' not found (required by ./p)\n\
+                      ./p: /lib/libc.so.6: version `GLIBC_9.9' not found (required by ./p)\n";
+        let versions = ["GLIBC_2.39", "GLIBC_2.40", "GLIBC_ABI_DT_RELR"];
+        // The newest numbered one, and only versions the probe needed.
+        assert_eq!(missing_glibc(stderr, &versions), Some("GLIBC_2.40"));
+        assert_eq!(
+            missing_glibc(stderr, &versions[2..]),
+            Some("GLIBC_ABI_DT_RELR")
+        );
+        assert_eq!(
+            missing_glibc("cannot open shared object file", &versions),
+            None
+        );
+    }
+
+    #[test]
+    fn glibc_like() {
+        for name in [
+            "GLIBC_2.39",
+            "GLIBC_2.2.5",
+            "GLIBC_ABI_DT_RELR",
+            "GLIBC_PRIVATE",
+        ] {
+            assert!(GlibcVersions::is_glibc_like(name), "{name:?}");
+        }
+        let long = format!("GLIBC_{}", "9".repeat(58));
+        assert!(GlibcVersions::is_glibc_like(&long));
+        for name in [
+            "",
+            "GLIBC_",
+            "GLIBCXX_3.4",
+            "GLIBC_2.39\x1b[2J",
+            "GLIBC_2 39",
+            &long[1..],
+            &format!("{long}9"),
+        ] {
+            assert!(!GlibcVersions::is_glibc_like(name), "{name:?}");
+        }
     }
 
     /// This test binary runs, so it must pass the check.
@@ -188,6 +279,18 @@ mod tests {
             matches!(check(&exe).await, Err(Incompatible::Glibc { needed, .. }) if needed.starts_with("9."))
         );
 
+        // A version that isn't numbered, like GLIBC_ABI_DT_RELR.
+        let needed = parse(&std::env::current_exe().unwrap(), |elf| {
+            let needs = glibc_needs(elf).unwrap();
+            let newest = needs.iter().max_by_key(|name| glibc_version(name)).unwrap();
+            format!("{newest}\0")
+        })
+        .unwrap();
+        let exe = patched_exe(dir.path(), needed.as_bytes(), b"GLIBC_ABI");
+        assert!(
+            matches!(check(&exe).await, Err(Incompatible::Glibc { needed, .. }) if needed == "ABI")
+        );
+
         let interp = parse(&std::env::current_exe().unwrap(), interp)
             .flatten()
             .unwrap();
@@ -200,10 +303,10 @@ mod tests {
         );
     }
 
-    /// A binary for another architecture is not checked.
+    /// A binary for a machine no probe knows is not checked.
     #[tokio::test]
     #[cfg(target_env = "gnu")]
-    async fn foreign_machine_not_checked() {
+    async fn unknown_machine_not_checked() {
         let dir = tempfile::tempdir().unwrap();
         let exe = patched_exe(dir.path(), b"GLIBC_2.", b"GLIBC_9.");
         let mut bytes = std::fs::read(&exe).unwrap();

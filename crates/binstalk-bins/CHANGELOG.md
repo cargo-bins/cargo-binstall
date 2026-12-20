@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-bins-v0.10.0...binstalk-bins-v0.11.0) - 2026-12-20
+
+### Added
+
+- Install bins of one file in the package as symlinks or hard links ([#2930](https://github.com/cargo-bins/cargo-binstall/pull/2930))
+
+### Other
+
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+- Extract each file to a NamedTempFile, held open until installed ([#2934](https://github.com/cargo-bins/cargo-binstall/pull/2934))
+
 ## [0.10.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-bins-v0.9.0...binstalk-bins-v0.10.0) - 2026-12-12
 
 ### Added

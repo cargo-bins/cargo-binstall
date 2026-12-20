@@ -235,13 +235,12 @@ async fn fetch(client: &Client, url: &Url) -> Result<Vec<SignedPublicKey>, Strin
             return Err(format!("larger than {MAX_KEY_SIZE} bytes"));
         }
     }
-    let keys = if bytes.trim_ascii_start().starts_with(b"-----BEGIN") {
-        SignedPublicKey::from_armor_many(&*bytes).map(|(keys, _)| keys.collect::<Vec<_>>())
-    } else {
-        SignedPublicKey::from_bytes_many(&*bytes).map(|keys| keys.collect::<Vec<_>>())
+    // Parsed as `pubkey` is, so that rPGP's parser is compiled once.
+    if bytes.trim_ascii_start().starts_with(b"-----BEGIN") {
+        bytes = super::dearmor::<SignedPublicKey>(&bytes)?;
     }
-    .map_err(|err| err.to_string())?;
-    Ok(keys.into_iter().filter_map(Result::ok).collect())
+    let keys = SignedPublicKey::from_packets(super::packets(&bytes).peekable());
+    Ok(keys.filter_map(Result::ok).collect())
 }
 
 #[cfg(test)]
