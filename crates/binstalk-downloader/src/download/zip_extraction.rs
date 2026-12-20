@@ -256,21 +256,6 @@ mod tests {
             })
     }
 
-    /// Nothing blocks, so a current-thread runtime does too.
-    #[test]
-    fn current_thread_runtime_works() {
-        let zip = build_zip(&[TestEntry::file("a", b"a")]);
-        let sandbox = Sandbox::new();
-        let dir = ExtractDir::new(&sandbox.out(), UnpackLimit::DEFAULT);
-        let files = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(super::super::extract_zip(chunks(&zip), dir))
-            .unwrap()
-            .into_extracted_files();
-        assert_eq!(read(&files, "a"), b"a");
-    }
-
     /// `<root>/out` is the extraction dir; anything else under `<root>` means
     /// the extraction escaped.
     struct Sandbox {

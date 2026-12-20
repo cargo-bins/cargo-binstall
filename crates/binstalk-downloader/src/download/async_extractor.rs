@@ -390,7 +390,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn compressed_bin_bomb_is_stopped() {
         let zeros = vec![0; 4 << 20];
 
@@ -511,8 +511,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn stream_error_removes_the_arena() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stream_error_waits_for_the_writer() {
         let dir = binstalk_types::TempDir::new().unwrap();
         let chunks = stream::iter([
             Ok(Bytes::from(vec![1; 1 << 20])),
@@ -523,8 +523,7 @@ mod tests {
         let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);
         extract_bin(chunks, out, &bin()).await.unwrap_err();
 
-        // Removed with `out`, though a write may still be in flight: that
-        // write has a handle of its own.
+        // Nothing writes to `bin` any more, so it was dropped, and removed.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

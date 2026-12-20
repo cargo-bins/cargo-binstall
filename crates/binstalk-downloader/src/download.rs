@@ -371,6 +371,10 @@ impl Download<'_> {
     ///
     /// NOTE that this will only extract directories, regular files, symlinks
     /// and (from tar) hard links.
+    ///
+    /// # Panics
+    ///
+    /// With an [`ExtractDir`], if the tokio runtime is a current-thread one.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
     where
@@ -429,7 +433,7 @@ mod test {
     }
 
     /// The data verifier learns when the data was uploaded, before the data.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn last_modified_reaches_the_data_verifier() {
         #[derive(Default)]
         struct Recorder {

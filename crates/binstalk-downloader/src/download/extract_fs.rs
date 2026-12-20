@@ -225,17 +225,14 @@ impl ExtractFs for ExtractDir {
         self.files_written += 1;
 
         if self.arena.is_none() {
-            let (root, keep) = (self.root.clone(), self.keep);
-            let file = tokio::task::spawn_blocking(move || {
-                fs::create_dir_all(&root)?;
+            let file = tokio::task::block_in_place(|| {
+                fs::create_dir_all(&self.root)?;
                 tempfile::Builder::new()
                     .prefix(".extracted")
-                    .disable_cleanup(keep)
-                    .tempfile_in(&root)
-            })
-            .await
-            .map_err(io::Error::other)??;
-            self.arena = Some(BufArena::new(Arc::new(file))?);
+                    .disable_cleanup(self.keep)
+                    .tempfile_in(&self.root)
+            })?;
+            self.arena = Some(BufArena::new(Arc::new(file)));
         }
         let Self { arena, budget, .. } = self;
         let arena = arena.as_mut().expect("made above");
@@ -246,7 +243,7 @@ impl ExtractFs for ExtractDir {
             // time, as decompressors may take time in proportion to the
             // whole buffer for each chunk of input (64 MiB at once from a
             // zip entry took 37 s).
-            let spare = arena.spare().await?;
+            let spare = arena.spare()?;
             let len = spare.len().min(1 << 16);
             let n = content.read(&mut spare[..len]).await?;
             if n == 0 {
@@ -291,7 +288,7 @@ impl ExtractFs for ExtractDir {
 
     async fn finish(&mut self) -> io::Result<()> {
         match &mut self.arena {
-            Some(arena) => arena.finish().await,
+            Some(arena) => arena.finish(),
             None => Ok(()),
         }
     }
@@ -393,7 +390,7 @@ mod tests {
         fs::read_dir(dir).unwrap().count()
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn root_is_created_on_first_write() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("a/b");
@@ -406,7 +403,7 @@ mod tests {
         assert_eq!(read(&finish(dir).await, "d/f"), b"x");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn one_file_is_written_inside_the_root() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("out");
@@ -451,7 +448,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn later_files_replace_earlier_ones() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
@@ -466,7 +463,7 @@ mod tests {
 
     /// Files are written through a buffer, so one larger than it, and the
     /// files after it, land where they should.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn files_across_the_buffer_are_whole() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
@@ -482,7 +479,7 @@ mod tests {
         assert_eq!(read(&files, "b"), b"after");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn too_many_files_is_a_bomb() {
         let tmp = TempDir::new().unwrap();
         let mut dir = ExtractDir {
@@ -499,7 +496,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_file_is_removed_when_dropped_unless_kept() {
         for keep in [false, true] {
             let tmp = TempDir::new().unwrap();
@@ -511,7 +508,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_file_is_removed_after_an_error() {
         let tmp = TempDir::new().unwrap();
         let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(1 << 20));
@@ -521,7 +518,7 @@ mod tests {
         assert_eq!(count(tmp.path()), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn hard_links_are_links_to_the_same_file() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
@@ -539,7 +536,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn hard_links_keep_their_file_when_a_name_is_replaced() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
@@ -576,7 +573,7 @@ mod tests {
     }
 
     /// A name as deep as can be is quick to add and look up.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn long_and_deep_names() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());

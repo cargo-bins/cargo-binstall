@@ -19,6 +19,7 @@ use binstalk_types::{
 use itertools::Itertools;
 use leon::Template;
 use tempfile::NamedTempFile;
+use tokio::task::block_in_place;
 use tracing::{debug, error, warn};
 
 use crate::{Fetched, Found, TargetArchOverride};
@@ -56,8 +57,7 @@ impl dyn Found + '_ {
 
     /// The bin files of `package`, of the binaries of
     /// [`Data::with_bins`](crate::Data::with_bins) in it: all of them, or its
-    /// own one. Copying them out of the package blocks the thread, without
-    /// the `block_in_place` install has.
+    /// own one, copied out of the package in `block_in_place`.
     fn bin_files(
         &self,
         package: Fetched,
@@ -204,9 +204,10 @@ impl PackageFiles for BinSources<'_> {
         };
         let source = match self.copies.borrow_mut().entry(Arc::as_ptr(stored)) {
             Entry::Occupied(copy) => copy.get().clone(),
-            Entry::Vacant(entry) => entry
-                .insert(Arc::new(copy_to_temp_file(stored, self.dir, self.keep)?))
-                .clone(),
+            Entry::Vacant(entry) => {
+                let copy = block_in_place(|| copy_to_temp_file(stored, self.dir, self.keep))?;
+                entry.insert(Arc::new(copy)).clone()
+            }
         };
         Ok(Some(PackageFile { source, link_kind }))
     }
@@ -252,10 +253,7 @@ mod tests {
         let pkg = tmp.path().join("pkg");
         let mut dir = ExtractDir::new(&pkg, UnpackLimit::DEFAULT);
         let write = |dir: &mut ExtractDir, path: &str, content: &[u8]| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap();
-            rt.block_on(async {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
                 dir.write_file(&name(path), &mut &*content).await.unwrap();
                 dir.finish().await.unwrap();
             });
