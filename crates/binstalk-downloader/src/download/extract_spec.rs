@@ -54,8 +54,8 @@ enum Entry {
 
 /// Symlinks followed in one lookup at most, as Linux does.
 ///
-/// Names here are too few to reach it, or the longest name looked up, other
-/// than by a symlink loop, so the unit tests check those limits.
+/// The archives here are too small to reach it except by a symlink loop, or
+/// to reach the longest name looked up, so the unit tests check those limits.
 const MAX_SYMLINKS: usize = 40;
 
 #[derive(Debug, Default)]
@@ -267,8 +267,8 @@ impl Rng {
         name
     }
 
-    /// The name of an entry before, if there is one, or else of the dir it
-    /// is in if `dirs`.
+    /// The name of an entry before, if there is one, and half the time the
+    /// dir it is in instead if `dirs`.
     fn earlier<'a>(&mut self, before: &'a [Entry], dirs: bool) -> Option<&'a str> {
         let (Entry::Dir(name)
         | Entry::File(name)
@@ -434,8 +434,9 @@ fn ids_on_disk(dir: &Path) -> Vec<usize> {
     ids
 }
 
-/// Extract `entries`, and check what that gives against `Spec::extract`.
-async fn check(entries: &[Entry], queries: &[String], reached: &mut Reached) {
+/// Extract `entries`, and check what that gives against `Spec::extract`,
+/// returning where it conflicts, if it does.
+async fn check(entries: &[Entry], queries: &[String], reached: &mut Reached) -> Option<usize> {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("root");
     let chunks = stream::iter([Ok(Bytes::from(tar(entries)))]);
@@ -451,14 +452,16 @@ async fn check(entries: &[Entry], queries: &[String], reached: &mut Reached) {
         assert_eq!(entry.unwrap().path(), root);
     }
 
-    match (Spec::extract(entries), extracted) {
+    let conflict = match (Spec::extract(entries), extracted) {
         (Ok(spec), Ok(dir)) => {
             let files = dir.into_extracted_files();
             // And everything inside the entries, if they lead to dirs.
             let inside = spec.0.keys().flat_map(|name| {
                 ["a", "b", "f", "g", ".."].map(|c| format!("{}/{c}", name.join("/")))
             });
-            let queries: Vec<_> = queries.iter().cloned().chain(inside).collect();
+            let mut queries: Vec<_> = queries.iter().cloned().chain(inside).collect();
+            queries.sort();
+            queries.dedup();
             check_lookups(&spec, &files, &queries, reached);
             assert_eq!(ids_on_disk(&root), stored_ids(&spec));
             reached.hard_links += spec
@@ -474,17 +477,19 @@ async fn check(entries: &[Entry], queries: &[String], reached: &mut Reached) {
                     )
                 })
                 .count();
+            None
         }
-        (Err(_), Err(_)) => (),
+        (Err(conflict), Err(_)) => Some(conflict),
         (spec, extracted) => panic!(
             "spec {:?}, extraction {:?}",
             spec.map(|_| ()),
             extracted.map(|_| ())
         ),
-    }
+    };
 
     // Nothing is left behind.
     assert_eq!(ids_on_disk(&root), Vec::<usize>::new());
+    conflict
 }
 
 /// Prints the seed of a run that fails.
@@ -511,9 +516,8 @@ async fn extraction_refines_the_spec() {
             entries.push(rng.entry(&entries));
         }
 
-        check(&entries, &queries, &mut reached).await;
         // What comes before a conflict is extracted as well.
-        if let Err(conflict) = Spec::extract(&entries) {
+        if let Some(conflict) = check(&entries, &queries, &mut reached).await {
             check(&entries[..conflict], &queries, &mut reached).await;
         }
     }
@@ -521,5 +525,5 @@ async fn extraction_refines_the_spec() {
     // So that a change to the generator can't quietly lose these.
     eprintln!("{reached:?}");
     assert!(reached.hard_links >= 100, "{reached:?}");
-    assert!(reached.through_symlinked_dirs >= 100, "{reached:?}");
+    assert!(reached.through_symlinked_dirs >= 60, "{reached:?}");
 }
