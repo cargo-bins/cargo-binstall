@@ -329,8 +329,9 @@ directly bypasses mDNSResponder and the DNS Client service: the OS DNS cache, en
 configured in the OS (macOS profiles and DDR, Windows 11 DoH) and VPN split DNS
 (`/etc/resolver`, NRPT, VPN adapters that are not the default one). Windows Zero Trust DNS
 even blocks connections to the addresses hickory finds. So the macOS and Windows release
-builds leave out the `trust-dns` feature, which makes
-`--dns system` (`getaddrinfo`) the only resolver there. Builds from source keep hickory.
+builds leave out the `trust-dns` feature, which makes `--dns system` (`getaddrinfo`, or the
+asynchronous `GetAddrInfoExW` on Windows) the only resolver there. Builds from source keep
+hickory.
 
 ### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE
 

@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use windows_sys::Win32::{
     Networking::WinSock::{
         ADDRINFOEXW, AF_INET, AF_INET6, AF_UNSPEC, FreeAddrInfoExW, GetAddrInfoExW, IPPROTO_TCP,
-        NS_ALL, SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, WSA_IO_PENDING, WSAStartup,
+        NS_DNS, SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, WSA_IO_PENDING, WSAStartup,
     },
     System::IO::OVERLAPPED,
 };
@@ -81,12 +81,12 @@ fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
         GetAddrInfoExW(
             (*query).name.as_ptr(),
             null(),
-            NS_ALL,
+            NS_DNS,
             null(),
             &raw const (*query).hints,
             &raw mut (*query).result,
             null(),
-            &raw const (*query).overlapped,
+            (&raw mut (*query).overlapped).cast_const(),
             Some(completed),
             null_mut(),
         )
@@ -192,6 +192,14 @@ mod tests {
     #[tokio::test]
     async fn resolves_localhost() {
         check_localhost().await;
+    }
+
+    /// Unlike `localhost`, this goes to the DNS servers, so the call is usually
+    /// pending (`survives_dropped_lookups` asks for another name).
+    #[tokio::test]
+    #[ignore = "needs network access"]
+    async fn resolves_public_name() {
+        assert!(!resolve("example.net").await.unwrap().is_empty());
     }
 
     #[tokio::test]
