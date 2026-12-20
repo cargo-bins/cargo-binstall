@@ -465,11 +465,22 @@ pub fn install_crates(
 }
 
 fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
-    let buffer = fs::read(path).or_raise_io()?;
+    use std::io::Read;
+
+    const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----";
+
+    // Only the head decides the type: the rest of a file that is not a
+    // certificate is never read.
+    let mut file = fs::File::open(path).or_raise_io()?;
+    let mut buffer = Vec::with_capacity(PEM.len());
+    (&mut file)
+        .take(PEM.len() as u64)
+        .read_to_end(&mut buffer)
+        .or_raise_io()?;
 
     // PEM starts with its armor line, DER with the SEQUENCE header of a
     // certificate (256 bytes or more).
-    let open_cert = if buffer.starts_with(b"-----BEGIN CERTIFICATE-----") {
+    let open_cert = if buffer.starts_with(PEM) {
         Certificate::from_pem
     } else if buffer.starts_with(b"\x30\x82") {
         Certificate::from_der
@@ -482,6 +493,7 @@ fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
         return Ok(None);
     };
 
+    file.read_to_end(&mut buffer).or_raise_io()?;
     open_cert(&buffer).or_raise_err(Exit::Fetch).map(Some)
 }
 
