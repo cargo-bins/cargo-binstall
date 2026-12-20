@@ -1,35 +1,40 @@
 use std::{
     fmt,
-    path::Path,
     pin::{Pin, pin},
     time::SystemTime,
 };
 
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
-use binstalk_types::errors::{FrameExt, Result};
+use binstalk_types::errors::{FrameExt, Result, bail};
+use binstalk_types::message;
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, TryFutureExt, stream::FusedStream};
 use thiserror::Error as ThisError;
-use tracing::{Instrument, debug, error, info_span, instrument};
+use tracing::{Instrument, error, info_span, instrument};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
 
 use crate::remote::{Client, GetResponse, Response, Url};
 
-mod async_extractor;
-use async_extractor::*;
+/// A download, as the readers of archives and single binaries take it.
+type DynStream<'a> = dyn Stream<Item = Result<Bytes>> + Send + Unpin + 'a;
 
-mod async_tar_visitor;
-use async_tar_visitor::extract_tar_based_stream_and_visit;
-pub use async_tar_visitor::{TarEntriesVisitor, TarEntry, TarEntryType};
+mod archive;
+pub use archive::{ArchiveEntry, ArchiveVisitor, EntryKind};
+use archive::{extract_archive, visit};
 
-mod extractor;
+mod bin;
+use bin::extract_bin;
+
+mod tar_reader;
 
 mod extracted_files;
 pub use extracted_files::ExtractedFiles;
 
-mod zip_extraction;
 mod zip_reader;
+
+#[cfg(test)]
+mod test_utils;
 
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
@@ -331,34 +336,35 @@ where
     }
 }
 
+/// Extract the `fmt` download `stream` holds to `fs`.
+async fn extract(stream: &mut DynStream<'_>, fs: &mut impl ExtractFs, fmt: PkgFmt) -> Result<()> {
+    match fmt.decompose() {
+        PkgFmtDecomposed::Bin => extract_bin(stream, fs, None).await,
+        PkgFmtDecomposed::CompressedBin(fmt) => extract_bin(stream, fs, Some(fmt)).await,
+        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => extract_archive(stream, fs, fmt).await,
+    }
+}
+
 impl Download<'_> {
-    /// Download a file from the provided URL and process it in memory.
+    /// Download a file from the provided URL, a `fmt` archive, and hand
+    /// each of its entries to `visitor`. A single file `fmt` is refused
+    /// before anything is downloaded.
     ///
-    /// This does not support verifying a checksum due to the partial extraction
-    /// and will ignore one if specified.
-    ///
-    /// NOTE that this API does not support gnu extension sparse file.
+    /// Of GNU sparse files, only the pax 1.0 format, which bsdtar writes, is
+    /// supported.
     #[instrument(skip(self, visitor))]
-    pub async fn and_visit_tar(
-        self,
-        fmt: TarBasedFmt,
-        visitor: &mut dyn TarEntriesVisitor,
-    ) -> Result<()> {
+    pub async fn and_visit(self, fmt: PkgFmt, visitor: &mut dyn ArchiveVisitor) -> Result<()> {
+        if fmt.is_single_file() {
+            bail!(message!("{fmt} is a single file, not an archive"));
+        }
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
 
-        debug!("Downloading and extracting then in-memory processing");
-
-        let res = extract_tar_based_stream_and_visit(&mut stream, fmt, visitor).await;
+        let res = visit(&mut stream, fmt, visitor).await;
 
         if has_data_verifier {
             consume_stream(&mut stream).await;
         }
-
-        if res.is_ok() {
-            debug!("Download, extraction and in-memory procession OK");
-        }
-
         res
     }
 
@@ -366,43 +372,25 @@ impl Download<'_> {
     /// as an [`ExtractDir`], which is returned.
     ///
     /// A single binary ([`PkgFmt::is_single_file`]) is extracted as the file
-    /// [`PkgFmt::SINGLE_FILE_NAME`].
-    ///
-    /// NOTE that this will only extract directories, regular files, symlinks
-    /// and (from tar) hard links.
+    /// [`PkgFmt::SINGLE_FILE_NAME`]. Of an archive, only directories, regular
+    /// files, symlinks and (from tar) hard links are extracted, of the
+    /// entries [`Self::and_visit`] reads.
     ///
     /// # Panics
     ///
-    /// On a zip archive or a single file written to an [`ExtractDir`], if the
-    /// tokio runtime is a current-thread one. A tar archive is written from
-    /// a blocking thread.
+    /// With an [`ExtractDir`], if the tokio runtime is a current-thread one.
     #[instrument(skip(self, fs))]
-    pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
-    where
-        F: ExtractFs + 'static,
-    {
+    pub async fn and_extract<F: ExtractFs>(self, fmt: PkgFmt, mut fs: F) -> Result<F> {
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
 
-        let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
-        let res = match fmt.decompose() {
-            PkgFmtDecomposed::Tar(fmt) => extract_tar_based_stream(&mut stream, fs, fmt).await,
-            PkgFmtDecomposed::Bin => extract_bin(&mut stream, fs, &name).await,
-            PkgFmtDecomposed::CompressedBin(fmt) => {
-                extract_compressed_bin(&mut stream, fs, &name, fmt).await
-            }
-            PkgFmtDecomposed::Zip => extract_zip(&mut stream, fs).await,
-        };
+        let res = extract(&mut stream, &mut fs, fmt).await;
 
         if has_data_verifier {
             consume_stream(&mut stream).await;
         }
-
-        if res.is_ok() {
-            debug!("Download and extraction OK");
-        }
-
-        res
+        res?;
+        Ok(fs)
     }
 
     pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
@@ -427,7 +415,7 @@ mod test {
     use super::*;
 
     use binstalk_types::TempDir;
-    use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16};
+    use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
 
     fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
         dir.unwrap().collect()
@@ -491,6 +479,48 @@ mod test {
                 assert_eq!(recorder.last_modified, expected);
                 assert!(!recorder.seen_data_first || expected.is_none());
             }
+        }
+    }
+
+    /// A single file is refused before anything is downloaded.
+    #[tokio::test]
+    async fn single_file_is_not_visited() {
+        struct Unused;
+
+        #[async_trait::async_trait]
+        impl ArchiveVisitor for Unused {
+            async fn visit(&mut self, _: &mut ArchiveEntry<'_>) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        let client = crate::remote::Client::new(
+            "cargo-binstall-test",
+            None,
+            true,
+            Default::default(),
+            NonZeroU16::new(10).unwrap(),
+            1.try_into().unwrap(),
+            [],
+        )
+        .unwrap();
+        // Nothing listens there, so a request would fail with another error.
+        let url = Url::parse("http://127.0.0.1:1/bin").unwrap();
+        for fmt in [
+            PkgFmt::Bin,
+            PkgFmt::Gz,
+            PkgFmt::Bz2,
+            PkgFmt::Xz,
+            PkgFmt::Zst,
+        ] {
+            let err = Download::new(client.clone(), url.clone())
+                .and_visit(fmt, &mut Unused)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("is a single file, not an archive"),
+                "{fmt}: {err:?}"
+            );
         }
     }
 

@@ -31,7 +31,6 @@ bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"
 flate2 = { version = "1.1.8", default-features = false }
-futures-executor = { version = "0.3.31", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
@@ -48,11 +47,7 @@ reqwest = { version = "0.13.1", features = [
 ], default-features = false }
 serde = { version = "1.0.163", features = ["derive"], optional = true }
 serde_json = { version = "1.0.149", optional = true }
-# Use a fork here since we need PAX support, but the upstream
-# does not hav the PR merged yet.
-#
-#tar = "0.4.38"
-tar = { package = "binstall-tar", version = "0.4.39" }
+tar-framing = "0.0.21"
 tempfile = "3.20.0"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
@@ -63,7 +58,6 @@ tokio = { version = "1.52.3", features = [
     "fs",
     "io-util",
 ], default-features = false }
-astral-tokio-tar = "0.7.0"
 tokio-util = { version = "0.7.18", features = ["io", "compat"] }
 tracing = "0.1.43"
 hickory-resolver = { version = "0.26.1", optional = true, features = [
@@ -169,6 +163,7 @@ tokio = { version = "1.52.3", features = [
     "net",
     "io-util",
 ], default-features = false }
+tar = "0.4.45"
 time = "0.3.55"
 zip = { version = "9.10.0", default-features = false, features = [
     "deflate-flate2",

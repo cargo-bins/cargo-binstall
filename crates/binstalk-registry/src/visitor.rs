@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use binstalk_downloader::download::{TarEntriesVisitor, TarEntry};
+use binstalk_downloader::download::{ArchiveEntry, ArchiveVisitor};
 use binstalk_types::cargo_toml_binstall::Meta;
 use cargo_toml_workspace::cargo_toml::{Manifest, Value};
 use normalize_path::NormalizePath;
@@ -18,8 +18,7 @@ use crate::{cargo_manifest_error, vfs::Vfs};
 ///
 /// A normalised `Cargo.toml` is kilobytes even for crates with thousands of
 /// features, and the tarball's checksum is only checked once all of it has
-/// been read, so the size in its tar header can't be trusted to size the
-/// buffer by.
+/// been read, so a larger one is refused before then.
 const MAX_CARGO_TOML_SIZE: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -43,10 +42,9 @@ impl ManifestVisitor {
 }
 
 #[async_trait::async_trait]
-impl TarEntriesVisitor for ManifestVisitor {
-    async fn visit(&mut self, entry: &mut dyn TarEntry) -> Result<()> {
-        let path = entry.path()?;
-        let path = path.normalize();
+impl ArchiveVisitor for ManifestVisitor {
+    async fn visit(&mut self, entry: &mut ArchiveEntry<'_>) -> Result<()> {
+        let path = entry.path.normalize();
 
         let path = if let Ok(path) = path.strip_prefix(&self.manifest_dir_path) {
             path
@@ -68,14 +66,8 @@ impl TarEntriesVisitor for ManifestVisitor {
             // multiple times using `tar --keep-old-files`, here we
             // clear the buffer first before reading into it.
             self.cargo_toml_content.clear();
-            self.cargo_toml_content.reserve_exact(
-                entry
-                    .size()?
-                    .min(MAX_CARGO_TOML_SIZE)
-                    .try_into()
-                    .unwrap_or(usize::MAX),
-            );
             entry
+                .content
                 .take(MAX_CARGO_TOML_SIZE + 1)
                 .read_to_end(&mut self.cargo_toml_content)
                 .await?;
@@ -111,74 +103,30 @@ impl ManifestVisitor {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        borrow::Cow,
-        io,
-        pin::Pin,
-        task::{Context, Poll},
-    };
-
-    use binstalk_downloader::download::TarEntryType;
-    use tokio::io::{AsyncRead, ReadBuf};
+    use binstalk_downloader::download::EntryKind;
 
     use super::*;
 
-    /// A `Cargo.toml` entry whose header claims `size` bytes and whose body
-    /// is `left` bytes of `#`, a TOML comment.
-    #[derive(Debug)]
-    struct Entry {
-        size: u64,
-        left: u64,
-    }
-
-    impl AsyncRead for Entry {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            let n = buf
-                .remaining()
-                .min(self.left.try_into().unwrap_or(usize::MAX));
-            buf.put_slice(&vec![b'#'; n]);
-            self.left -= n as u64;
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl TarEntry for Entry {
-        fn path(&self) -> io::Result<Cow<'_, Path>> {
-            Ok(Path::new("krate-1.0.0/Cargo.toml").into())
-        }
-
-        fn size(&self) -> io::Result<u64> {
-            Ok(self.size)
-        }
-
-        fn entry_type(&self) -> TarEntryType {
-            TarEntryType::Regular
-        }
-    }
-
-    async fn visit(size: u64, len: u64) -> Result<usize> {
+    /// Visit a `Cargo.toml` of `len` bytes of `#`, a TOML comment.
+    async fn visit(len: u64) -> Result<usize> {
         let mut visitor = ManifestVisitor::new("krate-1.0.0".into());
-        visitor.visit(&mut Entry { size, left: len }).await?;
+        visitor
+            .visit(&mut ArchiveEntry {
+                path: Path::new("krate-1.0.0/Cargo.toml"),
+                kind: EntryKind::Regular,
+                content: &mut tokio::io::repeat(b'#').take(len),
+            })
+            .await?;
         Ok(visitor.cargo_toml_content.len())
-    }
-
-    #[tokio::test]
-    async fn header_size_is_not_trusted() {
-        // Reserving this much up front would abort the process.
-        assert_eq!(visit(u64::MAX, 10).await.unwrap(), 10);
     }
 
     #[tokio::test]
     async fn oversized_cargo_toml_is_rejected() {
         assert_eq!(
-            visit(0, MAX_CARGO_TOML_SIZE).await.unwrap() as u64,
+            visit(MAX_CARGO_TOML_SIZE).await.unwrap() as u64,
             MAX_CARGO_TOML_SIZE
         );
-        visit(0, MAX_CARGO_TOML_SIZE + 1).await.unwrap_err();
-        visit(0, u64::MAX).await.unwrap_err();
+        visit(MAX_CARGO_TOML_SIZE + 1).await.unwrap_err();
+        visit(u64::MAX).await.unwrap_err();
     }
 }
