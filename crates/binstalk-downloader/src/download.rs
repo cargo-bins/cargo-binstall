@@ -28,7 +28,6 @@ mod extractor;
 mod extracted_files;
 pub use extracted_files::ExtractedFiles;
 
-mod async_fs;
 mod zip_extraction;
 mod zip_reader;
 
@@ -489,7 +488,7 @@ mod test {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_and_extract() {
         let client = crate::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),

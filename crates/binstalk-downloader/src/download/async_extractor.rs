@@ -14,7 +14,7 @@ use super::{
     extractor::*,
 };
 use crate::{
-    download::{async_fs::AsyncFs, zip_extraction::do_extract_zip},
+    download::zip_extraction::do_extract_zip,
     utils::{StreamReadable, async_stream_reader, extract_with_blocking_task, stream_reader},
 };
 
@@ -26,11 +26,9 @@ where
 {
     debug!("Writing to `{}`", name.as_path().display());
 
-    async move {
-        let mut fs = AsyncFs::new(fs);
-        let res = fs.write_stream(name, stream).await;
-        fs.finish(res).await
-    }
+    extract_with_blocking_fs(stream, fs, move |mut content, fs| {
+        fs.write_file(&name, &mut content)
+    })
 }
 
 /// Decompress a single binary that was compressed without an archive around
@@ -78,9 +76,9 @@ where
     debug!("Extracting from zip archive");
 
     async move {
-        let mut fs = AsyncFs::new(fs);
-        let res = do_extract_zip(async_stream_reader(stream), &mut fs).await;
-        fs.finish(res).await
+        let mut fs = fs;
+        do_extract_zip(async_stream_reader(stream), &mut fs).await?;
+        Ok(fs)
     }
 }
 

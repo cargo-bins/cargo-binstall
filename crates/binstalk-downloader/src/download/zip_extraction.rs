@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashSet,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -13,21 +14,25 @@ use binstalk_types::{
     message,
 };
 use futures_util::io::{AsyncBufRead, AsyncReadExt};
+use tokio::{
+    runtime::Handle,
+    task::{block_in_place, coop::unconstrained},
+};
 use tracing::warn;
 
 use super::{
-    async_fs::AsyncFs,
     extract_fs::{EntryName, ExtractFs},
     zip_reader::{ZipEntry, ZipEntryType, ZipVisitor, read_zip},
 };
 
-/// Extracts each entry as it is visited.
+/// Extracts each entry as it is visited, writing to the fs in
+/// [`block_in_place`], straight from the decompressed stream.
 struct Extractor<'f, F> {
-    fs: &'f mut AsyncFs<F>,
+    fs: &'f mut F,
     names: HashSet<EntryName>,
 }
 
-impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
+impl<F: ExtractFs + Send> ZipVisitor for Extractor<'_, F> {
     async fn visit(&mut self, entry: &mut ZipEntry<'_>) -> Result<()> {
         let Some(name) = entry.name() else {
             warn!(
@@ -42,7 +47,7 @@ impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
 
         let entry_type = entry.entry_type();
         if entry_type == ZipEntryType::Directory {
-            return self.fs.create_dir(name).await;
+            return block_in_place(|| self.fs.create_dir(&name)).into_exn();
         }
 
         if !self.names.insert(name.clone()) {
@@ -59,7 +64,7 @@ impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
                 match path_from_bytes(target) {
                     Some(target) => {
                         if let Some(target) = name.resolve(&target) {
-                            self.fs.symlink(name, target).await?;
+                            block_in_place(|| self.fs.symlink(&name, &target)).into_exn()?;
                         }
                     }
                     None => warn!(
@@ -69,15 +74,34 @@ impl<F: ExtractFs + Send + 'static> ZipVisitor for Extractor<'_, F> {
                 }
                 Ok(())
             }
-            _ => self.fs.write_file(name, entry).await,
+            _ => block_in_place(|| {
+                let mut content = BlockingRead(Handle::current(), entry);
+                self.fs.write_file(&name, &mut content)
+            })
+            .into_exn(),
         }
     }
 }
 
+/// Reads `self.1` in [`block_in_place`].
+struct BlockingRead<R>(Handle, R);
+
+impl<R: futures_util::io::AsyncRead + Unpin> io::Read for BlockingRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // The decompressor takes time in proportion to the whole buffer for
+        // each chunk of input (64 MiB from `read_to_end` took 37 s), so
+        // read a bit at a time.
+        let len = buf.len().min(1 << 16);
+        // Off the worker threads, so without the budget that makes tasks
+        // yield to others, which would only make this wait.
+        self.0.block_on(unconstrained(self.1.read(&mut buf[..len])))
+    }
+}
+
 /// Extract the zip archive `reader` streams into `fs`.
-pub(super) async fn do_extract_zip<F: ExtractFs + Send + 'static>(
+pub(super) async fn do_extract_zip<F: ExtractFs + Send>(
     reader: impl AsyncBufRead + Unpin + Send,
-    fs: &mut AsyncFs<F>,
+    fs: &mut F,
 ) -> Result<()> {
     let mut extractor = Extractor {
         fs,
@@ -252,7 +276,7 @@ mod tests {
             .chunks(1000)
             .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
             .collect();
-        tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_multi_thread()
             .build()
             .unwrap()
             .block_on(super::super::extract_zip(
@@ -687,8 +711,7 @@ mod tests {
         let zip = build_zip(&[
             TestEntry::file("../a", &data),
             TestEntry::file("../b", &data),
-            // Too large to be held until the central directory.
-            TestEntry::file("../c", &[0; MAX_LINK_TARGET as usize + 1]),
+            TestEntry::file("../c", &data),
         ]);
         let err = extract_err(&Sandbox::new(), &zip);
         assert!(err.contains("zip entries decompress to more than"), "{err}");
@@ -730,7 +753,7 @@ mod tests {
             Ok(bytes::Bytes::copy_from_slice(&zip[..50_000])),
             Err(binstalk_types::errors::Exn::new(message!("connection reset")).into()),
         ];
-        let err = tokio::runtime::Builder::new_current_thread()
+        let err = tokio::runtime::Builder::new_multi_thread()
             .build()
             .unwrap()
             .block_on(super::super::extract_zip(

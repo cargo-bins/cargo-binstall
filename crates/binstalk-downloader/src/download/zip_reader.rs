@@ -79,8 +79,6 @@ pub(super) struct ZipEntry<'a> {
     name: Option<&'a str>,
     entry_type: ZipEntryType,
     content: &'a mut (dyn AsyncRead + Unpin + Send),
-    /// How much of `content` the visitor read.
-    read: u64,
 }
 
 impl ZipEntry<'_> {
@@ -105,9 +103,7 @@ impl AsyncRead for ZipEntry<'_> {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let n = ready!(Pin::new(&mut *self.content).poll_read(cx, buf))?;
-        self.read += n as u64;
-        Poll::Ready(Ok(n))
+        Pin::new(&mut *self.content).poll_read(cx, buf)
     }
 }
 
@@ -205,7 +201,6 @@ pub(super) async fn read_zip(
                     ZipEntryType::Regular
                 },
                 content: &mut Cursor::new(data),
-                read: 0,
             })
             .await?;
     }
@@ -220,42 +215,33 @@ async fn read_local_entries(
     reader: &mut (impl AsyncBufRead + Unpin + Send),
     visitor: &mut impl ZipVisitor,
 ) -> Result<(Vec<(u64, Local)>, u64)> {
-    let mut locals = Vec::new();
-    let mut skipped = 0;
-    let mut held_size = 0;
-    let mut num_held = 0;
+    let mut kept = Kept::default();
 
     let mut zip = ZipFileReader::new(reader);
     let cd_offset = loop {
         // Reaching the central directory consumes the reader, so keep where
         // it starts.
         let offset = zip.offset();
-        let next = zip.next_with_entry().await;
-        let unsupported = matches!(
-            next,
-            Err(ZipError::CompressionNotSupported(_) | ZipError::FeatureNotSupported(_))
-        );
-        let next = next.map_err(zip_error).or_raise_else(|| {
-            if unsupported {
-                message!("the zip entry at offset {offset} uses a format not supported yet")
-            } else {
-                message!("cannot read the zip entry at offset {offset}")
-            }
-        })?;
-        let Some(mut entry) = next else {
+        let Some(mut entry) = zip
+            .next_with_entry()
+            .await
+            .map_err(|err| entry_error(err, offset))?
+        else {
             break offset;
         };
 
         let header = entry.reader().entry();
         let file_offset = header.file_offset();
         let compression = header.compression().into();
-        let header_crc32 = header.crc32();
-        let header_size = header.uncompressed_size();
-        let header_compressed_size = header.compressed_size();
+        let expected = Sizes {
+            crc32: header.crc32(),
+            size: header.uncompressed_size(),
+            compressed_size: header.compressed_size(),
+        };
         let data_descriptor = header.data_descriptor();
         let raw_name = header.filename().as_bytes().to_vec();
         let utf8_name = header.filename().as_str().ok().map(str::to_owned);
-        let name = String::from_utf8_lossy(&raw_name).into_owned();
+
         let mut content = Content {
             inner: entry.reader_mut(),
             read: 0,
@@ -264,147 +250,219 @@ async fn read_local_entries(
             limit: if data_descriptor {
                 u64::MAX
             } else {
-                header_size
+                expected.size
             },
         };
+        let held = kept
+            .read_entry(&mut content, &raw_name, utf8_name, visitor)
+            .await?;
 
+        let name = String::from_utf8_lossy(&raw_name);
+        let size = content.read;
+        if size > content.limit {
+            bail!(message!(
+                "zip entry {name} is larger than its local file header says"
+            ));
+        }
+        let reader = entry.reader_mut();
+        let actual = Sizes {
+            crc32: reader.compute_hash(),
+            size,
+            compressed_size: reader.bytes_read(),
+        };
+        let (descriptor, next) = entry.done().await.map_err(zip_error)?;
+        zip = next;
+        let descriptor = descriptor.map(|descriptor| Sizes {
+            crc32: descriptor.crc,
+            size: descriptor.uncompressed_size,
+            compressed_size: descriptor.compressed_size,
+        });
+        check_sizes(&name, expected, data_descriptor, descriptor, &actual)?;
+
+        let streamed = held.is_none() && !name.ends_with('/');
+        kept.keep(
+            file_offset,
+            Local {
+                name: raw_name,
+                compression,
+                crc32: actual.crc32,
+                compressed_size: actual.compressed_size,
+                uncompressed_size: actual.size,
+                streamed,
+                held,
+            },
+        )?;
+    };
+
+    Ok((kept.locals, cd_offset))
+}
+
+/// The error of reading the local file header at `offset`.
+fn entry_error(err: ZipError, offset: u64) -> Error {
+    let unsupported = matches!(
+        err,
+        ZipError::CompressionNotSupported(_) | ZipError::FeatureNotSupported(_)
+    );
+    Err::<(), _>(zip_error(err))
+        .or_raise_else(|| {
+            if unsupported {
+                message!("the zip entry at offset {offset} uses a format not supported yet")
+            } else {
+                message!("cannot read the zip entry at offset {offset}")
+            }
+        })
+        .unwrap_err()
+}
+
+/// What is kept of the entries until the central directory.
+#[derive(Default)]
+struct Kept {
+    locals: Vec<(u64, Local)>,
+    /// About how much memory `locals` takes.
+    size: usize,
+    held: u32,
+    /// How much of the entries the visitor did not read.
+    skipped: u64,
+}
+
+impl Kept {
+    /// Visit the entry `content` is of, or hold it if it may be a symlink,
+    /// and read the rest of it.
+    async fn read_entry(
+        &mut self,
+        content: &mut Content<impl AsyncRead + Unpin + Send>,
+        raw_name: &[u8],
+        utf8_name: Option<String>,
+        visitor: &mut impl ZipVisitor,
+    ) -> Result<Option<Held>> {
+        let name = String::from_utf8_lossy(raw_name);
         let mut held = None;
-        let mut streamed = false;
-        // How much of the entry was used, by the visitor or to hold it.
-        let used;
         if raw_name.ends_with(b"/") {
             if content.read(&mut [0]).await.into_exn()? != 0 {
                 bail!(message!("zip directory {name} has content"));
             }
             visitor
                 .visit(&mut ZipEntry {
-                    raw_name: &raw_name,
+                    raw_name,
                     name: utf8_name.as_deref(),
                     entry_type: ZipEntryType::Directory,
-                    content: &mut content,
-                    read: 0,
+                    content,
                 })
                 .await?;
-            used = 0;
         } else {
             let mut head = Vec::with_capacity(MAX_LINK_TARGET as usize + 1);
-            (&mut content)
+            (&mut *content)
                 .take(MAX_LINK_TARGET + 1)
                 .read_to_end(&mut head)
                 .await
                 .into_exn()?;
             if head.len() as u64 <= MAX_LINK_TARGET {
-                // It may be a symlink.
-                head.shrink_to_fit();
-                held_size += head.capacity() + utf8_name.as_ref().map_or(0, String::len);
-                // Bounded by count too, so that an archive of more files
-                // than are extracted fails right away, however small.
-                num_held += 1;
-                if num_held > ExtractDir::MAX_FILES.get() {
-                    bail!(TooManyFiles {
-                        limit: ExtractDir::MAX_FILES.get(),
-                    });
-                }
-                used = head.len() as u64;
-                held = Some(Held {
-                    name: utf8_name,
-                    data: head,
-                });
+                held = Some(self.hold(head, utf8_name)?);
             } else {
-                streamed = true;
-                let mut entry = ZipEntry {
-                    raw_name: &raw_name,
-                    name: utf8_name.as_deref(),
-                    entry_type: ZipEntryType::Regular,
-                    content: &mut Cursor::new(head).chain(&mut content),
-                    read: 0,
-                };
-                visitor.visit(&mut entry).await?;
-                used = entry.read;
+                visitor
+                    .visit(&mut ZipEntry {
+                        raw_name,
+                        name: utf8_name.as_deref(),
+                        entry_type: ZipEntryType::Regular,
+                        content: &mut Cursor::new(head).chain(&mut *content),
+                    })
+                    .await?;
             }
         }
 
-        let left = MAX_SKIPPED - skipped;
-        copy((&mut content).take(left + 1), &mut sink())
+        // Like the tar reader, read what the visitor left, to check it.
+        let read = content.read;
+        let left = MAX_SKIPPED - self.skipped;
+        copy((&mut *content).take(left + 1), &mut sink())
             .await
             .into_exn()?;
-        let unused = content.read - used;
-        if unused > left {
+        let skipped = content.read - read;
+        if skipped > left {
             bail!(message!(
                 "zip entries decompress to more than {MAX_SKIPPED} bytes that are not extracted, at {name}"
             ));
         }
-        skipped += unused;
-        if content.read > content.limit {
-            bail!(message!(
-                "zip entry {name} is larger than its local file header says"
-            ));
+        self.skipped += skipped;
+        Ok(held)
+    }
+
+    /// Hold an entry that may be a symlink until the central directory says.
+    fn hold(&mut self, mut data: Vec<u8>, name: Option<String>) -> Result<Held> {
+        // Bounded by count too, so that an archive of more files than are
+        // extracted fails right away, however small they are.
+        self.held += 1;
+        if self.held > ExtractDir::MAX_FILES.get() {
+            bail!(TooManyFiles {
+                limit: ExtractDir::MAX_FILES.get(),
+            });
         }
-        let size = content.read;
+        data.shrink_to_fit();
+        self.size += data.capacity() + name.as_ref().map_or(0, String::len);
+        Ok(Held { name, data })
+    }
 
-        let reader = entry.reader_mut();
-        let compressed_size = reader.bytes_read();
-        let crc32 = reader.compute_hash();
-
-        let (descriptor, next) = entry.done().await.map_err(zip_error)?;
-        zip = next;
-
-        let expected = match (data_descriptor, descriptor) {
-            (false, None) => (header_crc32, header_size, header_compressed_size),
-            (true, Some(descriptor)) => {
-                // With a data descriptor, the local header usually has zeros.
-                let agrees = |header: u64, actual: u64| header == 0 || header == actual;
-                if !agrees(header_crc32.into(), crc32.into())
-                    || !agrees(header_size, size)
-                    || !agrees(header_compressed_size, compressed_size)
-                {
-                    bail!(message!(
-                        "zip entry {name}: local file header disagrees with its data descriptor"
-                    ));
-                }
-                (
-                    descriptor.crc,
-                    descriptor.uncompressed_size,
-                    descriptor.compressed_size,
-                )
-            }
-            _ => bail!(message!(
-                "zip entry {name}: data descriptor flag disagrees with the archive"
-            )),
-        };
-        for (what, want, actual) in [
-            ("CRC32", expected.0.into(), crc32.into()),
-            ("size", expected.1, size),
-            ("compressed size", expected.2, compressed_size),
-        ] {
-            if want != actual {
-                bail!(message!(
-                    "zip entry {name}: {what} should be {want}, is {actual}"
-                ));
-            }
-        }
-
-        held_size += size_of::<(u64, Local)>() + raw_name.len();
-        if held_size > MAX_HELD {
+    fn keep(&mut self, offset: u64, local: Local) -> Result<()> {
+        self.size += size_of::<(u64, Local)>() + local.name.len();
+        if self.size > MAX_HELD {
             bail!(message!(
                 "zip archive has more entries than can be kept until its central directory"
             ));
         }
-        locals.push((
-            file_offset,
-            Local {
-                name: raw_name,
-                compression,
-                crc32,
-                compressed_size,
-                uncompressed_size: size,
-                held,
-                streamed,
-            },
-        ));
-    };
+        self.locals.push((offset, local));
+        Ok(())
+    }
+}
 
-    Ok((locals, cd_offset))
+struct Sizes {
+    crc32: u32,
+    size: u64,
+    compressed_size: u64,
+}
+
+/// Check what was read of the entry `name` against its local file header,
+/// or its data descriptor.
+fn check_sizes(
+    name: &str,
+    header: Sizes,
+    data_descriptor: bool,
+    descriptor: Option<Sizes>,
+    actual: &Sizes,
+) -> Result<()> {
+    let expected = match (data_descriptor, descriptor) {
+        (false, None) => header,
+        (true, Some(descriptor)) => {
+            // With a data descriptor, the local header usually has zeros.
+            let agrees = |header: u64, actual: u64| header == 0 || header == actual;
+            if !agrees(header.crc32.into(), actual.crc32.into())
+                || !agrees(header.size, actual.size)
+                || !agrees(header.compressed_size, actual.compressed_size)
+            {
+                bail!(message!(
+                    "zip entry {name}: local file header disagrees with its data descriptor"
+                ));
+            }
+            descriptor
+        }
+        _ => bail!(message!(
+            "zip entry {name}: data descriptor flag disagrees with the archive"
+        )),
+    };
+    for (what, want, actual) in [
+        ("CRC32", expected.crc32.into(), actual.crc32.into()),
+        ("size", expected.size, actual.size),
+        (
+            "compressed size",
+            expected.compressed_size,
+            actual.compressed_size,
+        ),
+    ] {
+        if want != actual {
+            bail!(message!(
+                "zip entry {name}: {what} should be {want}, is {actual}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Check the local entries against the central directory at `cd_offset`.
