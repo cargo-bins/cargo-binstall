@@ -358,9 +358,9 @@ stays 750ms so a blocked transport fails fast. Covered by the
 > are dropped only that batch is asked before the timeout, and a network that blocks
 > port 853 or 443 or one provider still gets encrypted DNS. The cost is that each lookup
 > goes to four servers (about twice the encrypted queries of asking two at a time). The
-> encrypted
-> resolver gets a single try (a DoH connect or a TLS handshake without an answer also
-> waits 5 s), and after it times out once the rest of the run uses plain DNS only.
+> encrypted resolver gets a single try (a DoH connect or a TLS handshake without an
+> answer also waits 5 s), and after it times out once the rest of the run uses plain DNS
+> only.
 
 ### 5.3 Leave `ip_strategy` alone
 

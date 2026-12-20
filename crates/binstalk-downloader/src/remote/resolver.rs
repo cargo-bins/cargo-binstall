@@ -234,8 +234,9 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
         // before the timeout, so it must cover a network that blocks port 853 or 443 or
         // one of the providers. Each lookup thus goes to four servers.
         //
-        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back to each batch (six at once,
-        // so six servers per lookup), and set `NetworkConfig::connect_timeout` to
+        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back to each batch, with
+        // `num_concurrent_reqs = 6` (six servers per lookup; extend the zip and the test),
+        // and set `NetworkConfig::connect_timeout` to
         // `opts.timeout`: it bounds the DoH, DoQ and DoH3 connects that wait 5 s in 0.26,
         // and keeps DoT's TCP connect at the timeout (the 0.27 default is 2 s). DoQ only
         // once a listed provider serves it.
