@@ -317,7 +317,9 @@ Covered by the `nameservers_get_dot` unit test.
 ### 5.2 Public-DNS fallback — DONE
 
 The public fallback is plain UDP/TCP of Cloudflare, Google and Quad9, upgraded to DoT like any
-other nameserver (§5.1.1), with a 750ms per-query timeout. It used to list DoT, DoH, DoQ
+other nameserver (§5.1.1), with a 750ms per-query timeout. Quad9 (9.9.9.9) is its filtering service:
+it answers NXDOMAIN for domains on its threat feeds, so such a domain fails only on the
+lookups that go to Quad9. It used to list DoT, DoH, DoQ
 and DoH3 before plain DNS, but in hickory 0.26 that did not work: the cold-start order is
 not the config order (random initial SRTT, and `diversify_batch` puts a plain server in
 the first batch), hickory had no trusted roots so every encrypted handshake failed, and a
