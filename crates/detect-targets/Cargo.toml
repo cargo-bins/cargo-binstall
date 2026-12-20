@@ -35,7 +35,6 @@ memmap2 = "0.9.12"
 libc = "0.2.191"
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["no_std", "ptrace"] }
 rustix = { version = "1.1.6", features = ["fs", "process", "std", "thread"], default-features = false }
-scroll = { version = "0.13.0", features = ["derive"] }
 syscall-numbers = "4.0.3"
 tempfile = "3.5.0"
 tokio = { version = "1.52.3", features = ["fs", "macros"], default-features = false }
@@ -56,6 +55,9 @@ windows-sys = { version = "0.101.0", features = [
 
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["macros"], default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+scroll = { version = "0.13.0", features = ["derive"] }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/cargo-binstall-{ target }.full.{ archive-format }"
