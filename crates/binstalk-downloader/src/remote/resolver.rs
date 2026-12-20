@@ -217,9 +217,12 @@ impl Resolve for TrustDnsResolver {
 }
 
 /// Public DNS (Cloudflare and Google), used when no usable system nameserver is found:
-/// DoT, DoH and DoH3 if `encrypted` (neither serves DoQ), plain UDP/TCP otherwise. hickory
-/// orders the servers by measured RTT (random at first) rather than as listed, so plain DNS
-/// is a separate fallback instead of the end of this list.
+/// DoT and DoH if `encrypted`, plain UDP/TCP otherwise. hickory orders the servers by
+/// measured RTT (random at first) rather than as listed, so plain DNS is a separate fallback
+/// instead of the end of this list.
+///
+/// No DoQ (neither provider serves it) and no DoH3: hickory 0.26 waits 5 s for a QUIC
+/// handshake whatever the timeout, so where UDP 443 is blocked DoH3 stalls lookups.
 fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
     let mut config = ResolverConfig::default();
     let mut opts = ResolverOpts::default();
@@ -229,7 +232,9 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
             provider
                 .tls()
                 .chain(provider.https())
-                .chain(provider.h3())
+                // TODO(hickory 0.27): add `provider.h3()` back and set
+                // `NetworkConfig::connect_timeout` to `opts.timeout`, which makes the QUIC
+                // handshake timeout configurable.
                 .for_each(|name_server| config.add_name_server(name_server));
         } else {
             provider
@@ -240,7 +245,7 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
 
     opts.timeout = Duration::from_millis(750);
     if encrypted {
-        // One try: a QUIC connect that gets no answer waits 5 s whatever the timeout, and
+        // One try: a TLS handshake that gets no answer waits 5 s whatever the timeout, and
         // plain DNS is the retry.
         opts.attempts = 0;
     }

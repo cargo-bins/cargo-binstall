@@ -349,11 +349,12 @@ stays 750ms so a blocked transport fails fast. Covered by the
 > starts with a random SRTT, and `diversify_batch` puts a plain server into the first
 > batch, so plain DNS raced the encrypted transports. Worse, hickory had no trusted roots
 > (no `webpki-roots` / `rustls-platform-verifier` feature), so every encrypted handshake
-> failed. The fallback is now two resolvers: encrypted public DNS (DoT, DoH, DoH3,
-> verified with the platform verifier; Cloudflare and Google serve no DoQ), and plain
-> public DNS only when that fails with anything but "no such records". The encrypted one
-> gets a single try, since a QUIC connect without an answer waits 5 s, and after it times
-> out once the rest of the run uses plain DNS only.
+> failed. The fallback is now two resolvers: encrypted public DNS (DoT and DoH, verified
+> with the platform verifier), and plain public DNS only when that fails with anything but
+> "no such records". Cloudflare and Google serve no DoQ, and DoH3 is left out because
+> hickory 0.26 waits 5 s for a QUIC handshake whatever the timeout (configurable from
+> hickory 0.27). The encrypted resolver gets a single try, and after it times out once the
+> rest of the run uses plain DNS only.
 
 ### 5.3 Leave `ip_strategy` alone
 
