@@ -76,24 +76,24 @@ impl Resolvers {
         opts.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
 
         let config = with_encrypted_transports(config);
+        let mut tls = TlsConfig::new()?;
+        tls.insecure_skip_verify();
         let builder = |validate| {
-            let mut tls = TlsConfig::new()?;
-            tls.insecure_skip_verify();
             let mut builder =
                 TokioAsyncResolver::builder_with_config(config.clone(), Default::default())
-                    .with_tls_config(tls.config)
+                    .with_tls_config(tls.config.clone())
                     .with_opportunistic_encryption(OpportunisticEncryption::Enabled {
                         config: Default::default(),
                     });
             let builder_opts = builder.options_mut();
             *builder_opts = opts.clone();
             builder_opts.validate = validate;
-            Ok::<_, BoxError>(builder)
+            builder
         };
 
         Ok(Self {
-            validating: builder(true)?.with_trust_anchor(trust_anchor).build()?,
-            plain: builder(false)?.build()?,
+            validating: builder(true).with_trust_anchor(trust_anchor).build()?,
+            plain: builder(false).build()?,
             validate: AtomicBool::new(true),
             validated: Default::default(),
         })
@@ -187,18 +187,13 @@ fn public_dns_configs() -> (ResolverConfig, ResolverOpts) {
     (config, opts)
 }
 
-/// Adds DoT to the nameservers that list no encrypted transport, for opportunistic
-/// encryption. hickory names them by IP, as RFC 9539 does, and only ever probes the first
-/// encrypted transport listed.
+/// Adds DoT to the (plain UDP/TCP) nameservers, for opportunistic encryption. hickory names
+/// them by IP, as RFC 9539 does, and only ever probes the first encrypted transport listed.
 fn with_encrypted_transports(config: ResolverConfig) -> ResolverConfig {
     let (domain, search, mut name_servers) = config.into_parts();
     for name_server in &mut name_servers {
-        let encrypted =
-            |connection: &ConnectionConfig| connection.protocol.to_protocol().is_encrypted();
-        if !name_server.connections.iter().any(encrypted) {
-            let ip = Arc::from(name_server.ip.to_string());
-            name_server.connections.push(ConnectionConfig::tls(ip));
-        }
+        let ip = Arc::from(name_server.ip.to_string());
+        name_server.connections.push(ConnectionConfig::tls(ip));
     }
     ResolverConfig::from_parts(domain, search, name_servers)
 }
@@ -230,7 +225,7 @@ fn configs_from_resolv_conf(parsed: resolv_conf::Config) -> Option<(ResolverConf
         // Revisit this once hickory supports scoped nameserver addresses directly:
         // https://github.com/hickory-dns/hickory-dns/issues/3713
         .filter(|ip| !matches!(ip, resolv_conf::ScopedIp::V6(_, Some(_))))
-        .map(|ip| NameServerConfig::opportunistic_encryption(ip.into()))
+        .map(|ip| NameServerConfig::udp_and_tcp(ip.into()))
         .collect();
 
     if nameservers.is_empty() {
@@ -291,7 +286,7 @@ fn read_system_configs() -> Option<(ResolverConfig, ResolverOpts)> {
 /// keep its result whenever it parses. It is all-or-nothing, though — a single scoped
 /// link-local IPv6 nameserver (e.g. `fe80::1%en0`) hard-fails the whole read with
 /// "invalid IP address syntax" — and only then do we salvage parseable entries from the
-/// `/etc/resolv.conf` mirror before falling back to public encrypted DNS.
+/// `/etc/resolv.conf` mirror before falling back to public DNS.
 /// See https://github.com/hickory-dns/hickory-dns/issues/3713.
 #[cfg(target_vendor = "apple")]
 fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
@@ -305,7 +300,7 @@ fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
         attempting to salvage parseable nameservers from /etc/resolv.conf"
     );
     Ok(read_system_configs().unwrap_or_else(|| {
-        debug!("No usable system nameservers; falling back to public encrypted DNS");
+        debug!("No usable system nameservers; falling back to public DNS");
         public_dns_configs()
     }))
 }
@@ -319,7 +314,7 @@ fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
 fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
     debug!("Using system DNS resolver configuration");
     Ok(read_system_configs().unwrap_or_else(|| {
-        debug!("No usable system nameservers; falling back to public encrypted DNS");
+        debug!("No usable system nameservers; falling back to public DNS");
         public_dns_configs()
     }))
 }
@@ -488,56 +483,19 @@ mod tests {
         assert!(opts.edns0);
     }
 
+    /// DoT only: hickory only probes the first encrypted transport.
     #[test]
-    fn salvaged_nameservers_use_opportunistic_encryption() {
-        use hickory_resolver::config::NameServerConfig;
-        use std::net::IpAddr;
+    fn nameservers_get_dot() {
+        use hickory_resolver::net::xfer::Protocol;
 
-        let (config, _) = configs("nameserver 8.8.8.8\n").expect("should produce config");
-        let nameserver = config
-            .name_servers()
-            .first()
-            .expect("should contain a nameserver");
-        let expected =
-            NameServerConfig::opportunistic_encryption("8.8.8.8".parse::<IpAddr>().unwrap());
-
-        let protocols: Vec<String> = nameserver
+        let (config, _) = configs("nameserver 192.0.2.1\n").unwrap();
+        let config = super::with_encrypted_transports(config);
+        let protocols: Vec<Protocol> = config.name_servers()[0]
             .connections
             .iter()
-            .map(|connection| format!("{:?}", connection.protocol))
+            .map(|c| c.protocol.to_protocol())
             .collect();
-        let expected_protocols: Vec<String> = expected
-            .connections
-            .iter()
-            .map(|connection| format!("{:?}", connection.protocol))
-            .collect();
-
-        assert_eq!(protocols, expected_protocols);
-    }
-
-    /// DoT first: hickory only probes the first encrypted transport.
-    #[test]
-    fn system_nameservers_get_encrypted_transports() {
-        let config = hickory_resolver::config::ResolverConfig::from_name_servers(vec![
-            hickory_resolver::config::NameServerConfig::udp_and_tcp("192.0.2.1".parse().unwrap()),
-            hickory_resolver::config::NameServerConfig::opportunistic_encryption(
-                "192.0.2.2".parse().unwrap(),
-            ),
-        ]);
-        let protocols: Vec<Vec<String>> = super::with_encrypted_transports(config)
-            .name_servers()
-            .iter()
-            .map(|ns| {
-                ns.connections
-                    .iter()
-                    .map(|c| format!("{:?}", c.protocol.to_protocol()))
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            protocols,
-            [vec!["Udp", "Tcp", "Tls"], vec!["Udp", "Tcp", "Tls", "Quic"]]
-        );
+        assert_eq!(protocols, [Protocol::Udp, Protocol::Tcp, Protocol::Tls]);
     }
 }
 

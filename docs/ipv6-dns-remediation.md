@@ -241,8 +241,8 @@ plus `read_system_configs` (reads `/etc/resolv.conf` and calls the former). Uses
 of a hand-rolled line scanner. Filters `ScopedIp::V6(_, Some(_))` entries (scoped
 link-local) and propagates all other resolver options (`domain`, `search`, `ndots`,
 `timeout`, `attempts`, `edns0`) so a salvaged config carries the same options hickory would
-have built from a clean parse. The one intentional difference is the per-nameserver
-transport set, described in §5.1.1.
+have built from a clean parse, and plain UDP/TCP nameservers like it (encryption is
+added for every nameserver, §5.1.1).
 
 Important correction after the initial refactor: `resolv_conf::Config::parse()` is
 fail-fast, so using it directly reintroduced an all-or-nothing failure mode for malformed
@@ -295,57 +295,30 @@ fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
 }
 ```
 
-### 5.1.1 Salvaged nameservers use opportunistic encryption — DONE
+### 5.1.1 Opportunistic encryption for all nameservers — DONE
 
-Salvaged nameservers are built with `NameServerConfig::opportunistic_encryption(ip)`
-rather than `udp_and_tcp(ip)`. This attaches DNS-over-TLS and DNS-over-QUIC connections
-alongside the plaintext UDP/TCP ones, so a salvaged resolver opportunistically upgrades to
-encrypted DNS where the server supports it (many ISP resolvers do) and silently stays on
-plaintext where it does not. It is the same privacy preference §5.2 applies to the
-public-DNS fallback, extended to system nameservers.
+Every nameserver (salvaged, from `read_system_conf`, Windows, public) is plain UDP/TCP,
+and `Resolvers::new` adds DoT to it and builds the resolver with
+`OpportunisticEncryption::Enabled` and a TLS config that skips certificate verification.
+hickory then probes DoT in the background (RFC 9539) and switches to it once it answers;
+where the server does not serve DoT it silently stays on plaintext. Without
+`OpportunisticEncryption::Enabled` hickory always picks UDP and never tries a listed
+encrypted transport, and it only ever probes the first encrypted transport, so DoT is the
+only one added. The probe runs in the background and nothing persists between runs, so
+the first lookups of every run still go over UDP.
 
-Two properties of hickory's `opportunistic_encryption` matter here:
+Certificates are not verified, per RFC 9539 §4.6.3.4: the nameserver is named by IP, so
+there is no PKI name to verify against. This does not weaken the plaintext baseline.
+Covered by the `nameservers_get_dot` unit test.
 
-- **Connection order is plaintext-first** (`udp`, `tcp`, then `tls`, `quic`), the inverse
-  of the public-DNS fallback's encrypted-first ordering in §5.2. That is deliberate:
-  salvaged servers are typically the LAN/ISP resolver and are reachable over plaintext, so
-  there is no firewall-traversal problem to solve — plaintext-first keeps the common path
-  fast and treats encryption as a best-effort upgrade.
-- **TLS/QUIC peer certificates are not verified**, per RFC 9539 §4.6.3.4 (opportunistic
-  encryption uses the nameserver IP as the TLS server name; there is no PKI name to verify
-  against). This is the spec-mandated behaviour for opportunistic encryption and does not
-  weaken the plaintext baseline.
+### 5.2 Public-DNS fallback — DONE
 
-This is a deliberate divergence from what a clean `read_system_conf()` parse would
-produce (plain UDP/TCP only); see the note in §5.1. Requires hickory's `__tls`/`__quic`
-features, which are already enabled in this workspace. Covered by the
-`salvaged_nameservers_use_opportunistic_encryption` unit test.
-
-> **Update:** the upgrade never happened: hickory only probes a nameserver's encrypted
-> transports when the resolver is built with `OpportunisticEncryption::Enabled` (and a
-> TLS config, which skips verification as RFC 9539 says); otherwise it always picks UDP.
-> `Resolvers::new` now enables both and adds DoT to every nameserver that lists no
-> encrypted transport (macOS `read_system_conf`, Windows, public DNS). hickory only
-> probes the first encrypted transport, DoT. The probe runs in the background, so the
-> first lookups of every run still go over UDP.
-
-### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE
-
-Implemented. hickory queries fallback servers in config order, two at a time
-(`ServerOrderingStrategy::QueryStatistics` with `num_concurrent_reqs == 2`), until it has
-RTT statistics — so the cold-start config order decides which transports are attempted
-first. The old order led with DoQ/DoH3 (UDP-based, frequently firewalled) and placed
-plain DNS last. Reordered to: DoT (853/tcp) → DoH (443/tcp) → DoQ → DoH3 → plain UDP/TCP.
-The TCP-based encrypted transports traverse UDP-blocking networks, encrypted DNS is still
-preferred for privacy, and plain DNS remains the universal last resort. Per-query timeout
-stays 750ms so a blocked transport fails fast. Covered by the
-`public_dns_fallback_orders_transports_for_reachability` unit test.
-
-> **Update:** this did not work in hickory 0.26: the cold-start order is not the config
-> order (random initial SRTT, and `diversify_batch` puts a plain server in the first
-> batch), hickory had no trusted roots so every encrypted handshake failed, and a dead
-> QUIC/H3 server stalls a lookup for 5 s. Public DNS is now plain UDP/TCP of Cloudflare
-> and Google, upgraded to DoT by opportunistic encryption like the system nameservers.
+The public fallback is plain UDP/TCP of Cloudflare then Google, upgraded to DoT like any
+other nameserver (§5.1.1), with a 750ms per-query timeout. It used to list DoT, DoH, DoQ
+and DoH3 before plain DNS, but in hickory 0.26 that did not work: the cold-start order is
+not the config order (random initial SRTT, and `diversify_batch` puts a plain server in
+the first batch), hickory had no trusted roots so every encrypted handshake failed, and a
+dead QUIC/H3 server stalls a lookup for 5 s.
 
 ### 5.3 Leave `ip_strategy` alone
 
@@ -371,12 +344,8 @@ Pure-function target: `configs_from_resolv_conf(resolv_conf::Config) -> Option<(
    without failing the whole parse (handled by `resolv_conf::Config::parse_with_errors`).
 5. **Resolver options extracted:** `ndots`, `timeout`, `attempts`, `edns0` match
    the values in the `options` line.
-6. **Salvaged nameservers use opportunistic encryption** (§5.1.1): a salvaged config's
-   per-nameserver transport set matches `NameServerConfig::opportunistic_encryption`
-   (plaintext UDP/TCP plus DoT/DoQ), confirming the wiring survives
-   `ResolverConfig::from_parts`.
-7. **Opportunistic encryption** (§5.1.1): `system_nameservers_get_encrypted_transports`
-   asserts DoT is added to nameservers that list no encrypted transport.
+6. **Opportunistic encryption** (§5.1.1): `nameservers_get_dot` asserts a salvaged
+   nameserver gets UDP, TCP and DoT, and nothing else.
 
 Integration-level (best-effort, network-gated, not in CI default): with hickory enabled,
 a resolver built from a config containing only the salvaged IPv4 nameserver resolves
@@ -399,7 +368,7 @@ a resolver built from a config containing only the salvaged IPv4 nameserver reso
 - [x] `ip_strategy` remains `Ipv4AndIpv6`.
 
 Implemented: §5.1 option 1 (skip scoped entries), §5.1.1 (opportunistic encryption for
-salvaged nameservers) and §5.2 (public-DNS fallback transport ordering). Blocked: §5.1
+all nameservers) and §5.2 (public-DNS fallback). Blocked: §5.1
 option 2 (honour link-local servers via scope id) — not
 possible with hickory-resolver 0.26.1, see §5.1 for the dependency limitation and the
 `--no-default-features` workaround for the IPv6-only-LAN case.
@@ -426,7 +395,7 @@ possible with hickory-resolver 0.26.1, see §5.1 for the dependency limitation a
   with it. Fixed by salvaging parseable nameservers (§5.1 option 1), verified on an
   affected host.
 - Fragile public-DNS fallback ordering. Now plain DNS upgraded to DoT by opportunistic
-  encryption (see the update after §5.2).
+  encryption (§5.2).
 
 Both fixes live in `crates/binstalk-downloader`, which is a **first-party** member of
 this workspace (`repository = cargo-bins/cargo-binstall`, consumed by path) — i.e. this
