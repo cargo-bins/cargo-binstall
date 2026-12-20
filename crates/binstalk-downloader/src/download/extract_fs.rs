@@ -234,8 +234,8 @@ impl ExtractFs for ExtractDir {
             ..
         } = self;
         const BUF_LEN: usize = 1 << 20;
-        // Read into its spare capacity, which only readers that need it zero,
-        // such as the zip entry's `Compat`.
+        // Read into its spare capacity. Only readers that need it initialised
+        // zero it, such as the zip entry's `Compat`.
         buf.clear();
         buf.reserve_exact(BUF_LEN);
         let mut file = None;
