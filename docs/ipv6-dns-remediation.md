@@ -321,6 +321,16 @@ produce (plain UDP/TCP only); see the note in §5.1. Requires hickory's `__tls`/
 features, which are already enabled in this workspace. Covered by the
 `salvaged_nameservers_use_opportunistic_encryption` unit test.
 
+### 5.1.2 macOS and Windows releases use the OS resolver — DONE
+
+On macOS and Windows the nameserver IPs hickory reads (`State:/Network/Global/DNS`, the
+default adapter's DNS servers) are only part of the system's DNS configuration. Asking them
+directly bypasses mDNSResponder and the DNS Client service: the OS DNS cache, encrypted DNS
+configured in the OS (macOS profiles and DDR, Windows 11 DoH), VPN split DNS
+(`/etc/resolver`, NRPT, VPN adapters that are not the default one) and Windows Zero Trust
+DNS. So the macOS and Windows release builds leave out the `trust-dns` feature, which makes
+`--dns system` (`getaddrinfo`) the only resolver there. Builds from source keep hickory.
+
 ### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE
 
 Implemented. hickory queries fallback servers in config order, two at a time

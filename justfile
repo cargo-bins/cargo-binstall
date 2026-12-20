@@ -221,7 +221,13 @@ rustc-gcclibs := if musl-lld-build != "" { ""
 cargo-no-default-features := if default-features == "false" { " --no-default-features"
     } else if default-features == "true" { ""
     } else if (cargo-profile / ci-or-no) == "dev/ci" { " --no-default-features"
+    } else if (cargo-profile / ci-or-no) == "release/ci" { " --no-default-features"
     } else { "" }
+
+# macOS and Windows releases resolve names with the OS resolver (`--dns system`),
+# which, unlike hickory-dns, uses the OS DNS cache, the OS encrypted DNS and VPN /
+# per-domain DNS rules.
+trust-dns-feature := if target-os == "macos" { "" } else if target-os == "windows" { "" } else { "trust-dns," }
 
 support-pkg-config := if target == target-host {
     if target-os == "linux" { "true" } else { "" }
@@ -230,7 +236,7 @@ support-pkg-config := if target == target-host {
 h3-features := if enable-h3 != "" { ",http3" } else { "" }
 cargo-features := trim_end_match(if override-features != "" { override-features + h3-features
     } else if (cargo-profile / ci-or-no) == "dev/ci" { "git,rustls,fancy-with-backtrace,zstd-thin,log_max_level_debug,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + (if support-pkg-config != "" { ",pkg-config" } else { "" }) + h3-features + extra-features
-    } else if (cargo-profile / ci-or-no) == "release/ci" { "git,static,rustls,trust-dns,fancy-no-backtrace,zstd-thin,log_release_max_level_debug,cross-lang-fat-lto,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + h3-features + extra-features
+    } else if (cargo-profile / ci-or-no) == "release/ci" { "git,static,rustls," + trust-dns-feature + "fancy-no-backtrace,zstd-thin,log_release_max_level_debug,cross-lang-fat-lto,zlib-rs,github-attestations,openpgp-signing,sigstore-signing,ssh-signing" + h3-features + extra-features
     } else if extra-features != "" { extra-features + h3-features
     } else if enable-h3 != "" { "http3"
     } else { ""
