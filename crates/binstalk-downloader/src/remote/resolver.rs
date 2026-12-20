@@ -15,7 +15,7 @@ use hickory_resolver::{
     TlsConfig, TokioResolver as TokioAsyncResolver,
     config::{
         CLOUDFLARE, ConnectionConfig, GOOGLE, LookupIpStrategy, NameServerConfig,
-        OpportunisticEncryption, ResolverConfig, ResolverOpts,
+        OpportunisticEncryption, QUAD9, ResolverConfig, ResolverOpts,
     },
     lookup_ip::LookupIp,
     net::{DnsError, NetError},
@@ -172,14 +172,14 @@ impl Resolve for TrustDnsResolver {
     }
 }
 
-/// Public DNS (Cloudflare then Google), used as a last resort when no usable system
+/// Public DNS (Cloudflare, Google and Quad9), used as a last resort when no usable system
 /// nameserver can be obtained. Upgraded to DoT by opportunistic encryption, like the
 /// system nameservers.
 fn public_dns_configs() -> (ResolverConfig, ResolverOpts) {
     let mut config = ResolverConfig::default();
     let mut opts = ResolverOpts::default();
     opts.timeout = Duration::from_millis(750);
-    [CLOUDFLARE, GOOGLE]
+    [CLOUDFLARE, GOOGLE, QUAD9]
         .iter()
         .flat_map(|provider| provider.udp_and_tcp())
         .for_each(|name_server| config.add_name_server(name_server));
