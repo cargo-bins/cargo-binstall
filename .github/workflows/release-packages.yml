@@ -3,10 +3,6 @@ name: Build packages for release
 on:
   workflow_call:
     inputs:
-      CARGO_PROFILE_RELEASE_LTO:
-        description: "Used to speed up CI"
-        required: false
-        type: string
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS:
         description: "Used to speed up CI"
         required: false
@@ -70,13 +66,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Override release profile lto settings
-        if: inputs.CARGO_PROFILE_RELEASE_LTO
-        run: echo "CARGO_PROFILE_RELEASE_LTO=$LTO" >> "$GITHUB_ENV"
-        shell: bash
-        env:
-          LTO: ${{ inputs.CARGO_PROFILE_RELEASE_LTO }}
 
       - name: Override release profile codegen-units settings
         if: inputs.CARGO_PROFILE_RELEASE_CODEGEN_UNITS
@@ -161,6 +150,12 @@ jobs:
             if [ -n "$sysroot" ]; then
               echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
             fi
+            # A cargo-binstall under qemu needs many times the CPU it needs
+            # natively: with all the tests at once, installing from a test's
+            # local server took 18 to 35 s (median) instead of about 1 s, and
+            # some requests to it more than the 30 s HTTP timeout. Run at most
+            # two tests per CPU at once.
+            echo "JUST_JOBS=$((2 * $(nproc)))" >> "$GITHUB_ENV"
           fi
 
       # After the uploads, so that a failing e2e test still leaves the

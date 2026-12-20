@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-v0.33.0...binstalk-v0.34.0) - 2026-12-20
+
+### Added
+
+- *(openpgp)* check expiry against the package's upload time ([#2940](https://github.com/cargo-bins/cargo-binstall/pull/2940))
+- *(sigstore)* keep the trusted roots up to date with TUF ([#2928](https://github.com/cargo-bins/cargo-binstall/pull/2928))
+- verify OpenPGP (GnuPG) signatures of packages ([#2827](https://github.com/cargo-bins/cargo-binstall/pull/2827))
+- Install bins of one file in the package as symlinks or hard links ([#2930](https://github.com/cargo-bins/cargo-binstall/pull/2930))
+
+### Other
+
+- *(deps)* bump jobslot to 0.3.0 ([#2982](https://github.com/cargo-bins/cargo-binstall/pull/2982))
+- return futures directly from async fns that wrap one await ([#2964](https://github.com/cargo-bins/cargo-binstall/pull/2964))
+- switch error handling to exn ([#2744](https://github.com/cargo-bins/cargo-binstall/pull/2744))
+- build simple-git without sirocco ([#2956](https://github.com/cargo-bins/cargo-binstall/pull/2956))
+- Extract each file to a NamedTempFile, held open until installed ([#2934](https://github.com/cargo-bins/cargo-binstall/pull/2934))
+
 ## [0.33.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-v0.32.0...binstalk-v0.33.0) - 2026-12-12
 
 ### Added

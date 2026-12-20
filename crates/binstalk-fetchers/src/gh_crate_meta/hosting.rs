@@ -186,7 +186,7 @@ mod tests {
     /// `<!-- END generated:NAME -->` in the workspace document `doc`.
     ///
     /// Rewrites the sections that are out of date, then fails so that the
-    /// change gets noticed, unless the `UPDATE_DOCS` env var is set (see
+    /// change gets noticed, unless the `BINSTALL_UPDATE_DOCS` env var is set (see
     /// `just update-docs`).
     fn sync_doc_sections(doc: &str, sections: &[(&str, String)]) {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -216,7 +216,7 @@ mod tests {
         if updated != original {
             fs::write(&path, updated).unwrap();
             assert!(
-                env::var_os("UPDATE_DOCS").is_some(),
+                env::var_os("BINSTALL_UPDATE_DOCS").is_some(),
                 "{doc} was out of date and has been regenerated, commit the changes"
             );
         }

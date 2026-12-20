@@ -31,7 +31,6 @@ use binstalk_manifests::{
 };
 use binstalk_types::TempDir;
 use compact_str::{CompactString, format_compact};
-use file_format::FileFormat;
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
 use semver::{Version, VersionReq};
@@ -465,32 +464,45 @@ pub fn install_crates(
     }))
 }
 
-fn do_read_root_cert(path: &Path) -> Result<Option<Certificate>> {
-    use std::io::{Read, Seek};
+fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
+    use std::io::{BufRead, BufReader, Read};
 
-    let mut file = fs::File::open(path).or_raise_io()?;
-    let file_format = FileFormat::from_reader(&mut file).or_raise_io()?;
+    const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    // The SEQUENCE header of a certificate, with a 2-byte length.
+    const DER: &[u8] = b"\x30\x82";
+    // Text before the first certificate of a bundle, such as the comments
+    // of curl's cacert.pem, is skipped (rustls and OpenSSL skip it too),
+    // up to this size.
+    const MAX_PREAMBLE: u64 = 64 * 1024;
 
-    let open_cert = match file_format {
-        FileFormat::PemCertificate => Certificate::from_pem,
-        FileFormat::DerCertificate => Certificate::from_der,
-        _ => {
-            warn!(
-                "Unable to load {}: Expected pem or der certificate but found {file_format}",
-                path.display()
-            );
+    let mut file = BufReader::new(fs::File::open(path).or_raise_io()?);
+    let mut buffer = Vec::new();
 
-            return Ok(None);
+    let is_der = file.fill_buf().or_raise_io()?.starts_with(DER);
+    if !is_der {
+        // Only the head decides the type: the rest of a file that is not a
+        // certificate is never read.
+        let mut preamble = (&mut file).take(MAX_PREAMBLE);
+        while !buffer.starts_with(PEM) {
+            buffer.clear();
+            if preamble.read_until(b'\n', &mut buffer).or_raise_io()? == 0 {
+                warn!(
+                    "Unable to load {}: Expected pem or der certificate",
+                    path.display()
+                );
+
+                return Ok(Vec::new());
+            }
         }
-    };
+    }
 
-    // Move file back to its head
-    file.rewind().or_raise_io()?;
-
-    let mut buffer = Vec::with_capacity(200);
     file.read_to_end(&mut buffer).or_raise_io()?;
-
-    open_cert(&buffer).or_raise_err(Exit::Fetch).map(Some)
+    if is_der {
+        Certificate::from_der(&buffer).map(|cert| vec![cert])
+    } else {
+        Certificate::from_pem_bundle(&buffer)
+    }
+    .or_raise_err(Exit::Fetch)
 }
 
 fn read_root_certs(
@@ -500,15 +512,15 @@ fn read_root_certs(
     root_certificate_paths
         .into_iter()
         .chain(config_cainfo)
-        .filter_map(|path| match do_read_root_cert(&path) {
-            Ok(optional_cert) => optional_cert,
+        .flat_map(|path| match do_read_root_cert(&path) {
+            Ok(certs) => certs,
             Err(err) => {
                 warn!(
                     "Failed to load root certificate at {}: {}",
                     path.display(),
                     err.display_chain()
                 );
-                None
+                Vec::new()
             }
         })
 }
@@ -858,7 +870,76 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU16, NonZeroU64};
+
     use super::*;
+
+    #[test]
+    #[cfg(any(feature = "rustls", feature = "native-tls"))]
+    fn root_certificate_types() {
+        const PEM: &[u8] = include_bytes!("../tests/root-certificates/isrg-root-x2.pem");
+        const DER: &[u8] = include_bytes!("../tests/root-certificates/isrg-root-x2.der");
+
+        let dir = binstalk_types::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt = rt.enter();
+        let read = |contents: &[u8]| {
+            let path = dir.path().join("cert");
+            fs::write(&path, contents).unwrap();
+            let certs = do_read_root_cert(&path)?;
+            let count = certs.len();
+            // With rustls, certificates are only parsed here.
+            Client::new(
+                "binstall-test",
+                None,
+                false,
+                Default::default(),
+                NonZeroU16::new(1).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+                certs,
+            )
+            .unwrap();
+            Ok::<_, Exn>(count)
+        };
+        let crlf = String::from_utf8(PEM.to_vec())
+            .unwrap()
+            .replace('\n', "\r\n");
+
+        assert_eq!(read(PEM).unwrap(), 1);
+        assert_eq!(read(crlf.as_bytes()).unwrap(), 1);
+        assert_eq!(read(&[PEM, PEM].concat()).unwrap(), 2);
+        assert_eq!(read(DER).unwrap(), 1);
+
+        // Bundles with text before their certificates: curl's comments,
+        // the `openssl x509 -text` dumps of LibreSSL's cert.pem.
+        let curl = b"##\n## Bundle of CA Root Certificates\n##\n\n";
+        assert_eq!(read(&[&curl[..], PEM, b"\n", PEM].concat()).unwrap(), 2);
+        let libressl = b"### ISRG\n\n=== /C=US/O=ISRG/CN=ISRG Root X2\nCertificate:\n    Data:\n";
+        assert_eq!(read(&[&libressl[..], PEM].concat()).unwrap(), 1);
+
+        // Other files are skipped.
+        assert_eq!(read(b"").unwrap(), 0);
+        assert_eq!(read(b"hello\n").unwrap(), 0);
+        assert_eq!(read(b"# only a comment").unwrap(), 0);
+        assert_eq!(read(&PEM[..20]).unwrap(), 0);
+        assert_eq!(read(&[&b"   "[..], PEM].concat()).unwrap(), 0);
+        assert_eq!(read(&[&b"\n"[..], DER].concat()).unwrap(), 0);
+        // So is a certificate after more text than a bundle starts with:
+        // its armor line must start within the first 64 KiB.
+        let preamble = |len| [&vec![b'#'; len][..], b"\n", PEM].concat();
+        assert_eq!(read(&preamble(64 * 1024 - 1 - 27)).unwrap(), 1);
+        assert_eq!(read(&preamble(64 * 1024 - 1)).unwrap(), 0);
+
+        // Broken base64 is an error, even after a good certificate.
+        let broken = String::from_utf8(PEM.to_vec())
+            .unwrap()
+            .replacen("MII", "!II", 1);
+        read(broken.as_bytes()).unwrap_err();
+        read(&[PEM, broken.as_bytes()].concat()).unwrap_err();
+    }
 
     #[test]
     fn installed_version_is_kept_if_it_satisfies_the_version_req() {

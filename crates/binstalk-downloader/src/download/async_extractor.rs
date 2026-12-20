@@ -2,7 +2,7 @@ use std::{future::Future, io, pin::Pin};
 
 use async_compression::tokio::bufread;
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
@@ -68,20 +68,19 @@ where
     extract_bin(ReaderStream::new(decoder).map(IntoExn::into_exn), fs, name)
 }
 
+/// Extract a zip archive as it is downloaded.
+///
+/// # Panics
+///
+/// On a current-thread tokio runtime.
 pub fn extract_zip<S, F>(stream: S, fs: F) -> impl Future<Output = Result<F>>
 where
     S: Stream<Item = Result<Bytes>> + Unpin + Send,
     F: ExtractFs + Send + 'static,
 {
-    debug!("Downloading from zip archive to tempfile");
+    debug!("Extracting from zip archive");
 
-    extract_with_blocking_fs(stream, fs, |mut content, fs| {
-        let spool = fs.spool(&mut content)?;
-
-        debug!("Decompressing from zip archive");
-
-        do_extract_zip(spool, fs).map_err(IntoIo::into_io)
-    })
+    do_extract_zip(stream.map_err(IntoIo::into_io).into_async_read(), fs)
 }
 
 /// Extract the regular files, directories, symlinks and hard links of a tar

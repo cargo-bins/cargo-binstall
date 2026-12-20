@@ -149,8 +149,8 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36{ archive-suffix }"
 ```
 
-It is supported since `cargo-binstall` 1.31.
-Don't use `not(binstall_host_glibc_has = ...)` for systems with an older glibc: 1.17 to 1.30 match it whatever their glibc, older ones don't, and newer ones match it wherever they can't tell.
+It is supported since `cargo-binstall` 1.32.
+Don't use `not(binstall_host_glibc_has = ...)` for systems with an older glibc: 1.17 to 1.31 match it whatever their glibc, older ones don't, and newer ones match it wherever they can't tell.
 Keep the metadata for older glibc versions as the default, as above.
 
 

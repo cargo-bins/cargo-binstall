@@ -50,7 +50,8 @@ mod memfd;
 mod sandbox;
 mod table;
 
-use elf::{Class, ElfSpec, Endian};
+pub(crate) use elf::GlibcVersions;
+use elf::{Class, ElfSpec, Endian, Linking};
 use memfd::SealedExecutable;
 
 /// A loader probe attesting one Rust target triple.
@@ -104,20 +105,20 @@ impl Probe {
         interp: &str,
     ) -> bool {
         let spec = &self.spec;
-        (spec.class == Class::Elf64) == is_64
-            && (spec.endian == Endian::Little) == little_endian
+        (spec.format.class() == Class::Elf64) == is_64
+            && (spec.format.endian() == Endian::Little) == little_endian
             && spec.e_machine == e_machine
             && spec.interp == interp
     }
 
     /// The synthesized dynamically-linked probe executable.
     pub fn synthesize(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, true, &[])
+        elf::synthesize(&self.spec, Linking::Dynamic)
     }
 
     /// The synthesized static probe executable (no `PT_INTERP`).
     pub fn synthesize_static(&self) -> Vec<u8> {
-        elf::synthesize(&self.spec, false, &[])
+        elf::synthesize(&self.spec, Linking::Static)
     }
 
     /// Run the dynamically-linked probe executable.
@@ -160,9 +161,9 @@ impl Probe {
     /// a failure caused by running from a memfd never names a version.
     pub(crate) fn run_needing(
         &self,
-        glibc_versions: &[&str],
+        glibc_versions: &GlibcVersions,
     ) -> impl Future<Output = io::Result<io::Result<Output>>> {
-        let executable = elf::synthesize(&self.spec, true, glibc_versions);
+        let executable = elf::synthesize(&self.spec, Linking::NeedingGlibc(glibc_versions));
         self.output(executable, true)
     }
 
@@ -199,6 +200,8 @@ impl Probe {
             // run from disk, so check from disk before saying no.
             // A loader that reports a missing version did run the probe.
             Ok(out) if !Self::exited_cleanly(&out) && !reports_version(&out) => {
+                // CI's detect-targets-qemu-container-test greps for
+                // "retrying from disk"; keep the two in sync.
                 #[cfg(feature = "tracing")]
                 debug!(
                     "probe {}: failed from a memfd ({:?}, stderr={:?}), retrying from disk",
@@ -222,10 +225,13 @@ impl Probe {
         }
     }
 
-    /// The stub only ever calls exit_group(0); any output or unclean
-    /// exit is the loader complaining.
+    /// The stub only ever calls exit_group(0); an unclean exit or
+    /// anything on stderr is the loader complaining. Stdout isn't read:
+    /// emulators print notes there, e.g. QEMU 10.2.3 and later "Could not
+    /// resolve /proc/self/fd/N" for a memfd, while still running the
+    /// probe.
     fn exited_cleanly(out: &Output) -> bool {
-        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty()
+        out.status.success() && out.stderr.is_empty()
     }
 
     fn classify(&self, result: io::Result<Output>) -> ProbeResult {
@@ -233,10 +239,9 @@ impl Probe {
             Ok(out) => {
                 #[cfg(feature = "tracing")]
                 debug!(
-                    "probe {}: status={:?}, stdout={:?}, stderr={:?}",
+                    "probe {}: status={:?}, stderr={:?}",
                     self.target,
                     out.status,
-                    String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
                 if Self::exited_cleanly(&out) {
@@ -378,7 +383,7 @@ fn spawn(prog: &Path) -> io::Result<Child> {
     let mut command = Command::new(prog);
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         // The probe runs in a session of its own, so Ctrl-C doesn't reach
         // it.
@@ -458,6 +463,7 @@ mod tests {
 
         let script = String::from(
             "#!/bin/sh\n\
+             exec >&2\n\
              grep -E '^(NoNewPrivs|Seccomp_filters|CapInh|CapPrm|CapEff|CapAmb):' /proc/self/status\n\
              ls -l /proc/self/fd/ | grep -q inherited && echo leaked\n\
              exit 0\n",
@@ -466,8 +472,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.contains("NoNewPrivs:\t1"), "{stdout}");
+        // The probe's stdout is /dev/null, so the script reports on stderr.
+        let report = String::from_utf8(out.stderr).unwrap();
+        assert!(report.contains("NoNewPrivs:\t1"), "{report}");
         // One seccomp filter more than ours, if the kernel counts them.
         let status = std::fs::read_to_string("/proc/self/status").unwrap();
         if let Some(ours) = status
@@ -476,17 +483,17 @@ mod tests {
         {
             let theirs = ours.parse::<u32>().unwrap() + 1;
             assert!(
-                stdout.contains(&format!("Seccomp_filters:\t{theirs}\n")),
-                "{stdout}"
+                report.contains(&format!("Seccomp_filters:\t{theirs}\n")),
+                "{report}"
             );
         }
         for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
             assert!(
-                stdout.contains(&format!("{set}:\t0000000000000000")),
-                "{stdout}"
+                report.contains(&format!("{set}:\t0000000000000000")),
+                "{report}"
             );
         }
-        assert!(!stdout.contains("leaked"), "{stdout}");
+        assert!(!report.contains("leaked"), "{report}");
     }
 
     /// No system has a uClibc loader unless deeply embedded; this

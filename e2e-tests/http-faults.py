@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import tempfile
-import time
 
 from lib.e2e import HttpsServer, binstall, build_target
 
@@ -44,10 +43,10 @@ with HttpsServer(serve_dir, routes) as server:
             "--force", "--manifest-path", "manifests/signing-Cargo.toml", "--no-confirm",
             "--strategies", "crate-meta-data", "--skip-signatures", "--targets", target,
             "--pkg-url", f"{server.url}/{name}", *args, "signing-test", **kwargs,
-        ).returncode
+        )
 
     def expect_failure(name, *args):
-        exit_code = install(name, *args, check=False)
+        exit_code = install(name, *args, check=False).returncode
         assert exit_code == 94, f"Expected {name} to fail with exit code 94, got {exit_code}"
 
     def requests_for(name):
@@ -104,15 +103,20 @@ with HttpsServer(serve_dir, routes) as server:
     # The wait counts towards the resolution timeout, so that is raised past
     # it.
     timeout = 15
-    started = time.monotonic()
-    install("silent.tar", "--http-timeout", str(timeout), "--maximum-resolution-timeout", "120")
-    silent = requests_for("silent.tar")
-    assert len(silent) == 2
-    # Given up on after --http-timeout, not the 30 s default: the clock starts
-    # once cargo-binstall makes the request, after `started`.
-    waited = silent[0].hung_up_at - started
-    print(f"silent.tar was given up on after {waited:.1f} s")
-    assert timeout <= waited < 30
+    output = install(
+        "silent.tar", "--http-timeout", str(timeout), "--maximum-resolution-timeout", "120",
+        capture=True,
+    ).stdout
+    assert len(requests_for("silent.tar")) == 2
+    # Given up on after --http-timeout, not the 30 s default. Timed with
+    # cargo-binstall's own clock, which adds the retry and the install to the
+    # wait but not starting the process: from outside, the same install has
+    # taken 50 to 95 s under Rosetta on a busy runner, while cargo-binstall
+    # was done in 16 s.
+    done_in = re.search(r"Done in ([0-9.]+)s$", output, re.MULTILINE)
+    assert done_in, "No `Done in N s` in the output of silent.tar"
+    took = float(done_in[1])
+    assert timeout <= took < 30, f"silent.tar took {took} s"
 
     install(
         "stalled.tar", "--maximum-resolution-timeout", "120",

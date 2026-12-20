@@ -1,13 +1,18 @@
 use std::{collections::BTreeSet, fs::File, path::Path};
 
-use goblin::elf::Elf;
+use goblin::{
+    container::Ctx,
+    elf::{Dynamic, Elf, ProgramHeader, SectionHeader, VerneedSection, program_header::PT_INTERP},
+    error::Result as ParseResult,
+    strtab::Strtab,
+};
 use memmap2::Mmap;
 use tokio::task::spawn_blocking;
 
 use super::Incompatible;
 use crate::{
     TARGET,
-    probe::{Probe, find, missing_versions, probes},
+    probe::{GlibcVersions, Probe, find, missing_versions, probes},
 };
 
 /// Check whether the executable at `path` can run on this system, see
@@ -26,10 +31,10 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
     };
     // The loader decides, from the same versions in a probe of our own:
     // the binary itself is never run.
-    let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
     let Ok(Ok(out)) = probe.run_needing(&versions).await else {
         return Ok(());
     };
+    let versions: Vec<&str> = versions.iter().collect();
     match missing_glibc(&String::from_utf8_lossy(&out.stderr), &versions) {
         #[allow(deprecated)]
         Some(missing) => Err(Incompatible::Glibc {
@@ -67,17 +72,20 @@ pub async fn available_glibc_versions<'a>(target: &str, versions: &[&'a str]) ->
         .iter()
         .take(MAX_VERSIONS)
         .map(|version| (*version, format!("GLIBC_{version}")))
-        .filter(|(_, name)| is_glibc_like(name) && name != CANARY)
+        .filter(|(_, name)| GlibcVersions::is_glibc_like(name) && name != CANARY)
         .collect();
     if asked.is_empty() {
         return Vec::new();
     }
 
-    let names: Vec<&str> = asked
+    let names = asked
         .iter()
-        .map(|(_, name)| name.as_str())
-        .chain([CANARY])
+        .map(|(_, name)| name.clone())
+        .chain([CANARY.to_owned()])
         .collect();
+    let Some(names) = GlibcVersions::new(names) else {
+        return Vec::new();
+    };
     let Ok(Ok(out)) = probe.run_needing(&names).await else {
         return Vec::new();
     };
@@ -100,7 +108,7 @@ pub async fn available_glibc_versions<'a>(target: &str, versions: &[&'a str]) ->
 
 /// The probe for the loader of `elf` and the glibc versions it needs
 /// from `libc.so.6`, if there are any to check.
-fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, Vec<String>)>, Incompatible> {
+fn needs(elf: &Elf<'_>) -> Result<Option<(&'static Probe, GlibcVersions)>, Incompatible> {
     // A static binary has no loader: target detection already established
     // that the kernel runs it.
     let Some(interp) = interp(elf) else {
@@ -135,7 +143,37 @@ fn parse<T>(path: &Path, f: impl FnOnce(&Elf<'_>) -> T) -> Option<T> {
     // SAFETY: read-only mapping, only read by goblin's bounds-checked
     // parser.
     let bytes = unsafe { Mmap::map(&file) }.ok()?;
-    Some(f(&Elf::parse(&bytes).ok()?))
+    Some(f(&parse_elf(&bytes).ok()?))
+}
+
+/// Like [`Elf::parse`], but only the parts [`needs`] reads: the loader,
+/// the dynamic string table and the version needs. The symbol and
+/// relocation tables of a large binary are never read, and the linker
+/// drops goblin's code for them.
+fn parse_elf(bytes: &[u8]) -> ParseResult<Elf<'_>> {
+    let header = Elf::parse_header(bytes)?;
+    let mut elf = Elf::lazy_parse(header)?;
+    let ctx = Ctx::new(header.container()?, header.endianness()?);
+
+    elf.program_headers =
+        ProgramHeader::parse(bytes, header.e_phoff as usize, header.e_phnum as usize, ctx)?;
+    // As in `Elf::parse`: the last one, without its NUL.
+    elf.interpreter = elf
+        .program_headers
+        .iter()
+        .rfind(|ph| ph.p_type == PT_INTERP && ph.p_filesz != 0)
+        .and_then(|ph| {
+            let interp = bytes.get(ph.p_offset as usize..)?;
+            std::str::from_utf8(interp.get(..(ph.p_filesz - 1) as usize)?).ok()
+        });
+    elf.dynamic = Dynamic::parse(bytes, &elf.program_headers, ctx)?;
+    if let Some(dynamic) = &elf.dynamic {
+        elf.dynstrtab = Strtab::parse(bytes, dynamic.info.strtab, dynamic.info.strsz, 0)?;
+    }
+    let section_headers =
+        SectionHeader::parse(bytes, header.e_shoff as usize, header.e_shnum as usize, ctx)?;
+    elf.verneed = VerneedSection::parse(bytes, &section_headers, ctx)?;
+    Ok(elf)
 }
 
 fn interp(elf: &Elf<'_>) -> Option<String> {
@@ -156,11 +194,7 @@ fn glibc_version(name: &str) -> Option<[u32; 3]> {
 /// The versions `elf` requires from libc.so.6, e.g. `GLIBC_2.39` or
 /// `GLIBC_ABI_DT_RELR`, or `None` if there are none, or if one can't be
 /// read or isn't like glibc's.
-fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
-    // A binary needs a few dozen. The bound keeps a crafted one from
-    // making a huge probe.
-    const MAX_VERSIONS: usize = 256;
-
+fn glibc_needs(elf: &Elf<'_>) -> Option<GlibcVersions> {
     let mut needs = BTreeSet::new();
     for need in elf.verneed.iter().flat_map(|section| section.iter()) {
         // Other glibc libraries define versions libc.so.6 doesn't, e.g.
@@ -174,33 +208,17 @@ fn glibc_needs(elf: &Elf<'_>) -> Option<Vec<String>> {
                 continue;
             }
             let name = elf.dynstrtab.get_at(aux.vna_name)?;
-            if !is_glibc_like(name) {
+            if !GlibcVersions::is_glibc_like(name) {
                 return None;
             }
             needs.insert(name);
-            if needs.len() > MAX_VERSIONS {
+            // Stop early: the bound also limits the work here.
+            if needs.len() > GlibcVersions::MAX {
                 return None;
             }
         }
     }
-    (!needs.is_empty()).then(|| needs.into_iter().map(str::to_owned).collect())
-}
-
-/// Whether `name` is like the versions glibc defines, e.g. `GLIBC_2.39`.
-/// Other names are never passed on, nor printed, so they can't carry e.g.
-/// terminal escapes.
-fn is_glibc_like(name: &str) -> bool {
-    // glibc's longest so far is `GLIBC_ABI_DT_X86_64_PLT`. Names are
-    // offsets into a string table, so every suffix of a string is one too:
-    // without a bound, a crafted binary's names could add up to the square
-    // of its size.
-    const MAX_LEN: usize = 64;
-
-    let glibc_like = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
-    name.len() <= MAX_LEN
-        && name
-            .strip_prefix("GLIBC_")
-            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(glibc_like))
+    GlibcVersions::new(needs.into_iter().map(str::to_owned).collect())
 }
 
 /// The newest numbered version of `versions` that glibc's loader reported
@@ -255,10 +273,10 @@ mod tests {
             "GLIBC_ABI_DT_RELR",
             "GLIBC_PRIVATE",
         ] {
-            assert!(is_glibc_like(name), "{name:?}");
+            assert!(GlibcVersions::is_glibc_like(name), "{name:?}");
         }
         let long = format!("GLIBC_{}", "9".repeat(58));
-        assert!(is_glibc_like(&long));
+        assert!(GlibcVersions::is_glibc_like(&long));
         for name in [
             "",
             "GLIBC_",
@@ -268,7 +286,7 @@ mod tests {
             &long[1..],
             &format!("{long}9"),
         ] {
-            assert!(!is_glibc_like(name), "{name:?}");
+            assert!(!GlibcVersions::is_glibc_like(name), "{name:?}");
         }
     }
 
