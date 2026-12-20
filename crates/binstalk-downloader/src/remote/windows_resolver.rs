@@ -4,17 +4,26 @@
 //! It asks the DNS Client service just like `getaddrinfo` does, so it gets the
 //! same answers (DNS cache, NRPT / VPN rules, encrypted DNS), but no thread
 //! waits for the answer, and a dropped lookup is cancelled.
+//!
+//! Docs: [`GetAddrInfoExW`], [`GetAddrInfoExCancel`].
+//!
+//! [`GetAddrInfoExW`]: https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw
+//! [`GetAddrInfoExCancel`]: https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexcancel
 
 use std::{
+    error::Error,
     ffi::c_void,
+    future::{self, Future},
     io,
     mem::zeroed,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    pin::Pin,
     ptr::{null, null_mut},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
+    task::{Context, Poll},
 };
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -32,11 +41,10 @@ pub(super) struct WindowsResolver;
 
 impl Resolve for WindowsResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let lookup = lookup(name.as_str());
-        Box::pin(async move {
-            let addrs = lookup?.answer().await?;
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
+        match lookup(name.as_str()) {
+            Ok(lookup) => Box::pin(lookup),
+            Err(err) => Box::pin(future::ready(Err(err.into()))),
+        }
     }
 }
 
@@ -49,11 +57,15 @@ struct Lookup {
     _cancel: CancelOnDrop,
 }
 
-impl Lookup {
-    async fn answer(self) -> Answer {
-        self.answer
-            .await
-            .map_err(|_| io::Error::other("GetAddrInfoExW never completed"))?
+impl Future for Lookup {
+    type Output = Result<Addrs, Box<dyn Error + Send + Sync>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.answer).poll(cx).map(|answer| {
+            let addrs =
+                answer.map_err(|_| io::Error::other("GetAddrInfoExW never completed"))??;
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
     }
 }
 
@@ -108,8 +120,10 @@ fn lookup(name: &str) -> io::Result<Lookup> {
 
     // SAFETY: every pointer points into `query`, which stays alive until
     // the completion routine frees it, or until we free it below when the
-    // call completes at once (then the completion routine is not called).
-    // `cancel.handle` lives as long as `cancel`.
+    // call completes at once: the completion routine is only called if
+    // `GetAddrInfoExW` returns `WSA_IO_PENDING` (see the example in the
+    // `GetAddrInfoExW` docs linked above). `cancel.handle` lives as long as
+    // `cancel`.
     let error = unsafe {
         GetAddrInfoExW(
             (*query).name.as_ptr(),
@@ -162,12 +176,15 @@ impl Query {
 /// always gets a live handle pointer, even if the call completes meanwhile.
 ///
 /// A successful `GetAddrInfoExCancel` runs the completion routine on the
-/// calling thread before it returns, and a cancel racing the answer can wait
-/// for the routine, so the routine must never wait for a cancel. A cancel
-/// that loses the race fails with `WSA_INVALID_HANDLE`, which is what .NET's
-/// `Dns` relies on too. The handles are a per-process counter (seen on
-/// Windows Server 2025 and Windows 11 arm64), never reused, so such a late
-/// cancel does not hit another call.
+/// calling thread before it returns ("immediately invoked" in its docs), and
+/// a cancel racing the answer can wait for the routine, so the routine must
+/// never wait for a cancel. A cancel that loses the race fails with
+/// `WSA_INVALID_HANDLE` ("already completed or timed out, or the handle is
+/// invalid"), which is what [.NET's `Dns`] relies on too. The handles are a
+/// per-process counter (seen on Windows Server 2025 and Windows 11 arm64),
+/// never reused, so such a late cancel does not hit another call.
+///
+/// [.NET's `Dns`]: https://github.com/dotnet/runtime/blob/main/src/libraries/System.Net.NameResolution/src/System/Net/NameResolutionPal.Windows.cs
 struct Cancel {
     /// Set before the answer is sent, so a lookup dropped after its answer
     /// does not cancel.
