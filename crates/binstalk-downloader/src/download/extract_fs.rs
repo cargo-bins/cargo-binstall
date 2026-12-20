@@ -224,12 +224,10 @@ impl ExtractFs for ExtractDir {
             }
             .into_io());
         }
-        let first = self.files_written == 0;
-        self.files_written += 1;
-
         let Self {
             root,
             keep,
+            files_written,
             budget,
             buf,
             ..
@@ -250,7 +248,8 @@ impl ExtractFs for ExtractDir {
             }
             let done = block_in_place(|| {
                 if file.is_none() {
-                    file = Some(create_file(root, *keep, first)?);
+                    file = Some(create_file(root, *keep, *files_written == 0)?);
+                    *files_written += 1;
                 }
                 let written = file.as_ref().expect("made above");
                 budget.writer(written.as_file()).write_all(&buf[..filled])?;
