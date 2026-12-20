@@ -15,7 +15,7 @@ use hickory_resolver::{
     TlsConfig, TokioResolver as TokioAsyncResolver,
     config::{
         CLOUDFLARE, ConnectionConfig, GOOGLE, LookupIpStrategy, NameServerConfig,
-        OpportunisticEncryption, ResolverConfig, ResolverOpts,
+        OpportunisticEncryption, ResolverConfig, ResolverOpts, ServerOrderingStrategy,
     },
     lookup_ip::LookupIp,
     net::{DnsError, NetError},
@@ -217,37 +217,39 @@ impl Resolve for TrustDnsResolver {
 }
 
 /// Public DNS (Cloudflare and Google), used when no usable system nameserver is found:
-/// DoT and DoH if `encrypted`, plain UDP/TCP otherwise. hickory orders the servers by
-/// measured RTT (random at first) rather than as listed, so plain DNS is a separate fallback
-/// instead of the end of this list.
+/// DoT and DoH if `encrypted`, plain UDP/TCP otherwise. Plain DNS is a separate fallback
+/// rather than the end of the encrypted list, as hickory may ask any listed server first.
 ///
 /// No DoQ (neither provider serves it) and no DoH3: hickory 0.26 waits 5 s for a QUIC
 /// handshake whatever the timeout, so where UDP 443 is blocked DoH3 stalls lookups.
 fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
     let mut config = ResolverConfig::default();
     let mut opts = ResolverOpts::default();
-
-    for provider in [CLOUDFLARE, GOOGLE] {
-        if encrypted {
-            provider
-                .tls()
-                .chain(provider.https())
-                // TODO(hickory 0.27): add `provider.h3()` back and set
-                // `NetworkConfig::connect_timeout` to `opts.timeout`, which makes the QUIC
-                // handshake timeout configurable.
-                .for_each(|name_server| config.add_name_server(name_server));
-        } else {
-            provider
-                .udp_and_tcp()
-                .for_each(|name_server| config.add_name_server(name_server));
-        }
-    }
-
     opts.timeout = Duration::from_millis(750);
+
     if encrypted {
-        // One try: a TLS handshake that gets no answer waits 5 s whatever the timeout, and
-        // plain DNS is the retry.
+        // Asked two at a time in this order, so each pair has DoT and DoH of different
+        // providers, IPv4 first: a network that blocks port 853 or 443 is not taken for
+        // one that blocks both.
+        //
+        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back and set
+        // `NetworkConfig::connect_timeout` to `opts.timeout`: it bounds the DoH, DoQ and
+        // DoH3 connects that wait 5 s in 0.26. DoQ only once a listed provider serves it.
+        CLOUDFLARE
+            .tls()
+            .zip(GOOGLE.https())
+            .zip(GOOGLE.tls().zip(CLOUDFLARE.https()))
+            .flat_map(|((a, b), (c, d))| [a, b, c, d])
+            .for_each(|name_server| config.add_name_server(name_server));
+        opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
+        // One try: a DoH connect or a TLS handshake that gets no answer waits 5 s whatever
+        // the timeout, and plain DNS is the retry.
         opts.attempts = 0;
+    } else {
+        [CLOUDFLARE, GOOGLE]
+            .iter()
+            .flat_map(|provider| provider.udp_and_tcp())
+            .for_each(|name_server| config.add_name_server(name_server));
     }
 
     (config, opts)
@@ -605,6 +607,27 @@ mod tests {
         assert!(encrypted(false).iter().all(|&encrypted| !encrypted));
     }
 
+    /// Each pair asked together has DoT and DoH of different providers, IPv4 first.
+    #[test]
+    fn public_encrypted_dns_pairs_dot_with_doh() {
+        let servers: Vec<String> = super::public_dns_configs(true)
+            .0
+            .name_servers()
+            .iter()
+            .take(4)
+            .map(|ns| format!("{} {:?}", ns.ip, ns.connections[0].protocol.to_protocol()))
+            .collect();
+        assert_eq!(
+            servers,
+            [
+                "1.1.1.1 Tls",
+                "8.8.8.8 Https",
+                "8.8.8.8 Tls",
+                "1.1.1.1 Https"
+            ]
+        );
+    }
+
     /// Tls must come before Quic: hickory only probes the first encrypted transport.
     #[test]
     fn system_nameservers_get_encrypted_transports() {
@@ -830,6 +853,8 @@ mod dnssec_tests {
         };
         let found = nameservers.lookup_ip("host.").await.unwrap();
         assert_eq!(found.iter().collect::<Vec<_>>(), ips(1));
+        // Only a timeout skips encrypted DNS for the rest of the run.
+        assert!(!nameservers.first_timed_out.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

@@ -343,7 +343,7 @@ plain DNS last. Reordered to: DoT (853/tcp) → DoH (443/tcp) → DoQ → DoH3 �
 The TCP-based encrypted transports traverse UDP-blocking networks, encrypted DNS is still
 preferred for privacy, and plain DNS remains the universal last resort. Per-query timeout
 stays 750ms so a blocked transport fails fast. Covered by the
-`public_dns_fallback_orders_transports_for_reachability` unit test.
+`public_dns_fallback_orders_transports_for_reachability` unit test (since replaced, see below).
 
 > **Update:** in hickory 0.26 the cold-start order is not the config order: each server
 > starts with a random SRTT, and `diversify_batch` puts a plain server into the first
@@ -353,8 +353,11 @@ stays 750ms so a blocked transport fails fast. Covered by the
 > with the platform verifier), and plain public DNS only when that fails with anything but
 > "no such records". Cloudflare and Google serve no DoQ, and DoH3 is left out because
 > hickory 0.26 waits 5 s for a QUIC handshake whatever the timeout (configurable from
-> hickory 0.27). The encrypted resolver gets a single try, and after it times out once the
-> rest of the run uses plain DNS only.
+> hickory 0.27). The encrypted servers are asked in a fixed order (`UserProvidedOrder`),
+> interleaved so each pair of two has DoT and DoH of different providers, IPv4 first, so
+> a network that blocks only port 853 or only 443 still gets encrypted DNS. The encrypted
+> resolver gets a single try (a DoH connect or a TLS handshake without an answer also
+> waits 5 s), and after it times out once the rest of the run uses plain DNS only.
 
 ### 5.3 Leave `ip_strategy` alone
 
@@ -384,9 +387,10 @@ Pure-function target: `configs_from_resolv_conf(resolv_conf::Config) -> Option<(
    per-nameserver transport set matches `NameServerConfig::opportunistic_encryption`
    (plaintext UDP/TCP plus DoT/DoQ), confirming the wiring survives
    `ResolverConfig::from_parts`.
-7. **Public-DNS fallback transport ordering** (§5.2):
-   `public_dns_fallback_orders_transports_for_reachability` asserts the fallback leads
-   with DoT and ends with plain DNS, with an aggressive per-query timeout.
+7. **Public-DNS fallback split** (§5.2): `public_dns_encrypted_and_plain_are_separate`
+   asserts the encrypted list holds only encrypted transports and the plain list none;
+   `falls_back_when_encrypted_dns_fails`, `skips_encrypted_dns_after_a_timeout` and
+   `no_fallback_when_there_are_no_records` cover when plain DNS is asked.
 
 Integration-level (best-effort, network-gated, not in CI default): with hickory enabled,
 a resolver built from a config containing only the salvaged IPv4 nameserver resolves
