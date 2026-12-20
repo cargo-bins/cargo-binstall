@@ -767,6 +767,89 @@ mod tests {
         );
     }
 
+    /// Write the entries of [`extracts_archives_of_another_writer`] with
+    /// the `zip` crate, seeking back to fill in each local file header, or
+    /// as a stream with data descriptors. It stores symlinks, so a stream
+    /// leaves them out: stored entries with a data descriptor are rejected.
+    fn write_with_zip_crate(
+        method: zip::CompressionMethod,
+        zip64: bool,
+        stream: bool,
+        big: &[u8],
+    ) -> zip::result::ZipResult<Vec<u8>> {
+        use std::io::{Cursor, Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        fn write<W: Write + io::Seek>(
+            mut zip: ZipWriter<W>,
+            options: SimpleFileOptions,
+            big: &[u8],
+            symlink: bool,
+        ) -> zip::result::ZipResult<W> {
+            zip.add_directory("pkg/bin", options)?;
+            zip.start_file("pkg/bin/tool-1.0", options.unix_permissions(0o755))?;
+            zip.write_all(big)?;
+            zip.start_file("pkg/README", options)?;
+            zip.write_all(b"small enough to be held until the central directory")?;
+            if symlink {
+                zip.add_symlink("pkg/bin/tool", "tool-1.0", options)?;
+            }
+            zip.finish()
+        }
+
+        let options = SimpleFileOptions::default()
+            .compression_method(method)
+            .large_file(zip64);
+        Ok(if stream {
+            write(ZipWriter::new_stream(Vec::new()), options, big, false)?.into_inner()
+        } else {
+            write(ZipWriter::new(Cursor::new(Vec::new())), options, big, true)?.into_inner()
+        })
+    }
+
+    #[test]
+    fn extracts_archives_of_another_writer() {
+        use zip::CompressionMethod::*;
+
+        // Not compressible (xorshift), so that it is large in the archive too.
+        let mut x = 1u32;
+        let big: Vec<u8> = (0..300_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        for method in [Stored, Deflated, Bzip2, Zstd, Xz] {
+            for zip64 in [false, true] {
+                for stream in [false, true] {
+                    let case = format!("{method:?}, zip64: {zip64}, stream: {stream}");
+                    let zip = write_with_zip_crate(method, zip64, stream, &big).unwrap();
+                    let sb = Sandbox::new();
+                    let files = sb.extract_raw(&zip);
+                    if method == Stored && stream {
+                        // Only the central directory says where stored
+                        // content with a data descriptor ends.
+                        assert!(files.is_err(), "{case}");
+                        sb.assert_out_is_empty();
+                        continue;
+                    }
+                    let files = files.unwrap_or_else(|err| panic!("{case}: {err:?}"));
+
+                    let bin = if stream { "tool-1.0" } else { "tool" };
+                    assert_eq!(read(&files, &format!("pkg/bin/{bin}")), big, "{case}");
+                    assert_eq!(
+                        read(&files, "pkg/README"),
+                        b"small enough to be held until the central directory",
+                        "{case}"
+                    );
+                    sb.assert_root_contains_only(&["out"]);
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_target_is_supported() {

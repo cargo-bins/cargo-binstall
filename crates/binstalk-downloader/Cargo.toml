@@ -156,3 +156,9 @@ tokio = { version = "1.52.3", features = [
     "io-util",
 ], default-features = false }
 time = "0.3.55"
+zip = { version = "9.10.0", default-features = false, features = [
+    "deflate-flate2",
+    "bzip2",
+    "zstd",
+    "xz",
+] }
