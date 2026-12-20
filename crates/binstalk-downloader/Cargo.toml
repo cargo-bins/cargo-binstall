@@ -10,6 +10,13 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
+astral_async_zip = { version = "0.0.24", features = [
+    "deflate-read",
+    "deflate64-read",
+    "bzip2-read",
+    "zstd-read",
+    "xz-read",
+] }
 async-trait = "0.1.88"
 async-compression = { version = "0.4.29", features = [
     "gzip",
@@ -24,17 +31,10 @@ bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"
 flate2 = { version = "1.1.8", default-features = false }
-futures-util = "0.3.30"
+futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 percent-encoding = "2.3.2"
-rc-zip-sync = { version = "4.3.5", features = [
-    "deflate",
-    "bzip2",
-    "deflate64",
-    "lzma",
-    "zstd",
-] }
 reqwest = { version = "0.13.1", features = [
     "http2",
     "charset",
@@ -42,7 +42,6 @@ reqwest = { version = "0.13.1", features = [
     "stream",
     "zstd",
     "gzip",
-    "brotli",
     "deflate",
     "socks",
 ], default-features = false }
@@ -162,3 +161,9 @@ tokio = { version = "1.52.3", features = [
     "io-util",
 ], default-features = false }
 time = "0.3.55"
+zip = { version = "9.10.0", default-features = false, features = [
+    "deflate-flate2",
+    "bzip2",
+    "zstd",
+    "xz",
+] }

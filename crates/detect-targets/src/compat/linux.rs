@@ -1,6 +1,11 @@
 use std::{collections::BTreeSet, fs::File, path::Path};
 
-use goblin::elf::Elf;
+use goblin::{
+    container::Ctx,
+    elf::{Dynamic, Elf, ProgramHeader, SectionHeader, VerneedSection, program_header::PT_INTERP},
+    error::Result as ParseResult,
+    strtab::Strtab,
+};
 use memmap2::Mmap;
 use tokio::task::spawn_blocking;
 
@@ -77,7 +82,37 @@ fn parse<T>(path: &Path, f: impl FnOnce(&Elf<'_>) -> T) -> Option<T> {
     // SAFETY: read-only mapping, only read by goblin's bounds-checked
     // parser.
     let bytes = unsafe { Mmap::map(&file) }.ok()?;
-    Some(f(&Elf::parse(&bytes).ok()?))
+    Some(f(&parse_elf(&bytes).ok()?))
+}
+
+/// Like [`Elf::parse`], but only the parts [`needs`] reads: the loader,
+/// the dynamic string table and the version needs. The symbol and
+/// relocation tables of a large binary are never read, and the linker
+/// drops goblin's code for them.
+fn parse_elf(bytes: &[u8]) -> ParseResult<Elf<'_>> {
+    let header = Elf::parse_header(bytes)?;
+    let mut elf = Elf::lazy_parse(header)?;
+    let ctx = Ctx::new(header.container()?, header.endianness()?);
+
+    elf.program_headers =
+        ProgramHeader::parse(bytes, header.e_phoff as usize, header.e_phnum as usize, ctx)?;
+    // As in `Elf::parse`: the last one, without its NUL.
+    elf.interpreter = elf
+        .program_headers
+        .iter()
+        .rfind(|ph| ph.p_type == PT_INTERP && ph.p_filesz != 0)
+        .and_then(|ph| {
+            let interp = bytes.get(ph.p_offset as usize..)?;
+            std::str::from_utf8(interp.get(..(ph.p_filesz - 1) as usize)?).ok()
+        });
+    elf.dynamic = Dynamic::parse(bytes, &elf.program_headers, ctx)?;
+    if let Some(dynamic) = &elf.dynamic {
+        elf.dynstrtab = Strtab::parse(bytes, dynamic.info.strtab, dynamic.info.strsz, 0)?;
+    }
+    let section_headers =
+        SectionHeader::parse(bytes, header.e_shoff as usize, header.e_shnum as usize, ctx)?;
+    elf.verneed = VerneedSection::parse(bytes, &section_headers, ctx)?;
+    Ok(elf)
 }
 
 fn interp(elf: &Elf<'_>) -> Option<String> {
