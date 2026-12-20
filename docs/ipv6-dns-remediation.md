@@ -303,27 +303,27 @@ and `Resolvers::new` adds DoT to it and builds the resolver with
 and switches to it once it answers; where the server does not serve DoT it silently stays
 on plaintext. Without `OpportunisticEncryption::Enabled` hickory always picks UDP and
 never tries a listed encrypted transport, and it only ever probes the first encrypted
-transport, so DoT is the only one added. The probe runs in the background and nothing persists between runs, so
-the first lookups of every run still go over UDP.
+transport, so DoT is the only one added. The probe runs in the background and nothing
+persists between runs, so the first lookups of every run still go over UDP.
 
 Unlike RFC 9539 §4.6.3.4, certificates are verified (`rustls-platform-verifier`, as for
 reqwest) against the nameserver's IP: public resolvers such as Cloudflare, Google and
 Quad9 name their IPs in their certificates, so DoT to them cannot be intercepted (blocking
 port 853 still keeps binstall on plaintext), and a nameserver whose certificate does not
-(most routers and ISPs) stays on plaintext. Without system CA certificates DoT is never
-verified, so every nameserver stays on plaintext.
+(most routers and ISPs) stays on plaintext. Without system CA certificates no DoT
+certificate verifies, so every nameserver stays on plaintext.
 Covered by the `nameservers_get_dot` unit test.
 
 ### 5.2 Public-DNS fallback — DONE
 
-The public fallback is plain UDP/TCP of Cloudflare, Google and Quad9, upgraded to DoT like any
-other nameserver (§5.1.1), with a 750ms per-query timeout. Quad9 (9.9.9.9) is its filtering service:
-it answers NXDOMAIN for domains on its threat feeds, so such a domain fails only on the
-lookups that go to Quad9. It used to list DoT, DoH, DoQ
-and DoH3 before plain DNS, but in hickory 0.26 that did not work: the cold-start order is
-not the config order (random initial SRTT, and `diversify_batch` puts a plain server in
-the first batch), hickory had no trusted roots so every encrypted handshake failed, and a
-dead QUIC/H3 server stalls a lookup for 5 s.
+The public fallback is plain UDP/TCP of Cloudflare, Google and Quad9, upgraded to DoT
+like any other nameserver (§5.1.1), with a 750ms per-query timeout. Quad9 (9.9.9.9) is
+its filtering service: it answers NXDOMAIN for domains on its threat feeds, so such a
+domain fails only on the lookups that go to Quad9. It used to list DoT, DoH, DoQ and DoH3
+before plain DNS, but in hickory 0.26 that did not work: the cold-start order is not the
+config order (random initial SRTT, and `diversify_batch` puts a plain server in the first
+batch), hickory had no trusted roots so every encrypted handshake failed, and a dead
+QUIC/H3 server stalls a lookup for 5 s.
 
 ### 5.3 Leave `ip_strategy` alone
 

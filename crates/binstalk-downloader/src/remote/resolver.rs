@@ -216,7 +216,7 @@ fn get_system_configs() -> (ResolverConfig, ResolverOpts) {
     system_conf::read_system_conf().unwrap_or_else(|err| {
         debug!(
             "hickory-dns: failed to load system DNS configuration; \
-            falling back to cloudflare and then google: {:?}",
+            falling back to public DNS: {:?}",
             err
         );
         public_dns_configs()
