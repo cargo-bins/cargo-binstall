@@ -478,6 +478,38 @@ mod tests {
         assert_eq!(read(&files, "small"), b"x");
     }
 
+    /// A read that fails before any file is created is not counted, so the
+    /// next write still creates the root and fits under `max_files`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_read_before_creating_is_not_counted() {
+        struct FailingRead;
+
+        impl AsyncRead for FailingRead {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::Error::other("boom")))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("a/b");
+        let mut dir = ExtractDir {
+            max_files: NonZeroU32::new(1).unwrap(),
+            ..extract_dir(&root)
+        };
+
+        dir.write_file(&name("x"), &mut FailingRead)
+            .await
+            .unwrap_err();
+        assert!(!root.exists());
+
+        write(&mut dir, "f", b"ok").await.unwrap();
+        assert_eq!(read(&dir.into_extracted_files(), "f"), b"ok");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn too_many_files_is_a_bomb() {
         let tmp = TempDir::new().unwrap();
