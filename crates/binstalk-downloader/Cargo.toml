@@ -139,6 +139,10 @@ resolv-conf = { version = "0.7.6", optional = true }
 
 [target."cfg(windows)".dependencies]
 netdev = { version = "0.48.0", optional = true }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

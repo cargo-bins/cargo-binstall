@@ -53,6 +53,11 @@ mod resolver;
 #[cfg(feature = "hickory-dns")]
 use resolver::TrustDnsResolver;
 
+#[cfg(windows)]
+mod windows_resolver;
+#[cfg(windows)]
+use windows_resolver::WindowsResolver;
+
 #[cfg(feature = "json")]
 pub use request_builder::JsonError;
 
@@ -181,10 +186,13 @@ struct Inner {
 #[derive(Clone, Debug)]
 pub struct Client(Arc<Inner>);
 
-/// Returns the hickory-dns resolver to install on the [`reqwest::ClientBuilder`]
-/// for `dns`, or `None` to keep reqwest's default system resolver (`getaddrinfo`).
-fn hickory_resolver(dns: DnsResolver) -> Option<Arc<dyn reqwest::dns::Resolve>> {
+/// Returns the resolver to install on the [`reqwest::ClientBuilder`] for `dns`,
+/// or `None` to keep reqwest's default resolver (`getaddrinfo` on a blocking thread).
+fn dns_resolver(dns: DnsResolver) -> Option<Arc<dyn reqwest::dns::Resolve>> {
     match dns {
+        #[cfg(windows)]
+        DnsResolver::System => Some(Arc::new(WindowsResolver)),
+        #[cfg(not(windows))]
         DnsResolver::System => None,
         #[cfg(feature = "hickory-dns")]
         DnsResolver::Hickory => Some(Arc::new(TrustDnsResolver::default())),
@@ -249,7 +257,7 @@ impl Client {
             .https_only(!allow_insecure_http)
             .tcp_nodelay(false);
 
-        if let Some(resolver) = hickory_resolver(dns) {
+        if let Some(resolver) = dns_resolver(dns) {
             builder = builder.dns_resolver(resolver);
         }
 
@@ -736,15 +744,22 @@ mod tests {
         assert_eq!(DnsResolver::default(), DnsResolver::System);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn system_dns_keeps_reqwest_default_resolver() {
-        assert!(hickory_resolver(DnsResolver::System).is_none());
+        assert!(dns_resolver(DnsResolver::System).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_dns_uses_getaddrinfoexw_on_windows() {
+        assert!(dns_resolver(DnsResolver::System).is_some());
     }
 
     #[cfg(feature = "hickory-dns")]
     #[test]
     fn hickory_dns_installs_custom_resolver() {
-        assert!(hickory_resolver(DnsResolver::Hickory).is_some());
+        assert!(dns_resolver(DnsResolver::Hickory).is_some());
     }
 
     #[test]

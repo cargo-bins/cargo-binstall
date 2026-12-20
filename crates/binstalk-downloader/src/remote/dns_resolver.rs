@@ -5,7 +5,8 @@ use binstalk_types::errors::Frame;
 /// DNS resolver used by [`crate::remote::Client`].
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum DnsResolver {
-    /// Resolve names with the operating system's resolver (`getaddrinfo`).
+    /// Resolve names with the operating system's resolver: `getaddrinfo`, or
+    /// `GetAddrInfoExW` on Windows, which does not hold a thread while it waits.
     ///
     /// This is the default when the `hickory-dns` feature is disabled.
     #[cfg_attr(not(feature = "hickory-dns"), default)]
