@@ -354,11 +354,9 @@ stays 750ms so a blocked transport fails fast. Covered by the
 > "no such records". Cloudflare and Google serve no DoQ, and DoH3 is left out because
 > hickory 0.26 waits 5 s for a QUIC handshake whatever the timeout (configurable from
 > hickory 0.27). The encrypted servers are asked in a fixed order (`UserProvidedOrder`),
-> interleaved so each pair of two has DoT and DoH of different providers, IPv4 first, so
-> a network that blocks only port 853 or only 443 still gets encrypted DNS. Where packets
-> are dropped only the first pair is asked before the timeout, so a network that also
-> drops one provider falls back to plain DNS; asking all four at once would avoid that
-> but doubles the encrypted queries. The encrypted
+> four at a time, so the first batch has DoT and DoH of both providers over IPv4: where
+> packets are dropped only that batch is asked before the timeout, and a network that
+> blocks port 853 or 443 or one provider still gets encrypted DNS. The encrypted
 > resolver gets a single try (a DoH connect or a TLS handshake without an answer also
 > waits 5 s), and after it times out once the rest of the run uses plain DNS only.
 
@@ -444,9 +442,8 @@ possible with hickory-resolver 0.26.1, see §5.1 for the dependency limitation a
   (`fe80::…%en0`) crashing `read_system_conf()` and taking the usable IPv4 nameserver
   with it. Fixed by salvaging parseable nameservers (§5.1 option 1), verified on an
   affected host.
-- Fragile public-DNS fallback ordering. Now public DoT and DoH are asked first, in pairs
-  of different ports and providers, and plain DNS only after they fail (see the update
-  after §5.2).
+- Fragile public-DNS fallback ordering. Now public DoT and DoH of both providers are
+  asked first, and plain DNS only after they fail (see the update after §5.2).
 
 Both fixes live in `crates/binstalk-downloader`, which is a **first-party** member of
 this workspace (`repository = cargo-bins/cargo-binstall`, consumed by path) — i.e. this

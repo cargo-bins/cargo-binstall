@@ -228,16 +228,14 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
     opts.timeout = Duration::from_millis(750);
 
     if encrypted {
-        // Asked two at a time in this order, so each pair has DoT and DoH of different
-        // providers, IPv4 first: a network that blocks port 853 or 443 is not taken for
-        // one that blocks both. Where packets are dropped only the first pair is asked
-        // before the timeout, so if one provider is also unreachable this falls back to
-        // plain DNS; asking all four at once would double the encrypted queries.
+        // DoT and DoH of both providers over IPv4 are asked at once, IPv6 next: where
+        // packets are dropped only the first batch is asked before the timeout, so it
+        // must cover a network that blocks port 853 or 443 or one of the providers.
         //
-        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back, as a third server of each
-        // pair, and set `NetworkConfig::connect_timeout` to `opts.timeout`: it bounds the
-        // DoT TCP, DoH, DoQ and DoH3 connects that wait 5 s in 0.26. DoQ only once a
-        // listed provider serves it.
+        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back to the first batch (six at
+        // once), and set `NetworkConfig::connect_timeout` to `opts.timeout`: it bounds the
+        // DoH, DoQ and DoH3 connects that wait 5 s in 0.26, and keeps DoT's TCP connect at
+        // the timeout (the 0.27 default is 2 s). DoQ only once a listed provider serves it.
         CLOUDFLARE
             .tls()
             .zip(GOOGLE.https())
@@ -245,7 +243,7 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
             .flat_map(|((a, b), (c, d))| [a, b, c, d])
             .for_each(|name_server| config.add_name_server(name_server));
         opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
-        opts.num_concurrent_reqs = 2;
+        opts.num_concurrent_reqs = 4;
         // One try: a DoH connect or a TLS handshake that gets no answer waits 5 s whatever
         // the timeout, and plain DNS is the retry.
         opts.attempts = 0;
@@ -611,15 +609,15 @@ mod tests {
         assert!(encrypted(false).iter().all(|&encrypted| !encrypted));
     }
 
-    /// Each pair asked together has DoT and DoH of different providers, IPv4 first.
+    /// The first batch asked has DoT and DoH of both providers over IPv4.
     #[test]
-    fn public_encrypted_dns_pairs_dot_with_doh() {
+    fn public_encrypted_dns_asks_dot_and_doh_of_both_providers() {
         let (config, opts) = super::public_dns_configs(true);
         assert_eq!(
             opts.server_ordering_strategy,
             super::ServerOrderingStrategy::UserProvidedOrder
         );
-        assert_eq!(opts.num_concurrent_reqs, 2);
+        assert_eq!(opts.num_concurrent_reqs, 4);
         assert_eq!(opts.attempts, 0);
 
         let servers: Vec<String> = config
