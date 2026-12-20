@@ -56,8 +56,8 @@ impl dyn Found + '_ {
 
     /// The bin files of `package`, of the binaries of
     /// [`Data::with_bins`](crate::Data::with_bins) in it: all of them, or its
-    /// own one. Copying them out of the package blocks, as installing them
-    /// does.
+    /// own one. Copying them out of the package blocks the thread, without
+    /// the `block_in_place` install has.
     fn bin_files(
         &self,
         package: Fetched,

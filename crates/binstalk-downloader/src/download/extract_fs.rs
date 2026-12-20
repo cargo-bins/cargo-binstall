@@ -56,8 +56,8 @@ pub trait ExtractFs: Send {
     /// a file or symlink already there, as a tar hard link does.
     fn hard_link(&mut self, name: &EntryName, target: &EntryName) -> io::Result<()>;
 
-    /// Called once the archive is extracted, or failed to, to write what is
-    /// left and wait for it.
+    /// Called once the archive is extracted, to write what is left and wait
+    /// for it.
     fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send {
         async { Ok(()) }
     }
