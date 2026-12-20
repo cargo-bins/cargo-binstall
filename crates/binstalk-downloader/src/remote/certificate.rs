@@ -44,10 +44,19 @@ impl Certificate {
         #[cfg(not(feature = "__tls"))]
         return Ok(Vec::new());
 
-        #[cfg(feature = "__tls")]
+        // Split here, to keep each certificate's DER too.
+        #[cfg(all(feature = "rustls", feature = "hickory-dns"))]
+        return CertificateDer::pem_slice_iter(pem.as_ref())
+            .map(|der| Self::from_der(der?))
+            .collect();
+
+        #[cfg(all(
+            feature = "__tls",
+            not(all(feature = "rustls", feature = "hickory-dns"))
+        ))]
         Ok(tls::Certificate::from_pem_bundle(pem.as_ref())?
             .into_iter()
-            .map(Self)
+            .map(|reqwest| Self { reqwest })
             .collect())
     }
 }
