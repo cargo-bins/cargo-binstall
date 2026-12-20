@@ -60,3 +60,22 @@ impl Certificate {
             .collect())
     }
 }
+
+#[cfg(all(test, feature = "rustls", feature = "hickory-dns"))]
+mod tests {
+    use super::*;
+
+    const PEM: &str = include_str!("../../../bin/tests/root-certificates/isrg-root-x2.pem");
+    const DER: &[u8] = include_bytes!("../../../bin/tests/root-certificates/isrg-root-x2.der");
+
+    /// DoT trusts `--root-certificates` through the DER kept here.
+    #[test]
+    fn pem_bundle_keeps_each_der() {
+        let certs = Certificate::from_pem_bundle(format!("{PEM}\ncomment\n{PEM}")).unwrap();
+        assert_eq!(certs.len(), 2);
+        for cert in certs {
+            assert_eq!(cert.der.len(), 1);
+            assert_eq!(cert.der[0].as_ref(), DER);
+        }
+    }
+}

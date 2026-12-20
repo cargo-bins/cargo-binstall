@@ -417,7 +417,7 @@ fn dot_tls_config(
     #[cfg(not(target_os = "android"))]
     let verifier =
         Verifier::new_with_extra_roots(root_certificates.iter().cloned(), provider.clone());
-    // Like reqwest, which refuses extra roots on Android.
+    // reqwest's Client build fails on Android when given extra roots, so there are none here.
     #[cfg(target_os = "android")]
     let verifier = {
         let _ = root_certificates;
@@ -428,8 +428,8 @@ fn dot_tls_config(
         Ok(verifier) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier)),
-        // No CA certificates at all: DoT probes then fail verification and the nameservers
-        // stay on UDP/TCP.
+        // No usable CA certificates (none at all, or an extra root webpki rejects): DoT
+        // probes then fail verification and the nameservers stay on UDP/TCP.
         Err(err) => {
             debug!("No CA certificates for DoT: {err}");
             builder.with_root_certificates(RootCertStore::empty())
