@@ -226,42 +226,48 @@ impl ExtractFs for ExtractDir {
         }
         let first = self.files_written == 0;
         self.files_written += 1;
-        // A plain file, which `tempfile` would mark temporary on Windows,
-        // for the bin installed as a hard link to it.
-        let file = block_in_place(|| {
-            if first {
-                fs::create_dir_all(&self.root)?;
-            }
-            tempfile::Builder::new()
-                .disable_cleanup(self.keep)
-                .make_in(&self.root, |path| File::create_new(path))
-        })?;
 
-        let Self { buf, budget, .. } = self;
+        let Self {
+            root,
+            keep,
+            budget,
+            buf,
+            ..
+        } = self;
         buf.resize(1 << 20, 0);
-        let mut writer = budget.writer(file.as_file());
-        let mut filled = 0;
-        loop {
+        let (mut file, mut filled) = (None, 0);
+        // The file is created with the first full buffer, or at the end, so
+        // that a small file takes one `block_in_place`.
+        let file = loop {
             // A bit at a time, as decompressors may take time in proportion
             // to the whole buffer for each chunk of input (64 MiB at once
             // from a zip entry took 37 s).
             let end = buf.len().min(filled + (1 << 16));
             let n = content.read(&mut buf[filled..end]).await?;
             filled += n;
-            if filled == buf.len() || (n == 0 && filled > 0) {
-                block_in_place(|| writer.write_all(&buf[..filled]))?;
-                filled = 0;
+            if filled < buf.len() && n > 0 {
+                continue;
             }
-            if n == 0 {
-                break;
+            let done = block_in_place(|| {
+                if file.is_none() {
+                    file = Some(create_file(root, *keep, first)?);
+                }
+                let written = file.as_ref().expect("made above");
+                budget.writer(written.as_file()).write_all(&buf[..filled])?;
+                if n > 0 {
+                    return Ok(None);
+                }
+                // Held open only for reading, or a bin installed as a hard
+                // link to it can't be run while it is (ETXTBSY).
+                let (file, path) = file.take().expect("made above").into_parts();
+                drop(file);
+                io::Result::Ok(Some(NamedTempFile::from_parts(File::open(&path)?, path)))
+            })?;
+            filled = 0;
+            if let Some(file) = done {
+                break file;
             }
-        }
-
-        // Held open only for reading, or a bin installed as a hard link to
-        // it can't be run while it is (ETXTBSY).
-        let (file, path) = file.into_parts();
-        drop(file);
-        let file = NamedTempFile::from_parts(File::open(&path)?, path);
+        };
 
         self.add(name, ExtractedFilesEntry::File(Arc::new(file)))
     }
@@ -290,6 +296,18 @@ impl ExtractFs for ExtractDir {
         };
         self.add(name, entry)
     }
+}
+
+/// A new file in `root`, created with it if `first`, kept if `keep`.
+fn create_file(root: &Path, keep: bool, first: bool) -> io::Result<NamedTempFile> {
+    if first {
+        fs::create_dir_all(root)?;
+    }
+    // A plain file, which `tempfile` would mark temporary on Windows, for
+    // the bin installed as a hard link to it.
+    tempfile::Builder::new()
+        .disable_cleanup(keep)
+        .make_in(root, |path| File::create_new(path))
 }
 
 /// An [`ExtractFs`] that keeps what is written in memory, as named by the
