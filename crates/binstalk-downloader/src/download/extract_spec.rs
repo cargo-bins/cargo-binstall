@@ -2,8 +2,13 @@
 //! to be plainly right, on random archives.
 //!
 //! The model ([`Spec`]) keeps every entry by its name as a list of
-//! components and looks names up one component at a time, as the kernel
-//! does. Each archive is extracted by the real tar extractor to an
+//! components and looks names up one component at a time, following
+//! symlinks on the way. Unlike the kernel, it resolves `..` by name before
+//! following any symlink, takes the target of a hard link as the exact name
+//! of an entry (following no symlink, not even in the dirs it is in), and
+//! fails the whole extraction on an entry inside a file or symlink.
+//!
+//! Each archive is extracted by the real tar extractor to an
 //! [`ExtractDir`], and every lookup [`ExtractedFiles`] offers must give what
 //! the model gives. What is on disk must be only plain files, one for each
 //! file the model has, inside the root, and nothing once dropped.
@@ -80,9 +85,9 @@ fn entry_name(raw: &str) -> Option<Name> {
 }
 
 impl Spec {
-    /// Extract `entries` in order, or `Err` at the first one that conflicts
-    /// with what is there.
-    fn extract(entries: &[Entry]) -> Result<Self, ()> {
+    /// Extract `entries` in order, or `Err` with the index of the first one
+    /// that conflicts with what is there.
+    fn extract(entries: &[Entry]) -> Result<Self, usize> {
         let mut spec = Self::default();
         for (id, entry) in entries.iter().enumerate() {
             let (name, node) = match entry {
@@ -98,8 +103,7 @@ impl Spec {
                     name,
                     // Relative to the dir it is in.
                     entry_name(name)
-                        .filter(|_| !target.is_empty())
-                        .and_then(|name| resolve(name[..name.len() - 1].to_vec(), target))
+                        .and_then(|name| resolve(name.split_last()?.1.to_vec(), target))
                         .filter(|target| !target.is_empty())
                         .map(Node::Symlink),
                 ),
@@ -117,7 +121,7 @@ impl Spec {
                 ),
             };
             if let (Some(name), Some(node)) = (entry_name(name), node) {
-                spec.add(name, node)?;
+                spec.add(name, node).map_err(|()| id)?;
             }
         }
         Ok(spec)
@@ -245,41 +249,67 @@ impl Rng {
     }
 
     /// A name of up to 3 components from a few names, so that they often
-    /// lead to the same entries, sometimes with `.`, `..`, or absolute.
+    /// lead to the same entries, sometimes with `.`, `..`, `//`, a trailing
+    /// `/`, or absolute.
     fn name(&mut self) -> String {
         let mut name = String::from(self.pick(&["", "", "", "", "", "./", "/"]));
         let components = self.below(3) + 1;
-        for i in 1..=components {
-            name.push_str(if i < components {
-                self.pick(&["a", "a", "b", "b", "..", "."])
-            } else {
-                // Mostly other names last, or few files would not be
-                // where some dir has to be.
-                self.pick(&["a", "b", "f", "f", "g", "g", "..", "."])
-            });
-            if i < components {
-                name.push('/');
-            }
+        for _ in 1..components {
+            name.push_str(self.pick(&["a", "a", "b", "b", "..", "."]));
+            name.push_str(self.pick(&["/", "/", "/", "//"]));
+        }
+        // Mostly `f` or `g` last, which no dir is named, or most archives
+        // would end with a file where a dir has to be.
+        name.push_str(self.pick(&["a", "b", "f", "f", "g", "g", "..", "."]));
+        if self.below(8) == 0 {
+            name.push('/');
         }
         name
     }
 
-    /// A random entry, a link mostly to an entry named before.
+    /// The name of an entry before, if there is one, or else of the dir it
+    /// is in if `dirs`.
+    fn earlier<'a>(&mut self, before: &'a [Entry], dirs: bool) -> Option<&'a str> {
+        let (Entry::Dir(name)
+        | Entry::File(name)
+        | Entry::Symlink(name, _)
+        | Entry::HardLink(name, _)) = before.get(self.below(before.len() + 1))?;
+        let name = name
+            .strip_prefix("./")
+            .or(name.strip_prefix('/'))
+            .unwrap_or(name);
+        Some(match name.rsplit_once('/') {
+            Some((dir, _)) if dirs && self.below(2) == 0 => dir,
+            _ => name,
+        })
+    }
+
+    /// A random entry, a link mostly to an entry named before, so that it
+    /// leads somewhere.
     fn entry(&mut self, before: &[Entry]) -> Entry {
-        let target = |rng: &mut Self| match before.get(rng.below(before.len() * 2 + 1)) {
-            Some(
-                Entry::Dir(name)
-                | Entry::File(name)
-                | Entry::Symlink(name, _)
-                | Entry::HardLink(name, _),
-            ) => name.clone(),
-            None => rng.name(),
-        };
+        let name = self.name();
         match self.below(20) {
-            0..3 => Entry::Dir(self.name()),
-            3..9 => Entry::File(self.name()),
-            9..14 => Entry::Symlink(self.name(), target(self)),
-            _ => Entry::HardLink(self.name(), target(self)),
+            0..3 => Entry::Dir(name),
+            3..9 => Entry::File(name),
+            9..14 => {
+                // Relative to the dir the symlink is in.
+                let up = entry_name(&name).map_or(0, |name| name.len() - 1);
+                let target = match self.earlier(before, true) {
+                    Some(target) => "../".repeat(up) + target,
+                    None => self.name(),
+                };
+                Entry::Symlink(name, target)
+            }
+            _ => {
+                let target = match self.earlier(before, false) {
+                    // Through what may be a symlink, which a hard link
+                    // does not follow.
+                    Some(target) if self.below(4) == 0 => format!("{target}/f"),
+                    Some(target) => target.into(),
+                    None => self.name(),
+                };
+                Entry::HardLink(name, target)
+            }
         }
     }
 }
@@ -307,8 +337,15 @@ fn queries() -> Vec<String> {
     queries
 }
 
+/// How often the checks went somewhere worth checking.
+#[derive(Debug, Default)]
+struct Reached {
+    hard_links: usize,
+    through_symlinked_dirs: usize,
+}
+
 /// Every lookup of `files` gives what `spec` does.
-fn check_lookups(spec: &Spec, files: &ExtractedFiles, queries: &[String]) {
+fn check_lookups(spec: &Spec, files: &ExtractedFiles, queries: &[String], reached: &mut Reached) {
     // Files read once, by where they are stored.
     let mut ids = HashMap::<PathBuf, usize>::new();
     let mut id = |path: &Path| {
@@ -340,11 +377,18 @@ fn check_lookups(spec: &Spec, files: &ExtractedFiles, queries: &[String]) {
         }
         assert_eq!(got, dir, "get_dir {query:?}");
 
+        let file = name.clone().and_then(|name| spec.file(name));
         assert_eq!(
             files.stored_file(path).map(|file| id(file.path())),
-            name.clone().and_then(|name| spec.file(name)),
+            file,
             "stored_file {query:?}"
         );
+        if let Some(name) = &name
+            && file.is_some()
+            && (1..name.len()).any(|i| matches!(spec.0.get(&name[..i]), Some(Node::Symlink(_))))
+        {
+            reached.through_symlinked_dirs += 1;
+        }
 
         assert_eq!(
             files
@@ -372,22 +416,26 @@ fn stored_ids(spec: &Spec) -> Vec<usize> {
     ids
 }
 
-/// What is in `dir` on disk, each a plain file.
-fn plain_files_in(dir: &Path) -> Vec<PathBuf> {
+/// The ids held by the files in `dir` on disk, which must all be plain
+/// files.
+fn ids_on_disk(dir: &Path) -> Vec<usize> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    entries
+    let mut ids: Vec<usize> = entries
         .map(|entry| {
             let entry = entry.unwrap();
             let file_type = entry.file_type().unwrap();
             assert!(file_type.is_file(), "{:?} is a {file_type:?}", entry.path());
-            entry.path()
+            fs::read_to_string(entry.path()).unwrap().parse().unwrap()
         })
-        .collect()
+        .collect();
+    ids.sort();
+    ids
 }
 
-async fn check(entries: &[Entry], queries: &[String]) {
+/// Extract `entries`, and check what that gives against `Spec::extract`.
+async fn check(entries: &[Entry], queries: &[String], reached: &mut Reached) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("root");
     let chunks = stream::iter([Ok(Bytes::from(tar(entries)))]);
@@ -406,11 +454,28 @@ async fn check(entries: &[Entry], queries: &[String]) {
     match (Spec::extract(entries), extracted) {
         (Ok(spec), Ok(dir)) => {
             let files = dir.into_extracted_files();
-            check_lookups(&spec, &files, queries);
-            assert_eq!(plain_files_in(&root).len(), stored_ids(&spec).len());
-            drop(files);
+            // And everything inside the entries, if they lead to dirs.
+            let inside = spec.0.keys().flat_map(|name| {
+                ["a", "b", "f", "g", ".."].map(|c| format!("{}/{c}", name.join("/")))
+            });
+            let queries: Vec<_> = queries.iter().cloned().chain(inside).collect();
+            check_lookups(&spec, &files, &queries, reached);
+            assert_eq!(ids_on_disk(&root), stored_ids(&spec));
+            reached.hard_links += spec
+                .0
+                .values()
+                .filter(|node| {
+                    matches!(
+                        node,
+                        Node::File {
+                            hard_link: true,
+                            ..
+                        }
+                    )
+                })
+                .count();
         }
-        (Err(()), Err(_)) => (),
+        (Err(_), Err(_)) => (),
         (spec, extracted) => panic!(
             "spec {:?}, extraction {:?}",
             spec.map(|_| ()),
@@ -419,27 +484,42 @@ async fn check(entries: &[Entry], queries: &[String]) {
     }
 
     // Nothing is left behind.
-    assert_eq!(plain_files_in(&root), Vec::<PathBuf>::new());
+    assert_eq!(ids_on_disk(&root), Vec::<usize>::new());
+}
+
+/// Prints the seed of a run that fails.
+struct Seed(u64);
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("seed {}", self.0);
+        }
+    }
 }
 
 #[tokio::test]
 async fn extraction_refines_the_spec() {
     let queries = queries();
+    let mut reached = Reached::default();
     for seed in 1..=2000u64 {
-        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let seed = Seed(seed);
+        let mut rng = Rng(seed.0.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let len = rng.below(16) + 1;
         let mut entries = Vec::new();
         for _ in 0..len {
             entries.push(rng.entry(&entries));
         }
 
-        let shown = format!("{entries:#?}");
-        let run = tokio::spawn({
-            let queries = queries.clone();
-            async move { check(&entries, &queries).await }
-        });
-        if let Err(err) = run.await {
-            panic!("seed {seed}: {err}, entries: {shown}");
+        check(&entries, &queries, &mut reached).await;
+        // What comes before a conflict is extracted as well.
+        if let Err(conflict) = Spec::extract(&entries) {
+            check(&entries[..conflict], &queries, &mut reached).await;
         }
     }
+
+    // So that a change to the generator can't quietly lose these.
+    eprintln!("{reached:?}");
+    assert!(reached.hard_links >= 100, "{reached:?}");
+    assert!(reached.through_symlinked_dirs >= 100, "{reached:?}");
 }
