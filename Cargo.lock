@@ -444,6 +444,7 @@ dependencies = [
  "rc-zip-sync",
  "reqwest",
  "resolv-conf",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

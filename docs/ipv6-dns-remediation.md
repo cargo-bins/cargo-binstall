@@ -301,16 +301,17 @@ Every nameserver (salvaged, from `read_system_conf`, Windows, public) is plain U
 and `Resolvers::new` adds DoT to it and builds the resolver with
 `OpportunisticEncryption::Enabled`. hickory then probes DoT in the background (RFC 9539)
 and switches to it once it answers; where the server does not serve DoT it silently stays
-on plaintext. Without
-`OpportunisticEncryption::Enabled` hickory always picks UDP and never tries a listed
-encrypted transport, and it only ever probes the first encrypted transport, so DoT is the
-only one added. The probe runs in the background and nothing persists between runs, so
+on plaintext. Without `OpportunisticEncryption::Enabled` hickory always picks UDP and
+never tries a listed encrypted transport, and it only ever probes the first encrypted
+transport, so DoT is the only one added. The probe runs in the background and nothing persists between runs, so
 the first lookups of every run still go over UDP.
 
 Unlike RFC 9539 §4.6.3.4, certificates are verified (`rustls-platform-verifier`, as for
 reqwest) against the nameserver's IP: public resolvers such as Cloudflare, Google and
-Quad9 name their IPs in their certificates, so DoT to them resists active attackers too,
-and a nameserver whose certificate does not (most routers and ISPs) stays on plaintext.
+Quad9 name their IPs in their certificates, so DoT to them cannot be intercepted (blocking
+port 853 still keeps binstall on plaintext), and a nameserver whose certificate does not
+(most routers and ISPs) stays on plaintext. Without system CA certificates DoT is never
+verified, so every nameserver stays on plaintext.
 Covered by the `nameservers_get_dot` unit test.
 
 ### 5.2 Public-DNS fallback — DONE

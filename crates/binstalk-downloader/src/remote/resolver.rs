@@ -18,7 +18,7 @@ use hickory_resolver::{
         OpportunisticEncryption, QUAD9, ResolverConfig, ResolverOpts,
     },
     lookup_ip::LookupIp,
-    net::{DnsError, NetError},
+    net::{DnsError, NetError, tls::default_provider},
     proto::{
         dnssec::TrustAnchors,
         rr::{Name as DnsName, RecordType},
@@ -76,11 +76,22 @@ impl Resolvers {
         opts.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
 
         let config = with_encrypted_transports(config);
-        let tls = TlsConfig::new()?;
+        let tls = match TlsConfig::new() {
+            Ok(tls) => tls.config,
+            // No system CA certificates (reqwest may still have --root-certificates): DoT
+            // probes then fail verification and the nameservers stay on UDP/TCP.
+            Err(err) => {
+                debug!("No CA certificates for DoT: {err}");
+                rustls_crate::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+                    .with_safe_default_protocol_versions()?
+                    .with_root_certificates(rustls_crate::RootCertStore::empty())
+                    .with_no_client_auth()
+            }
+        };
         let builder = |validate| {
             let mut builder =
                 TokioAsyncResolver::builder_with_config(config.clone(), Default::default())
-                    .with_tls_config(tls.config.clone())
+                    .with_tls_config(tls.clone())
                     .with_opportunistic_encryption(OpportunisticEncryption::Enabled {
                         config: Default::default(),
                     });
