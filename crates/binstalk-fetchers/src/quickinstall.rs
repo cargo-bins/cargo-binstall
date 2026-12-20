@@ -5,6 +5,7 @@ use binstalk_downloader::remote::Method;
 use binstalk_types::cargo_toml_binstall::{
     GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy,
 };
+use futures_util::future::BoxFuture;
 use tokio::sync::OnceCell;
 use tracing::{error, info, trace};
 use url::Url;
@@ -340,16 +341,17 @@ impl QuickInstallFound {
     }
 }
 
-#[async_trait::async_trait]
 impl Found for QuickInstallFound {
-    async fn fetch_bins(
-        &mut self,
-        dst: &Path,
-        install_path: &Path,
+    fn fetch_bins<'a>(
+        &'a mut self,
+        dst: &'a Path,
+        install_path: &'a Path,
         no_symlinks: bool,
-    ) -> Result<Vec<BinFile>> {
-        let packages = self.fetch_and_extract(dst).await?;
-        bin_files(self, packages, install_path, no_symlinks)
+    ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
+        Box::pin(async move {
+            let packages = self.fetch_and_extract(dst).await?;
+            bin_files(self, packages, install_path, no_symlinks)
+        })
     }
 
     fn pkg_fmt(&self) -> PkgFmt {

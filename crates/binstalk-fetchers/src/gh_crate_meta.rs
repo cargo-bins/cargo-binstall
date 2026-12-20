@@ -9,7 +9,7 @@ use binstalk_types::{
 use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
-use futures_util::TryFutureExt;
+use futures_util::{TryFutureExt, future::BoxFuture};
 use itertools::Itertools;
 use leon::Template;
 use strum::IntoEnumIterator;
@@ -870,16 +870,17 @@ impl GhCrateMetaFound {
     }
 }
 
-#[async_trait::async_trait]
 impl Found for GhCrateMetaFound {
-    async fn fetch_bins(
-        &mut self,
-        dst: &Path,
-        install_path: &Path,
+    fn fetch_bins<'a>(
+        &'a mut self,
+        dst: &'a Path,
+        install_path: &'a Path,
         no_symlinks: bool,
-    ) -> Result<Vec<BinFile>> {
-        let packages = self.fetch_and_extract(dst).await?;
-        bin_files(self, packages, install_path, no_symlinks)
+    ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
+        Box::pin(async move {
+            let packages = self.fetch_and_extract(dst).await?;
+            bin_files(self, packages, install_path, no_symlinks)
+        })
     }
 
     fn pkg_fmt(&self) -> PkgFmt {
@@ -998,16 +999,17 @@ impl PerBinFound {
     }
 }
 
-#[async_trait::async_trait]
 impl Found for PerBinFound {
-    async fn fetch_bins(
-        &mut self,
-        dst: &Path,
-        install_path: &Path,
+    fn fetch_bins<'a>(
+        &'a mut self,
+        dst: &'a Path,
+        install_path: &'a Path,
         no_symlinks: bool,
-    ) -> Result<Vec<BinFile>> {
-        let packages = self.fetch_and_extract(dst).await?;
-        bin_files(self, packages, install_path, no_symlinks)
+    ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
+        Box::pin(async move {
+            let packages = self.fetch_and_extract(dst).await?;
+            bin_files(self, packages, install_path, no_symlinks)
+        })
     }
 
     fn pkg_fmt(&self) -> PkgFmt {

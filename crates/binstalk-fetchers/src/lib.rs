@@ -13,7 +13,7 @@ use binstalk_types::{
     errors::{Exn, FrameExt, Result},
     message,
 };
-use futures_util::TryFutureExt;
+use futures_util::{TryFutureExt, future::BoxFuture};
 use thiserror::Error as ThisError;
 use tokio::{sync::OnceCell, time::sleep};
 use tracing::{Instrument, info_span};
@@ -152,7 +152,6 @@ pub trait Fetcher: Send + Sync {
 }
 
 /// A package [`Fetcher::find`] found.
-#[async_trait::async_trait]
 pub trait Found: Send + Sync {
     /// Fetch the package and find the binaries of [`Data::with_bins`] in
     /// it, to be installed to `install_path`. A missing one is an error,
@@ -169,12 +168,12 @@ pub trait Found: Send + Sync {
     ///
     /// Can return an empty `Vec` if all of them are optional and none is in
     /// the package.
-    async fn fetch_bins(
-        &mut self,
-        dst: &Path,
-        install_path: &Path,
+    fn fetch_bins<'a>(
+        &'a mut self,
+        dst: &'a Path,
+        install_path: &'a Path,
         no_symlinks: bool,
-    ) -> Result<Vec<BinFile>>;
+    ) -> BoxFuture<'a, Result<Vec<BinFile>>>;
 
     /// Return the package format
     fn pkg_fmt(&self) -> PkgFmt;
