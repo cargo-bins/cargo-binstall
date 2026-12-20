@@ -88,8 +88,9 @@ pub struct ExtractDir {
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
     /// What a file is read into before it is written, allocated by the
-    /// first [`ExtractFs::write_file`]. Its length is how much of it is
-    /// initialised, kept across files so that nothing zeroes it again.
+    /// first [`ExtractFs::write_file`]. Its length is how much of it earlier
+    /// reads filled, kept across files, which later reads go into without
+    /// zeroing it.
     buf: Vec<u8>,
 }
 
@@ -249,9 +250,9 @@ impl ExtractFs for ExtractDir {
             let n = if filled < init {
                 content.read(&mut buf[filled..end.min(init)]).await?
             } else {
-                // Past what is initialised, into its spare capacity, which
-                // only readers that need it initialised zero, such as the zip
-                // entry's `Compat`.
+                // Past what earlier reads filled, into its spare capacity,
+                // which readers that need it initialised, such as the zip
+                // entry's `Compat`, zero on each read.
                 content.read_buf(&mut (&mut *buf).limit(end - init)).await?
             };
             filled += n;
@@ -490,8 +491,9 @@ mod tests {
         assert_eq!(read(&files, "small"), b"x");
     }
 
-    /// What a reader initialised of the buffer, as the zip entry's `Compat`
-    /// zeroes it, is kept for the next file, which zeroes none of it again.
+    /// What earlier reads filled of the buffer is kept for the next file,
+    /// which reads into it without zeroing it, even with a reader that zeroes
+    /// what is not initialised, as the zip entry's `Compat` does.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_buffer_stays_initialised_across_files() {
         /// Reads as much of `data` as fits, after it zeroes what is not
