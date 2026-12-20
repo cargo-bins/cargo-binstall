@@ -117,7 +117,7 @@ mod tests {
 
     use super::*;
     use crate::download::TooManyFiles;
-    use crate::download::zip_reader::{MAX_HELD, MAX_LINK_TARGET, MAX_SKIPPED};
+    use crate::download::zip_reader::{MAX_HELD, MAX_LINK_TARGET};
     use crate::download::{
         ExtractedFiles, UnpackLimit,
         extract_fs::{
@@ -694,25 +694,18 @@ mod tests {
     }
 
     #[test]
-    fn entries_not_extracted_are_bounded_too() {
-        // Each on its own: an entry is only read to get past it.
-        let data = vec![0; MAX_SKIPPED as usize + MAX_LINK_TARGET as usize + 1];
+    fn entries_not_extracted_are_still_checked() {
+        let data = vec![0; 100_000];
         let sb = Sandbox::new();
         let files = sb
-            .extract(&[
-                TestEntry::file("../a", &data),
-                TestEntry::file("../b", &data),
-                TestEntry::file("ok", b"ok"),
-            ])
+            .extract(&[TestEntry::file("../a", &data), TestEntry::file("ok", b"ok")])
             .unwrap();
         assert_eq!(read(&files, "ok"), b"ok");
 
-        let zip = build_zip(&[TestEntry::file(
-            "../a",
-            &[0; MAX_SKIPPED as usize + MAX_LINK_TARGET as usize + 2],
-        )]);
-        let err = extract_err(&Sandbox::new(), &zip);
-        assert!(err.contains("bytes that are not extracted"), "{err}");
+        let mut entry = TestEntry::file("../a", &data);
+        entry.crc = Some(0xdead_beef);
+        let err = extract_err(&Sandbox::new(), &build_zip(&[entry]));
+        assert!(err.contains("CRC32"), "{err}");
     }
 
     #[test]

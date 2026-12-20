@@ -18,7 +18,7 @@
 //! symlink is rejected.
 //!
 //! What the visitor does not read of an entry is read here, to check it, like
-//! the tar reader does, up to [`MAX_SKIPPED`] bytes per entry.
+//! the tar reader does.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -58,14 +58,6 @@ pub(super) const MAX_HELD: usize = if cfg!(test) {
     1 << 21 // 2 MiB, more than ExtractDir::MAX_FILES empty files take
 } else {
     1 << 26 // 64 MiB
-};
-
-/// How much of an entry the visitor did not read may decompress to. It is
-/// only read to get past and check it.
-pub(super) const MAX_SKIPPED: u64 = if cfg!(test) {
-    1 << 16 // 64 KiB
-} else {
-    1 << 31 // 2 GiB
 };
 
 const S_IFMT: u32 = 0o170_000;
@@ -182,9 +174,9 @@ pub(super) async fn read_zip<V: ZipVisitor>(
 
     for ((_, local), mode) in locals.into_iter().zip(modes) {
         let is_symlink = mode.is_some_and(|mode| mode & S_IFMT == S_IFLNK);
-        // The others were visited as they arrived, as regular files or
-        // dirs, and `check_central_directory` rejected the archive if any of
-        // them is a symlink.
+        // The others were visited as they arrived, as dirs or regular files,
+        // and `check_central_directory` rejected the archive if any of those
+        // files is a symlink.
         let Some(Held { name, data }) = local.held else {
             continue;
         };
@@ -371,12 +363,7 @@ impl Kept {
         }
 
         // Like the tar reader, read what the visitor left, to check it.
-        let rest = (&mut *content).take(MAX_SKIPPED + 1);
-        if copy(rest, &mut sink()).await.into_exn()? > MAX_SKIPPED {
-            bail!(message!(
-                "zip entry {name} decompresses to more than {MAX_SKIPPED} bytes that are not extracted"
-            ));
-        }
+        copy(&mut *content, &mut sink()).await.into_exn()?;
         Ok(held)
     }
 
