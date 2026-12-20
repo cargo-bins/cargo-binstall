@@ -13,8 +13,7 @@
 use std::{
     error::Error,
     ffi::c_void,
-    future::{self, Future},
-    io,
+    future, io,
     mem::zeroed,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
@@ -121,9 +120,9 @@ fn lookup(name: &str) -> io::Result<Lookup> {
     // SAFETY: every pointer points into `query`, which stays alive until
     // the completion routine frees it, or until we free it below when the
     // call completes at once: the completion routine is only called if
-    // `GetAddrInfoExW` returns `WSA_IO_PENDING` (see the example in the
-    // `GetAddrInfoExW` docs linked above). `cancel.handle` lives as long as
-    // `cancel`.
+    // `GetAddrInfoExW` returns `WSA_IO_PENDING`, see the example in
+    // https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw
+    // `cancel.handle` lives as long as `cancel`.
     let error = unsafe {
         GetAddrInfoExW(
             (*query).name.as_ptr(),
