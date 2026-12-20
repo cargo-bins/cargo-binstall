@@ -255,7 +255,7 @@ cargo-debuginfo := if for-release == "" { ""
 rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 
 # LLVM options that make release binaries smaller, tuned with full
-# x86_64-unknown-linux-gnu builds (-225 KB, gzip -107 KB):
+# x86_64-unknown-linux-gnu builds:
 # - apply-ext-tsp-for-size: size-aware basic block layout
 # - disable-machine-licm: don't hoist loop-invariant machine code
 # - disable-lsr: no loop strength reduction
@@ -264,21 +264,24 @@ rustc-miropt := "" # if for-release != "" { " -Z mir-opt-level=4" } else { "" }
 #   and RISC-V ignore it and read their own option.
 # All of them are codegen options, so they go wherever codegen runs. With
 # linker-plugin-lto (the rust-lld builds), rustc only emits bitcode and
-# rust-lld's LTO does the codegen, so they go to rust-lld through lld-mllvm
-# and not to rustc. Otherwise they go to rustc. Each rustc process applies
+# rust-lld's LTO does the codegen, so they go to rust-lld through lld-mllvm,
+# which sets min-jump-table-entries per architecture, and not to rustc.
+# Otherwise they go to rustc. Each rustc process applies
 # them to every crate, including those built at opt-level 3 for speed
 # (zlib-rs, miniz_oxide); their inflate speed on x86_64 stayed the same.
 # In rustc's own LTO, lowering the inliner thresholds made the binary bigger.
 # Re-check the options on LLVM upgrades: an unknown option fails the build at
 # cargo's first rustc call, and an option can also silently stop doing
 # anything.
-llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2 " + (if target =~ "^aarch64" {
-    "-aarch64-min-jump-table-entries=6"
+llvm-codegen-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -tail-merge-size=2"
+min-jump-table-entries := if target =~ "^aarch64" {
+    "-aarch64-min-jump-table-entries"
 } else if target =~ "^riscv" {
-    "-riscv-min-jump-table-entries=6"
+    "-riscv-min-jump-table-entries"
 } else {
-    "-min-jump-table-entries=6"
-})
+    "-min-jump-table-entries"
+}
+llvm-size-opts := llvm-codegen-size-opts + " " + min-jump-table-entries + "=6"
 
 # Link with rustup's rust-lld (see lld-build): its LLVM is rustc's, so it can
 # read rustc's bitcode (linker-plugin-lto below). Musl runs it directly, with
@@ -289,24 +292,38 @@ llvm-size-opts := "-apply-ext-tsp-for-size -disable-machine-licm -disable-lsr -t
 # it as ld64.lld under cc, through .github/scripts/macos-linker.sh (see
 # there), with ICF and the `-mllvm` knobs.
 #
-# The `-mllvm` knobs apply to rust-lld's LTO: llvm-size-opts (above), plus
-# a lower inline threshold and call penalty, which make rust-lld's LTO
-# smaller (unlike rustc's own), and less loop alignment.
-# AArch64 was tuned on its own (aarch64-unknown-linux-musl) and differs:
-# - inline-threshold=10 instead of 5
+# The `-mllvm` knobs apply to rust-lld's LTO: the codegen options of
+# llvm-size-opts (above), a lower inline call penalty, which makes
+# rust-lld's LTO smaller (unlike rustc's own), and less loop alignment.
+# The rest was tuned per architecture on its musl build (macOS and Windows
+# x86_64 use the x86_64 set):
+# - inline-threshold: how much the inliner may grow the code
+# - min-jump-table-entries: see llvm-size-opts
 # - jump-threading-threshold=10: duplicate fewer blocks to thread jumps
 # - enable-global-merge-func: turn functions that differ only in constants
 #   into thunks around copies that take the constants as parameters; lld's
-#   ICF then folds the identical copies (makes x86_64 bigger)
+#   ICF then folds the identical copies. Without ICF (32-bit Arm, see
+#   lld-icf) the binary gets bigger, so armv7 uses enable-merge-functions,
+#   which merges only identical functions, instead.
 # - enable-misched=false: no machine instruction scheduling before register
 #   allocation, so the code keeps a more regular order that compresses
-#   better. Wide out-of-order cores reorder anyway; in-order cores such as
-#   the Cortex-A53 may lose some speed in hot Rust loops (inflate, hashing;
-#   the C dependencies are compiled separately).
-lld-mllvm := llvm-size-opts + " -inline-call-penalty=10 -align-loops=1" + (if target =~ "^aarch64" {
-    " -inline-threshold=10 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
+#   better. Wide out-of-order cores reorder anyway, but in-order cores
+#   (Cortex-A53/A55, the SiFive U74 of most RISC-V boards) lose speed in
+#   hot loops, the C dependencies' included (zstd and xz decoding are in
+#   rust-lld's LTO too): llvm-mca's static estimate for the hot decode
+#   loops is clearly slower on both, not measured on hardware.
+# - x86-br-merging-base-cost=0: merge fewer conditions into one branch.
+# - vectorize-slp=false: no SLP vectorizer, which rustc doesn't run at
+#   opt-level z either. In rust-lld's LTO for x86_64 macOS it produced
+#   invalid IR with a higher inline threshold (LLVM 23), failing the link.
+lld-mllvm := llvm-codegen-size-opts + " -inline-call-penalty=10 -align-loops=1" + (if target =~ "^aarch64" {
+    " -inline-threshold=10 " + min-jump-table-entries + "=6 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
+} else if target =~ "^x86_64" {
+    " -inline-threshold=15 " + min-jump-table-entries + "=13 -jump-threading-threshold=10 -enable-global-merge-func -x86-br-merging-base-cost=0 -vectorize-slp=false"
+} else if target =~ "^riscv" {
+    " -inline-threshold=15 " + min-jump-table-entries + "=10 -enable-global-merge-func -enable-misched=false"
 } else {
-    " -inline-threshold=5"
+    " -inline-threshold=10 " + min-jump-table-entries + "=6 -enable-merge-functions"
 })
 # rustc tells rust-lld's LTO the CPU but not the target's features; on
 # riscv64gc that prints a "Hard-float 'd' ABI" warning, and functions LTO
