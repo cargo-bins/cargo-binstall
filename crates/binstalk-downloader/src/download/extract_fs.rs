@@ -630,7 +630,9 @@ mod tests {
         dir.symlink(&name("s"), &name("d")).unwrap();
         dir.hard_link(&name("l"), &name("s/f")).unwrap();
 
-        assert!(dir.into_extracted_files().entry(Path::new("l")).is_none());
+        let files = dir.into_extracted_files();
+        assert!(files.has_file(Path::new("s/f")));
+        assert!(files.entry(Path::new("l")).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
