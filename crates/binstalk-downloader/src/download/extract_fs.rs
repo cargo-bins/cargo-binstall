@@ -87,7 +87,8 @@ pub struct ExtractDir {
     pub(super) max_files: NonZeroU32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
-    /// What a file is read into before it is written, made with the first.
+    /// What a file is read into before it is written. Its length is how
+    /// much of it was read into so far, the part that is initialised.
     buf: Vec<u8>,
 }
 
@@ -234,20 +235,28 @@ impl ExtractFs for ExtractDir {
             ..
         } = self;
         const BUF_LEN: usize = 1 << 20;
-        // Read into its spare capacity. Only readers that need it initialised
-        // zero it, such as the zip entry's `Compat`.
-        buf.clear();
-        buf.reserve_exact(BUF_LEN);
-        let mut file = None;
+        buf.reserve_exact(BUF_LEN - buf.len());
+        let (mut file, mut filled) = (None, 0);
         // The file is created with the first full buffer, or at the end, so
         // that a small file takes one `block_in_place`.
         let file = loop {
             // A bit at a time, as decompressors may take time in proportion
             // to the whole buffer for each chunk of input (64 MiB at once
             // from a zip entry took 37 s).
-            let room = (BUF_LEN - buf.len()).min(1 << 16);
-            let n = content.read_buf(&mut (&mut *buf).limit(room)).await?;
-            if buf.len() < BUF_LEN && n > 0 {
+            let end = BUF_LEN.min(filled + (1 << 16));
+            // Into what earlier reads initialised, then into its spare
+            // capacity, which only readers that need it initialised zero,
+            // such as the zip entry's `Compat`: each byte at most once.
+            let init = buf.len();
+            let n = if filled < init {
+                content.read(&mut buf[filled..end.min(init)]).await?
+            } else {
+                content
+                    .read_buf(&mut (&mut *buf).limit(end - filled))
+                    .await?
+            };
+            filled += n;
+            if filled < BUF_LEN && n > 0 {
                 continue;
             }
             let done = block_in_place(|| {
@@ -256,7 +265,7 @@ impl ExtractFs for ExtractDir {
                     *files_written += 1;
                 }
                 let written = file.as_ref().expect("made above");
-                budget.writer(written.as_file()).write_all(buf)?;
+                budget.writer(written.as_file()).write_all(&buf[..filled])?;
                 if n > 0 {
                     return Ok(None);
                 }
@@ -266,7 +275,7 @@ impl ExtractFs for ExtractDir {
                 drop(file);
                 io::Result::Ok(Some(NamedTempFile::from_parts(File::open(&path)?, path)))
             })?;
-            buf.clear();
+            filled = 0;
             if let Some(file) = done {
                 break file;
             }
