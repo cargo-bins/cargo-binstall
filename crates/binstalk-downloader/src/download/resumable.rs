@@ -45,7 +45,9 @@ const MAX_RESUMES: u8 = 5;
 
 /// Wait before re-requesting, so a link or server that has just dropped a
 /// connection isn't immediately asked for another.
-const RESUME_DELAY: Duration = Duration::from_millis(500);
+///
+/// Short in tests, which break hundreds of downloads.
+const RESUME_DELAY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 
 /// Read `response`'s body, continuing it with `Range` requests to `url` when it
 /// stops before the end.
@@ -95,7 +97,9 @@ pub(super) fn resumable_stream(
                     }
                 }
                 // A body can also stop early without erroring, which the
-                // promised length gives us away to notice.
+                // promised length gives us away to notice. hyper errors on a
+                // body shorter than its `Content-Length` itself, so this is
+                // a backstop.
                 Ok(None) if state.is_short() => {
                     warn!(
                         url = %state.url,
@@ -141,7 +145,11 @@ impl Resumable {
         let made_progress = self.read > self.spent_at;
         self.spent_at = self.read;
         if !spend(&mut self.budget, self.max_budget, made_progress) {
-            error!(url = %self.url, "download cannot be continued; out of attempts");
+            if self.max_budget == 0 {
+                error!(url = %self.url, "download cannot be continued; the server serves no ranges");
+            } else {
+                error!(url = %self.url, "download cannot be continued; out of attempts");
+            }
             return false;
         }
 
@@ -402,7 +410,9 @@ mod tests {
     /// What the server does with a request after the first.
     #[derive(Clone, Copy, Debug)]
     enum Answer {
-        /// The rest from the offset asked for, cut after `cut` bytes if any.
+        /// The rest of the artefact from the offset asked for, cut after
+        /// `cut` bytes if any, or all of it with a `200` if it has changed
+        /// since the `If-Range` sent.
         Rest {
             cut: Option<usize>,
         },
@@ -410,21 +420,13 @@ mod tests {
         Elsewhere {
             by: isize,
         },
-        /// A `206` without `Content-Range`.
+        /// A `206` from the start, without `Content-Range`.
         NoRange,
-        /// The whole body again with a `200`, or the body it has changed to.
-        Whole {
-            changed: bool,
-        },
+        /// All of it with a `200`.
+        Whole,
         Status(u16),
         /// The connection closed without an answer.
         Close,
-    }
-
-    impl Answer {
-        fn is_good(self) -> bool {
-            matches!(self, Self::Rest { .. })
-        }
     }
 
     /// A download from a server that cuts the first body after `cut` bytes
@@ -434,22 +436,45 @@ mod tests {
         body: Vec<u8>,
         cut: usize,
         accept_ranges: Option<&'static str>,
+        /// Whether the server sends an `ETag`, without which the client can't
+        /// tell that the artefact has changed, so it doesn't.
         etag: bool,
+        /// The answer before which the artefact changes to [`changed`].
+        changes_at: Option<usize>,
         answers: Vec<Answer>,
+        /// What the server is like.
+        kind: Kind,
     }
 
-    /// The offset of `bytes=<offset>-` in the `Range` of `request`.
-    fn range_start(request: &str) -> usize {
-        request
-            .to_ascii_lowercase()
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("range: bytes=")?
-                    .strip_suffix('-')?
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(0)
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        /// Sends only the rest asked for, often nothing before it breaks
+        /// again, and all of it in the end.
+        Good,
+        /// Breaks once after the first byte, then sends nothing each time,
+        /// once more than the budget allows.
+        Stalls,
+        /// Like `Good`, but answers one of the continuations wrong.
+        Bad,
+    }
+
+    /// Every byte of `body` changed.
+    fn changed(body: &[u8]) -> Vec<u8> {
+        body.iter().map(|b| b ^ 0xff).collect()
+    }
+
+    /// The `Range: bytes=<offset>-` and `If-Range` of `request`.
+    fn range_and_if_range(request: &str) -> (usize, Option<String>) {
+        let request = request.to_ascii_lowercase();
+        let header = |name| {
+            request
+                .lines()
+                .find_map(|line| Some(line.strip_prefix(name)?.trim().to_owned()))
+        };
+        let offset = header("range: bytes=")
+            .and_then(|range| range.strip_suffix('-')?.parse().ok())
+            .unwrap_or(0);
+        (offset, header("if-range:"))
     }
 
     /// Serve `case`, counting the requests in `requests`.
@@ -457,7 +482,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let len = case.body.len();
-        let changed: Vec<u8> = case.body.iter().map(|b| b ^ 0xff).collect();
+        let changed = changed(&case.body);
         let mut extra = String::new();
         if let Some(accept_ranges) = case.accept_ranges {
             extra += &format!("Accept-Ranges: {accept_ranges}\r\n");
@@ -467,7 +492,7 @@ mod tests {
         }
 
         let first = (format!("200 OK\r\n{extra}"), &case.body[..], Some(case.cut));
-        let answers = case.answers.iter().map(Some);
+        let answers = case.answers.iter().enumerate().map(Some);
         for answer in iter::once(None).chain(answers) {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -481,38 +506,45 @@ mod tests {
                     Ok(n) => request.extend_from_slice(&buf[..n]),
                 }
             }
-            let offset = range_start(&String::from_utf8_lossy(&request)).min(len);
+            let (offset, if_range) = range_and_if_range(&String::from_utf8_lossy(&request));
+            let offset = offset.min(len);
 
             let (head, body, cut) = match answer {
                 None => first.clone(),
-                Some(Answer::Rest { cut }) => (
-                    format!(
-                        "206 Partial Content\r\nContent-Range: bytes {offset}-{}/{len}\r\n",
-                        len - 1
-                    ),
-                    &case.body[offset..],
-                    *cut,
-                ),
-                Some(Answer::Elsewhere { by }) => {
-                    let start = offset.saturating_add_signed(*by).min(len - 1);
-                    (
-                        format!(
-                            "206 Partial Content\r\nContent-Range: bytes {start}-{}/{len}\r\n",
-                            len - 1
+                Some((i, answer)) => {
+                    let has_changed = case.changes_at.is_some_and(|at| i >= at);
+                    let artefact = if has_changed { &changed } else { &case.body };
+                    match answer {
+                        // As RFC 9110 has it: the whole of what it has become
+                        // if `If-Range` names what it was.
+                        Answer::Rest { .. } if has_changed && if_range.is_some() => {
+                            ("200 OK\r\n".into(), &artefact[..], None)
+                        }
+                        Answer::Rest { cut } => (
+                            format!(
+                                "206 Partial Content\r\nContent-Range: bytes {offset}-{}/{len}\r\n",
+                                len - 1
+                            ),
+                            &artefact[offset..],
+                            *cut,
                         ),
-                        &case.body[start..],
-                        None,
-                    )
+                        Answer::Elsewhere { by } => {
+                            let start = offset.saturating_add_signed(*by).min(len - 1);
+                            (
+                                format!(
+                                    "206 Partial Content\r\nContent-Range: bytes {start}-{}/{len}\r\n",
+                                    len - 1
+                                ),
+                                &artefact[start..],
+                                None,
+                            )
+                        }
+                        Answer::NoRange => ("206 Partial Content\r\n".into(), &artefact[..], None),
+                        Answer::Whole => ("200 OK\r\n".into(), &artefact[..], None),
+                        Answer::Status(status) => (format!("{status} Oops\r\n"), &[][..], None),
+                        Answer::Close => continue,
+                    }
                 }
-                Some(Answer::NoRange) => {
-                    ("206 Partial Content\r\n".into(), &case.body[offset..], None)
-                }
-                Some(Answer::Whole { changed: false }) => {
-                    ("200 OK\r\n".into(), &case.body[..], None)
-                }
-                Some(Answer::Whole { changed: true }) => ("200 OK\r\n".into(), &changed[..], None),
-                Some(Answer::Status(status)) => (format!("{status} Oops\r\n"), &[][..], None),
-                Some(Answer::Close) => continue,
             };
             let head = format!(
                 "HTTP/1.1 {head}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -577,69 +609,88 @@ mod tests {
             (self.0 % n as u64) as usize
         }
 
-        /// Where a body of `len` bytes is cut, if it is, often before its
-        /// first byte, so that the download does not move.
-        fn cut(&mut self, len: usize) -> Option<usize> {
-            match self.below(4) {
-                0 => None,
-                1 => Some(0),
-                _ => Some(self.below(len + 1)),
-            }
+        /// Where a body of `len` bytes is cut, often before its first byte,
+        /// so that the download does not move.
+        fn cut(&mut self, len: usize) -> usize {
+            [0, self.below(len + 1)][self.below(2)]
         }
 
         fn case(&mut self) -> Case {
-            let len = self.below(4096) + 1;
+            let len = self.below(4096) + 2;
             let body = (0..len).map(|_| self.below(256) as u8).collect();
-            // No more than one break in a row is allowed per answer.
-            let n = self.below(MAX_RESUMES as usize + 1);
-            let answers = if self.below(2) == 0 {
-                // A server that sends what it is asked for, often nothing
-                // before breaking again, and all of it in the end.
-                (1..=n)
-                    .map(|i| Answer::Rest {
-                        cut: (i < n).then(|| [0, self.below(len + 1)][self.below(2)]),
-                    })
-                    .collect()
-            } else {
-                (0..n)
-                    .map(|_| match self.below(12) {
-                        0..6 => Answer::Rest { cut: self.cut(len) },
-                        6 => Answer::Elsewhere {
-                            by: [-1, 1, -100, 100][self.below(4)],
-                        },
-                        7 => Answer::NoRange,
-                        8 => Answer::Whole {
-                            changed: self.below(2) == 0,
-                        },
-                        9 => Answer::Status([404, 416, 500][self.below(3)]),
-                        _ => Answer::Close,
-                    })
-                    .collect()
+            let kind = [Kind::Good, Kind::Stalls, Kind::Bad][self.below(3)];
+            let etag = self.below(2) == 0;
+            let mut changes_at = None;
+            // Each with no more breaks in a row than the budget allows.
+            let answers = match kind {
+                Kind::Good | Kind::Bad => {
+                    let n = self.below(MAX_RESUMES as usize) + 1;
+                    let mut answers: Vec<_> = (1..=n)
+                        .map(|i| Answer::Rest {
+                            cut: (i < n).then(|| self.cut(len)),
+                        })
+                        .collect();
+                    if kind == Kind::Bad {
+                        let at = self.below(n);
+                        answers[at] = match self.below(7) {
+                            0 => Answer::Elsewhere {
+                                by: [-1, 1, -100, 100][self.below(4)],
+                            },
+                            1 => Answer::NoRange,
+                            2 => Answer::Whole,
+                            3 => Answer::Status([404, 416, 500][self.below(3)]),
+                            4 => Answer::Close,
+                            // Changed from here on, which the server can only
+                            // tell with the `ETag` handed back.
+                            _ if etag => {
+                                changes_at = Some(at);
+                                answers[at]
+                            }
+                            _ => Answer::Whole,
+                        };
+                    }
+                    answers
+                }
+                Kind::Stalls => vec![Answer::Rest { cut: Some(0) }; MAX_RESUMES as usize + 1],
             };
             Case {
                 body,
-                cut: self.below(len + 1),
-                accept_ranges: [None, Some("bytes"), Some("none")][self.below(3)],
-                etag: self.below(2) == 0,
+                // Past the first byte, so that a continuation is mid-body.
+                cut: match kind {
+                    Kind::Good => self.cut(len),
+                    Kind::Stalls | Kind::Bad => self.below(len - 1) + 1,
+                },
+                accept_ranges: [None, Some("bytes"), Some("none"), Some("None")][self.below(4)],
+                etag,
+                changes_at,
                 answers,
+                kind,
             }
         }
     }
 
-    /// Whatever the server answers, what is read is the body or the start of
-    /// it, followed by an error unless it is the whole body. And a server
-    /// that only ever sends the rest it is asked for, with ranges allowed and
-    /// fewer breaks in a row than are allowed, is downloaded in full.
+    /// Whatever the server answers, what is read is the artefact, as it was
+    /// or as it has changed to, or the start of it followed by an error.
+    /// (A `Content-Length` is needed to tell the start from all of it.)
+    ///
+    /// And a server that only sends the rest it is asked for, breaking no
+    /// more often in a row than the budget allows, is downloaded in full,
+    /// one that stalls for longer is given up on, and one that serves no
+    /// ranges is asked only once.
     #[tokio::test]
     async fn a_resumed_download_is_the_body_or_an_error() {
-        let cases: Vec<_> = (1..=300u64)
+        use futures_util::StreamExt;
+
+        let cases: Vec<_> = (1..=500u64)
             .map(|seed| Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)).case())
             .collect();
-        // At once, as each continuation waits half a second.
-        let runs = cases.iter().map(download);
-        let results = futures_util::future::join_all(runs).await;
+        // A few at once, few enough for macOS's limit of 256 open files.
+        let results: Vec<_> = futures_util::stream::iter(cases.iter().map(download))
+            .buffered(64)
+            .collect()
+            .await;
 
-        let (mut finished, mut could) = (0, 0);
+        let mut finished = 0;
         for (seed, (case, Downloaded { read, ok, requests })) in
             (1..).zip(cases.iter().zip(results))
         {
@@ -649,26 +700,34 @@ mod tests {
                     read.len()
                 )
             };
-            assert!(case.body.starts_with(&read), "{}", context());
-            assert_eq!(ok, read == case.body, "{}", context());
+            let changed = changed(&case.body);
+            assert!(
+                case.body.starts_with(&read) || changed.starts_with(&read),
+                "{}",
+                context()
+            );
+            assert_eq!(ok, read == case.body || read == changed, "{}", context());
 
-            let can_finish = case.accept_ranges != Some("none")
-                && case.answers.iter().all(|answer| answer.is_good())
-                && case
-                    .answers
-                    .last()
-                    .is_some_and(|answer| matches!(answer, Answer::Rest { cut: None }));
-            if can_finish {
-                assert!(ok, "{}", context());
-                could += 1;
-            }
-            // Not asked for more.
-            if case.accept_ranges == Some("none") {
+            if case
+                .accept_ranges
+                .is_some_and(|value| value.eq_ignore_ascii_case("none"))
+            {
                 assert_eq!(requests, 1, "{}", context());
+                continue;
             }
-            finished += usize::from(ok);
+            match case.kind {
+                Kind::Good => {
+                    assert!(ok, "{}", context());
+                    finished += 1;
+                }
+                Kind::Stalls => {
+                    assert!(!ok, "{}", context());
+                    assert_eq!(requests, 1 + usize::from(MAX_RESUMES), "{}", context());
+                }
+                Kind::Bad => (),
+            }
         }
-        eprintln!("{finished} of {} finished, {could} had to", cases.len());
+        assert!(finished >= 50, "{finished}");
     }
 
     #[test]
