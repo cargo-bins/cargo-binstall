@@ -53,6 +53,11 @@ mod resolver;
 #[cfg(feature = "hickory-dns")]
 use resolver::TrustDnsResolver;
 
+#[cfg(windows)]
+mod windows_resolver;
+#[cfg(windows)]
+use windows_resolver::WindowsResolver;
+
 #[cfg(feature = "json")]
 pub use request_builder::JsonError;
 
@@ -181,16 +186,19 @@ struct Inner {
 #[derive(Clone, Debug)]
 pub struct Client(Arc<Inner>);
 
-/// Returns the hickory-dns resolver to install on the [`reqwest::ClientBuilder`]
-/// for `dns`, or `None` to keep reqwest's default system resolver (`getaddrinfo`).
-/// DoT uses the same minimum TLS version and root certificates as reqwest.
+/// Returns the resolver to install on the [`reqwest::ClientBuilder`] for `dns`,
+/// or `None` to keep reqwest's default resolver (`getaddrinfo` on a blocking thread).
+/// hickory's DoT uses the same minimum TLS version and root certificates as reqwest.
 #[cfg_attr(not(feature = "hickory-dns"), allow(unused_variables))]
-fn hickory_resolver(
+fn dns_resolver(
     dns: DnsResolver,
     min_tls: TLSVersion,
     certificates: &[Certificate],
 ) -> Option<Arc<dyn reqwest::dns::Resolve>> {
     match dns {
+        #[cfg(windows)]
+        DnsResolver::System => Some(Arc::new(WindowsResolver)),
+        #[cfg(not(windows))]
         DnsResolver::System => None,
         #[cfg(feature = "hickory-dns")]
         DnsResolver::Hickory => Some(Arc::new(TrustDnsResolver::new(
@@ -266,7 +274,7 @@ impl Client {
             .unwrap_or(DEFAULT_MIN_TLS);
         let certificates: Vec<_> = certificates.collect();
 
-        if let Some(resolver) = hickory_resolver(dns, min_tls, &certificates) {
+        if let Some(resolver) = dns_resolver(dns, min_tls, &certificates) {
             builder = builder.dns_resolver(resolver);
         }
 
@@ -749,15 +757,22 @@ mod tests {
         assert_eq!(DnsResolver::default(), DnsResolver::System);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn system_dns_keeps_reqwest_default_resolver() {
-        assert!(hickory_resolver(DnsResolver::System, DEFAULT_MIN_TLS, &[]).is_none());
+        assert!(dns_resolver(DnsResolver::System, DEFAULT_MIN_TLS, &[]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_dns_uses_getaddrinfoexw_on_windows() {
+        assert!(dns_resolver(DnsResolver::System, DEFAULT_MIN_TLS, &[]).is_some());
     }
 
     #[cfg(feature = "hickory-dns")]
     #[test]
     fn hickory_dns_installs_custom_resolver() {
-        assert!(hickory_resolver(DnsResolver::Hickory, DEFAULT_MIN_TLS, &[]).is_some());
+        assert!(dns_resolver(DnsResolver::Hickory, DEFAULT_MIN_TLS, &[]).is_some());
     }
 
     #[test]
