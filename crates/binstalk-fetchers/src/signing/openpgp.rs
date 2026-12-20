@@ -387,6 +387,8 @@ fn add_revocations(cert: &mut SignedPublicKey, other: &[SignedPublicKey]) {
             .flat_map(|o| &o.public_subkeys)
             .filter(|o| o.key.fingerprint() == fingerprint)
             .flat_map(|o| &o.signatures)
+            // `verify_revocation` checks the type too, but subkey bindings
+            // aren't worth a warning.
             .filter(|s| {
                 s.typ() == Some(SignatureType::SubkeyRevocation)
                     && checked_revocation(s, primary_key, Some(&subkey.key))
@@ -406,8 +408,13 @@ fn checked_revocation(
     let verified = verify_revocation(revocation, primary, subkey);
     if !verified {
         let key = subkey.map_or_else(|| primary.fingerprint(), |subkey| subkey.fingerprint());
+        let (algorithm, hash) = revocation
+            .config()
+            .map(|config| (config.pub_alg, config.hash_alg))
+            .unzip();
         warn!(
-            "Ignoring a revocation of OpenPGP key {key:X} where its owner publishes it: it can't be verified"
+            "Ignoring a revocation of OpenPGP key {key:X} where its owner publishes it \
+             ({algorithm:?} over {hash:?}): it can't be verified"
         );
     }
     verified
@@ -417,10 +424,10 @@ fn checked_revocation(
 /// `primary`, as rPGP's `Signature::verify_key` and `verify_subkey_binding`
 /// check, but verified with [`verify`], so that LTO can still leave out
 /// rPGP's crypto. Unlike package signatures, revocations by RSA and DSA keys
-/// under 2048 bits, and over SHA-1 or SHA-224, are accepted: a forged one
-/// could only stop installs, and a weak key is the one most worth revoking.
-/// Hashes and curves aws-lc has no verifier for (RSA with SHA-224 or SHA-3,
-/// some ECDSA pairs) can't be checked. Unlike `verify_subkey_binding`, a
+/// under 2048 bits, and over SHA-1, are accepted: a forged one could only
+/// stop installs, and a weak key is the one most worth revoking. Hashes and
+/// curves aws-lc has no verifier for (RSA with SHA-224 or SHA-3, some ECDSA
+/// pairs) can't be checked. Unlike `verify_subkey_binding`, a
 /// subkey revocation must name the primary key as its issuer, if it names
 /// one.
 fn verify_revocation(
@@ -814,7 +821,7 @@ impl OpenPgpDataVerifier<'_> {
 /// algorithms. For package signatures, `check_signature` already refused
 /// hashes under 256 bits, which rPGP checks too, and `may_be_made_by` the
 /// RSA and ECDSA ones aws-lc lacks. With `legacy`, for revocations, RSA keys
-/// of 1024 bits and up and SHA-1 and SHA-224 are verified too, see
+/// of 1024 bits and up and SHA-1 are verified too, see
 /// [`verify_revocation`]. Keys are read from rPGP's own encoding of them, as
 /// it writes them for fingerprints anyway.
 fn verify(
@@ -832,7 +839,6 @@ fn verify(
         use aws_lc_rs::digest::{self, Digest};
         let algorithm = match hash {
             HashAlgorithm::Sha1 if legacy => &digest::SHA1_FOR_LEGACY_USE_ONLY,
-            HashAlgorithm::Sha224 if legacy => &digest::SHA224,
             HashAlgorithm::Sha256 => &digest::SHA256,
             HashAlgorithm::Sha384 => &digest::SHA384,
             HashAlgorithm::Sha512 => &digest::SHA512,

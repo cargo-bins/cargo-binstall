@@ -891,7 +891,9 @@ fn published_revocations() {
     // Revocations of a v6 key, and ones by keys or over hashes too weak for
     // package signatures, apply too: a forged one could only stop installs.
     use KeyVersion::{V4, V6};
-    let subkey = generate(
+    // Bound by another primary key, but `pubkey` is trusted: bindings aren't
+    // checked.
+    let signing_subkey = generate(
         "weak-subkey",
         V4,
         KeyType::Ed25519Legacy,
@@ -899,25 +901,40 @@ fn published_revocations() {
     );
     let with_subkey = |secret: &SignedSecretKey| {
         let mut secret = secret.clone();
-        secret.secret_subkeys = subkey.secret_subkeys.clone();
+        secret.secret_subkeys = signing_subkey.secret_subkeys.clone();
         secret
     };
+    // A key, the hash of its revocations, and whether they can be verified:
+    // aws-lc has no RSA over SHA-224, so that one is ignored with a warning.
     let cases = [
         (
             generate("v6-revoked", V6, KeyType::Ed25519, Some(KeyType::Ed25519)),
             HashAlgorithm::Sha256,
+            true,
         ),
-        (with_subkey(&f.rsa3072.secret), HashAlgorithm::Sha1),
-        (with_subkey(&f.rsa1024.secret), HashAlgorithm::Sha256),
-        (with_subkey(&f.dsa1024.secret), HashAlgorithm::Sha1),
+        (with_subkey(&f.rsa3072.secret), HashAlgorithm::Sha1, true),
+        (with_subkey(&f.rsa3072.secret), HashAlgorithm::Sha224, false),
+        (with_subkey(&f.rsa1024.secret), HashAlgorithm::Sha256, true),
+        // As GnuPG makes them for RSA-1024 keys.
+        (with_subkey(&f.rsa1024.secret), HashAlgorithm::Sha512, true),
+        // As GnuPG makes them for DSA-1024 keys.
+        (with_subkey(&f.dsa1024.secret), HashAlgorithm::Sha1, true),
     ];
-    for (secret, hash) in cases {
+    for (secret, hash, verifiable) in cases {
         let key = &secret.primary_key;
         let cert = secret.to_public_key();
         let unrevoked = armored(&cert);
         // Made by the subkey.
         let sig = sign_at(&secret, Timestamp::now());
         assert!(accepted(&unrevoked, &sig, &[]));
+        let revoked_by = |revoked: &SignedPublicKey| {
+            let revoked = armored(revoked);
+            if verifiable {
+                verifier(&unrevoked, &sig, &[&revoked]).is_err()
+            } else {
+                accepted(&unrevoked, &sig, &[&revoked])
+            }
+        };
 
         let mut revoked = cert.clone();
         let mut config = revocation(key, SignatureType::KeyRevocation);
@@ -926,17 +943,22 @@ fn published_revocations() {
             .sign_key(key, &Password::empty(), &cert.primary_key)
             .unwrap();
         revoked.details.revocation_signatures.push(revocation_sig);
-        assert!(verifier(&unrevoked, &sig, &[&armored(&revoked)]).is_err());
+        assert!(revoked_by(&revoked), "{hash:?}");
 
         let mut revoked = cert.clone();
         let mut config = revocation(key, SignatureType::SubkeyRevocation);
         config.hash_alg = hash;
-        let subkey = &mut revoked.public_subkeys[0];
+        let revoked_subkey = &mut revoked.public_subkeys[0];
         let revocation_sig = config
-            .sign_subkey_binding(key, &cert.primary_key, &Password::empty(), &subkey.key)
+            .sign_subkey_binding(
+                key,
+                &cert.primary_key,
+                &Password::empty(),
+                &revoked_subkey.key,
+            )
             .unwrap();
-        subkey.signatures.push(revocation_sig);
-        assert!(verifier(&unrevoked, &sig, &[&armored(&revoked)]).is_err());
+        revoked_subkey.signatures.push(revocation_sig);
+        assert!(revoked_by(&revoked), "{hash:?}");
     }
 }
 
