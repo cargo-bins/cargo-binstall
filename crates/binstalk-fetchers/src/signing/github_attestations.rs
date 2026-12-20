@@ -16,7 +16,7 @@
 
 use aws_lc_rs::digest;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiErrorExt, GhRelease};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
     trust_root::{SigstoreInstance, TrustedRoot},
@@ -50,6 +50,12 @@ pub struct GithubAttestationsVerifier {
     required: bool,
 }
 
+/// Parse `bundle` from bytes, as `sigstore` does: one copy of the parser.
+fn parse_bundle(bundle: &RawValue) -> Result<Bundle, String> {
+    serde_json::from_slice(bundle.get().as_bytes())
+        .map_err(|err| format!("malformed bundle: {err}"))
+}
+
 impl GithubAttestationsVerifier {
     pub fn new(
         release: GhRelease,
@@ -79,7 +85,7 @@ impl GithubAttestationsVerifier {
 
         let bundles = loop {
             match gh_api_client
-                .get_attestations::<Value>(repo, &digest.to_hex(), self.is_repo_private)
+                .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
                 .await
             {
                 Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
@@ -126,8 +132,7 @@ impl GithubAttestationsVerifier {
         let mut reasons = Vec::new();
         for bundle in bundles {
             let attested_by = async {
-                let bundle: Bundle = serde_json::from_value(bundle)
-                    .map_err(|err| format!("malformed bundle: {err}"))?;
+                let bundle = parse_bundle(&bundle)?;
                 let root = trusted_root(&bundle, client).await?;
                 self.attested_by(&bundle, digest, root)
             };
@@ -256,10 +261,15 @@ impl GithubAttestationsDataVerifier<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        collections::HashMap,
+        num::{NonZeroU16, NonZeroU64},
+    };
 
     use binstalk_downloader::remote::Client;
     use binstalk_git_repo_api::gh_api_client::GhRepo;
+
+    use serde_json::Value;
 
     use super::{super::sigstore_common::instance, *};
 
@@ -269,13 +279,16 @@ mod tests {
     const ATTESTATIONS: &str = include_str!("../../tests/github-attestations/v1.28.0.json");
     const DIGEST: &str = "dad3d904258f50b0cc5ac34e6a6e8cefbada8bf65ab3da063faa1d6b534ad28a";
 
-    fn bundles() -> Vec<Value> {
-        let response: Value = serde_json::from_str(ATTESTATIONS).unwrap();
-        response["attestations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|attestation| attestation["bundle"].clone())
+    /// The bundles of [`ATTESTATIONS`], raw as `get_attestations` returns
+    /// them.
+    fn bundles() -> Vec<Box<RawValue>> {
+        type Object = HashMap<String, Box<RawValue>>;
+        let mut response: Object = serde_json::from_str(ATTESTATIONS).unwrap();
+        let attestations: Vec<Object> =
+            serde_json::from_str(response.remove("attestations").unwrap().get()).unwrap();
+        attestations
+            .into_iter()
+            .map(|mut attestation| attestation.remove("bundle").unwrap())
             .collect()
     }
 
@@ -311,8 +324,11 @@ mod tests {
 
     /// [`GithubAttestationsVerifier::attested_by`], with the trusted root
     /// embedded in Binstall.
-    fn attested_by(verifier: GithubAttestationsVerifier, bundle: Value) -> Result<String, String> {
-        let bundle: Bundle = serde_json::from_value(bundle).unwrap();
+    fn attested_by(
+        verifier: GithubAttestationsVerifier,
+        bundle: Box<RawValue>,
+    ) -> Result<String, String> {
+        let bundle = parse_bundle(&bundle).unwrap();
         let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
         verifier.attested_by(&bundle, &digest(), &root)
     }
@@ -385,13 +401,19 @@ mod tests {
     /// embedded roots share no CA or timestamp authority.
     #[test]
     fn instance_swap() {
-        let [mut release, mut provenance] = bundles().try_into().unwrap();
+        let [mut release, mut provenance] = bundles()
+            .iter()
+            .map(|bundle| serde_json::from_str::<Value>(bundle.get()).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
         let tlog = std::mem::replace(
             &mut provenance["verificationMaterial"]["tlogEntries"],
             serde_json::json!([]),
         );
         release["verificationMaterial"]["tlogEntries"] = tlog;
         for (bundle, instance) in [(release, "PublicGood"), (provenance, "GitHub")] {
+            let bundle = RawValue::from_string(bundle.to_string()).unwrap();
             let err = attested_by(verifier("cargo-bins", "cargo-binstall", "v1.28.0"), bundle)
                 .unwrap_err();
             assert!(err.starts_with(&format!("{instance} instance: ")), "{err}");
@@ -402,7 +424,7 @@ mod tests {
     fn other_digest() {
         let digest = Sha256Hash::new([0; 32]);
         for bundle in bundles() {
-            let bundle: Bundle = serde_json::from_value(bundle).unwrap();
+            let bundle = parse_bundle(&bundle).unwrap();
             let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
             verifier("cargo-bins", "cargo-binstall", "v1.28.0")
                 .attested_by(&bundle, &digest, &root)

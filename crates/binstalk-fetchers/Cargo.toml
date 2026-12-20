@@ -39,7 +39,7 @@ leon = "3.0.0"
 leon-macros = "1.0.1"
 minisign-verify = "0.3.2"
 pgp = { version = "0.22.1", optional = true, default-features = false, features = ["pqc"] }
-serde_json = { version = "1.0.149", optional = true }
+serde_json = { version = "1.0.149", optional = true, features = ["raw_value"] }
 # To read the TUF caches of cosign and `gh` like a TUF repository: bump
 # together with sigstore-verify.
 sigstore-tuf = { version = "0.18.0", default-features = false, optional = true }
