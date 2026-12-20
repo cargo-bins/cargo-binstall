@@ -15,7 +15,7 @@ use hickory_resolver::{
     TlsConfig, TokioResolver as TokioAsyncResolver,
     config::{
         CLOUDFLARE, ConnectionConfig, GOOGLE, LookupIpStrategy, NameServerConfig,
-        OpportunisticEncryption, ResolverConfig, ResolverOpts, ServerOrderingStrategy,
+        OpportunisticEncryption, ResolverConfig, ResolverOpts,
     },
     lookup_ip::LookupIp,
     net::{DnsError, NetError},
@@ -39,19 +39,7 @@ use super::HickoryDnsError;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Default, Clone)]
-pub struct TrustDnsResolver(Arc<OnceCell<Nameservers>>);
-
-/// The system nameservers, or, when none is usable, public encrypted DNS with public plain
-/// DNS as fallback.
-#[derive(Debug)]
-struct Nameservers {
-    first: Arc<Resolvers>,
-    /// Asked when `first` fails with anything but "no such records".
-    fallback: Option<Arc<Resolvers>>,
-    /// Set once `first` times out, after which only `fallback` is asked: a blocked encrypted
-    /// transport stalls each lookup for seconds.
-    first_timed_out: AtomicBool,
-}
+pub struct TrustDnsResolver(Arc<OnceCell<Arc<Resolvers>>>);
 
 /// Lax DNSSEC: names are resolved without validation, and each name is validated once per
 /// run in the background, so validation never delays or fails a lookup. A bogus answer is
@@ -76,35 +64,27 @@ struct Resolvers {
 }
 
 impl Resolvers {
-    /// `opportunistic`: let hickory upgrade the nameservers to DoT/DoQ when a background
-    /// probe finds them serving it (RFC 9539 opportunistic encryption). Without it hickory
-    /// never tries a nameserver's encrypted transports while UDP is listed. As the RFC
-    /// requires, the certificate is not verified: there is no name to verify it against.
+    /// The nameservers are upgraded to DoT when a background probe finds them serving it
+    /// (RFC 9539 opportunistic encryption); without that, hickory never tries a nameserver's
+    /// encrypted transports while UDP is listed. As the RFC requires, the certificate is not
+    /// verified: there is no name to verify it against.
     fn new(
         config: ResolverConfig,
         mut opts: ResolverOpts,
         trust_anchor: Arc<TrustAnchors>,
-        opportunistic: bool,
     ) -> Result<Self, BoxError> {
         opts.ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
 
-        let config = if opportunistic {
-            with_encrypted_transports(config)
-        } else {
-            config
-        };
+        let config = with_encrypted_transports(config);
         let builder = |validate| {
+            let mut tls = TlsConfig::new()?;
+            tls.insecure_skip_verify();
             let mut builder =
-                TokioAsyncResolver::builder_with_config(config.clone(), Default::default());
-            if opportunistic {
-                let mut tls = TlsConfig::new()?;
-                tls.insecure_skip_verify();
-                builder = builder
+                TokioAsyncResolver::builder_with_config(config.clone(), Default::default())
                     .with_tls_config(tls.config)
                     .with_opportunistic_encryption(OpportunisticEncryption::Enabled {
                         config: Default::default(),
                     });
-            }
             let builder_opts = builder.options_mut();
             *builder_opts = opts.clone();
             builder_opts.validate = validate;
@@ -168,29 +148,6 @@ impl Resolvers {
     }
 }
 
-impl Nameservers {
-    async fn lookup_ip(&self, name: &str) -> Result<LookupIp, NetError> {
-        let Some(fallback) = &self.fallback else {
-            return self.first.lookup_ip(name).await;
-        };
-        if !self.first_timed_out.load(Ordering::Relaxed) {
-            match self.first.lookup_ip(name).await {
-                Err(err) if !err.is_no_records_found() => {
-                    debug!(
-                        "Encrypted DNS lookup of {name} failed ({err}), retrying with plain DNS"
-                    );
-                    if matches!(err, NetError::Timeout) {
-                        debug!("Skipping encrypted DNS for the rest of the run");
-                        self.first_timed_out.store(true, Ordering::Relaxed);
-                    }
-                }
-                res => return res,
-            }
-        }
-        fallback.lookup_ip(name).await
-    }
-}
-
 impl Resolve for TrustDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let resolver = self.clone();
@@ -216,69 +173,46 @@ impl Resolve for TrustDnsResolver {
     }
 }
 
-/// Public DNS (Cloudflare and Google), used when no usable system nameserver is found:
-/// DoT and DoH if `encrypted`, plain UDP/TCP otherwise. Plain DNS is a separate fallback
-/// rather than the end of the encrypted list: hickory gives up on a list once its timeout
-/// passes, so where encrypted servers get no answer it would never reach plain ones.
-///
-/// No DoQ (neither provider serves it) and no DoH3: hickory 0.26 waits 5 s for a QUIC
-/// handshake whatever the timeout, so where UDP 443 is blocked DoH3 stalls lookups.
-fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
+/// Public DNS (Cloudflare then Google), used as a last resort when no usable system
+/// nameserver can be obtained. Upgraded to DoT by opportunistic encryption, like the
+/// system nameservers.
+fn public_dns_configs() -> (ResolverConfig, ResolverOpts) {
     let mut config = ResolverConfig::default();
     let mut opts = ResolverOpts::default();
     opts.timeout = Duration::from_millis(750);
-
-    if encrypted {
-        // Asked four at a time, one address of each provider per batch, so the first batch
-        // has DoT and DoH of both: where packets are dropped only that batch is asked
-        // before the timeout, so it must cover a network that blocks port 853 or 443 or
-        // one of the providers. Each lookup thus goes to four servers.
-        //
-        // TODO(hickory 0.27): add DoH3 (`provider.h3()`) back to each batch, with
-        // `num_concurrent_reqs = 6` (six servers per lookup; extend the zip and the test),
-        // and set `NetworkConfig::connect_timeout` to
-        // `opts.timeout`: it bounds the DoH, DoQ and DoH3 connects that wait 5 s in 0.26,
-        // and keeps DoT's TCP connect at the timeout (the 0.27 default is 2 s). DoQ only
-        // once a listed provider serves it.
-        CLOUDFLARE
-            .tls()
-            .zip(CLOUDFLARE.https())
-            .zip(GOOGLE.tls().zip(GOOGLE.https()))
-            .flat_map(|((a, b), (c, d))| [a, b, c, d])
-            .for_each(|name_server| config.add_name_server(name_server));
-        opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
-        opts.num_concurrent_reqs = 4;
-        // One try: a DoH connect or a TLS handshake that gets no answer waits 5 s whatever
-        // the timeout, and plain DNS is the retry.
-        opts.attempts = 0;
-    } else {
-        [CLOUDFLARE, GOOGLE]
-            .iter()
-            .flat_map(|provider| provider.udp_and_tcp())
-            .for_each(|name_server| config.add_name_server(name_server));
-    }
-
+    [CLOUDFLARE, GOOGLE]
+        .iter()
+        .flat_map(|provider| provider.udp_and_tcp())
+        .for_each(|name_server| config.add_name_server(name_server));
     (config, opts)
 }
 
-/// Adds DoT (and DoQ) to the nameservers that list no encrypted transport, for opportunistic
+/// Adds DoT to the nameservers that list no encrypted transport, for opportunistic
 /// encryption. hickory names them by IP, as RFC 9539 does, and only ever probes the first
-/// encrypted transport listed, so DoT, which more resolvers serve, is the one used; DoQ is
-/// only listed to match hickory's `NameServerConfig::opportunistic_encryption`.
+/// encrypted transport listed.
 fn with_encrypted_transports(config: ResolverConfig) -> ResolverConfig {
     let (domain, search, mut name_servers) = config.into_parts();
     for name_server in &mut name_servers {
         let encrypted =
             |connection: &ConnectionConfig| connection.protocol.to_protocol().is_encrypted();
         if !name_server.connections.iter().any(encrypted) {
-            let ip: Arc<str> = Arc::from(name_server.ip.to_string());
-            name_server
-                .connections
-                .push(ConnectionConfig::tls(ip.clone()));
-            name_server.connections.push(ConnectionConfig::quic(ip));
+            let ip = Arc::from(name_server.ip.to_string());
+            name_server.connections.push(ConnectionConfig::tls(ip));
         }
     }
     ResolverConfig::from_parts(domain, search, name_servers)
+}
+
+#[cfg(windows)]
+fn get_system_configs() -> (ResolverConfig, ResolverOpts) {
+    system_conf::read_system_conf().unwrap_or_else(|err| {
+        debug!(
+            "hickory-dns: failed to load system DNS configuration; \
+            falling back to cloudflare and then google: {:?}",
+            err
+        );
+        public_dns_configs()
+    })
 }
 
 /// Build a resolver config from a parsed `resolv_conf::Config`, skipping scoped IPv6
@@ -360,17 +294,20 @@ fn read_system_configs() -> Option<(ResolverConfig, ResolverOpts)> {
 /// `/etc/resolv.conf` mirror before falling back to public encrypted DNS.
 /// See https://github.com/hickory-dns/hickory-dns/issues/3713.
 #[cfg(target_vendor = "apple")]
-fn get_configs() -> Result<Option<(ResolverConfig, ResolverOpts)>, BoxError> {
+fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
     debug!("Using system DNS resolver configuration");
     if let Ok(configs) = system_conf::read_system_conf() {
-        return Ok(Some(configs));
+        return Ok(configs);
     }
 
     debug!(
         "hickory-dns: failed to load system DNS configuration; \
         attempting to salvage parseable nameservers from /etc/resolv.conf"
     );
-    Ok(read_system_configs())
+    Ok(read_system_configs().unwrap_or_else(|| {
+        debug!("No usable system nameservers; falling back to public encrypted DNS");
+        public_dns_configs()
+    }))
 }
 
 /// On non-apple unix, hickory's `read_system_conf` (`unix.rs`) reads the same
@@ -379,24 +316,23 @@ fn get_configs() -> Result<Option<(ResolverConfig, ResolverOpts)>, BoxError> {
 /// tolerates malformed lines, and keeps usable nameservers a scoped entry would otherwise
 /// discard, so it is the sole primary path here with no hickory call to fall back from.
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn get_configs() -> Result<Option<(ResolverConfig, ResolverOpts)>, BoxError> {
+fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
     debug!("Using system DNS resolver configuration");
-    Ok(read_system_configs())
+    Ok(read_system_configs().unwrap_or_else(|| {
+        debug!("No usable system nameservers; falling back to public encrypted DNS");
+        public_dns_configs()
+    }))
 }
 
 #[cfg(windows)]
-fn get_configs() -> Result<Option<(ResolverConfig, ResolverOpts)>, BoxError> {
+fn get_configs() -> Result<(ResolverConfig, ResolverOpts), BoxError> {
     debug!("Using custom DNS resolver configuration");
     let interface = get_default_interface()?;
 
     if interface.dns_servers.is_empty() {
         warn!("No DNS servers found on default interface; falling back to system DNS config");
 
-        return Ok(system_conf::read_system_conf()
-            .inspect_err(|err| {
-                debug!("hickory-dns: failed to load system DNS configuration: {err:?}")
-            })
-            .ok());
+        return Ok(get_system_configs());
     }
 
     let mut config = ResolverConfig::default();
@@ -404,39 +340,22 @@ fn get_configs() -> Result<Option<(ResolverConfig, ResolverOpts)>, BoxError> {
 
     interface.dns_servers.into_iter().for_each(|addr| {
         tracing::trace!("Adding DNS server: {}", addr);
-        // `with_encrypted_transports` adds DoT for opportunistic encryption.
+        // `Resolvers::new` adds DoT for opportunistic encryption.
         config.add_name_server(NameServerConfig::udp_and_tcp(addr));
     });
 
     opts.timeout = Duration::from_millis(750);
 
-    Ok(Some((config, opts)))
+    Ok((config, opts))
 }
 
 #[instrument]
-fn new_resolver() -> Result<Nameservers, BoxError> {
-    let resolvers = |(config, opts), opportunistic| {
-        Resolvers::new(config, opts, Default::default(), opportunistic).map(Arc::new)
-    };
-    let nameservers = match get_configs()? {
-        Some(configs) => Nameservers {
-            first: resolvers(configs, true)?,
-            fallback: None,
-            first_timed_out: AtomicBool::new(false),
-        },
-        None => {
-            debug!("No usable system nameservers; using public encrypted DNS, then plain DNS");
-            Nameservers {
-                first: resolvers(public_dns_configs(true), false)?,
-                fallback: Some(resolvers(public_dns_configs(false), false)?),
-                first_timed_out: AtomicBool::new(false),
-            }
-        }
-    };
+fn new_resolver() -> Result<Arc<Resolvers>, BoxError> {
+    let (config, opts) = get_configs()?;
 
     debug!("Resolver configuration complete");
 
-    Ok(nameservers)
+    Ok(Arc::new(Resolvers::new(config, opts, Default::default())?))
 }
 
 #[cfg(windows)]
@@ -596,53 +515,7 @@ mod tests {
         assert_eq!(protocols, expected_protocols);
     }
 
-    /// Public DNS is split into an encrypted resolver and a plain fallback, because
-    /// hickory does not keep the listed order.
-    #[test]
-    fn public_dns_encrypted_and_plain_are_separate() {
-        let encrypted = |encrypted| {
-            super::public_dns_configs(encrypted)
-                .0
-                .name_servers()
-                .iter()
-                .flat_map(|ns| &ns.connections)
-                .map(|connection| connection.protocol.to_protocol().is_encrypted())
-                .collect::<Vec<_>>()
-        };
-        assert!(encrypted(true).iter().all(|&encrypted| encrypted));
-        assert!(encrypted(false).iter().all(|&encrypted| !encrypted));
-    }
-
-    /// The first batch asked has DoT and DoH of both providers over IPv4.
-    #[test]
-    fn public_encrypted_dns_asks_dot_and_doh_of_both_providers() {
-        let (config, opts) = super::public_dns_configs(true);
-        assert_eq!(
-            opts.server_ordering_strategy,
-            super::ServerOrderingStrategy::UserProvidedOrder
-        );
-        assert_eq!(opts.num_concurrent_reqs, 4);
-        assert_eq!(opts.attempts, 0);
-
-        let mut servers: Vec<String> = config
-            .name_servers()
-            .iter()
-            .map(|ns| format!("{} {:?}", ns.ip, ns.connections[0].protocol.to_protocol()))
-            .collect();
-        assert_eq!(servers.len(), 16, "{servers:?}");
-        servers[..4].sort();
-        assert_eq!(
-            servers[..4],
-            [
-                "1.1.1.1 Https",
-                "1.1.1.1 Tls",
-                "8.8.8.8 Https",
-                "8.8.8.8 Tls"
-            ]
-        );
-    }
-
-    /// Tls must come before Quic: hickory only probes the first encrypted transport.
+    /// DoT first: hickory only probes the first encrypted transport.
     #[test]
     fn system_nameservers_get_encrypted_transports() {
         let config = hickory_resolver::config::ResolverConfig::from_name_servers(vec![
@@ -663,7 +536,7 @@ mod tests {
             .collect();
         assert_eq!(
             protocols,
-            [["Udp", "Tcp", "Tls", "Quic"], ["Udp", "Tcp", "Tls", "Quic"]]
+            [vec!["Udp", "Tcp", "Tls"], vec!["Udp", "Tcp", "Tls", "Quic"]]
         );
     }
 }
@@ -693,9 +566,9 @@ mod dnssec_tests {
             rr::{DNSClass, Name, RData, Record, RecordSet, RecordType, rdata},
         },
     };
-    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::net::UdpSocket;
 
-    use super::{Nameservers, Resolvers};
+    use super::Resolvers;
 
     type Zone = HashMap<(Name, RecordType), Vec<Record>>;
 
@@ -755,7 +628,7 @@ mod dnssec_tests {
         });
 
         let config = ResolverConfig::from_parts(None, search, vec![name_server]);
-        let resolvers = Resolvers::new(config, opts, Arc::new(trust_anchor), false).unwrap();
+        let resolvers = Resolvers::new(config, opts, Arc::new(trust_anchor)).unwrap();
         (resolvers, queries)
     }
 
@@ -827,92 +700,6 @@ mod dnssec_tests {
         assert_eq!(lookup(&resolvers, "other.").await.unwrap(), ips(2));
         assert_eq!(queries.all.load(Ordering::Relaxed) - before, 2);
         assert!(resolvers.validated.lock().unwrap().is_empty());
-    }
-
-    async fn unsigned_resolvers() -> (Arc<Resolvers>, Arc<Queries>) {
-        let (resolvers, queries) = resolvers(
-            unsigned_zone(),
-            TrustAnchors::default(),
-            false,
-            uncached(),
-            vec![],
-        )
-        .await;
-        (Arc::new(resolvers), queries)
-    }
-
-    #[tokio::test]
-    async fn falls_back_when_encrypted_dns_fails() {
-        // Nothing listens on this port any more.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut dot = NameServerConfig::tls(Ipv4Addr::LOCALHOST.into(), "localhost".into());
-        dot.connections[0].port = port;
-        let first = Resolvers::new(
-            ResolverConfig::from_name_servers(vec![dot]),
-            uncached(),
-            Default::default(),
-            false,
-        )
-        .unwrap();
-        let (fallback, _) = unsigned_resolvers().await;
-        let nameservers = Nameservers {
-            first: Arc::new(first),
-            fallback: Some(fallback),
-            first_timed_out: Default::default(),
-        };
-        let found = nameservers.lookup_ip("host.").await.unwrap();
-        assert_eq!(found.iter().collect::<Vec<_>>(), ips(1));
-        // Only a timeout skips encrypted DNS for the rest of the run.
-        assert!(!nameservers.first_timed_out.load(Ordering::Relaxed));
-    }
-
-    #[tokio::test]
-    async fn skips_encrypted_dns_after_a_timeout() {
-        // Never answers.
-        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut name_server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
-        name_server.connections[0].port = silent.local_addr().unwrap().port();
-        let mut opts = uncached();
-        opts.timeout = Duration::from_millis(200);
-        opts.attempts = 0;
-        let first = Resolvers::new(
-            ResolverConfig::from_name_servers(vec![name_server]),
-            opts,
-            Default::default(),
-            false,
-        )
-        .unwrap();
-        let (fallback, _) = unsigned_resolvers().await;
-        let nameservers = Nameservers {
-            first: Arc::new(first),
-            fallback: Some(fallback),
-            first_timed_out: Default::default(),
-        };
-        nameservers.lookup_ip("host.").await.unwrap();
-        assert!(nameservers.first_timed_out.load(Ordering::Relaxed));
-
-        let start = Instant::now();
-        nameservers.lookup_ip("other.").await.unwrap();
-        assert!(start.elapsed() < Duration::from_millis(200));
-    }
-
-    #[tokio::test]
-    async fn no_fallback_when_there_are_no_records() {
-        let (first, _) = unsigned_resolvers().await;
-        let (fallback, fallback_queries) = unsigned_resolvers().await;
-        let nameservers = Nameservers {
-            first,
-            fallback: Some(fallback),
-            first_timed_out: Default::default(),
-        };
-        let err = nameservers.lookup_ip("missing.").await.unwrap_err();
-        assert!(err.is_no_records_found(), "{err}");
-        assert_eq!(fallback_queries.all.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

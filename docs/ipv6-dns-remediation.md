@@ -321,17 +321,13 @@ produce (plain UDP/TCP only); see the note in §5.1. Requires hickory's `__tls`/
 features, which are already enabled in this workspace. Covered by the
 `salvaged_nameservers_use_opportunistic_encryption` unit test.
 
-> **Update:** the upgrade never happened, because hickory only probes a nameserver's
-> encrypted transports when the resolver is built with
-> `OpportunisticEncryption::Enabled` (and a TLS config that skips verification); without
-> it hickory always picks UDP. `Resolvers::new` now enables both for every system
-> nameserver, and `with_encrypted_transports` adds DoT/DoQ to the nameservers that list
-> none (macOS `read_system_conf`, Windows). hickory only probes the first encrypted
-> transport, DoT, so DoQ is never used for system nameservers. The probe runs in the
-> background from the first UDP lookup and nothing persists between runs, so the first
-> lookups of every run (index.crates.io, and their DNSSEC validation) still go over UDP.
-> The validating and the plain resolver probe separately: two TLS handshakes per
-> nameserver per run.
+> **Update:** the upgrade never happened: hickory only probes a nameserver's encrypted
+> transports when the resolver is built with `OpportunisticEncryption::Enabled` (and a
+> TLS config, which skips verification as RFC 9539 says); otherwise it always picks UDP.
+> `Resolvers::new` now enables both and adds DoT to every nameserver that lists no
+> encrypted transport (macOS `read_system_conf`, Windows, public DNS). hickory only
+> probes the first encrypted transport, DoT. The probe runs in the background, so the
+> first lookups of every run still go over UDP.
 
 ### 5.2 Secondary hardening — order the public-DNS fallback for reachability — DONE
 
@@ -343,24 +339,13 @@ plain DNS last. Reordered to: DoT (853/tcp) → DoH (443/tcp) → DoQ → DoH3 �
 The TCP-based encrypted transports traverse UDP-blocking networks, encrypted DNS is still
 preferred for privacy, and plain DNS remains the universal last resort. Per-query timeout
 stays 750ms so a blocked transport fails fast. Covered by the
-`public_dns_fallback_orders_transports_for_reachability` unit test (since replaced, see below).
+`public_dns_fallback_orders_transports_for_reachability` unit test.
 
-> **Update:** in hickory 0.26 the cold-start order is not the config order: each server
-> starts with a random SRTT, and `diversify_batch` puts a plain server into the first
-> batch, so plain DNS raced the encrypted transports. Worse, hickory had no trusted roots
-> (no `webpki-roots` / `rustls-platform-verifier` feature), so every encrypted handshake
-> failed. The fallback is now two resolvers: encrypted public DNS (DoT and DoH, verified
-> with the platform verifier), and plain public DNS only when that fails with anything but
-> "no such records". Cloudflare and Google serve no DoQ, and DoH3 is left out because
-> hickory 0.26 waits 5 s for a QUIC handshake whatever the timeout (configurable from
-> hickory 0.27). The encrypted servers are asked in a fixed order (`UserProvidedOrder`),
-> four at a time, so the first batch has DoT and DoH of both providers: where packets
-> are dropped only that batch is asked before the timeout, and a network that blocks
-> port 853 or 443 or one provider still gets encrypted DNS. The cost is that each lookup
-> goes to four servers (about twice the encrypted queries of asking two at a time). The
-> encrypted resolver gets a single try (a DoH connect or a TLS handshake without an
-> answer also waits 5 s), and after it times out once the rest of the run uses plain DNS
-> only.
+> **Update:** this did not work in hickory 0.26: the cold-start order is not the config
+> order (random initial SRTT, and `diversify_batch` puts a plain server in the first
+> batch), hickory had no trusted roots so every encrypted handshake failed, and a dead
+> QUIC/H3 server stalls a lookup for 5 s. Public DNS is now plain UDP/TCP of Cloudflare
+> and Google, upgraded to DoT by opportunistic encryption like the system nameservers.
 
 ### 5.3 Leave `ip_strategy` alone
 
@@ -390,10 +375,8 @@ Pure-function target: `configs_from_resolv_conf(resolv_conf::Config) -> Option<(
    per-nameserver transport set matches `NameServerConfig::opportunistic_encryption`
    (plaintext UDP/TCP plus DoT/DoQ), confirming the wiring survives
    `ResolverConfig::from_parts`.
-7. **Public-DNS fallback split** (§5.2): `public_dns_encrypted_and_plain_are_separate`
-   asserts the encrypted list holds only encrypted transports and the plain list none;
-   `falls_back_when_encrypted_dns_fails`, `skips_encrypted_dns_after_a_timeout` and
-   `no_fallback_when_there_are_no_records` cover when plain DNS is asked.
+7. **Opportunistic encryption** (§5.1.1): `system_nameservers_get_encrypted_transports`
+   asserts DoT is added to nameservers that list no encrypted transport.
 
 Integration-level (best-effort, network-gated, not in CI default): with hickory enabled,
 a resolver built from a config containing only the salvaged IPv4 nameserver resolves
@@ -430,8 +413,6 @@ possible with hickory-resolver 0.26.1, see §5.1 for the dependency limitation a
 - `crates/binstalk-downloader/Cargo.toml` — `resolv-conf = "0.7.6"` added as a
   unix-only optional dep, enabled by the `hickory-dns` feature (already a transitive dep,
   so no new binary weight).
-- `crates/binstalk-downloader/Cargo.toml` — the `rustls` feature enables
-  `hickory-resolver?/rustls-platform-verifier`, so DoT/DoH certificates can be verified.
 - Tests: same crate, `#[cfg(all(test, unix))]` module.
 
 ---
@@ -444,8 +425,8 @@ possible with hickory-resolver 0.26.1, see §5.1 for the dependency limitation a
   (`fe80::…%en0`) crashing `read_system_conf()` and taking the usable IPv4 nameserver
   with it. Fixed by salvaging parseable nameservers (§5.1 option 1), verified on an
   affected host.
-- Fragile public-DNS fallback ordering. Now public DoT and DoH of both providers are
-  asked first, and plain DNS only after they fail (see the update after §5.2).
+- Fragile public-DNS fallback ordering. Now plain DNS upgraded to DoT by opportunistic
+  encryption (see the update after §5.2).
 
 Both fixes live in `crates/binstalk-downloader`, which is a **first-party** member of
 this workspace (`repository = cargo-bins/cargo-binstall`, consumed by path) — i.e. this
