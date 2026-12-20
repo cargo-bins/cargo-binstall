@@ -33,7 +33,7 @@ pkg-fmt = "zip"
 
 # The smaller RELR build needs glibc 2.36 (GLIBC_ABI_DT_RELR). Binstall 1.32
 # and newer ask the host's glibc before picking a package, so hosts with an
-# older glibc, and Binstall before 1.32, keep the glibc 2.17 build.
+# older glibc, and Binstall before 1.32, get the glibc 2.17 build.
 [package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "ABI_DT_RELR")']
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36.{ archive-format }"
 
