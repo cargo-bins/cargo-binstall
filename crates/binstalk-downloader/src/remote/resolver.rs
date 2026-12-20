@@ -231,7 +231,8 @@ fn public_dns_configs(encrypted: bool) -> (ResolverConfig, ResolverOpts) {
 }
 
 /// Adds DoT and DoQ to the nameservers that list no encrypted transport, for opportunistic
-/// encryption. hickory names them by IP, as RFC 9539 does.
+/// encryption. hickory names them by IP, as RFC 9539 does, and only ever probes the first
+/// encrypted transport listed, so DoT, which more resolvers serve, goes first.
 fn with_encrypted_transports(config: ResolverConfig) -> ResolverConfig {
     let (domain, search, mut name_servers) = config.into_parts();
     for name_server in &mut name_servers {
@@ -371,16 +372,9 @@ fn get_configs() -> Result<Option<(ResolverConfig, ResolverOpts)>, BoxError> {
 
     interface.dns_servers.into_iter().for_each(|addr| {
         tracing::trace!("Adding DNS server: {}", addr);
-        config.add_name_server(NameServerConfig::new(
-            addr,
-            true,
-            vec![
-                ConnectionConfig::quic(Arc::from(addr.to_string())),
-                ConnectionConfig::tls(Arc::from(addr.to_string())),
-                ConnectionConfig::udp(),
-                ConnectionConfig::tcp(),
-            ],
-        ));
+        // DoT and DoQ are added by `with_encrypted_transports`, DoT first: hickory probes
+        // only the first encrypted transport, and more resolvers serve DoT than DoQ.
+        config.add_name_server(NameServerConfig::udp_and_tcp(addr));
     });
 
     opts.timeout = Duration::from_millis(750);
