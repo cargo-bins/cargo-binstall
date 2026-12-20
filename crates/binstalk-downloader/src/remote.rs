@@ -183,11 +183,23 @@ pub struct Client(Arc<Inner>);
 
 /// Returns the hickory-dns resolver to install on the [`reqwest::ClientBuilder`]
 /// for `dns`, or `None` to keep reqwest's default system resolver (`getaddrinfo`).
-fn hickory_resolver(dns: DnsResolver) -> Option<Arc<dyn reqwest::dns::Resolve>> {
+/// DoT uses the same minimum TLS version and root certificates as reqwest.
+#[cfg_attr(not(feature = "hickory-dns"), allow(unused_variables))]
+fn hickory_resolver(
+    dns: DnsResolver,
+    min_tls: TLSVersion,
+    certificates: &[Certificate],
+) -> Option<Arc<dyn reqwest::dns::Resolve>> {
     match dns {
         DnsResolver::System => None,
         #[cfg(feature = "hickory-dns")]
-        DnsResolver::Hickory => Some(Arc::new(TrustDnsResolver::default())),
+        DnsResolver::Hickory => Some(Arc::new(TrustDnsResolver::new(
+            min_tls,
+            certificates
+                .iter()
+                .flat_map(|cert| cert.der.iter().cloned())
+                .collect(),
+        ))),
     }
 }
 
@@ -249,19 +261,20 @@ impl Client {
             .https_only(!allow_insecure_http)
             .tcp_nodelay(false);
 
-        if let Some(resolver) = hickory_resolver(dns) {
+        let min_tls = min_tls
+            .map(|tls| tls.max(DEFAULT_MIN_TLS))
+            .unwrap_or(DEFAULT_MIN_TLS);
+        let certificates: Vec<_> = certificates.collect();
+
+        if let Some(resolver) = hickory_resolver(dns, min_tls, &certificates) {
             builder = builder.dns_resolver(resolver);
         }
 
         #[cfg(feature = "__tls")]
         {
-            let tls_ver = min_tls
-                .map(|tls| tls.max(DEFAULT_MIN_TLS))
-                .unwrap_or(DEFAULT_MIN_TLS);
-
             builder = builder
-                .min_tls_version(tls_ver.into())
-                .tls_certs_merge(certificates.map(|cert| cert.0));
+                .min_tls_version(min_tls.into())
+                .tls_certs_merge(certificates.into_iter().map(|cert| cert.reqwest));
         }
 
         #[cfg(all(reqwest_unstable, feature = "http3"))]
@@ -738,13 +751,13 @@ mod tests {
 
     #[test]
     fn system_dns_keeps_reqwest_default_resolver() {
-        assert!(hickory_resolver(DnsResolver::System).is_none());
+        assert!(hickory_resolver(DnsResolver::System, DEFAULT_MIN_TLS, &[]).is_none());
     }
 
     #[cfg(feature = "hickory-dns")]
     #[test]
     fn hickory_dns_installs_custom_resolver() {
-        assert!(hickory_resolver(DnsResolver::Hickory).is_some());
+        assert!(hickory_resolver(DnsResolver::Hickory, DEFAULT_MIN_TLS, &[]).is_some());
     }
 
     #[test]

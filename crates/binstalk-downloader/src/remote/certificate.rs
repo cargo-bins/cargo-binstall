@@ -1,28 +1,42 @@
 use binstalk_types::errors::Result;
 #[cfg(feature = "__tls")]
+use binstalk_types::errors::ResultExt;
+#[cfg(feature = "__tls")]
 use reqwest::tls;
+#[cfg(feature = "__tls")]
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 
 #[derive(Clone, Debug)]
-pub struct Certificate(#[cfg(feature = "__tls")] pub(super) tls::Certificate);
+pub struct Certificate {
+    #[cfg(feature = "__tls")]
+    pub(super) reqwest: tls::Certificate,
+    /// The same certificates, also trusted for DNS over TLS.
+    #[cfg(all(feature = "rustls", feature = "hickory-dns"))]
+    pub(super) der: Vec<CertificateDer<'static>>,
+}
 
 #[cfg_attr(not(feature = "__tls"), allow(unused_variables))]
 impl Certificate {
     /// Create a Certificate from a binary DER encoded certificate
     pub fn from_der(der: impl AsRef<[u8]>) -> Result<Self> {
-        #[cfg(not(feature = "__tls"))]
-        return Ok(Self());
-
-        #[cfg(feature = "__tls")]
-        Ok(Self(tls::Certificate::from_der(der.as_ref())?))
+        let der = der.as_ref();
+        Ok(Self {
+            #[cfg(feature = "__tls")]
+            reqwest: tls::Certificate::from_der(der)?,
+            #[cfg(all(feature = "rustls", feature = "hickory-dns"))]
+            der: vec![CertificateDer::from(der.to_vec())],
+        })
     }
 
     /// Create a Certificate from a PEM encoded certificate
     pub fn from_pem(pem: impl AsRef<[u8]>) -> Result<Self> {
-        #[cfg(not(feature = "__tls"))]
-        return Ok(Self());
-
-        #[cfg(feature = "__tls")]
-        Ok(Self(tls::Certificate::from_pem(pem.as_ref())?))
+        let pem = pem.as_ref();
+        Ok(Self {
+            #[cfg(feature = "__tls")]
+            reqwest: tls::Certificate::from_pem(pem)?,
+            #[cfg(all(feature = "rustls", feature = "hickory-dns"))]
+            der: CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>()?,
+        })
     }
 
     /// Create a Certificate for each certificate of a PEM encoded bundle,
@@ -33,9 +47,27 @@ impl Certificate {
         return Ok(Vec::new());
 
         #[cfg(feature = "__tls")]
-        Ok(tls::Certificate::from_pem_bundle(pem.as_ref())?
-            .into_iter()
-            .map(Self)
-            .collect())
+        CertificateDer::pem_slice_iter(pem.as_ref())
+            .map(|der| Self::from_der(der.or_raise_simple_msg("invalid certificate encoding")?))
+            .collect()
+    }
+}
+
+#[cfg(all(test, feature = "rustls", feature = "hickory-dns"))]
+mod tests {
+    use super::*;
+
+    const PEM: &str = include_str!("../../../bin/tests/root-certificates/isrg-root-x2.pem");
+    const DER: &[u8] = include_bytes!("../../../bin/tests/root-certificates/isrg-root-x2.der");
+
+    /// DoT trusts `--root-certificates` through the DER kept here.
+    #[test]
+    fn pem_bundle_keeps_each_der() {
+        let certs = Certificate::from_pem_bundle(format!("{PEM}\ncomment\n{PEM}")).unwrap();
+        assert_eq!(certs.len(), 2);
+        for cert in certs {
+            assert_eq!(cert.der.len(), 1);
+            assert_eq!(cert.der[0].as_ref(), DER);
+        }
     }
 }
