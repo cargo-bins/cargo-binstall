@@ -701,8 +701,8 @@ jobs:
         working-directory: crates/binstalk-downloader
       - name: Add a hosts file entry for the resolver test
         run: Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.42 binstall-hosts-test.example"
-      - name: Test the resolver against the hosts file
-        run: cargo test --lib -- --ignored matches_getaddrinfo_hosts_file
+      - name: Test the resolver against the hosts file, and cancelling
+        run: cargo test --lib -- --ignored matches_getaddrinfo_hosts_file cancels_
         working-directory: crates/binstalk-downloader
 
   fs-lock-cross-check:

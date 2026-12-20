@@ -3,22 +3,26 @@
 //!
 //! It asks the DNS Client service just like `getaddrinfo` does, so it gets the
 //! same answers (DNS cache, NRPT / VPN rules, encrypted DNS), but no thread
-//! waits for the answer.
+//! waits for the answer, and a dropped lookup is cancelled.
 
 use std::{
+    ffi::c_void,
     io,
     mem::zeroed,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     ptr::{null, null_mut},
-    sync::OnceLock,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
+    },
 };
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::sync::oneshot;
 use windows_sys::Win32::{
     Networking::WinSock::{
-        ADDRINFOEXW, AF_INET, AF_INET6, AF_UNSPEC, FreeAddrInfoExW, GetAddrInfoExW, NS_DNS,
-        SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, WSA_IO_PENDING, WSAStartup,
+        ADDRINFOEXW, AF_INET, AF_INET6, AF_UNSPEC, FreeAddrInfoExW, GetAddrInfoExCancel,
+        GetAddrInfoExW, NS_DNS, SOCK_STREAM, SOCKADDR_IN, SOCKADDR_IN6, WSA_IO_PENDING, WSAStartup,
     },
     System::IO::OVERLAPPED,
 };
@@ -28,17 +32,30 @@ pub(super) struct WindowsResolver;
 
 impl Resolve for WindowsResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let answer = lookup(name.as_str());
+        let lookup = lookup(name.as_str());
         Box::pin(async move {
-            let addrs = answer?
-                .await
-                .map_err(|_| io::Error::other("GetAddrInfoExW never completed"))??;
+            let addrs = lookup?.answer().await?;
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
 }
 
 type Answer = io::Result<Vec<SocketAddr>>;
+
+/// A started lookup. Dropping it before the answer comes cancels the
+/// `GetAddrInfoExW` call.
+struct Lookup {
+    answer: oneshot::Receiver<Answer>,
+    _cancel: CancelOnDrop,
+}
+
+impl Lookup {
+    async fn answer(self) -> Answer {
+        self.answer
+            .await
+            .map_err(|_| io::Error::other("GetAddrInfoExW never completed"))?
+    }
+}
 
 /// One `GetAddrInfoExW` call. It is leaked while the call is pending and
 /// freed by the completion routine, so it outlives a dropped lookup.
@@ -51,11 +68,11 @@ struct Query {
     hints: ADDRINFOEXW,
     result: AddrInfoList,
     answer: oneshot::Sender<Answer>,
+    cancel: Arc<Cancel>,
 }
 
-/// Starts the lookup of `name`. The lookup is not cancelled if the receiver
-/// is dropped: the DNS Client service times it out on its own.
-fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
+/// Starts the lookup of `name`.
+fn lookup(name: &str) -> io::Result<Lookup> {
     if name.contains('\0') {
         // The wide string would end there and another name be resolved.
         return Err(io::Error::new(
@@ -66,12 +83,18 @@ fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
     wsa_startup()?;
 
     let (answer, receiver) = oneshot::channel();
+    let cancel = Arc::new(Cancel {
+        completed: AtomicBool::new(false),
+        handle: AtomicPtr::new(null_mut()),
+    });
     let query = Box::into_raw(Box::new(Query {
         // SAFETY: plain C structs, all zeros is their initial value.
         overlapped: unsafe { zeroed() },
         name: name.encode_utf16().chain([0]).collect(),
-        // Like std: any address family, and `SOCK_STREAM` so that each address
-        // comes once instead of once per socket type.
+        // Like std: any address family and `SOCK_STREAM`. Windows returns
+        // each address once even without a socket type (unlike glibc, which
+        // returns it once per socket type), so this only keeps the hints the
+        // same as `getaddrinfo`'s.
         hints: ADDRINFOEXW {
             ai_family: AF_UNSPEC.into(),
             ai_socktype: SOCK_STREAM,
@@ -80,11 +103,13 @@ fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
         },
         result: AddrInfoList(null_mut()),
         answer,
+        cancel: cancel.clone(),
     }));
 
     // SAFETY: every pointer points into `query`, which stays alive until
     // the completion routine frees it, or until we free it below when the
     // call completes at once (then the completion routine is not called).
+    // `cancel.handle` lives as long as `cancel`.
     let error = unsafe {
         GetAddrInfoExW(
             (*query).name.as_ptr(),
@@ -96,7 +121,7 @@ fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
             null(),
             (&raw mut (*query).overlapped).cast_const(),
             Some(completed),
-            null_mut(),
+            cancel.handle.as_ptr(),
         )
     };
     if error != WSA_IO_PENDING {
@@ -104,7 +129,10 @@ fn lookup(name: &str) -> io::Result<oneshot::Receiver<Answer>> {
         unsafe { *Box::from_raw(query) }.finish(error);
     }
 
-    Ok(receiver)
+    Ok(Lookup {
+        answer: receiver,
+        _cancel: CancelOnDrop(cancel),
+    })
 }
 
 unsafe extern "system" fn completed(error: u32, _bytes: u32, overlapped: *const OVERLAPPED) {
@@ -116,14 +144,51 @@ unsafe extern "system" fn completed(error: u32, _bytes: u32, overlapped: *const 
 
 impl Query {
     fn finish(self, error: i32) {
+        self.cancel.completed.store(true, Ordering::Release);
         let answer = if error == 0 {
             // SAFETY: `GetAddrInfoExW` succeeded, so `result` is its list.
             Ok(unsafe { socket_addrs(self.result.0) })
         } else {
+            // `WSA_E_CANCELLED` if the lookup was cancelled, but then nobody
+            // receives it.
             Err(io::Error::from_raw_os_error(error))
         };
         // An error means that the lookup was dropped: nobody wants the answer.
         let _ = self.answer.send(answer);
+    }
+}
+
+/// Shared by a [`Lookup`] and its [`Query`], so that `GetAddrInfoExCancel`
+/// always gets a live handle pointer, even if the call completes meanwhile.
+///
+/// A successful `GetAddrInfoExCancel` runs the completion routine on the
+/// calling thread before it returns, and a cancel racing the answer can wait
+/// for the routine, so the routine must never wait for a cancel. A cancel
+/// that loses the race fails with `WSA_INVALID_HANDLE`, which is what .NET's
+/// `Dns` relies on too. The handles are a per-process counter (seen on
+/// Windows Server 2025 and Windows 11 arm64), never reused, so such a late
+/// cancel does not hit another call.
+struct Cancel {
+    /// Set before the answer is sent, so a lookup dropped after its answer
+    /// does not cancel.
+    completed: AtomicBool,
+    /// Written by `GetAddrInfoExW` before it returns.
+    handle: AtomicPtr<c_void>,
+}
+
+struct CancelOnDrop(Arc<Cancel>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let cancel = &*self.0;
+        if !cancel.completed.load(Ordering::Acquire) {
+            // SAFETY: `handle` is alive and was written by `GetAddrInfoExW`,
+            // which returned `WSA_IO_PENDING` (or else `completed` is set).
+            // If the call is still pending, the completion routine runs right
+            // here, on this thread, with `WSA_E_CANCELLED`, and frees the
+            // `Query`.
+            unsafe { GetAddrInfoExCancel(cancel.handle.as_ptr().cast_const()) };
+        }
     }
 }
 
@@ -183,7 +248,15 @@ fn wsa_startup() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, net::ToSocketAddrs, str::FromStr, time::Duration};
+    use std::{
+        collections::BTreeSet,
+        net::ToSocketAddrs,
+        str::FromStr,
+        sync::atomic::AtomicUsize,
+        time::{Duration, Instant, SystemTime},
+    };
+
+    use windows_sys::Win32::Networking::WinSock::WSA_E_CANCELLED;
 
     use super::*;
 
@@ -300,18 +373,37 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
+    /// A name that no DNS cache holds yet, so that its lookup is pending
+    /// until the DNS servers answer (NXDOMAIN).
+    fn uncached_name() -> String {
+        static RUN: OnceLock<u128> = OnceLock::new();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let i = NEXT.fetch_add(1, Ordering::Relaxed);
+        let run = RUN.get_or_init(|| {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        });
+        format!("binstall-test-{run}-{i}.example.com")
+    }
+
+    fn is_cancelled(answer: &Answer) -> bool {
+        matches!(answer, Err(err) if err.raw_os_error() == Some(WSA_E_CANCELLED))
+    }
+
     #[tokio::test]
     async fn survives_dropped_lookups() {
         for _ in 0..16 {
-            drop(WindowsResolver.resolve(Name::from_str("example.com").unwrap()));
+            drop(WindowsResolver.resolve(Name::from_str(&uncached_name()).unwrap()));
         }
         // The completion routines run after the lookups are gone.
         tokio::time::sleep(Duration::from_secs(1)).await;
         check_localhost().await;
     }
 
-    /// These answers are local and probably come at once, without the
-    /// completion routine; `resolves_concurrently_online` covers that.
+    /// Even `localhost` lookups are pending, so this runs many completion
+    /// routines at once.
     #[tokio::test(flavor = "multi_thread")]
     async fn resolves_concurrently() {
         let lookups: Vec<_> = (0..200)
@@ -322,8 +414,7 @@ mod tests {
         }
     }
 
-    /// Unlike `localhost`, these go to the DNS servers, so the calls are
-    /// usually pending.
+    /// These go to the DNS servers.
     #[tokio::test]
     #[ignore = "needs network access"]
     async fn matches_getaddrinfo_online() {
@@ -345,6 +436,68 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs network access"]
+    async fn cancels_dropped_lookups() {
+        let mut cancelled = 0;
+        for _ in 0..32 {
+            let Lookup { answer, _cancel } = lookup(&uncached_name()).unwrap();
+            drop(_cancel);
+            let answer = answer.await.unwrap();
+            if is_cancelled(&answer) {
+                cancelled += 1;
+            } else {
+                answer.unwrap_err();
+            }
+        }
+        // The DNS servers may answer before the cancel, but not every time.
+        assert!(cancelled > 0);
+        check_localhost().await;
+    }
+
+    /// Cancels lookups around the time their answers come, while other
+    /// lookups run. A cancel must only ever cancel its own lookup.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs network access"]
+    async fn cancels_only_dropped_lookups() {
+        let lookups: Vec<_> = (0..400)
+            .map(|i| {
+                let Lookup { answer, _cancel } = lookup(&uncached_name()).unwrap();
+                let kept = if i % 4 == 0 {
+                    Some(_cancel)
+                } else {
+                    let delay = Duration::from_micros((i % 60) as u64 * 250);
+                    tokio::task::spawn_blocking(move || {
+                        let start = Instant::now();
+                        while start.elapsed() < delay {
+                            std::hint::spin_loop();
+                        }
+                        drop(_cancel);
+                    });
+                    None
+                };
+                tokio::spawn(async move {
+                    let answer = answer.await.unwrap();
+                    (kept.is_some(), answer)
+                })
+            })
+            .collect();
+        let (mut cancelled, mut answered) = (0, 0);
+        for lookup in lookups {
+            let (keep, answer) = lookup.await.unwrap();
+            if is_cancelled(&answer) {
+                assert!(!keep, "a kept lookup was cancelled");
+                cancelled += 1;
+            } else {
+                answer.unwrap_err();
+                answered += 1;
+            }
+        }
+        println!("{cancelled} cancelled, {answered} answered");
+        assert!(cancelled > 0);
+        check_localhost().await;
     }
 
     /// Needs `127.0.0.42 binstall-hosts-test.example` in the hosts file.
