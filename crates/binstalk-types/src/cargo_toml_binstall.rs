@@ -14,6 +14,8 @@ use serde::{
 };
 use strum_macros::{EnumCount, VariantArray};
 
+use crate::{errors::Message, message};
+
 mod package_formats;
 mod target_triple;
 
@@ -271,25 +273,44 @@ impl PkgOverrides {
     /// overrides ask about, each once, in declaration order. Those the
     /// host has for a target go into the `cfgs` passed to
     /// [`Self::get_matching`] for it, as [`host_glibc_has`].
-    pub fn host_glibc_versions(&self) -> Vec<&str> {
-        fn collect<'a>(expr: &'a CfgExpr, versions: &mut IndexSet<&'a str>) {
+    ///
+    /// Errors if one is inside `not(...)`, which Binstall before 1.32
+    /// matches whatever the host's glibc.
+    pub fn host_glibc_versions(&self) -> Result<Vec<&str>, Message> {
+        fn collect<'a>(
+            expr: &'a CfgExpr,
+            negated: bool,
+            versions: &mut IndexSet<&'a str>,
+        ) -> Result<(), Message> {
             match expr {
-                CfgExpr::Not(e) => collect(e, versions),
-                CfgExpr::All(e) | CfgExpr::Any(e) => e.iter().for_each(|e| collect(e, versions)),
-                CfgExpr::Value(Cfg::KeyPair(key, version)) if key.name == HOST_GLIBC_HAS => {
-                    versions.insert(version);
+                CfgExpr::Not(e) => collect(e, true, versions),
+                CfgExpr::All(e) | CfgExpr::Any(e) => {
+                    e.iter().try_for_each(|e| collect(e, negated, versions))
                 }
-                _ => (),
+                CfgExpr::Value(Cfg::KeyPair(key, version)) if key.name == HOST_GLIBC_HAS => {
+                    if negated {
+                        return Err(message!(
+                            "`not({HOST_GLIBC_HAS} = \"{version}\")` is not supported"
+                        )
+                        .with_help(
+                            "Binstall before 1.32 matches it whatever the host's glibc: \
+                             keep the metadata for older glibc versions as the default",
+                        ));
+                    }
+                    versions.insert(version);
+                    Ok(())
+                }
+                _ => Ok(()),
             }
         }
 
         let mut versions = IndexSet::new();
         for platform in self.0.keys() {
             if let Platform::Cfg(expr) = platform {
-                collect(expr, &mut versions);
+                collect(expr, false, &mut versions)?;
             }
         }
-        versions.into_iter().collect()
+        Ok(versions.into_iter().collect())
     }
 }
 
@@ -633,7 +654,10 @@ mod tests {
             "x86_64-unknown-linux-gnu": { "pkg-fmt": "tgz" },
         }))
         .unwrap();
-        assert_eq!(overrides.host_glibc_versions(), ["ABI_DT_RELR", "2.39"]);
+        assert_eq!(
+            overrides.host_glibc_versions().unwrap(),
+            ["ABI_DT_RELR", "2.39"]
+        );
 
         let target = "x86_64-unknown-linux-gnu";
         let fmts = |host: &[&str]| {
@@ -650,6 +674,12 @@ mod tests {
             fmts(&["ABI_DT_RELR"]),
             [PkgFmt::Tgz, PkgFmt::Zip, PkgFmt::Tar]
         );
+
+        let negated: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(all(target_env = "gnu", not(any(unix, binstall_host_glibc_has = "2.36"))))"#: {},
+        }))
+        .unwrap();
+        assert!(negated.host_glibc_versions().is_err());
     }
 
     #[test]

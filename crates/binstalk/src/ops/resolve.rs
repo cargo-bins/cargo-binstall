@@ -7,7 +7,6 @@ use binstalk_types::{
 };
 use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::available_glibc_versions;
-use futures_util::future;
 use itertools::Itertools;
 use leon::Template;
 use maybe_owned::MaybeOwned;
@@ -20,14 +19,17 @@ use url::Url;
 use crate::{
     DesiredTargets, bins,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
-        message,
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
+        is_user_abort, message,
     },
     fetchers::{BinInfo, Data, Fetcher, Found, TargetArchOverride, TargetData},
     helpers::{
-        cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace,
-        download::ExtractedFiles, remote::Client, target_triple::TargetTriple,
-        tasks::spawn_blocking,
+        cargo_toml::Manifest,
+        cargo_toml_workspace::load_manifest_from_workspace,
+        download::ExtractedFiles,
+        remote::Client,
+        target_triple::TargetTriple,
+        tasks::{AutoAbortJoinHandle, spawn_blocking},
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -90,19 +92,31 @@ async fn resolve_inner(
 
     // The glibc versions overrides ask the host about, and the targets'
     // binaries that have them here.
-    let host_glibc_versions = package_info.overrides.host_glibc_versions();
+    let host_glibc_versions: Arc<[String]> = package_info
+        .overrides
+        .host_glibc_versions()
+        .map_err(|err| Exit::CargoManifest.with(err))?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let targets = opts.desired_targets.get().await;
-    let host_glibc = future::join_all(targets.iter().map(|target| {
-        let host_glibc_versions = &host_glibc_versions;
-        async move {
-            available_glibc_versions(target, host_glibc_versions)
-                .await
-                .into_iter()
-                .map(host_glibc_has)
-                .collect::<Vec<_>>()
-        }
-    }))
-    .await;
+    let host_glibc_tasks: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            let (target, versions) = (target.clone(), host_glibc_versions.clone());
+            AutoAbortJoinHandle::spawn(async move {
+                available_glibc_versions(&target, &versions)
+                    .await
+                    .into_iter()
+                    .map(|version| host_glibc_has(version))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut host_glibc = Vec::with_capacity(host_glibc_tasks.len());
+    for task in host_glibc_tasks {
+        host_glibc.push(task.await.or_raise_join()?);
+    }
 
     let desired_targets = targets
         .iter()

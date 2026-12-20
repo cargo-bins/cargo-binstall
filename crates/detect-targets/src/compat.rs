@@ -32,10 +32,10 @@ cfg_select! {
 
         /// The `versions` of glibc that binaries for `target` can need
         /// and still run here: none on this OS.
-        pub async fn available_glibc_versions<'a>(
+        pub async fn available_glibc_versions<'a, V: AsRef<str>>(
             _target: &str,
-            _versions: &[&'a str],
-        ) -> Vec<&'a str> {
+            _versions: &'a [V],
+        ) -> Vec<&'a V> {
             Vec::new()
         }
     }

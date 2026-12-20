@@ -60,7 +60,10 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
 /// A glibc defines a numbered version only if that release added symbols
 /// for the architecture, so ask for one that exists on `target`, e.g.
 /// `2.37` doesn't on x86_64.
-pub async fn available_glibc_versions<'a>(target: &str, versions: &[&'a str]) -> Vec<&'a str> {
+pub async fn available_glibc_versions<'a, V: AsRef<str>>(
+    target: &str,
+    versions: &'a [V],
+) -> Vec<&'a V> {
     // Each one makes the probe a little larger.
     const MAX_VERSIONS: usize = 16;
     const CANARY: &str = "GLIBC_BINSTALL_CANARY";
@@ -68,21 +71,17 @@ pub async fn available_glibc_versions<'a>(target: &str, versions: &[&'a str]) ->
     let Some(probe) = find(target).filter(|_| target.contains("-linux-gnu")) else {
         return Vec::new();
     };
-    let asked: Vec<(&'a str, String)> = versions
+    let (asked, mut names): (Vec<&'a V>, Vec<String>) = versions
         .iter()
         .take(MAX_VERSIONS)
-        .map(|version| (*version, format!("GLIBC_{version}")))
+        .map(|version| (version, format!("GLIBC_{}", version.as_ref())))
         .filter(|(_, name)| GlibcVersions::is_glibc_like(name) && name != CANARY)
-        .collect();
+        .unzip();
     if asked.is_empty() {
         return Vec::new();
     }
 
-    let names = asked
-        .iter()
-        .map(|(_, name)| name.clone())
-        .chain([CANARY.to_owned()])
-        .collect();
+    names.push(CANARY.to_owned());
     let Some(names) = GlibcVersions::new(names) else {
         return Vec::new();
     };
@@ -91,10 +90,12 @@ pub async fn available_glibc_versions<'a>(target: &str, versions: &[&'a str]) ->
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
     let missing: BTreeSet<&str> = missing_versions(&stderr).collect();
-    let available: Vec<&'a str> = if missing.contains(CANARY) {
+    let available: Vec<&'a V> = if missing.contains(CANARY) {
+        // `names` ends with the canary, which `zip` leaves out.
         asked
             .into_iter()
-            .filter(|(_, name)| !missing.contains(name.as_str()))
+            .zip(names.iter())
+            .filter(|(_, name)| !missing.contains(name))
             .map(|(version, _)| version)
             .collect()
     } else {
@@ -102,7 +103,11 @@ pub async fn available_glibc_versions<'a>(target: &str, versions: &[&'a str]) ->
         Vec::new()
     };
     #[cfg(feature = "tracing")]
-    tracing::debug!("glibc versions for {target} here: {available:?} of {versions:?}");
+    tracing::debug!(
+        "glibc versions for {target} here: {:?} of {:?}",
+        available.iter().map(|v| v.as_ref()).collect::<Vec<_>>(),
+        versions.iter().map(|v| v.as_ref()).collect::<Vec<_>>(),
+    );
     available
 }
 
@@ -301,23 +306,24 @@ mod tests {
     /// never matched.
     #[tokio::test]
     async fn glibc_versions_probed() {
+        async fn available<'a>(target: &str, versions: &'a [&'a str]) -> Vec<&'a str> {
+            let available = available_glibc_versions(target, versions).await;
+            available.into_iter().copied().collect()
+        }
+
         if TARGET.contains("-linux-gnu") && find(TARGET).is_some() {
             assert_eq!(
-                available_glibc_versions(TARGET, &["2.99", "2.17", "2.17\n", "BINSTALL_CANARY"])
-                    .await,
+                available(TARGET, &["2.99", "2.17", "2.17\n", "BINSTALL_CANARY"]).await,
                 ["2.17"]
             );
-            assert_eq!(available_glibc_versions(TARGET, &["2.99"]).await, [""; 0]);
+            assert_eq!(available(TARGET, &["2.99"]).await, [""; 0]);
         }
-        assert_eq!(available_glibc_versions(TARGET, &[]).await, [""; 0]);
+        assert_eq!(available(TARGET, &[]).await, [""; 0]);
         assert_eq!(
-            available_glibc_versions("x86_64-unknown-linux-musl", &["2.17"]).await,
+            available("x86_64-unknown-linux-musl", &["2.17"]).await,
             [""; 0]
         );
-        assert_eq!(
-            available_glibc_versions("x86_64-unknown-none", &["2.17"]).await,
-            [""; 0]
-        );
+        assert_eq!(available("x86_64-unknown-none", &["2.17"]).await, [""; 0]);
     }
 
     /// Not an ELF file, or missing: nothing to check.
