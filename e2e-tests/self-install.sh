@@ -6,3 +6,6 @@ set -euxo pipefail
 
 cargo binstall -vV
 cargo install --list
+
+# `cargo uninstall` fails if the recorded bins do not match the installed files.
+cargo uninstall cargo-binstall
