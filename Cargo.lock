@@ -432,6 +432,7 @@ dependencies = [
  "bzip2",
  "compact_str",
  "flate2",
+ "futures-executor",
  "futures-util",
  "hickory-resolver",
  "httpdate",
@@ -6968,6 +6969,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "futures-util",
  "libc",

@@ -693,7 +693,7 @@ impl Shared {
             is_repo_private: candidate.is_private,
             target_arch: candidate.target_arch,
             pkg_url: candidate.pkg_url,
-            response,
+            response: response.map(Box::new),
             bin: None,
             name: candidate.name,
         }

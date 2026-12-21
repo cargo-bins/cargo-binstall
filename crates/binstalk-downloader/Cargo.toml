@@ -31,6 +31,7 @@ bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"
 flate2 = { version = "1.1.8", default-features = false }
+futures-executor = { version = "0.3.31", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
@@ -60,9 +61,10 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
     "fs",
+    "io-util",
 ], default-features = false }
 astral-tokio-tar = "0.7.0"
-tokio-util = { version = "0.7.18", features = ["io"] }
+tokio-util = { version = "0.7.18", features = ["io", "compat"] }
 tracing = "0.1.43"
 hickory-resolver = { version = "0.26.1", optional = true, features = [
     "dnssec-aws-lc-rs",

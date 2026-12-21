@@ -373,11 +373,13 @@ impl Download<'_> {
     ///
     /// # Panics
     ///
-    /// On a zip archive, if the tokio runtime is a current-thread one.
+    /// On a zip archive or a single file written to an [`ExtractDir`], if the
+    /// tokio runtime is a current-thread one. A tar archive is written from
+    /// a blocking thread.
     #[instrument(skip(self, fs))]
     pub async fn and_extract<F>(self, fmt: PkgFmt, fs: F) -> Result<F>
     where
-        F: ExtractFs + Send + 'static,
+        F: ExtractFs + 'static,
     {
         let has_data_verifier = self.data_verifier.is_some();
         let mut stream = self.get_stream().await?;
@@ -385,9 +387,9 @@ impl Download<'_> {
         let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
         let res = match fmt.decompose() {
             PkgFmtDecomposed::Tar(fmt) => extract_tar_based_stream(&mut stream, fs, fmt).await,
-            PkgFmtDecomposed::Bin => extract_bin(&mut stream, fs, name).await,
+            PkgFmtDecomposed::Bin => extract_bin(&mut stream, fs, &name).await,
             PkgFmtDecomposed::CompressedBin(fmt) => {
-                extract_compressed_bin(&mut stream, fs, name, fmt).await
+                extract_compressed_bin(&mut stream, fs, &name, fmt).await
             }
             PkgFmtDecomposed::Zip => extract_zip(&mut stream, fs).await,
         };
@@ -432,7 +434,7 @@ mod test {
     }
 
     /// The data verifier learns when the data was uploaded, before the data.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn last_modified_reaches_the_data_verifier() {
         #[derive(Default)]
         struct Recorder {

@@ -1,16 +1,22 @@
-use std::{borrow::Cow, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use binstalk_bins::BinFile;
 use binstalk_downloader::remote::Method;
 use binstalk_types::cargo_toml_binstall::{
     GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy,
 };
+use futures_util::{FutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
 use tracing::{error, info, trace};
 use url::Url;
 
 use crate::{
     Data, Extracted, Fetched, Found, InvalidSignature, SignaturePolicy, SignatureVerifier,
-    SigningAlgorithm, TargetDataErased, Verified, common::*,
+    SigningAlgorithm, TargetDataErased, Verified, bin_files::bin_files, common::*,
 };
 
 const BASE_URL: &str = "https://github.com/cargo-bins/cargo-quickinstall/releases/download";
@@ -178,7 +184,7 @@ impl QuickInstall {
         Ok(Some(Box::new(QuickInstallFound {
             fetcher: self,
             verifier,
-            response: Some(response),
+            response: Some(Box::new(response)),
         }) as Box<dyn Found>))
     }
 
@@ -277,27 +283,27 @@ struct QuickInstallFound {
     fetcher: Arc<QuickInstall>,
     verifier: SignatureVerifier,
     /// The response to the GET that found the package, its body unread,
-    /// which `fetch_and_extract` downloads instead of asking again.
-    response: Option<GetResponse>,
+    /// which `fetch_bins` takes and downloads instead of asking again.
+    response: Option<Box<GetResponse>>,
 }
 
 impl QuickInstallFound {
     async fn download_and_extract(
         &self,
-        response: Option<GetResponse>,
-        dst: &Path,
+        response: Option<Box<GetResponse>>,
+        dst: PathBuf,
     ) -> Result<ExtractedFiles> {
         let fetcher = &self.fetcher;
 
         debug!(url=%fetcher.package_url, dst=%dst.display(), "Downloading package");
         let mut data_verifier = self.verifier.data_verifier();
         let files = response
-            .map(Download::from)
+            .map(|response| Download::from(*response))
             .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
             .with_data_verifier(&mut data_verifier)
             .and_extract(
-                self.pkg_fmt(),
-                ExtractDir::new(dst, fetcher.client.unpack_limit())
+                PkgFmt::Tgz,
+                ExtractDir::new(&dst, fetcher.client.unpack_limit())
                     .keep(fetcher.data.context.keep_extracted),
             )
             .await?
@@ -313,39 +319,61 @@ impl QuickInstallFound {
     }
 }
 
-#[async_trait::async_trait]
-impl Found for QuickInstallFound {
-    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>> {
-        let response = self.response.take();
+impl QuickInstallFound {
+    fn fetch_and_extract<'a>(
+        &'a self,
+        response: Option<Box<GetResponse>>,
+        dst: &'a Path,
+    ) -> impl Future<Output = Result<Vec<Fetched>>> + 'a {
         // Its URLs are per crate, so it is not kept in `FetchContext`.
-        let ret = Extracted::extract_to(&self.fetcher.data.context, dst, async |dir| {
-            self.download_and_extract(response, dir).await
+        Extracted::extract_to(&self.fetcher.data.context, dst, move |dir| {
+            self.download_and_extract(response, dir)
         })
-        .await
-        .map(|extracted| {
-            vec![Fetched {
-                bin: None,
-                meta: self.target_meta(),
-                extracted: Arc::new(extracted),
-            }]
-        });
-
-        self.fetcher.clone().send_report(match &ret {
-            Ok(_) => Status::InstalledFromTarball,
-            Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
-            Err(_) => Status::AttemptingInstall,
-        });
-
-        ret
+        .map(|ret| {
+            self.fetcher.clone().send_report(match &ret {
+                Ok(_) => Status::InstalledFromTarball,
+                Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
+                Err(_) => Status::AttemptingInstall,
+            });
+            ret.map(|extracted| {
+                vec![Fetched {
+                    bin: None,
+                    meta: self.target_meta(),
+                    extracted: Arc::new(extracted),
+                }]
+            })
+        })
     }
+}
 
-    fn pkg_fmt(&self) -> PkgFmt {
-        PkgFmt::Tgz
+impl Found for QuickInstallFound {
+    fn fetch_bins<'a>(
+        &'a mut self,
+        dst: &'a Path,
+        install_path: &'a Path,
+        no_symlinks: bool,
+    ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
+        let response = self.response.take();
+        let this = &*self;
+        this.fetch_and_extract(response, dst)
+            .map(move |packages| {
+                let fetcher = &this.fetcher;
+                // Its URL has no `{ target-arch }` alias.
+                bin_files(
+                    &fetcher.data,
+                    &fetcher.target_data,
+                    None,
+                    packages?,
+                    install_path,
+                    no_symlinks,
+                )
+            })
+            .boxed()
     }
 
     fn target_meta(&self) -> PkgMeta {
         let mut meta = self.fetcher.target_data.meta.clone();
-        meta.pkg_fmt = Some(self.pkg_fmt());
+        meta.pkg_fmt = Some(PkgFmt::Tgz);
         meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
         meta
     }
@@ -356,10 +384,6 @@ impl Found for QuickInstallFound {
 
     fn target(&self) -> &str {
         &self.fetcher.target_data.target
-    }
-
-    fn target_data(&self) -> &Arc<TargetDataErased> {
-        &self.fetcher.target_data
     }
 
     fn source_name(&self) -> CompactString {

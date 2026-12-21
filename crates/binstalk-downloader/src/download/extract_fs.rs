@@ -4,15 +4,21 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    future::Future,
+    io::{self, Write},
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
 use binstalk_types::errors::IntoIo;
+use bytes::BufMut;
 use normalize_path::NormalizePath;
 use tempfile::NamedTempFile;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    task::block_in_place,
+};
 use tracing::warn;
 
 use super::{
@@ -26,21 +32,23 @@ use super::{
 /// Entries, and what symlinks lead to, are named by an [`EntryName`], which
 /// is always inside the extraction root.
 ///
-/// [`write_file`](Self::write_file) and [`hard_link`](Self::hard_link) are
-/// called where they may block. For a zip archive, [`create_dir`](Self::create_dir)
-/// and [`symlink`](Self::symlink) are called in async code, so they must not
-/// block, e.g. by keeping what they create in memory as [`ExtractDir`] does.
-/// An error made with
+/// The methods are called from async code, so the ones other than
+/// [`write_file`](Self::write_file) must not block, e.g. by keeping what they
+/// create in memory as [`ExtractDir`] does. An error made with
 /// [`into_io`](binstalk_types::errors::into_io) is returned as the error it
 /// wraps, e.g. [`UnpackLimitExceeded`](super::UnpackLimitExceeded).
-pub trait ExtractFs {
+pub trait ExtractFs: Send {
     /// Create the directory `name`, with its parents.
     fn create_dir(&mut self, name: &EntryName) -> io::Result<()>;
 
     /// Create the file `name`, with its parents, replacing a file or symlink
     /// already there, and fill it with `content`, read to its end (zip
     /// extraction fails otherwise).
-    fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()>;
+    fn write_file(
+        &mut self,
+        name: &EntryName,
+        content: &mut (dyn AsyncRead + Unpin + Send),
+    ) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Create `name` as a symlink to `target`, as [`EntryName::resolve`]
     /// gives it (so `..` in it is resolved by name, not through symlinks),
@@ -62,6 +70,9 @@ pub trait ExtractFs {
 /// [`ExtractedFiles`] instead. What it writes, and keeps of that tree, is
 /// capped by an [`UnpackLimit`].
 ///
+/// Files are created and written in [`block_in_place`], which panics when
+/// called from async code on a current-thread tokio runtime.
+///
 /// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
 /// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
 /// to extract with [`TooManyFiles`](super::TooManyFiles).
@@ -76,6 +87,11 @@ pub struct ExtractDir {
     pub(super) max_files: NonZeroU32,
     budget: UnpackBudget,
     extracted_files: ExtractedFiles,
+    /// What a file is read into before it is written, allocated by the
+    /// first [`ExtractFs::write_file`]. Its length is how much of it earlier
+    /// reads filled, kept across files, which later reads go into without
+    /// zeroing it.
+    buf: Vec<u8>,
 }
 
 impl ExtractDir {
@@ -93,6 +109,7 @@ impl ExtractDir {
             max_files: Self::MAX_FILES,
             budget: UnpackBudget::new(limit),
             extracted_files: ExtractedFiles::new(),
+            buf: Vec::new(),
         }
     }
 
@@ -200,31 +217,70 @@ impl ExtractFs for ExtractDir {
         self.add(name, ExtractedFilesEntry::Dir)
     }
 
-    fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
+    async fn write_file(
+        &mut self,
+        name: &EntryName,
+        content: &mut (dyn AsyncRead + Unpin + Send),
+    ) -> io::Result<()> {
         if self.files_written == self.max_files.get() {
             return Err(super::TooManyFiles {
                 limit: self.max_files.get(),
             }
             .into_io());
         }
-        if self.files_written == 0 {
-            fs::create_dir_all(&self.root)?;
-        }
-        self.files_written += 1;
-        // A plain file, which `tempfile` would mark temporary on Windows,
-        // for the bin installed as a hard link to it.
-        let file = tempfile::Builder::new()
-            .disable_cleanup(self.keep)
-            .make_in(&self.root, |path| File::create_new(path))?;
-        let mut writer = io::BufWriter::with_capacity(64 << 10, self.budget.writer(file.as_file()));
-        io::copy(content, &mut writer)?;
-        writer.into_inner()?;
-
-        // Held open only for reading, or a bin installed as a hard link to
-        // it can't be run while it is (ETXTBSY).
-        let (file, path) = file.into_parts();
-        drop(file);
-        let file = NamedTempFile::from_parts(File::open(&path)?, path);
+        let Self {
+            root,
+            keep,
+            files_written,
+            budget,
+            buf,
+            ..
+        } = self;
+        const BUF_LEN: usize = 1 << 20;
+        buf.reserve_exact(BUF_LEN - buf.len());
+        let (mut file, mut filled) = (None, 0);
+        // The file is created with the first full buffer, or at the end, so
+        // that a small file takes one `block_in_place`.
+        let file = loop {
+            // A bit at a time, as decompressors may take time in proportion
+            // to the whole buffer for each chunk of input (64 MiB at once
+            // from a zip entry took 37 s).
+            let end = BUF_LEN.min(filled + (1 << 16));
+            let init = buf.len();
+            let n = if filled < init {
+                content.read(&mut buf[filled..end.min(init)]).await?
+            } else {
+                // Past what earlier reads filled, into its spare capacity,
+                // which readers that need it initialised, such as the zip
+                // entry's `Compat`, zero on each read: a cost accepted for the
+                // first zip file, until the buffer is filled once.
+                content.read_buf(&mut (&mut *buf).limit(end - init)).await?
+            };
+            filled += n;
+            if filled < BUF_LEN && n > 0 {
+                continue;
+            }
+            let done = block_in_place(|| {
+                if file.is_none() {
+                    file = Some(create_file(root, *keep, *files_written == 0)?);
+                    *files_written += 1;
+                }
+                let written = file.as_ref().expect("made above");
+                budget.writer(written.as_file()).write_all(&buf[..filled])?;
+                if n > 0 {
+                    return Ok(None);
+                }
+                // Held open only for reading, or a bin installed as a hard
+                // link to it can't be run while it is (ETXTBSY).
+                let (file, path) = file.take().expect("made above").into_parts();
+                drop(file);
+                io::Result::Ok(Some(NamedTempFile::from_parts(File::open(&path)?, path)))
+            })?;
+            filled = 0;
+            if let Some(file) = done {
+                break file;
+            }
+        };
 
         self.add(name, ExtractedFilesEntry::File(Arc::new(file)))
     }
@@ -255,6 +311,18 @@ impl ExtractFs for ExtractDir {
     }
 }
 
+/// A new file in `root`, created with it if `first`, kept if `keep`.
+fn create_file(root: &Path, keep: bool, first: bool) -> io::Result<NamedTempFile> {
+    if first {
+        fs::create_dir_all(root)?;
+    }
+    // A plain file, which `tempfile` would mark temporary on Windows, for
+    // the bin installed as a hard link to it.
+    tempfile::Builder::new()
+        .disable_cleanup(keep)
+        .make_in(root, |path| File::create_new(path))
+}
+
 /// An [`ExtractFs`] that keeps what is written in memory, as named by the
 /// archive, for testing extractors without a policy in the way.
 #[cfg(test)]
@@ -280,9 +348,13 @@ pub(super) mod mem {
             Ok(())
         }
 
-        fn write_file(&mut self, name: &EntryName, content: &mut dyn Read) -> io::Result<()> {
+        async fn write_file(
+            &mut self,
+            name: &EntryName,
+            content: &mut (dyn AsyncRead + Unpin + Send),
+        ) -> io::Result<()> {
             let mut data = Vec::new();
-            content.read_to_end(&mut data)?;
+            content.read_to_end(&mut data).await?;
             self.0.insert(name.as_path().into(), Node::File(data));
             Ok(())
         }
@@ -324,12 +396,16 @@ mod tests {
         ExtractDir::new(root, UnpackLimit::DEFAULT)
     }
 
+    async fn write(dir: &mut ExtractDir, path: &str, data: &[u8]) -> io::Result<()> {
+        dir.write_file(&name(path), &mut &*data).await
+    }
+
     fn read(files: &ExtractedFiles, path: &str) -> Vec<u8> {
         fs::read(files.stored_file(Path::new(path)).unwrap().path()).unwrap()
     }
 
-    #[test]
-    fn root_is_created_on_first_write() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn root_is_created_on_first_write() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("a/b");
 
@@ -337,17 +413,17 @@ mod tests {
         dir.create_dir(&name("d")).unwrap();
         assert!(!root.exists());
 
-        dir.write_file(&name("d/f"), &mut &b"x"[..]).unwrap();
+        write(&mut dir, "d/f", b"x").await.unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "d/f"), b"x");
     }
 
-    #[test]
-    fn only_plain_files_are_written_inside_the_root() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_plain_files_are_written_inside_the_root() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("out");
 
         let mut dir = extract_dir(&root);
-        dir.write_file(&name("a/./../b"), &mut &b"x"[..]).unwrap();
+        write(&mut dir, "a/./../b", b"x").await.unwrap();
         dir.create_dir(&name("d")).unwrap();
         dir.symlink(&name("l"), &name("b")).unwrap();
 
@@ -386,57 +462,153 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replaced_files_are_removed() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replaced_files_are_removed() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
 
-        dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
-        dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
+        write(&mut dir, "f", b"1").await.unwrap();
+        write(&mut dir, "f", b"2").await.unwrap();
 
         dir.symlink(&name("f"), &name("g")).unwrap();
 
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
-        dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
+        write(&mut dir, "g", b"3").await.unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "f"), b"3");
     }
 
-    #[test]
-    fn too_many_files_is_a_bomb() {
+    /// A file larger than the buffer it is written through is whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_larger_than_the_buffer_are_whole() {
+        let tmp = TempDir::new().unwrap();
+        let mut dir = extract_dir(tmp.path());
+
+        let big: Vec<u8> = (0..(3 << 20) + 5).map(|n: u32| n as u8).collect();
+        write(&mut dir, "big", &big).await.unwrap();
+        write(&mut dir, "small", b"x").await.unwrap();
+
+        let files = dir.into_extracted_files();
+        assert!(read(&files, "big") == big);
+        assert_eq!(read(&files, "small"), b"x");
+    }
+
+    /// What earlier reads filled of the buffer is kept for the next file,
+    /// which reads into it without zeroing it, even with a reader that zeroes
+    /// what is not initialised, as the zip entry's `Compat` does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_buffer_stays_filled_across_files() {
+        /// Reads as much of `data` as fits, after it zeroes what is not
+        /// initialised of the buffer, which it counts.
+        struct Zeroing<'a> {
+            data: &'a [u8],
+            zeroed: usize,
+        }
+
+        impl AsyncRead for Zeroing<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                self.zeroed += buf.capacity() - buf.initialized().len();
+                buf.initialize_unfilled();
+                let (read, rest) = self.data.split_at(buf.remaining().min(self.data.len()));
+                buf.put_slice(read);
+                self.data = rest;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let mut dir = extract_dir(tmp.path());
+        let data: Vec<u8> = (0..200_000).map(|n: u32| n as u8).collect();
+        let mut zeroed = Vec::new();
+        for name in ["a", "b"] {
+            let mut reader = Zeroing {
+                data: &data,
+                zeroed: 0,
+            };
+            dir.write_file(&self::name(name), &mut reader)
+                .await
+                .unwrap();
+            zeroed.push(reader.zeroed);
+        }
+        // Four 64 KiB reads and the one that finds the end of `a`, then only
+        // that last one for `b`.
+        assert_eq!(zeroed, [5 << 16, 1 << 16]);
+
+        let files = dir.into_extracted_files();
+        assert!(read(&files, "a") == data);
+        assert!(read(&files, "b") == data);
+    }
+
+    /// A read that fails before any file is created is not counted, so the
+    /// next write still creates the root and fits under `max_files`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_read_before_creating_is_not_counted() {
+        struct FailingRead;
+
+        impl AsyncRead for FailingRead {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::Error::other("boom")))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("a/b");
+        let mut dir = ExtractDir {
+            max_files: NonZeroU32::new(1).unwrap(),
+            ..extract_dir(&root)
+        };
+
+        dir.write_file(&name("x"), &mut FailingRead)
+            .await
+            .unwrap_err();
+        assert!(!root.exists());
+
+        write(&mut dir, "f", b"ok").await.unwrap();
+        assert_eq!(read(&dir.into_extracted_files(), "f"), b"ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn too_many_files_is_a_bomb() {
         let tmp = TempDir::new().unwrap();
         let mut dir = ExtractDir {
             max_files: NonZeroU32::new(3).unwrap(),
             ..extract_dir(tmp.path())
         };
         for n in 0..3 {
-            dir.write_file(&name(&n.to_string()), &mut &b""[..])
-                .unwrap();
+            write(&mut dir, &n.to_string(), b"").await.unwrap();
         }
-        let err = dir.write_file(&name("3"), &mut &b""[..]).unwrap_err();
+        let err = write(&mut dir, "3", b"").await.unwrap_err();
         assert!(matches!(
             err.into_exn().find::<crate::download::TooManyFiles>(),
             Some(crate::download::TooManyFiles { limit: 3 })
         ));
     }
 
-    #[test]
-    fn files_are_removed_when_dropped_unless_kept() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_are_removed_when_dropped_unless_kept() {
         for keep in [false, true] {
             let tmp = TempDir::new().unwrap();
             let mut dir = extract_dir(tmp.path()).keep(keep);
-            dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
-            dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
+            write(&mut dir, "f", b"1").await.unwrap();
+            write(&mut dir, "f", b"2").await.unwrap();
             drop(dir.into_extracted_files());
             let left = fs::read_dir(tmp.path()).unwrap().count();
             assert_eq!(left, if keep { 2 } else { 0 }, "{keep}");
         }
     }
 
-    #[test]
-    fn hard_links_are_links_to_the_same_file() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hard_links_are_links_to_the_same_file() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
-        dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
+        write(&mut dir, "f", b"1").await.unwrap();
         dir.hard_link(&name("g"), &name("f")).unwrap();
         dir.hard_link(&name("h"), &name("g")).unwrap();
 
@@ -450,13 +622,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hard_links_share_a_file_until_it_has_no_name() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hard_links_share_a_file_until_it_has_no_name() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
         let stored = || fs::read_dir(tmp.path()).unwrap().count();
 
-        dir.write_file(&name("f"), &mut &b"1"[..]).unwrap();
+        write(&mut dir, "f", b"1").await.unwrap();
         dir.symlink(&name("l"), &name("f")).unwrap();
         dir.hard_link(&name("g"), &name("f")).unwrap();
         dir.hard_link(&name("h"), &name("l")).unwrap();
@@ -466,10 +638,10 @@ mod tests {
         assert_eq!(stored(), 1);
 
         // Its other name keeps it, and `h` is a symlink to `f` too.
-        dir.write_file(&name("f"), &mut &b"2"[..]).unwrap();
+        write(&mut dir, "f", b"2").await.unwrap();
         assert_eq!(stored(), 2);
         // Its last name does not.
-        dir.write_file(&name("g"), &mut &b"3"[..]).unwrap();
+        write(&mut dir, "g", b"3").await.unwrap();
         assert_eq!(stored(), 2);
 
         let files = dir.into_extracted_files();
@@ -492,13 +664,13 @@ mod tests {
     }
 
     /// A name as deep as can be is quick to add and look up.
-    #[test]
-    fn long_and_deep_names() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn long_and_deep_names() {
         let tmp = TempDir::new().unwrap();
         let mut dir = extract_dir(tmp.path());
 
         let deep = "a/".repeat(2047) + "f";
-        dir.write_file(&name(&deep), &mut &b"x"[..]).unwrap();
+        write(&mut dir, &deep, b"x").await.unwrap();
 
         let files = dir.into_extracted_files();
         assert!(files.has_file(Path::new(&deep)));

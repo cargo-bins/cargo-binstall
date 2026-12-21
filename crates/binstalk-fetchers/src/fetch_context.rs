@@ -233,17 +233,17 @@ impl<K: Eq + Hash, V: Default> Cells<K, V> {
 mod test {
     use super::*;
 
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use binstalk_downloader::download::ExtractedFiles;
     use binstalk_types::errors::Result;
     use futures_util::TryFutureExt;
 
-    async fn extract_once(
+    async fn extract_once<F: Future<Output = Result<ExtractedFiles>>>(
         context: &FetchContext,
         id: PackageId,
         dst: &Path,
-        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles>,
+        extract: impl FnOnce(PathBuf) -> F,
     ) -> Result<Arc<Extracted>> {
         context
             .package(&id)
@@ -282,7 +282,7 @@ mod test {
             .unwrap();
         rt.block_on(async {
             let err = extract_once(&context, id.clone(), &dst, async |dir| {
-                std::fs::create_dir(dir).unwrap();
+                std::fs::create_dir(&dir).unwrap();
                 std::fs::write(dir.join("partial"), b"x").unwrap();
                 Err(crate::missing_signature())
             })
@@ -322,7 +322,7 @@ mod test {
                     github_attestations: GithubAttestations::No,
                 };
                 extract_once(&context, id, &dst, async |dir| {
-                    std::fs::create_dir(dir).unwrap();
+                    std::fs::create_dir(&dir).unwrap();
                     tx.send(()).unwrap();
                     std::future::pending().await
                 })
