@@ -61,7 +61,6 @@ pub fn install_crates(
         temp_dir,
     } = crate::initialise::initialise(&mut args, &time_in_prompts)?;
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
-    let selection = registry_resolution::resolve_registry(&args, &cargo_config, cargo_home)?;
 
     let mut cargo_install_fallback = false;
     let resolvers: Vec<_> = settings
@@ -143,14 +142,23 @@ pub fn install_crates(
             client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
     }
 
+    // Resolve registry selection and credentials only after releasing manifest
+    // locks and checking whether any crates need installation, so credential
+    // providers do not run while holding locks or on no-op runs.
     let RegistrySelection {
         resolved_registry,
         effective_index_url,
         auth: registry_auth,
-        auth_registry_name,
+        mirror_registry_name,
         cargo_install_registry,
         cargo_install_index,
-    } = selection;
+        ..
+    } = registry_resolution::resolve_registry(
+        args.index.as_ref(),
+        args.registry.as_deref(),
+        &cargo_config,
+        cargo_home,
+    )?;
 
     let client = Client::from_builder(
         client_builder
@@ -158,7 +166,7 @@ pub fn install_crates(
                 settings.mirrors,
                 &cargo_config,
                 cargo_home,
-                auth_registry_name.as_deref(),
+                mirror_registry_name.as_deref(),
                 &effective_index_url,
                 registry_auth.as_ref(),
             ))

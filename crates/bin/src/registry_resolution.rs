@@ -12,12 +12,9 @@ use binstalk_manifests::cargo_config::{Config as CargoConfig, Source};
 use binstalk_types::redact_url;
 use compact_str::CompactString;
 
-use crate::{
-    args::Args,
-    registry_auth::{
-        get_registry_env_var_from, has_explicit_registry_credentials, normalize_registry_name,
-        registry_env_vars, resolve_registry_auth_with_env,
-    },
+use crate::registry_auth::{
+    get_registry_env_var_from, has_explicit_registry_credentials, normalize_registry_name,
+    registry_env_vars, resolve_registry_auth_with_env,
 };
 
 /// The effective registry and the Cargo arguments preserved for source installs.
@@ -26,7 +23,9 @@ pub(crate) struct RegistrySelection {
     pub(crate) resolved_registry: ResolvedRegistry,
     pub(crate) effective_index_url: String,
     pub(crate) auth: Option<RegistryAuth>,
+    #[cfg(test)]
     pub(crate) auth_registry_name: Option<CompactString>,
+    pub(crate) mirror_registry_name: Option<CompactString>,
     pub(crate) cargo_install_registry: Option<CompactString>,
     pub(crate) cargo_install_index: Option<CompactString>,
 }
@@ -138,63 +137,72 @@ fn parse_registry_url(raw_url: &str) -> Result<Url> {
 
 /// Resolves Cargo registry selection while isolating unit tests from global state.
 pub(crate) fn resolve_registry(
-    args: &Args,
+    index: Option<&Registry>,
+    registry: Option<&str>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
 ) -> Result<RegistrySelection> {
-    resolve_registry_with_env(args, cargo_config, cargo_home, &registry_env_vars())
+    resolve_registry_with_env(
+        index,
+        registry,
+        cargo_config,
+        cargo_home,
+        &registry_env_vars(),
+    )
 }
 
 /// Resolves Cargo registry selection with explicitly injected environment state.
 pub(crate) fn resolve_registry_with_env(
-    args: &Args,
+    index: Option<&Registry>,
+    registry: Option<&str>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     env_vars: &[(String, String)],
 ) -> Result<RegistrySelection> {
-    let registry_name = args.index.is_none().then(|| {
-        args.registry.clone().or_else(|| {
-            cargo_config
+    let configured_default_registry = registry.map(CompactString::from).or_else(|| {
+        cargo_config
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.default.clone())
+    });
+    let registry_name = index
+        .is_none()
+        .then(|| configured_default_registry.clone())
+        .flatten();
+
+    let (initial_registry, cargo_install_registry, cargo_install_index) = if let Some(index) = index
+    {
+        (
+            index.clone(),
+            None,
+            Some(index.cargo_install_index_arg().into()),
+        )
+    } else if let Some(name) = registry_name.as_deref() {
+        let resolved = registry_by_name(cargo_config, env_vars, name)?;
+        let install_registry = if name.eq_ignore_ascii_case("crates-io") {
+            // `--registry crates-io` must continue to override a different
+            // `registry.default`; a configured crates.io default need not
+            // be forwarded.
+            let config_default = cargo_config
                 .registry
                 .as_ref()
-                .and_then(|registry| registry.default.clone())
-        })
-    });
-    let registry_name = registry_name.flatten();
-
-    let (initial_registry, cargo_install_registry, cargo_install_index) =
-        if let Some(index) = args.index.as_ref() {
-            (
-                index.clone(),
-                None,
-                Some(index.cargo_install_index_arg().into()),
-            )
-        } else if let Some(name) = registry_name.as_deref() {
-            let registry = registry_by_name(cargo_config, env_vars, name)?;
-            let install_registry = if name.eq_ignore_ascii_case("crates-io") {
-                // `--registry crates-io` must continue to override a different
-                // `registry.default`; a configured crates.io default need not
-                // be forwarded.
-                let config_default = cargo_config
-                    .registry
-                    .as_ref()
-                    .and_then(|registry| registry.default.as_deref());
-                let environment_default = env_vars
-                    .iter()
-                    .find_map(|(key, value)| (key == "CARGO_REGISTRY_DEFAULT").then_some(value));
-                (args.registry.is_some()
-                    && (config_default
-                        .is_some_and(|default| !default.eq_ignore_ascii_case("crates-io"))
-                        || environment_default
-                            .is_some_and(|default| !default.eq_ignore_ascii_case("crates-io"))))
-                .then(|| CompactString::from(name))
-            } else {
-                Some(CompactString::from(name))
-            };
-            (registry, install_registry, None)
+                .and_then(|registry| registry.default.as_deref());
+            let environment_default = env_vars
+                .iter()
+                .find_map(|(key, value)| (key == "CARGO_REGISTRY_DEFAULT").then_some(value));
+            (registry.is_some()
+                && (config_default
+                    .is_some_and(|default| !default.eq_ignore_ascii_case("crates-io"))
+                    || environment_default
+                        .is_some_and(|default| !default.eq_ignore_ascii_case("crates-io"))))
+            .then(|| CompactString::from(name))
         } else {
-            (Registry::default(), None, None)
+            Some(CompactString::from(name))
         };
+        (resolved, install_registry, None)
+    } else {
+        (Registry::default(), None, None)
+    };
 
     let mut sources = cargo_config.source.clone();
     let env_created_sources = apply_source_environment(&mut sources, env_vars)?;
@@ -255,6 +263,14 @@ pub(crate) fn resolve_registry_with_env(
     } else {
         registry_name.clone()
     };
+    let mirror_registry_name = if replacement_target.is_some() {
+        auth_registry_name.clone()
+    } else {
+        // Without source replacement, preserve upstream mirror credential
+        // precedence so `[registry].default` still wins over map order even
+        // when `--index` is specified.
+        configured_default_registry
+    };
     let auth = auth_registry_name.as_deref().and_then(|name| {
         resolve_registry_auth_with_env(
             cargo_config,
@@ -279,7 +295,9 @@ pub(crate) fn resolve_registry_with_env(
         resolved_registry,
         effective_index_url,
         auth,
+        #[cfg(test)]
         auth_registry_name,
+        mirror_registry_name,
         cargo_install_registry,
         cargo_install_index,
     })
@@ -318,20 +336,69 @@ fn apply_source_environment(
         "_GIT",
     ];
 
+    // Known normalized source names from config and `replace-with` targets are
+    // used to disambiguate `CARGO_SOURCE_<NAME>_LOCAL_REGISTRY` between
+    // `<name>` + `_LOCAL_REGISTRY` and `<name>-local` + `_REGISTRY`.
+    let mut known_sources: BTreeSet<CompactString> = sources
+        .keys()
+        .map(|name| normalize_source_name(name))
+        .chain(
+            sources
+                .values()
+                .filter_map(|source| source.replace_with.as_deref())
+                .map(normalize_source_name),
+        )
+        .collect();
+    for (key, value) in env_vars {
+        if let Some(raw_name) = key
+            .strip_prefix("CARGO_SOURCE_")
+            .and_then(|rest| rest.strip_suffix("_REPLACE_WITH"))
+            && !raw_name.is_empty()
+        {
+            known_sources.insert(normalize_source_name(raw_name));
+            if !value.is_empty() {
+                known_sources.insert(normalize_source_name(value));
+            }
+        }
+    }
+
     let mut env_created_sources = BTreeSet::new();
     for (key, value) in env_vars {
         let Some(rest) = key.strip_prefix("CARGO_SOURCE_") else {
             continue;
         };
-        let Some((raw_name, suffix)) = SUFFIXES
-            .iter()
-            .find_map(|suffix| rest.strip_suffix(suffix).map(|name| (name, *suffix)))
-        else {
-            continue;
+        let (raw_name, suffix) = if let Some(raw_local) = rest.strip_suffix("_LOCAL_REGISTRY")
+            && !raw_local.is_empty()
+        {
+            let raw_reg = rest
+                .strip_suffix("_REGISTRY")
+                .expect("`_LOCAL_REGISTRY` ends with `_REGISTRY`");
+            let norm_local = normalize_source_name(raw_local);
+            let norm_reg = normalize_source_name(raw_reg);
+            match (
+                known_sources.contains(&norm_local),
+                known_sources.contains(&norm_reg),
+            ) {
+                (true, true) => {
+                    return Err(Exit::RegistryParse.with(message!(
+                        "Environment variable `{key}` is ambiguous between source `{norm_local}` (`local-registry`) and source `{norm_reg}` (`registry`)"
+                    )));
+                }
+                (false, true) => (raw_reg, "_REGISTRY"),
+                _ => (raw_local, "_LOCAL_REGISTRY"),
+            }
+        } else {
+            let Some((raw_name, suffix)) = SUFFIXES
+                .iter()
+                .find_map(|suffix| rest.strip_suffix(suffix).map(|name| (name, *suffix)))
+            else {
+                continue;
+            };
+            if raw_name.is_empty() {
+                continue;
+            }
+            (raw_name, suffix)
         };
-        if raw_name.is_empty() {
-            continue;
-        }
 
         let normalized = normalize_source_name(raw_name);
         let matches = sources
@@ -556,9 +623,25 @@ mod tests {
 
     use binstalk::errors::FrameExt;
     use binstalk_types::{TempDir, crate_info::SourceType};
-    use clap::{CommandFactory, FromArgMatches};
+    use clap::{CommandFactory, FromArgMatches, error::ErrorKind};
 
     use super::*;
+    use crate::args::Args;
+
+    fn resolve_registry_with_env(
+        args: &Args,
+        cargo_config: &CargoConfig,
+        cargo_home: &Path,
+        env_vars: &[(String, String)],
+    ) -> Result<RegistrySelection> {
+        super::resolve_registry_with_env(
+            args.index.as_ref(),
+            args.registry.as_deref(),
+            cargo_config,
+            cargo_home,
+            env_vars,
+        )
+    }
 
     fn parse_args(values: &[&str]) -> Args {
         let matches = Args::command()
@@ -734,9 +817,27 @@ registry = "sparse+https://registry.example.com/index"
                     "CARGO_REGISTRIES_MIRROR_INDEX".into(),
                     "sparse+https://mirror.example.com/".into(),
                 ),
+                (
+                    "CARGO_REGISTRIES_MIRROR_TOKEN".into(),
+                    "Bearer mirror-token".into(),
+                ),
             ],
+        )
+        .unwrap();
+        assert_eq!(
+            selection.effective_index_url,
+            "sparse+https://mirror.example.com/"
         );
-        assert!(selection.is_ok());
+        assert_eq!(selection.auth_registry_name.as_deref(), Some("mirror"));
+        assert!(selection.auth.is_some());
+        assert_eq!(
+            selection.cargo_install_index.as_deref(),
+            Some("sparse+https://registry.example.com/index")
+        );
+        assert_eq!(selection.cargo_install_registry, None);
+        let source = selection.resolved_registry.crate_source().unwrap();
+        assert!(matches!(source.source_type, SourceType::Sparse));
+        assert_eq!(source.url.as_str(), "https://registry.example.com/index");
 
         let named = config(
             r#"
@@ -760,6 +861,11 @@ index = "sparse+https://registry.example.com/index"
             selection.effective_index_url,
             "sparse+https://mirror.example.com/"
         );
+        assert_eq!(selection.cargo_install_registry.as_deref(), Some("named"));
+        assert_eq!(selection.cargo_install_index, None);
+        let source = selection.resolved_registry.crate_source().unwrap();
+        assert!(matches!(source.source_type, SourceType::Sparse));
+        assert_eq!(source.url.as_str(), "https://registry.example.com/index");
 
         let coincidental = config(
             r#"
@@ -1125,20 +1231,90 @@ index = "sparse+https://config.example.com/"
     }
 
     #[test]
-    fn cli_index_overrides_injected_registry_default_environment() {
+    fn cli_index_and_registry_conflict_in_clap() {
+        let error = Args::command()
+            .mut_args(|argument| argument.env(None::<&str>))
+            .try_get_matches_from([
+                "cargo-binstall",
+                "--index",
+                "sparse+https://cli.example.com/",
+                "--registry",
+                "private",
+                "example",
+            ])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn cli_index_overrides_config_registry_default_while_preserving_mirror_preference() {
+        let cargo_config = config(
+            r#"
+[registry]
+default = "preferred"
+[registries.preferred]
+index = "sparse+https://shared.example.com/preferred/"
+"#,
+        );
         let from_index = parse_args(&["--index", "sparse+https://cli.example.com/"]);
-        let selection = resolve_registry_with_env(
-            &from_index,
-            &CargoConfig::default(),
-            Path::new("."),
-            &[("CARGO_REGISTRY_DEFAULT".into(), "environment".into())],
-        )
-        .unwrap();
+        let selection =
+            resolve_registry_with_env(&from_index, &cargo_config, Path::new("."), &[]).unwrap();
+        assert_eq!(
+            selection.effective_index_url,
+            "sparse+https://cli.example.com/"
+        );
         assert_eq!(
             selection.cargo_install_index.as_deref(),
             Some("sparse+https://cli.example.com/")
         );
         assert_eq!(selection.auth_registry_name, None);
+        assert_eq!(selection.mirror_registry_name.as_deref(), Some("preferred"));
+    }
+
+    #[test]
+    fn source_env_disambiguates_local_suffix_against_known_sources() {
+        let cargo_config = config(
+            r#"
+[source.crates-io]
+replace-with = "my-local"
+[source.my-local]
+registry = "sparse+https://old.example.com/"
+"#,
+        );
+        let selection = resolve_registry_with_env(
+            &parse_args(&[]),
+            &cargo_config,
+            Path::new("."),
+            &[(
+                "CARGO_SOURCE_MY_LOCAL_REGISTRY".into(),
+                "sparse+https://updated.example.com/".into(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            selection.effective_index_url,
+            "sparse+https://updated.example.com/"
+        );
+
+        let ambiguous_config = config(
+            r#"
+[source.my]
+registry = "sparse+https://my.example.com/"
+[source.my-local]
+registry = "sparse+https://my-local.example.com/"
+"#,
+        );
+        let error = resolve_registry_with_env(
+            &parse_args(&[]),
+            &ambiguous_config,
+            Path::new("."),
+            &[(
+                "CARGO_SOURCE_MY_LOCAL_REGISTRY".into(),
+                "sparse+https://updated.example.com/".into(),
+            )],
+        )
+        .unwrap_err();
+        assert!(error_text(&error).contains("ambiguous"));
     }
 
     #[test]

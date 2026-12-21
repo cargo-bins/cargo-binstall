@@ -290,14 +290,20 @@ credential-provider = "cargo:token"
             .try_get_matches_from(["cargo-binstall", "example"])
             .unwrap();
         let args = Args::from_arg_matches(&matches).unwrap();
-        let selection =
-            resolve_registry_with_env(&args, &cargo_config, cargo_home.path(), &[]).unwrap();
+        let selection = resolve_registry_with_env(
+            args.index.as_ref(),
+            args.registry.as_deref(),
+            &cargo_config,
+            cargo_home.path(),
+            &[],
+        )
+        .unwrap();
 
         let filled = fill_with(
             vec![mirror("https://source-only.example.com/github/")],
             &cargo_config,
             cargo_home.path(),
-            selection.auth_registry_name.as_deref(),
+            selection.mirror_registry_name.as_deref(),
             Some(&selection.effective_index_url),
             selection.auth.as_ref(),
             &[],
@@ -305,5 +311,66 @@ credential-provider = "cargo:token"
         );
 
         assert!(filled[0].has_credentials());
+    }
+
+    #[test]
+    fn unreplaced_index_preserves_default_registry_mirror_precedence() {
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
+        fs::write(
+            cargo_home.path().join("credentials.toml"),
+            "[registries.a]\ntoken = \"Bearer token-a\"\n[registries.b]\ntoken = \"Bearer token-b\"\n",
+        )
+        .unwrap();
+        let cargo_config = CargoConfig::load_from_reader(
+            r#"
+[registry]
+default = "b"
+[registries.a]
+index = "sparse+https://shared.example.com/a/"
+credential-provider = "cargo:token"
+[registries.b]
+index = "sparse+https://shared.example.com/b/"
+credential-provider = "cargo:token"
+"#
+            .as_bytes(),
+            cargo_home.path(),
+        )
+        .unwrap();
+        let matches = Args::command()
+            .mut_args(|argument| argument.env(None::<&str>))
+            .try_get_matches_from([
+                "cargo-binstall",
+                "--index",
+                "sparse+https://other.example.com/index/",
+                "example",
+            ])
+            .unwrap();
+        let args = Args::from_arg_matches(&matches).unwrap();
+        let selection = resolve_registry_with_env(
+            args.index.as_ref(),
+            args.registry.as_deref(),
+            &cargo_config,
+            cargo_home.path(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(selection.auth_registry_name, None);
+        assert_eq!(selection.mirror_registry_name.as_deref(), Some("b"));
+
+        let registries = registry_names_with_env(
+            &cargo_config,
+            selection.mirror_registry_name.as_deref(),
+            &[],
+        );
+        let mirror_url = Url::parse("https://shared.example.com/github/").unwrap();
+        let header = registry_authorization(
+            &mirror_url,
+            &registries,
+            &cargo_config,
+            cargo_home.path(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(header, HeaderValue::from_static("Bearer token-b"));
     }
 }
