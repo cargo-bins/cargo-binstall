@@ -57,7 +57,7 @@ pub(crate) fn fill(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "explicit dependency injection keeps tests isolated from process-global Cargo state"
+    reason = "passing Cargo state, environment, and netrc loader explicitly keeps tests isolated from process globals"
 )]
 fn fill_with(
     mirrors: Vec<Mirror>,

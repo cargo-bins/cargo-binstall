@@ -411,16 +411,17 @@ pub struct Args {
     #[clap(help_heading = "Options", long, alias = "roots")]
     pub(crate) root: Option<PathBuf>,
 
-    /// The URL of the registry index to use, with Cargo `[source]` replacement
-    /// support.
+    /// The URL of the registry index to use.
+    ///
+    /// If Cargo's `[source]` `replace-with` configuration matches this index URL,
+    /// `cargo-binstall` resolves packages from the replacement source instead.
     ///
     /// Cannot be used with `--registry`.
     #[clap(help_heading = "Options", long)]
     pub(crate) index: Option<Registry>,
 
-    /// Name of the registry to use, including Cargo `[source]` `replace-with`
-    /// configuration. Registry names are defined in Cargo configuration files
-    /// <https://doc.rust-lang.org/cargo/reference/config.html>.
+    /// Name of the registry to use. Registry names are defined in Cargo
+    /// configuration files <https://doc.rust-lang.org/cargo/reference/config.html>.
     ///
     /// If not specified on the command line or via an environment variable, the
     /// default registry is used. This is controlled by the `registry.default` key
@@ -430,8 +431,17 @@ pub struct Args {
     /// `CARGO_REGISTRIES_{registry_name}_INDEX` for the index URL. If that is not
     /// set, it falls back to the `registries.<name>.index` key in `.cargo/config.toml`.
     ///
+    /// If Cargo's `[source]` `replace-with` configuration matches the resolved
+    /// registry index, `cargo-binstall` resolves packages from the replacement
+    /// source instead.
+    ///
     /// Cannot be combined with `--index`.
-    #[clap(help_heading = "Options", long, env = "CARGO_REGISTRY_DEFAULT")]
+    #[clap(
+        help_heading = "Options",
+        long,
+        env = "CARGO_REGISTRY_DEFAULT",
+        conflicts_with("index")
+    )]
     pub(crate) registry: Option<CompactString>,
 
     /// Only install a version of the crate published at least this long ago,
@@ -925,25 +935,7 @@ pub fn parse() -> (Args, PkgOverride) {
     };
 
     // Load options
-    let args = args.into_iter().collect::<Vec<_>>();
-    let registry_was_explicit = args.iter().skip(1).any(|arg| {
-        arg == "--registry"
-            || arg
-                .to_str()
-                .is_some_and(|arg| arg.starts_with("--registry="))
-    });
     let mut opts = Args::parse_from(args);
-    if opts.index.is_some() {
-        if registry_was_explicit {
-            Args::command()
-                .error(
-                    ErrorKind::ArgumentConflict,
-                    "the argument '--index <INDEX>' cannot be used with '--registry <REGISTRY>'",
-                )
-                .exit();
-        }
-        opts.registry = None;
-    }
 
     #[cfg(feature = "clap-markdown")]
     if opts.markdown_help {
