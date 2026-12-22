@@ -17,7 +17,7 @@ use std::{cell::LazyCell, env, path::Path};
 use binstalk::{
     errors::FrameExt,
     helpers::remote::{Mirror, Url, header::HeaderValue},
-    registry::Registry,
+    registry::{Registry, RegistryAuth},
 };
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
 use compact_str::CompactString;
@@ -33,12 +33,22 @@ pub(crate) fn fill(
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     default_registry: Option<&str>,
+    effective_index: &str,
+    effective_auth: Option<&RegistryAuth>,
 ) -> Vec<Mirror> {
-    fill_with(mirrors, cargo_config, cargo_home, default_registry, || {
-        Netrc::load()
-            .inspect_err(|err| warn!("Not using the netrc file: {}", err.display_chain()))
-            .ok()
-    })
+    fill_with(
+        mirrors,
+        cargo_config,
+        cargo_home,
+        default_registry,
+        Some(effective_index),
+        effective_auth,
+        || {
+            Netrc::load()
+                .inspect_err(|err| warn!("Not using the netrc file: {}", err.display_chain()))
+                .ok()
+        },
+    )
 }
 
 fn fill_with(
@@ -46,6 +56,8 @@ fn fill_with(
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     default_registry: Option<&str>,
+    effective_index: Option<&str>,
+    effective_auth: Option<&RegistryAuth>,
     read_netrc: impl FnOnce() -> Option<Netrc>,
 ) -> Vec<Mirror> {
     let registries = LazyCell::new(|| registry_names(cargo_config, default_registry));
@@ -57,6 +69,12 @@ fn fill_with(
         .map(|mirror| {
             if mirror.has_credentials() {
                 return mirror;
+            }
+
+            if let Some(header) =
+                effective_authorization(mirror.to(), effective_index, effective_auth)
+            {
+                return mirror.with_authorization(header);
             }
 
             if let Some(header) =
@@ -75,6 +93,17 @@ fn fill_with(
             }
         })
         .collect()
+}
+
+fn effective_authorization(
+    to: &Url,
+    effective_index: Option<&str>,
+    effective_auth: Option<&RegistryAuth>,
+) -> Option<HeaderValue> {
+    let auth = effective_auth?;
+    let index = effective_index?;
+    let url = index.strip_prefix("sparse+").unwrap_or(index);
+    (Url::parse(url).ok()?.origin() == to.origin()).then(|| auth.header().clone())
 }
 
 /// The names of the registries cargo knows, from its config and from
@@ -133,7 +162,10 @@ fn registry_authorization(
 mod test {
     use std::fs;
 
+    use clap::{CommandFactory, FromArgMatches};
+
     use super::*;
+    use crate::{args::Args, registry_resolution::resolve_registry};
 
     fn mirror(to: &str) -> Mirror {
         Mirror::parse("https://github.com/", to).unwrap()
@@ -166,6 +198,8 @@ mod test {
             ],
             &cargo_config,
             cargo_home.path(),
+            None,
+            None,
             None,
             || Netrc::parse("machine netrc.example.com login u password p").ok(),
         );
@@ -205,6 +239,8 @@ mod test {
             &cargo_config,
             cargo_home.path(),
             None,
+            None,
+            None,
             || None,
         );
         assert!(filled[0].has_credentials());
@@ -214,5 +250,103 @@ mod test {
             env::remove_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_INDEX");
             env::remove_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN");
         }
+    }
+
+    #[test]
+    fn resolved_source_registry_auth_is_reused_for_mirrors() {
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
+        fs::write(
+            cargo_home.path().join("credentials.toml"),
+            "[registries.replacement]\ntoken = \"Bearer secret\"\n",
+        )
+        .unwrap();
+        let cargo_config = CargoConfig::load_from_reader(
+            r#"
+[source.crates-io]
+replace-with = "replacement"
+[source.replacement]
+registry = "sparse+https://source-only.example.com/index/"
+[registries.replacement]
+credential-provider = "cargo:token"
+"#
+            .as_bytes(),
+            cargo_home.path(),
+        )
+        .unwrap();
+        let matches = Args::command()
+            .mut_args(|argument| argument.env(None::<&str>))
+            .try_get_matches_from(["cargo-binstall", "example"])
+            .unwrap();
+        let args = Args::from_arg_matches(&matches).unwrap();
+        let selection = resolve_registry(
+            args.index.as_ref(),
+            args.registry.as_deref(),
+            &cargo_config,
+            cargo_home.path(),
+        )
+        .unwrap();
+
+        let filled = fill_with(
+            vec![mirror("https://source-only.example.com/github/")],
+            &cargo_config,
+            cargo_home.path(),
+            selection.mirror_registry_name.as_deref(),
+            Some(&selection.effective_index_url),
+            selection.auth.as_ref(),
+            || None,
+        );
+
+        assert!(filled[0].has_credentials());
+    }
+
+    #[test]
+    fn unreplaced_index_preserves_default_registry_mirror_precedence() {
+        let cargo_home = binstalk_types::TempDir::new().unwrap();
+        fs::write(
+            cargo_home.path().join("credentials.toml"),
+            "[registries.a]\ntoken = \"Bearer token-a\"\n[registries.b]\ntoken = \"Bearer token-b\"\n",
+        )
+        .unwrap();
+        let cargo_config = CargoConfig::load_from_reader(
+            r#"
+[registry]
+default = "b"
+[registries.a]
+index = "sparse+https://shared.example.com/a/"
+credential-provider = "cargo:token"
+[registries.b]
+index = "sparse+https://shared.example.com/b/"
+credential-provider = "cargo:token"
+"#
+            .as_bytes(),
+            cargo_home.path(),
+        )
+        .unwrap();
+        let matches = Args::command()
+            .mut_args(|argument| argument.env(None::<&str>))
+            .try_get_matches_from([
+                "cargo-binstall",
+                "--index",
+                "sparse+https://other.example.com/index/",
+                "example",
+            ])
+            .unwrap();
+        let args = Args::from_arg_matches(&matches).unwrap();
+        let selection = resolve_registry(
+            args.index.as_ref(),
+            args.registry.as_deref(),
+            &cargo_config,
+            cargo_home.path(),
+        )
+        .unwrap();
+        assert_eq!(selection.auth_registry_name, None);
+        assert_eq!(selection.mirror_registry_name.as_deref(), Some("b"));
+
+        let registries = registry_names(&cargo_config, selection.mirror_registry_name.as_deref());
+        let mirror_url = Url::parse("https://shared.example.com/github/").unwrap();
+        let header =
+            registry_authorization(&mirror_url, &registries, &cargo_config, cargo_home.path())
+                .unwrap();
+        assert_eq!(header, HeaderValue::from_static("Bearer token-b"));
     }
 }

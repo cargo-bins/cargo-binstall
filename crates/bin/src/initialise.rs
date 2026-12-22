@@ -24,10 +24,7 @@ pub(crate) struct Init {
 
 pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
-        (
-            Some(CargoConfig::load_from_path(home.join("config.toml"))?),
-            Some(home),
-        )
+        (Some(CargoConfig::load_from_home(&home)?), Some(home))
     } else {
         (None, None)
     };
@@ -60,7 +57,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     let (cargo_root, cargo_config) = if let Some(config) = cargo_config {
         (cargo_root, config)
     } else {
-        let config = CargoConfig::load_from_path(cargo_root.join("config.toml"))?;
+        let config = CargoConfig::load_from_home(&cargo_root)?;
         (
             match config
                 .install

@@ -261,6 +261,24 @@ pub(crate) fn resolve_registry_auth(
     RegistryAuth::new(registry_name.map(CompactString::from), token)
 }
 
+/// Reports whether a registry has explicitly configured credential handling.
+pub(crate) fn has_explicit_registry_credentials(
+    cargo_config: &CargoConfig,
+    cargo_home: &Path,
+    registry_name: &str,
+) -> bool {
+    get_registry_env_var(registry_name, "CREDENTIAL_PROVIDER").is_some()
+        || get_registry_env_var(registry_name, "TOKEN").is_some()
+        || cargo_config
+            .get_registry(registry_name)
+            .and_then(|registry| registry.credential_provider.as_ref())
+            .is_some()
+        || Credentials::load_from_home(cargo_home)
+            .ok()
+            .and_then(|credentials| credentials.get_registry_token(registry_name).cloned())
+            .is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use std::{env, io::Cursor, sync::Mutex};
