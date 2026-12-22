@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     path::{Path, PathBuf},
 };
 
@@ -13,8 +14,8 @@ use binstalk_types::redact_url;
 use compact_str::CompactString;
 
 use crate::registry_auth::{
-    get_registry_env_var_from, has_explicit_registry_credentials, normalize_registry_name,
-    registry_env_vars, resolve_registry_auth_with_env,
+    get_registry_env_var, has_explicit_registry_credentials, normalize_registry_name,
+    resolve_registry_auth,
 };
 
 /// The effective registry and the Cargo arguments preserved for source installs.
@@ -135,29 +136,12 @@ fn parse_registry_url(raw_url: &str) -> Result<Url> {
     })
 }
 
-/// Resolves Cargo registry selection while isolating unit tests from global state.
+/// Resolves Cargo registry selection and any matching `[source]` replacement.
 pub(crate) fn resolve_registry(
     index: Option<&Registry>,
     registry: Option<&str>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
-) -> Result<RegistrySelection> {
-    resolve_registry_with_env(
-        index,
-        registry,
-        cargo_config,
-        cargo_home,
-        &registry_env_vars(),
-    )
-}
-
-/// Resolves Cargo registry selection with explicitly injected environment state.
-pub(crate) fn resolve_registry_with_env(
-    index: Option<&Registry>,
-    registry: Option<&str>,
-    cargo_config: &CargoConfig,
-    cargo_home: &Path,
-    env_vars: &[(String, String)],
 ) -> Result<RegistrySelection> {
     let configured_default_registry = registry.map(CompactString::from).or_else(|| {
         cargo_config
@@ -178,7 +162,7 @@ pub(crate) fn resolve_registry_with_env(
             Some(index.cargo_install_index_arg().into()),
         )
     } else if let Some(name) = registry_name.as_deref() {
-        let resolved = registry_by_name(cargo_config, env_vars, name)?;
+        let resolved = registry_by_name(cargo_config, name)?;
         let install_registry = if name.eq_ignore_ascii_case("crates-io") {
             // `--registry crates-io` must continue to override a different
             // `registry.default`; a configured crates.io default need not
@@ -187,13 +171,12 @@ pub(crate) fn resolve_registry_with_env(
                 .registry
                 .as_ref()
                 .and_then(|registry| registry.default.as_deref());
-            let environment_default = env_vars
-                .iter()
-                .find_map(|(key, value)| (key == "CARGO_REGISTRY_DEFAULT").then_some(value));
+            let environment_default = env::var("CARGO_REGISTRY_DEFAULT").ok();
             (registry.is_some()
                 && (config_default
                     .is_some_and(|default| !default.eq_ignore_ascii_case("crates-io"))
                     || environment_default
+                        .as_deref()
                         .is_some_and(|default| !default.eq_ignore_ascii_case("crates-io"))))
             .then(|| CompactString::from(name))
         } else {
@@ -205,7 +188,7 @@ pub(crate) fn resolve_registry_with_env(
     };
 
     let mut sources = cargo_config.source.clone();
-    let env_created_sources = apply_source_environment(&mut sources, env_vars)?;
+    let env_created_sources = apply_source_environment(&mut sources)?;
 
     let initial_identity = RegistryIdentity::from_registry(&initial_registry)?;
     let mut matching_sources = Vec::new();
@@ -246,20 +229,13 @@ pub(crate) fn resolve_registry_with_env(
             &sources,
             &env_created_sources,
             cargo_config,
-            env_vars,
         )?
     } else {
         (initial_registry.clone(), None)
     };
 
     let auth_registry_name = if let Some(target) = replacement_target.as_deref() {
-        select_auth_registry(
-            cargo_config,
-            cargo_home,
-            target,
-            &effective_registry,
-            env_vars,
-        )?
+        select_auth_registry(cargo_config, cargo_home, target, &effective_registry)?
     } else {
         registry_name.clone()
     };
@@ -272,13 +248,7 @@ pub(crate) fn resolve_registry_with_env(
         configured_default_registry
     };
     let auth = auth_registry_name.as_deref().and_then(|name| {
-        resolve_registry_auth_with_env(
-            cargo_config,
-            cargo_home,
-            Some(name),
-            &effective_registry,
-            env_vars,
-        )
+        resolve_registry_auth(cargo_config, cargo_home, Some(name), &effective_registry)
     });
     let effective_index_url = effective_registry.cargo_install_index_arg();
     let mut resolved_registry =
@@ -303,15 +273,8 @@ pub(crate) fn resolve_registry_with_env(
     })
 }
 
-fn registry_by_name(
-    cargo_config: &CargoConfig,
-    env_vars: &[(String, String)],
-    name: &str,
-) -> Result<Registry> {
-    let index = get_registry_env_var_from(env_vars, name, "INDEX")
-        .or_else(|| cargo_config.get_registry_index(name).map(ToOwned::to_owned));
-
-    match index {
+fn registry_by_name(cargo_config: &CargoConfig, name: &str) -> Result<Registry> {
+    match registry_index_by_name(cargo_config, name) {
         Some(index) => parse_registry(&index),
         None if name.eq_ignore_ascii_case("crates-io") => Ok(Registry::default()),
         None => Err(Exit::UnknownRegistryName.with(message!(
@@ -326,7 +289,6 @@ fn normalize_source_name(name: &str) -> CompactString {
 
 fn apply_source_environment(
     sources: &mut BTreeMap<CompactString, Source>,
-    env_vars: &[(String, String)],
 ) -> Result<BTreeSet<CompactString>> {
     const SUFFIXES: &[&str] = &[
         "_LOCAL_REGISTRY",
@@ -335,6 +297,15 @@ fn apply_source_environment(
         "_DIRECTORY",
         "_GIT",
     ];
+
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    let source_env_vars: Vec<(String, String)> = env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            key.starts_with("CARGO_SOURCE_")
+                .then(|| Some((key, value.into_string().ok()?)))?
+        })
+        .collect();
 
     // Known normalized source names from config and `replace-with` targets are
     // used to disambiguate `CARGO_SOURCE_<NAME>_LOCAL_REGISTRY` between
@@ -349,7 +320,7 @@ fn apply_source_environment(
                 .map(normalize_source_name),
         )
         .collect();
-    for (key, value) in env_vars {
+    for (key, value) in &source_env_vars {
         if let Some(raw_name) = key
             .strip_prefix("CARGO_SOURCE_")
             .and_then(|rest| rest.strip_suffix("_REPLACE_WITH"))
@@ -363,7 +334,7 @@ fn apply_source_environment(
     }
 
     let mut env_created_sources = BTreeSet::new();
-    for (key, value) in env_vars {
+    for (key, value) in &source_env_vars {
         let Some(rest) = key.strip_prefix("CARGO_SOURCE_") else {
             continue;
         };
@@ -480,7 +451,6 @@ fn resolve_replacement(
     sources: &BTreeMap<CompactString, Source>,
     env_created_sources: &BTreeSet<CompactString>,
     cargo_config: &CargoConfig,
-    env_vars: &[(String, String)],
 ) -> Result<(Registry, Option<CompactString>)> {
     let mut visited = vec![CompactString::from(start), CompactString::from(replacement)];
     let mut current = replacement;
@@ -523,7 +493,7 @@ fn resolve_replacement(
             Some(_) if current.eq_ignore_ascii_case("crates-io") => Registry::default(),
             Some(_) => unreachable!("validated non-crates.io sources always have a location"),
             None if current.eq_ignore_ascii_case("crates-io") => Registry::default(),
-            None => registry_by_name(cargo_config, env_vars, current)?,
+            None => registry_by_name(cargo_config, current)?,
         };
         return Ok((registry, Some(CompactString::from(current))));
     }
@@ -555,12 +525,8 @@ fn source_by_reference<'a>(
     Ok(Some(source))
 }
 
-fn registry_index_by_name(
-    cargo_config: &CargoConfig,
-    env_vars: &[(String, String)],
-    name: &str,
-) -> Option<String> {
-    get_registry_env_var_from(env_vars, name, "INDEX")
+fn registry_index_by_name(cargo_config: &CargoConfig, name: &str) -> Option<String> {
+    get_registry_env_var(name, "INDEX")
         .or_else(|| cargo_config.get_registry_index(name).map(ToOwned::to_owned))
 }
 
@@ -569,13 +535,12 @@ fn select_auth_registry(
     cargo_home: &Path,
     target: &str,
     replacement_registry: &Registry,
-    env_vars: &[(String, String)],
 ) -> Result<Option<CompactString>> {
     let target_has_credentials =
-        has_explicit_registry_credentials(cargo_config, cargo_home, target, env_vars);
+        has_explicit_registry_credentials(cargo_config, cargo_home, target);
     let replacement_identity = RegistryIdentity::from_registry(replacement_registry)?;
     let target_index_mismatches = if target_has_credentials {
-        match registry_index_by_name(cargo_config, env_vars, target) {
+        match registry_index_by_name(cargo_config, target) {
             None => return Ok(Some(target.into())),
             Some(index) => {
                 if RegistryIdentity::from_index(&index)? == replacement_identity {
@@ -589,8 +554,10 @@ fn select_auth_registry(
     };
 
     let mut names = cargo_config.registries.keys().cloned().collect::<Vec<_>>();
-    names.extend(env_vars.iter().filter_map(|(key, _)| {
-        key.strip_prefix("CARGO_REGISTRIES_")?
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    names.extend(env::vars_os().filter_map(|(key, _)| {
+        key.to_str()?
+            .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix("_INDEX")
             .map(normalize_source_name)
     }));
@@ -599,14 +566,13 @@ fn select_auth_registry(
 
     let mut matching_without_credentials = None;
     for name in names {
-        let index = registry_index_by_name(cargo_config, env_vars, &name);
-        let Some(index) = index else {
+        let Some(index) = registry_index_by_name(cargo_config, &name) else {
             continue;
         };
         if RegistryIdentity::from_index(&index)? != replacement_identity {
             continue;
         }
-        if has_explicit_registry_credentials(cargo_config, cargo_home, &name, env_vars) {
+        if has_explicit_registry_credentials(cargo_config, cargo_home, &name) {
             return Ok(Some(name));
         }
         matching_without_credentials.get_or_insert(name);
@@ -619,7 +585,7 @@ fn select_auth_registry(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{ffi::OsString, fs, sync::Mutex};
 
     use binstalk::errors::FrameExt;
     use binstalk_types::{TempDir, crate_info::SourceType};
@@ -628,18 +594,66 @@ mod tests {
     use super::*;
     use crate::args::Args;
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(OsString, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new(env_vars: &[(String, String)]) -> Self {
+            let mut saved = Vec::new();
+            for (key, value) in env::vars_os() {
+                if let Some(key_str) = key.to_str()
+                    && (key_str.starts_with("CARGO_SOURCE_")
+                        || key_str.starts_with("CARGO_REGISTRIES_")
+                        || key_str == "CARGO_REGISTRY_DEFAULT")
+                {
+                    saved.push((key.clone(), Some(value)));
+                    // SAFETY: tests are run with cargo-nextest (one process per test)
+                    // and additionally serialized under ENV_LOCK.
+                    unsafe { env::remove_var(&key) };
+                }
+            }
+            for (key, value) in env_vars {
+                let os_key = OsString::from(key);
+                if !saved.iter().any(|(existing, _)| existing == &os_key) {
+                    saved.push((os_key, env::var_os(key)));
+                }
+                // SAFETY: as above.
+                unsafe { env::set_var(key, value) };
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                // SAFETY: as above.
+                unsafe {
+                    match value {
+                        Some(value) => env::set_var(&key, value),
+                        None => env::remove_var(&key),
+                    }
+                }
+            }
+        }
+    }
+
     fn resolve_registry_with_env(
         args: &Args,
         cargo_config: &CargoConfig,
         cargo_home: &Path,
         env_vars: &[(String, String)],
     ) -> Result<RegistrySelection> {
-        super::resolve_registry_with_env(
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = EnvGuard::new(env_vars);
+        resolve_registry(
             args.index.as_ref(),
             args.registry.as_deref(),
             cargo_config,
             cargo_home,
-            env_vars,
         )
     }
 
@@ -994,7 +1008,11 @@ registry = "https://example.com/other.git"
             ),
         ];
         let mut sources = cargo_config.source.clone();
-        apply_source_environment(&mut sources, &env).unwrap();
+        {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+            let _guard = EnvGuard::new(&env);
+            apply_source_environment(&mut sources).unwrap();
+        }
         assert_eq!(
             sources["My_Mirror"].registry.as_deref(),
             Some("sparse+https://new.example.com/")

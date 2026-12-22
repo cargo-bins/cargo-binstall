@@ -28,13 +28,6 @@ pub(crate) fn normalize_registry_name(value: &str) -> String {
         .collect()
 }
 
-/// Collects the UTF-8 environment entries relevant to Cargo registry handling.
-pub(crate) fn registry_env_vars() -> Vec<(String, String)> {
-    env::vars_os()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .collect()
-}
-
 fn split_provider_string(provider: &str) -> Vec<CompactString> {
     provider
         .split_whitespace()
@@ -88,27 +81,20 @@ fn resolve_supported_provider(
     supports
 }
 
-#[cfg(test)]
 pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
-    let env_vars = registry_env_vars();
-    get_registry_env_var_from(&env_vars, name, suffix)
-}
-
-/// Finds a Cargo registry environment variable from injected process state.
-pub(crate) fn get_registry_env_var_from(
-    env_vars: &[(String, String)],
-    name: &str,
-    suffix: &str,
-) -> Option<String> {
     let normalized_name = normalize_registry_name(name);
     let suffix = format!("_{}", suffix.to_ascii_uppercase());
 
-    env_vars.iter().find_map(|(key, value)| {
+    // `vars_os`, since `vars` panics on any variable that isn't UTF-8.
+    env::vars_os().find_map(|(key, value)| {
         let registry_name = key
+            .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix(&suffix)?;
 
-        (normalize_registry_name(registry_name) == normalized_name).then(|| value.clone())
+        (normalize_registry_name(registry_name) == normalized_name)
+            .then(|| value.into_string().ok())
+            .flatten()
     })
 }
 
@@ -138,23 +124,12 @@ fn resolve_global_supported_provider<'a>(
     })
 }
 
-#[cfg(test)]
 fn resolve_registry_credential_provider(
     cargo_config: &CargoConfig,
     registry_name: Option<&str>,
 ) -> Option<SupportedRegistryCredentialProvider> {
-    resolve_registry_credential_provider_with_env(cargo_config, registry_name, &registry_env_vars())
-}
-
-fn resolve_registry_credential_provider_with_env(
-    cargo_config: &CargoConfig,
-    registry_name: Option<&str>,
-    env_vars: &[(String, String)],
-) -> Option<SupportedRegistryCredentialProvider> {
     if let Some(registry_name) = registry_name {
-        if let Some(provider) =
-            get_registry_env_var_from(env_vars, registry_name, "CREDENTIAL_PROVIDER")
-        {
+        if let Some(provider) = get_registry_env_var(registry_name, "CREDENTIAL_PROVIDER") {
             return resolve_supported_provider_name(cargo_config, &provider, &mut Vec::new());
         }
 
@@ -177,10 +152,9 @@ fn resolve_registry_credential_provider_with_env(
 fn resolve_cargo_token(
     cargo_credentials: &Credentials,
     registry_name: Option<&str>,
-    env_vars: &[(String, String)],
 ) -> Option<SecretString> {
     if let Some(registry_name) = registry_name {
-        if let Some(token) = get_registry_env_var_from(env_vars, registry_name, "TOKEN") {
+        if let Some(token) = get_registry_env_var(registry_name, "TOKEN") {
             return Some(SecretString::from_boxed_str(token.into_boxed_str()));
         }
 
@@ -267,36 +241,17 @@ fn resolve_cargo_token_from_stdout(
     Ok(buffer)
 }
 
-#[cfg(test)]
 pub(crate) fn resolve_registry_auth(
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     registry_name: Option<&str>,
     registry: &Registry,
 ) -> Option<RegistryAuth> {
-    resolve_registry_auth_with_env(
-        cargo_config,
-        cargo_home,
-        registry_name,
-        registry,
-        &registry_env_vars(),
-    )
-}
-
-/// Resolves registry authentication using injected process environment state.
-pub(crate) fn resolve_registry_auth_with_env(
-    cargo_config: &CargoConfig,
-    cargo_home: &Path,
-    registry_name: Option<&str>,
-    registry: &Registry,
-    env_vars: &[(String, String)],
-) -> Option<RegistryAuth> {
-    let provider =
-        resolve_registry_credential_provider_with_env(cargo_config, registry_name, env_vars)?;
+    let provider = resolve_registry_credential_provider(cargo_config, registry_name)?;
     let token = match provider {
         SupportedRegistryCredentialProvider::CargoToken => {
             let cargo_credentials = Credentials::load_from_home(cargo_home).ok()?;
-            resolve_cargo_token(&cargo_credentials, registry_name, env_vars)?
+            resolve_cargo_token(&cargo_credentials, registry_name)?
         }
         SupportedRegistryCredentialProvider::CargoTokenFromStdout(provider_args) => {
             resolve_cargo_token_from_stdout(&provider_args, registry_name, registry).ok()?
@@ -311,10 +266,9 @@ pub(crate) fn has_explicit_registry_credentials(
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     registry_name: &str,
-    env_vars: &[(String, String)],
 ) -> bool {
-    get_registry_env_var_from(env_vars, registry_name, "CREDENTIAL_PROVIDER").is_some()
-        || get_registry_env_var_from(env_vars, registry_name, "TOKEN").is_some()
+    get_registry_env_var(registry_name, "CREDENTIAL_PROVIDER").is_some()
+        || get_registry_env_var(registry_name, "TOKEN").is_some()
         || cargo_config
             .get_registry(registry_name)
             .and_then(|registry| registry.credential_provider.as_ref())
