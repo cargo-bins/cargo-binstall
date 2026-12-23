@@ -1,7 +1,6 @@
 name: Test install-script
 
 on:
-  merge_group:
   pull_request:
     types:
       - opened
