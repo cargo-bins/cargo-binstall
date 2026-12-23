@@ -41,15 +41,6 @@ and `candidate-repos` still resolve crates on crates.io. The rest hit crates.io 
 GitHub and may need `GITHUB_TOKEN` to avoid rate limits. `artifactory-mirror`
 needs docker and only runs in CI.
 
-## Unit tests in a sandbox, other OSes
-
-Unit tests that need the network or `ssh-keygen` fail in bare sandboxes
-(`apt-get install openssh-client`); check main fails the same way before
-calling it a regression. Windows- or macOS-only code can't run in a Linux
-sandbox: dispatch `ci.yml` on the branch (every package with e2e, all
-crates' unit tests, some Windows unit tests); for anything else push a
-temporary workflow and drop it before the PR.
-
 ## What they assert on
 
 - **Log text.** Scripts grep cargo-binstall's output (e.g. `pkg-url-hint.sh`).
@@ -61,3 +52,12 @@ temporary workflow and drop it before the PR.
   downloads, e.g. `shared-package`).
 
 Update the scripts in the same PR as the change.
+
+## Unit tests in a sandbox, other OSes
+
+Unit tests that need the network or `ssh-keygen` fail in bare sandboxes
+(`apt-get install openssh-client`); check main fails the same way before
+calling it a regression. Windows- or macOS-only code can't run in a Linux
+sandbox: dispatch `ci.yml` on the branch (every package with e2e, all
+crates' unit tests, some Windows unit tests); for anything else (e.g. unit
+tests on macOS) push a temporary workflow and drop it before the PR.

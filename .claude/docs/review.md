@@ -22,8 +22,9 @@ Review (and write) changes for, in order:
    memory one input can cost (deep paths, symlink or hard-link chains, entry
    counts, decompressed size) and try a small crafted input. Verification
    fails closed: an unreadable or malformed signature, key or revocation is
-   an error, never a skip. The only skips are the ones SIGNING.md documents
-   (unknown `algorithm` without `--only-signed`, `"if-present"` attestations).
+   an error, never a skip. Besides `--skip-signatures`, the only skips are the
+   ones SIGNING.md documents (unknown `algorithm` without `--only-signed`,
+   `"if-present"` attestations).
 
 Tests: cover the behaviour, not the implementation, and check that a new test
 fails without the change (revert or mutate it); vacuous tests slip in often.
