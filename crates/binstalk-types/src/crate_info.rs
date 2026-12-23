@@ -10,6 +10,7 @@ use url::Url;
 
 use crate::cargo_toml_binstall::PkgFmt;
 
+/// The crates.io index URL recorded for registry-sourced installs.
 pub fn cratesio_url() -> &'static Url {
     static CRATESIO: LazyLock<Url> =
         LazyLock::new(|| Url::parse("https://github.com/rust-lang/crates.io-index").unwrap());
@@ -17,13 +18,20 @@ pub fn cratesio_url() -> &'static Url {
     &CRATESIO
 }
 
+/// A crate installation record used by Binstall's post-install manifests.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CrateInfo {
+    /// Crate package name.
     pub name: CompactString,
+    /// Version requirement originally requested by the user.
     pub version_req: CompactString,
+    /// Version that is currently installed.
     pub current_version: Version,
+    /// Registry, Git, or local path that supplied the crate.
     pub source: CrateSource,
+    /// Target triple for the installed binaries.
     pub target: CompactString,
+    /// Names of the binaries installed from this crate.
     pub bins: Vec<CompactString>,
     /// How the package was found on `target`, when it came from a
     /// `pkg-url`, so that updating it can try that first.
@@ -100,16 +108,23 @@ impl hash::Hash for CrateInfo {
     }
 }
 
+/// The kind of source that supplied an installed crate.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 pub enum SourceType {
+    /// A Git repository.
     Git,
+    /// A local filesystem path.
     Path,
+    /// A Cargo registry index.
     Registry,
+    /// A sparse Cargo registry index.
     Sparse,
 }
 
+/// Sanitized source location for an installed crate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CrateSource {
+    /// Kind of source represented by [`Self::url`].
     pub source_type: SourceType,
     /// Records written by older versions may have credentials, see
     /// [`CrateSource::new`].
@@ -149,6 +164,7 @@ impl CrateSource {
         }
     }
 
+    /// Create the source record for the crates.io registry.
     pub fn cratesio_registry() -> CrateSource {
         Self {
             source_type: SourceType::Registry,
