@@ -14,13 +14,10 @@ use tar_framing::{
 };
 use tokio::io::AsyncRead;
 use winnow::{
-    ModalResult, Parser, Partial,
-    ascii::dec_uint,
+    Parser,
+    ascii::{Uint, dec_uint},
     combinator::{repeat, terminated},
-    error::ErrMode,
 };
-
-use super::CHUNK;
 
 /// A data region of a sparse file: where it is in the file, and its length.
 #[derive(Clone, Copy, Debug)]
@@ -107,7 +104,7 @@ pub(super) fn check_pax_records(state: &PaxState<'_>, position: u64) -> Result<O
 }
 
 /// Read the map at the start of the payload, of `stored` bytes, of a pax 1.0
-/// sparse file, into `buffer`, with the data that follows it in the chunks
+/// sparse file, into `buffer`, with the data that follows it in the same
 /// read: its data regions, and where in `buffer` the data starts. The
 /// regions are stored back to back after the map.
 pub(super) async fn read_sparse_map<R: AsyncRead + Unpin>(
@@ -118,45 +115,35 @@ pub(super) async fn read_sparse_map<R: AsyncRead + Unpin>(
     real_size: u64,
 ) -> Result<(Vec<Region>, usize)> {
     let invalid = |what| message!("at byte {position}: invalid GNU sparse map: {what}");
-    let mut chunk = Vec::new();
-    loop {
-        // Bounded like a pax header, which holds the map in the other formats.
-        if buffer.len() as u64 >= DEFAULT_MAX_PAX_EXTENSION_SIZE {
-            bail!(invalid("too long"));
-        }
-        if !payload.next_chunk(&mut chunk, CHUNK as usize).await? {
-            bail!(invalid("truncated"));
-        }
-        buffer.extend_from_slice(&chunk);
+    // Bounded like a pax header, which holds the map in the other formats.
+    // Leaves `buffer` empty if there is no data.
+    payload
+        .next_chunk(buffer, DEFAULT_MAX_PAX_EXTENSION_SIZE as usize)
+        .await?;
 
-        let mut input = Partial::new(&buffer[..]);
-        let regions = match sparse_map.parse_next(&mut input) {
-            Ok(regions) => regions,
-            Err(ErrMode::Incomplete(_)) => continue,
-            Err(_) => bail!(invalid("not one number a line")),
-        };
-        // It ends with NULs to the end of its block.
-        let map = buffer.len() - input.len();
-        let start = map.next_multiple_of(BLOCK_SIZE);
-        match buffer.get(map..start) {
-            Some(padding) if padding.iter().all(|&byte| byte == 0) => {}
-            Some(_) => bail!(invalid("not padded with NULs")),
-            None => bail!(invalid("truncated")),
-        }
-        check_regions(&regions, stored - start as u64, real_size).map_err(invalid)?;
-        return Ok((regions, start));
+    let mut input = &buffer[..];
+    let regions =
+        sparse_map(&mut input).map_err(|()| invalid("not one number a line, or too long"))?;
+    // It ends with NULs to the end of its block.
+    let map = buffer.len() - input.len();
+    let start = map.next_multiple_of(BLOCK_SIZE);
+    if !buffer
+        .get(map..start)
+        .is_some_and(|padding| padding.iter().all(|&byte| byte == 0))
+    {
+        bail!(invalid("not padded with NULs"));
     }
+    check_regions(&regions, stored - start as u64, real_size).map_err(invalid)?;
+    Ok((regions, start))
 }
 
 /// A pax 1.0 sparse map: decimal numbers, a line each, the number of data
 /// regions, then the offset and length of each.
-fn sparse_map(input: &mut Partial<&[u8]>) -> ModalResult<Vec<Region>> {
-    fn number(input: &mut Partial<&[u8]>) -> ModalResult<u64> {
+fn sparse_map(input: &mut &[u8]) -> Result<Vec<Region>, ()> {
+    fn number<N: Uint>(input: &mut &[u8]) -> Result<N, ()> {
         terminated(dec_uint, b'\n').parse_next(input)
     }
-    let count = number
-        .verify_map(|count| usize::try_from(count).ok())
-        .parse_next(input)?;
+    let count: usize = number(input)?;
     repeat(
         count,
         (number, number).map(|(offset, len)| Region { offset, len }),

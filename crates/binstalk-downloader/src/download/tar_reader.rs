@@ -21,7 +21,7 @@ use binstalk_types::{
 use bytes::Bytes;
 use futures_util::Stream;
 use tar_framing::{
-    BLOCK_SIZE, FrameError, FrameErrorInner, StreamPolicy, TrailingDataPolicy, UstarKind,
+    FrameError, FrameErrorInner, StreamPolicy, TrailingDataPolicy, UstarKind,
     logical::{MemberExtensions, MemberPayload, TarReader},
 };
 use tokio::io::{AsyncRead, ReadBuf};
@@ -35,9 +35,8 @@ use super::{
 mod sparse;
 use sparse::{Region, Sparse, check_pax_records, read_sparse_map};
 
-/// How much of a member's data is read at a time, whole blocks.
-const CHUNK: u64 = 1 << 16;
-const _: () = assert!(CHUNK.is_multiple_of(BLOCK_SIZE as u64));
+/// How much of a member's data is read at a time.
+const CHUNK: usize = 1 << 16;
 
 /// Read the `fmt` archive `stream` holds, handing each member to `visitor`.
 pub(super) async fn read_tar<S>(
@@ -171,14 +170,12 @@ impl<'a, 'b, R> Content<'a, 'b, R> {
         buffer: &'b mut Vec<u8>,
         start: usize,
     ) -> Self {
-        let regions = regions.into_iter();
-        let (end, hole, data) = (0, 0, 0);
         Self {
             payload,
-            regions,
-            end,
-            hole,
-            data,
+            regions: regions.into_iter(),
+            end: 0,
+            hole: 0,
+            data: 0,
             buffer,
             start,
         }
@@ -211,7 +208,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Content<'_, '_, R> {
         // A read cancelled here, which may leave `buffer` empty, keeps what it
         // read, and the buffer, for the next one.
         if this.start >= this.buffer.len() {
-            let read = ready!(pin!(this.payload.next_chunk(this.buffer, CHUNK as usize)).poll(cx))
+            let read = ready!(pin!(this.payload.next_chunk(this.buffer, CHUNK)).poll(cx))
                 .map_err(IntoIo::into_io)?;
             if !read {
                 return Poll::Ready(Err(io::Error::other("member data truncated")));
@@ -235,6 +232,7 @@ mod tests {
 
     use binstalk_types::errors::{FrameExt, IntoExn};
     use futures_util::{StreamExt, stream};
+    use tar_framing::BLOCK_SIZE;
     use tokio::io::AsyncReadExt;
 
     use crate::download::{
@@ -390,6 +388,36 @@ mod tests {
                 ("after".into(), b"hi".to_vec())
             ]
         );
+    }
+
+    /// A map longer than one read of the data, then data that takes several
+    /// more, not ready at once.
+    #[tokio::test]
+    async fn long_sparse_map_and_data_are_read() {
+        const REGIONS: usize = 12_000;
+        let map = (0..REGIONS).fold(format!("{REGIONS}\n"), |map, i| {
+            map + &format!("{}\n512\n", i * 1024 + 512)
+        });
+        let data: Vec<u8> = (0..REGIONS * 512).map(|i| (i % 251 + 1) as u8).collect();
+        let expected: Vec<u8> = data
+            .chunks(512)
+            .flat_map(|data| [&[0; 512], data].concat())
+            .collect();
+        let tar = sparse_member(&records(expected.len() as u64), &map, &data);
+
+        let chunks: Vec<_> = tar
+            .chunks(7001)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let stream = stream::iter(chunks).then(|chunk| async {
+            tokio::task::yield_now().await;
+            chunk
+        });
+        let mut members = Members::default();
+        read_tar(Box::pin(stream), TarBasedFmt::Tar, &mut members)
+            .await
+            .unwrap();
+        assert!(members.0[0].1 == expected, "not what is stored");
     }
 
     /// A sparse map longer than a pax extension may be is not read to its
