@@ -18,7 +18,7 @@ use binstalk_types::{
     errors::{IntoIo, Result, bail},
     message,
 };
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use futures_util::Stream;
 use tar_framing::{
     FrameError, FrameErrorInner, StreamPolicy, TrailingDataPolicy, UstarKind,
@@ -65,8 +65,8 @@ where
         // that does not cover it is reported as such.
         .trailing_data_policy(TrailingDataPolicy::Ignore);
     let mut tar = TarReader::new(decompress(stream, compression)).with_policy(policy);
-    // What the data of every member is read into.
-    let mut buffer = Vec::new();
+    // What the data, path and link target of every member are read into.
+    let (mut buffer, mut path, mut link) = (Vec::new(), Vec::new(), Vec::new());
 
     loop {
         let frame = match tar.next_frame().await {
@@ -85,11 +85,13 @@ where
             frame.header.kind,
             frame.header.effective_size,
         );
-        let path = frame.effective_path()?.to_vec();
-        let link = match kind {
-            UstarKind::HardLink | UstarKind::SymbolicLink => frame.effective_link_path()?.to_vec(),
-            _ => Vec::new(),
-        };
+        // Copied, as they borrow `frame`, which gives up its payload below.
+        path.clear();
+        path.extend_from_slice(frame.effective_path()?);
+        link.clear();
+        if matches!(kind, UstarKind::HardLink | UstarKind::SymbolicLink) {
+            link.extend_from_slice(frame.effective_link_path()?);
+        }
         let sparse = match &frame.extensions {
             MemberExtensions::Pax(state) => check_pax_records(state, position)?,
             MemberExtensions::Gnu { .. } => None,
@@ -97,39 +99,40 @@ where
         let mut payload = frame.payload;
 
         buffer.clear();
-        let (path, regions, start) = match sparse {
+        let (regions, start) = match &sparse {
             None => (
-                path,
                 vec![Region {
                     offset: 0,
                     len: stored,
                 }],
                 0,
             ),
-            Some(Sparse { real_size, name }) => {
+            Some(Sparse { real_size, .. }) => {
                 if !matches!(kind, UstarKind::Regular | UstarKind::Contiguous) {
                     bail!(message!(
                         "at byte {position}: a GNU sparse member that is not a file"
                     ));
                 }
-                let (regions, start) =
-                    read_sparse_map(&mut payload, &mut buffer, position, stored, real_size).await?;
-                (name.map_or(path, |name| name.to_vec()), regions, start)
+                read_sparse_map(&mut payload, &mut buffer, position, stored, *real_size).await?
             }
+        };
+        let path = match sparse.as_ref().and_then(|sparse| sparse.name.as_deref()) {
+            Some(name) => name,
+            None => &path,
         };
 
         let to_path = |bytes, field| {
             path_from_bytes(bytes)
                 .ok_or_else(|| message!("at byte {position}: the {field} of a member is not UTF-8"))
         };
-        let (path, link) = (to_path(path, "path")?, to_path(link, "link target")?);
+        let (path, link) = (to_path(path, "path")?, to_path(&link, "link target")?);
         let kind = match kind {
             // `Contiguous` is an implementation-defined "high-performance"
             // file.
             UstarKind::Regular | UstarKind::Contiguous => EntryKind::Regular,
             UstarKind::Directory => EntryKind::Directory,
-            UstarKind::SymbolicLink => EntryKind::Symlink(&link),
-            UstarKind::HardLink => EntryKind::HardLink(&link),
+            UstarKind::SymbolicLink => EntryKind::Symlink(link),
+            UstarKind::HardLink => EntryKind::HardLink(link),
             UstarKind::CharacterDevice | UstarKind::BlockDevice | UstarKind::Fifo => {
                 EntryKind::Other
             }
@@ -139,7 +142,7 @@ where
         // read, so a sparse member's holes are never expanded.
         visitor
             .visit(&mut ArchiveEntry {
-                path: &path,
+                path,
                 kind,
                 content: &mut Content::new(payload, regions, &mut buffer, start),
             })
@@ -147,8 +150,9 @@ where
     }
 }
 
-/// The content of a member: its data `regions`, stored back to back, with
-/// zeros in the holes between them.
+/// The content of a member. Its data is stored back to back: each of its
+/// `regions` says where in the file the next of it goes, and the rest of the
+/// file, the holes, is zeros.
 struct Content<'a, 'b, R> {
     payload: MemberPayload<'a, R>,
     regions: std::vec::IntoIter<Region>,
@@ -200,8 +204,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Content<'_, '_, R> {
 
         if this.hole > 0 {
             let len = this.hole.min(out.remaining() as u64) as usize;
-            out.initialize_unfilled_to(len).fill(0);
-            out.advance(len);
+            out.put_bytes(0, len);
             this.hole -= len as u64;
             return Poll::Ready(Ok(()));
         }
@@ -418,6 +421,84 @@ mod tests {
             .await
             .unwrap();
         assert!(members.0[0].1 == expected, "not what is stored");
+    }
+
+    /// A map that ends its block, so with no NULs after it.
+    #[tokio::test]
+    async fn sparse_map_ending_its_block_is_read() {
+        let (count, step) = (48, 7168);
+        let map = (0..count).fold(format!("{count}\n"), |map, i| {
+            map + &format!("{}\n512\n", i * step)
+        });
+        assert_eq!(map.len(), BLOCK_SIZE);
+        let data: Vec<u8> = (0..count * 512).map(|i| (i % 251 + 1) as u8).collect();
+        let mut expected = vec![0; (count - 1) * step + 512];
+        for (i, data) in data.chunks(512).enumerate() {
+            expected[i * step..][..512].copy_from_slice(data);
+        }
+
+        let tar = sparse_member(&records(expected.len() as u64), &map, &data);
+        let members = read(tar).await.unwrap();
+        assert!(members[0].1 == expected, "not what is stored");
+    }
+
+    /// Members a visitor leaves partly read, even in the middle of a read
+    /// that is not ready yet, are skipped.
+    #[tokio::test]
+    async fn members_left_mid_read_are_skipped() {
+        struct LeaveEarly(Vec<(PathBuf, Vec<u8>)>);
+
+        #[async_trait::async_trait]
+        impl ArchiveVisitor for LeaveEarly {
+            async fn visit(&mut self, entry: &mut ArchiveEntry<'_>) -> Result<()> {
+                let mut content = Vec::new();
+                if entry.path == Path::new("after") {
+                    entry.content.read_to_end(&mut content).await.into_exn()?;
+                } else {
+                    // Read up to a read that is not ready: the data read
+                    // along with the map is done by then.
+                    let mut buf = [0; 100];
+                    while futures_util::poll!(pin!(entry.content.read(&mut buf))).is_ready() {
+                        content.extend_from_slice(&buf);
+                    }
+                }
+                self.0.push((entry.path.to_owned(), content));
+                Ok(())
+            }
+        }
+
+        let size = 600_000;
+        let (records, map, data) = (
+            records(size),
+            format!("1\n0\n{size}\n"),
+            vec![7; size as usize],
+        );
+        let tar = sparse_members(&[(&records, &map, &data), (&records, &map, &data)]);
+        let chunks: Vec<_> = tar
+            .chunks(1000)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let stream = stream::iter(chunks).then(|chunk| async {
+            tokio::task::yield_now().await;
+            chunk
+        });
+        let mut visitor = LeaveEarly(Vec::new());
+        read_tar(Box::pin(stream), TarBasedFmt::Tar, &mut visitor)
+            .await
+            .unwrap();
+        let paths: Vec<_> = visitor.0.iter().map(|(path, _)| path.as_path()).collect();
+        assert_eq!(paths, ["sparse", "sparse", "after"].map(Path::new));
+        assert!(
+            visitor.0[0].1.len() > 200_000,
+            "stopped before the data read with the map"
+        );
+        assert!(
+            visitor.0[..2]
+                .iter()
+                .all(|(_, content)| content.iter().all(|&byte| byte == 7))
+                && visitor.0[2].1 == b"hi",
+            "not what is stored"
+        );
     }
 
     /// A sparse map longer than a pax extension may be is not read to its

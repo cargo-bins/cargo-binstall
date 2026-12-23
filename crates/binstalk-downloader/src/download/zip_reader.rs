@@ -159,12 +159,12 @@ pub(super) async fn read_zip(
                     content: &mut io::Cursor::new(data),
                 })
                 .await?;
-        } else if let Some(target) = path_from_bytes(data) {
+        } else if let Some(target) = path_from_bytes(&data) {
             // A symlink's content is its target.
             visitor
                 .visit(&mut ArchiveEntry {
                     path,
-                    kind: EntryKind::Symlink(&target),
+                    kind: EntryKind::Symlink(target),
                     content: &mut tokio::io::empty(),
                 })
                 .await?;

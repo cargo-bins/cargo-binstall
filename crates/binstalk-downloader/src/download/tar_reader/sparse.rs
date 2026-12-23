@@ -19,7 +19,8 @@ use winnow::{
     combinator::{repeat, terminated},
 };
 
-/// A data region of a sparse file: where it is in the file, and its length.
+/// A data region of a sparse file: where in the file the next of its data
+/// goes, and how much. What no region covers is zeros.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Region {
     pub(super) offset: u64,
@@ -161,26 +162,23 @@ fn check_regions(regions: &[Region], stored: u64, real_size: u64) -> Result<(), 
     if real_size > i64::MAX as u64 {
         return Err("file size larger than the largest signed 64-bit number");
     }
-    let (mut end, mut total, mut partial_block) = (0, 0, false);
-    for region in regions {
-        if region.len > 0 {
-            if partial_block {
-                return Err("a data region follows one that ends within a block");
-            }
-            partial_block = region.len % BLOCK_SIZE as u64 != 0;
-        }
+    let mut with_data = regions.iter().filter(|region| region.len > 0);
+    with_data.next_back();
+    if with_data.any(|region| region.len % BLOCK_SIZE as u64 != 0) {
+        return Err("a data region before the last ends within a block");
+    }
+    let end = regions.iter().try_fold(0, |end, region| {
         if region.offset < end {
             return Err("data regions out of order or overlapping");
         }
-        end = region
+        region
             .offset
             .checked_add(region.len)
             .filter(|&end| end <= real_size)
-            .ok_or("a data region past the end of the file")?;
-        // Can't overflow: the regions are within `real_size`, and apart.
-        total += region.len;
-    }
-    if total != stored {
+            .ok_or("a data region past the end of the file")
+    })?;
+    // Can't overflow: the regions are within `real_size`, and apart.
+    if regions.iter().map(|region| region.len).sum::<u64>() != stored {
         Err("data regions not the data stored")
     } else if end != real_size {
         Err("the last data region does not end the file")

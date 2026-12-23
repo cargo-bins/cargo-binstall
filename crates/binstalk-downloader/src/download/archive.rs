@@ -1,10 +1,7 @@
 //! The one API tar and zip archives are both read through: an
 //! [`ArchiveVisitor`] is handed each [`ArchiveEntry`].
 
-use std::{
-    path::{Path, PathBuf},
-    pin::Pin,
-};
+use std::{path::Path, pin::Pin};
 
 use binstalk_types::errors::{IntoExn, IntoIo, Result};
 use futures_util::TryStreamExt;
@@ -110,15 +107,15 @@ pub(super) fn visit<'a>(
 }
 
 #[cfg(unix)]
-pub(super) fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+pub(super) fn path_from_bytes(bytes: &[u8]) -> Option<&Path> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-    Some(OsString::from_vec(bytes).into())
+    Some(Path::new(OsStr::from_bytes(bytes)))
 }
 
 #[cfg(not(unix))]
-pub(super) fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
-    String::from_utf8(bytes).ok().map(PathBuf::from)
+pub(super) fn path_from_bytes(bytes: &[u8]) -> Option<&Path> {
+    std::str::from_utf8(bytes).ok().map(Path::new)
 }
 
 #[cfg(test)]
