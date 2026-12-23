@@ -35,7 +35,6 @@ pub use dns_resolver::{DnsResolver, HickoryDnsError, is_hickory_dns_error};
 
 mod client_builder;
 pub use client_builder::ClientBuilder;
-use client_builder::ConnectionSettings;
 
 mod mirror;
 use mirror::Mirrors;
@@ -182,8 +181,6 @@ struct Inner {
     mirrors: Mirrors,
     unpack_limit: UnpackLimit,
     max_retries: u32,
-    #[cfg_attr(not(feature = "blocking"), allow(dead_code))]
-    connection: ConnectionSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -285,7 +282,7 @@ impl Client {
         {
             builder = builder
                 .min_tls_version(min_tls.into())
-                .tls_certs_merge(certificates.iter().map(|cert| cert.reqwest.clone()));
+                .tls_certs_merge(certificates.into_iter().map(|cert| cert.reqwest));
         }
 
         #[cfg(all(reqwest_unstable, feature = "http3"))]
@@ -293,10 +290,7 @@ impl Client {
             builder = builder.http3_congestion_bbr().tls_early_data(true);
         }
 
-        let mut builder = ClientBuilder::from(builder);
-        builder.connection.min_tls = Some(min_tls);
-        builder.connection.certificates = certificates;
-        builder
+        builder.into()
     }
 
     /// Construct a custom client from a [`ClientBuilder`], or a
@@ -317,7 +311,6 @@ impl Client {
             mirrors,
             unpack_limit,
             max_retries,
-            connection,
         }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
@@ -334,50 +327,7 @@ impl Client {
             mirrors: mirrors.into(),
             unpack_limit,
             max_retries,
-            connection,
         })))
-    }
-
-    /// Give a blocking client the proxy, timeout, root certificates and
-    /// minimum TLS version of this one, for a library that makes its own
-    /// client.
-    ///
-    /// Only what [`Client::default_builder`] and the methods of
-    /// [`ClientBuilder`] set is included, not what was set on a
-    /// [`reqwest::ClientBuilder`], e.g. with [`ClientBuilder::map`].
-    #[cfg(feature = "blocking")]
-    pub fn configure_blocking(
-        &self,
-        mut builder: reqwest::blocking::ClientBuilder,
-    ) -> reqwest::blocking::ClientBuilder {
-        let ConnectionSettings {
-            proxy,
-            timeout,
-            min_tls,
-            certificates,
-        } = &self.0.connection;
-        if let Some(proxy) = proxy {
-            builder = builder.proxy(proxy.clone());
-        }
-        if let Some(timeout) = *timeout {
-            // `connect_timeout(None)` would keep the one `builder` has.
-            let (connect, read) = if timeout.is_zero() {
-                (Duration::MAX, None)
-            } else {
-                (timeout, Some(timeout))
-            };
-            // A blocking client applies `timeout` to each read, not to all of
-            // the response.
-            builder = builder.connect_timeout(connect).timeout(read);
-        }
-        #[cfg(feature = "__tls")]
-        {
-            if let Some(min_tls) = *min_tls {
-                builder = builder.min_tls_version(min_tls.into());
-            }
-            builder = builder.tls_certs_merge(certificates.iter().map(|cert| cert.reqwest.clone()));
-        }
-        builder
     }
 
     /// The limit set by [`ClientBuilder::unpack_limit`].
@@ -511,16 +461,18 @@ impl Client {
     }
 
     /// * `request` - `Request::try_clone` must always return `Some`.
+    /// * `use_mirrors` - see [`RequestBuilder::without_mirrors`].
     fn send_request<'a>(
         &'a self,
         request: &'a Request,
+        use_mirrors: bool,
         error_for_status: bool,
     ) -> impl Future<Output = Result<Response>> + 'a {
         debug!("Downloading from: '{}'", request.url());
 
         self.0
             .mirrors
-            .send(request, |to_send| {
+            .send(request, use_mirrors, |to_send| {
                 self.send_request_inner(to_send)
                     .map_err(|err| err.raise_http(request.method(), request.url()))
             })
@@ -543,7 +495,7 @@ impl Client {
         get_after_404: bool,
     ) -> Result<Response> {
         let mut request = Request::new(Method::HEAD, url);
-        let res = self.send_request(&request, error_for_status).await;
+        let res = self.send_request(&request, true, error_for_status).await;
 
         let is_retryable = |status| match status {
             StatusCode::NOT_FOUND => get_after_404,
@@ -565,7 +517,7 @@ impl Client {
 
         info!("HEAD on {} is not allowed, fallback to GET", request.url());
         *request.method_mut() = Method::GET;
-        self.send_request(&request, error_for_status).await
+        self.send_request(&request, true, error_for_status).await
     }
 
     /// Check if remote exists using `Method::GET`.
@@ -620,6 +572,7 @@ impl Client {
         RequestBuilder {
             client: self.clone(),
             inner: self.0.client.request(method, url),
+            use_mirrors: true,
         }
     }
 
@@ -732,37 +685,6 @@ mod tests {
 
     fn epoch(secs: u64) -> Duration {
         Duration::from_secs(secs)
-    }
-
-    #[cfg(feature = "blocking")]
-    #[tokio::test]
-    async fn zero_turns_off_the_timeout_of_a_blocking_client() {
-        let server = TestServer::bind().await;
-        let url = server.url("/");
-        let served = server.serve([empty_response("200 OK")]);
-        let builder = Client::default_builder(
-            "cargo-binstall-test",
-            None,
-            true,
-            DnsResolver::default(),
-            &mut std::iter::empty(),
-        )
-        .timeout(Duration::ZERO);
-        let client = Client::from_builder(builder, NonZeroU16::MIN, NonZeroU64::MIN).unwrap();
-
-        tokio::task::spawn_blocking(move || {
-            let builder = reqwest::blocking::Client::builder().timeout(Duration::from_nanos(1));
-            client
-                .configure_blocking(builder)
-                .build()
-                .unwrap()
-                .get(url)
-                .send()
-                .unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(served.requests().await.len(), 1);
     }
 
     /// A client allowing plaintext HTTP, with `mirrors`.
@@ -977,6 +899,20 @@ mod tests {
             heads[0]
         );
         assert!(!heads.iter().any(|head| head.contains("gh-token")));
+    }
+
+    #[tokio::test]
+    async fn without_mirrors_asks_the_host_itself() {
+        let server = TestServer::bind().await;
+        let prefix = server.url("/");
+        let url = server.url("/repo");
+        let server = server.serve([empty_response("200 OK")]);
+
+        let client =
+            test_client_with_mirrors([format!("{prefix}=http://mirror.invalid/").parse().unwrap()]);
+        assert!(client.is_mirrored(&url));
+        client.get(url).without_mirrors().send(true).await.unwrap();
+        assert_eq!(server.requests().await.len(), 1);
     }
 
     /// A 401 from a mirror is an error, not a missing file, and isn't asked

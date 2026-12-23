@@ -378,11 +378,16 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                use crate::helpers::git::{GitCancellationToken, Repository as GitRepository};
+                use crate::{
+                    helpers::git::{GitCancellationToken, Repository as GitRepository},
+                    registry::GitHttpClient,
+                };
 
                 let cancellation_token = GitCancellationToken::default();
                 // Cancel git operation if the future is cancelled (dropped).
                 let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+
+                let http_client = Arc::new(GitHttpClient::new(client));
 
                 let (ret, commit_hash) = spawn_blocking({
                     let git_url = git_url.clone();
@@ -394,7 +399,7 @@ impl PackageInfo {
                             git_url,
                             dir.as_ref(),
                             reference.as_borrowed(),
-                            Some(Arc::new(move |builder| client.configure_blocking(builder))),
+                            Some(http_client),
                             Some(cancellation_token),
                         )
                         .or_raise_err(Exit::Git)?;

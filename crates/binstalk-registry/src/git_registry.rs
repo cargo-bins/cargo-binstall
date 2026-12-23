@@ -20,14 +20,14 @@ use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
-use simple_git::{ConfigureHttpClient, GitCancellationToken, GitUrl, Repository};
+use simple_git::{GitCancellationToken, GitUrl, HttpClient, Repository};
 use tokio::task::spawn_blocking;
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, crate_prefix_components, not_found,
-    publish_age::publish_cutoff, render_dl_template,
+    GitHttpClient, MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig,
+    crate_prefix_components, not_found, publish_age::publish_cutoff, render_dl_template,
 };
 
 /// Where the index is read from.
@@ -54,7 +54,7 @@ struct GitIndex {
 /// Where a git index is fetched from, and how.
 struct Remote {
     url: GitUrl,
-    configure_http: Option<ConfigureHttpClient>,
+    http_client: Option<Arc<dyn HttpClient>>,
     cancellation_token: GitCancellationToken,
 }
 
@@ -64,7 +64,7 @@ impl Remote {
         repo.fetch_head(
             self.url.clone(),
             shallow,
-            self.configure_http.clone(),
+            self.http_client.clone(),
             Some(self.cancellation_token.clone()),
         )
         .or_raise_simple_msg("Failed to fetch git repository")
@@ -520,10 +520,7 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
-        let configure_http: ConfigureHttpClient = Arc::new({
-            let client = client.clone();
-            move |builder| client.configure_blocking(builder)
-        });
+        let http_client = Arc::new(GitHttpClient::new(client.clone()));
 
         let cancellation_token = GitCancellationToken::default();
         // Cancel git operation if the future is cancelled (dropped).
@@ -534,7 +531,7 @@ impl GitRegistry {
                 GitIndex::new(
                     &Remote {
                         url: this.0.url.clone(),
-                        configure_http: Some(configure_http),
+                        http_client: Some(http_client),
                         cancellation_token,
                     },
                     this.0.cargo_url.as_ref(),
@@ -588,10 +585,7 @@ impl GitRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        num::{NonZeroU16, NonZeroU64},
-        time::Instant,
-    };
+    use std::num::{NonZeroU16, NonZeroU64};
 
     use binstalk_downloader::{
         remote::ClientBuilder,
@@ -604,7 +598,7 @@ mod tests {
     fn local_remote(url: GitUrl) -> Remote {
         Remote {
             url,
-            configure_http: None,
+            http_client: None,
             cancellation_token: GitCancellationToken::default(),
         }
     }
@@ -615,7 +609,7 @@ mod tests {
         let builder = Client::default_builder(
             "cargo-binstall-test",
             None,
-            false,
+            true,
             Default::default(),
             &mut std::iter::empty(),
         );
@@ -646,19 +640,23 @@ mod tests {
         );
     }
 
+    /// A mirror may not speak the protocol of git.
     #[tokio::test(flavor = "multi_thread")]
-    async fn fetches_with_the_timeout_of_the_client() {
-        // Connecting to it works, but it never answers.
+    async fn ignores_the_mirrors_of_the_client() {
         let server = TestServer::bind().await;
-        let start = Instant::now();
+        let url = server.url("/git");
+        let requests = server.serve([empty_response("404 Not Found")]);
 
-        fail_to_fetch(server.url("/git").as_str(), |builder| {
-            builder.timeout(Duration::from_millis(100))
+        fail_to_fetch(url.as_str(), |builder| {
+            builder.mirrors([format!("{url}=http://mirror.invalid/").parse().unwrap()])
         })
         .await;
 
-        // The default of a blocking client is 30 s.
-        assert!(start.elapsed() < Duration::from_secs(20));
+        let requests = requests.requests().await;
+        assert!(
+            requests[0].starts_with("GET /git/info/refs?"),
+            "{requests:?}"
+        );
     }
 
     /// cargo names its index directory after the URL with its credentials,

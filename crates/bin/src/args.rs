@@ -541,8 +541,8 @@ pub struct Args {
     /// Allow plaintext HTTP requests to remote endpoints.
     ///
     /// The default is to only allow HTTPS, rejecting any plaintext HTTP url. This option relaxes
-    /// that so registries and download urls served over plain HTTP can be used, which is handy for
-    /// talking to a local registry during testing.
+    /// that so registries, git repositories and download urls served over plain HTTP can be used,
+    /// which is handy for talking to a local registry during testing.
     ///
     /// Note that this is insecure and not recommended outside of testing.
     #[clap(help_heading = "Options", long)]

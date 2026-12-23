@@ -234,7 +234,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
 * `--allow-insecure-http` — Allow plaintext HTTP requests to remote endpoints.
 
-   The default is to only allow HTTPS, rejecting any plaintext HTTP url. This option relaxes that so registries and download urls served over plain HTTP can be used, which is handy for talking to a local registry during testing.
+   The default is to only allow HTTPS, rejecting any plaintext HTTP url. This option relaxes that so registries, git repositories and download urls served over plain HTTP can be used, which is handy for talking to a local registry during testing.
 
    Note that this is insecure and not recommended outside of testing.
 * `--dns <RESOLVER>` — Select the DNS resolver used for all network requests.

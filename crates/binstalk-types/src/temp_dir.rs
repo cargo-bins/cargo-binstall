@@ -17,8 +17,7 @@ use tokio::runtime::Handle;
 /// Dropped on a tokio runtime, it is removed on the runtime's blocking pool:
 /// removing a tree of files is blocking I/O, and can take a while for a
 /// large one. The runtime waits for its blocking tasks when it shuts down,
-/// so it is still removed before the process exits, unless the runtime is shut
-/// down with a timeout.
+/// so it is still removed before the process exits.
 ///
 /// One made with [`TempDir::with_prefix_in_temp_dir`] holds on to the one it
 /// is in, so that one is only removed after it.
