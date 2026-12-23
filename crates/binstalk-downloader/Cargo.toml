@@ -140,6 +140,9 @@ cross-lang-fat-lto = ["zstd/fat-lto"]
 
 json = ["serde", "serde_json"]
 
+# `Client::configure_blocking`
+blocking = ["reqwest/blocking"]
+
 # A local HTTP server for the tests of this crate and the ones using it, in
 # `binstalk_downloader::test_server`. Not for use outside of tests.
 __test-server = ["tokio/net", "tokio/io-util"]

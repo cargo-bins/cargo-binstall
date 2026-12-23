@@ -35,6 +35,7 @@ pub use dns_resolver::{DnsResolver, HickoryDnsError, is_hickory_dns_error};
 
 mod client_builder;
 pub use client_builder::ClientBuilder;
+use client_builder::ConnectionSettings;
 
 mod mirror;
 use mirror::Mirrors;
@@ -181,6 +182,8 @@ struct Inner {
     mirrors: Mirrors,
     unpack_limit: UnpackLimit,
     max_retries: u32,
+    #[cfg_attr(not(feature = "blocking"), allow(dead_code))]
+    connection: ConnectionSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -282,7 +285,7 @@ impl Client {
         {
             builder = builder
                 .min_tls_version(min_tls.into())
-                .tls_certs_merge(certificates.into_iter().map(|cert| cert.reqwest));
+                .tls_certs_merge(certificates.iter().map(|cert| cert.reqwest.clone()));
         }
 
         #[cfg(all(reqwest_unstable, feature = "http3"))]
@@ -290,7 +293,10 @@ impl Client {
             builder = builder.http3_congestion_bbr().tls_early_data(true);
         }
 
-        builder.into()
+        let mut builder = ClientBuilder::from(builder);
+        builder.connection.min_tls = Some(min_tls);
+        builder.connection.certificates = certificates;
+        builder
     }
 
     /// Construct a custom client from a [`ClientBuilder`], or a
@@ -311,6 +317,7 @@ impl Client {
             mirrors,
             unpack_limit,
             max_retries,
+            connection,
         }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
@@ -327,7 +334,35 @@ impl Client {
             mirrors: mirrors.into(),
             unpack_limit,
             max_retries,
+            connection,
         })))
+    }
+
+    /// Give a blocking client the proxy, root certificates and minimum TLS
+    /// version of this one, for a library that makes its own client.
+    ///
+    /// Settings made with [`ClientBuilder::map`] are not included.
+    #[cfg(feature = "blocking")]
+    pub fn configure_blocking(
+        &self,
+        mut builder: reqwest::blocking::ClientBuilder,
+    ) -> reqwest::blocking::ClientBuilder {
+        let ConnectionSettings {
+            proxy,
+            min_tls,
+            certificates,
+        } = &self.0.connection;
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(proxy.clone());
+        }
+        #[cfg(feature = "__tls")]
+        {
+            if let Some(min_tls) = *min_tls {
+                builder = builder.min_tls_version(min_tls.into());
+            }
+            builder = builder.tls_certs_merge(certificates.iter().map(|cert| cert.reqwest.clone()));
+        }
+        builder
     }
 
     /// The limit set by [`ClientBuilder::unpack_limit`].

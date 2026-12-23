@@ -20,7 +20,7 @@ use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
-use simple_git::{GitCancellationToken, GitUrl, Repository};
+use simple_git::{ConfigureHttpClient, GitCancellationToken, GitUrl, Repository};
 use tokio::task::spawn_blocking;
 use tracing::{debug, info, instrument, warn};
 use url::Url;
@@ -59,13 +59,20 @@ impl GitIndex {
         url: GitUrl,
         cargo_url: Option<&Url>,
         cargo_home: Option<&Path>,
+        configure_http: &ConfigureHttpClient,
         cancellation_token: GitCancellationToken,
     ) -> Result<Self> {
         if let Some(repo) = cargo_url.and_then(open_local) {
             return Self::with_repo(&url, IndexDir::Local, repo);
         }
 
-        Self::cloned(url, cargo_url, cargo_home, cancellation_token)
+        Self::cloned(
+            url,
+            cargo_url,
+            cargo_home,
+            configure_http,
+            cancellation_token,
+        )
     }
 
     /// WARNING: This is a blocking operation.
@@ -73,10 +80,17 @@ impl GitIndex {
         url: GitUrl,
         cargo_url: Option<&Url>,
         cargo_home: Option<&Path>,
+        configure_http: &ConfigureHttpClient,
         cancellation_token: GitCancellationToken,
     ) -> Result<Self> {
         let shared = cargo_home.and_then(|cargo_home| {
-            match open_cargo_clone(&url, cargo_url, cargo_home, cancellation_token.clone()) {
+            match open_cargo_clone(
+                &url,
+                cargo_url,
+                cargo_home,
+                configure_http,
+                cancellation_token.clone(),
+            ) {
                 Ok(repo) => repo.map(|repo| {
                     let dir = IndexDir::Cargo {
                         cargo_home: cargo_home.to_owned(),
@@ -95,7 +109,7 @@ impl GitIndex {
         });
         let (dir, repo) = match shared {
             Some(shared) => shared,
-            None => clone_to_tempdir(&url, cancellation_token)?,
+            None => clone_to_tempdir(&url, configure_http, cancellation_token)?,
         };
 
         Self::with_repo(&url, dir, repo)
@@ -160,13 +174,19 @@ fn open_local(url: &Url) -> Option<Repository> {
 /// WARNING: This is a blocking operation.
 fn clone_to_tempdir(
     url: &GitUrl,
+    configure_http: &ConfigureHttpClient,
     cancellation_token: GitCancellationToken,
 ) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
     let repo = Repository::init(tempdir.path())
         .or_raise_simple_msg("Failed to shallow clone git repository")?;
-    repo.fetch_head(url.clone(), true, Some(cancellation_token))
-        .or_raise_simple_msg("Failed to shallow clone git repository")?;
+    repo.fetch_head(
+        url.clone(),
+        true,
+        Some(configure_http.clone()),
+        Some(cancellation_token),
+    )
+    .or_raise_simple_msg("Failed to shallow clone git repository")?;
 
     Ok((IndexDir::Temp(tempdir), repo))
 }
@@ -187,6 +207,7 @@ fn open_cargo_clone(
     url: &GitUrl,
     cargo_url: Option<&Url>,
     cargo_home: &Path,
+    configure_http: &ConfigureHttpClient,
     cancellation_token: GitCancellationToken,
 ) -> Result<Option<Repository>> {
     let Some(name) = cargo_url.and_then(|cargo_url| cargo_index_dir_name(cargo_url.clone())) else {
@@ -199,7 +220,7 @@ fn open_cargo_clone(
 
     let full = index_root.join(&*name);
     if full.exists() {
-        match fetch_existing(url, &full, cancellation_token.clone()) {
+        match fetch_existing(url, &full, configure_http, cancellation_token.clone()) {
             Ok(repo) => return Ok(Some(repo)),
             // It is cargo's to repair, a full clone is too expensive for us.
             Err(err) => warn!(
@@ -218,7 +239,7 @@ fn open_cargo_clone(
                 shallow.display()
             );
         } else {
-            match fetch_existing(url, &shallow, cancellation_token.clone()) {
+            match fetch_existing(url, &shallow, configure_http, cancellation_token.clone()) {
                 Ok(repo) => return Ok(Some(repo)),
                 Err(err) => warn!(
                     "Failed to update shallow clone of git index {url} in {}: {}, cloning it again",
@@ -235,8 +256,13 @@ fn open_cargo_clone(
     fs::create_dir_all(&shallow)?;
     let repo =
         Repository::init(&shallow).or_raise_simple_msg("Failed to shallow clone git repository")?;
-    repo.fetch_head(url.clone(), true, Some(cancellation_token))
-        .or_raise_simple_msg("Failed to shallow clone git repository")?;
+    repo.fetch_head(
+        url.clone(),
+        true,
+        Some(configure_http.clone()),
+        Some(cancellation_token),
+    )
+    .or_raise_simple_msg("Failed to shallow clone git repository")?;
 
     Ok(Some(repo))
 }
@@ -247,12 +273,18 @@ fn open_cargo_clone(
 fn fetch_existing(
     url: &GitUrl,
     path: &Path,
+    configure_http: &ConfigureHttpClient,
     cancellation_token: GitCancellationToken,
 ) -> Result<Repository> {
     let repo = Repository::open(path)?;
     let shallow = repo.is_shallow()?;
     if repo
-        .fetch_head(url.clone(), shallow, Some(cancellation_token))
+        .fetch_head(
+            url.clone(),
+            shallow,
+            Some(configure_http.clone()),
+            Some(cancellation_token),
+        )
         .or_raise_simple_msg("Failed to fetch git repository")?
     {
         maybe_gc(&repo);
@@ -521,6 +553,11 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
+        let configure_http: ConfigureHttpClient = Arc::new({
+            let client = client.clone();
+            move |builder| client.configure_blocking(builder)
+        });
+
         let cancellation_token = GitCancellationToken::default();
         // Cancel git operation if the future is cancelled (dropped).
         let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
@@ -531,6 +568,7 @@ impl GitRegistry {
                     this.0.url.clone(),
                     this.0.cargo_url.as_ref(),
                     this.0.cargo_home.as_deref(),
+                    &configure_http,
                     cancellation_token,
                 )
             })?;
@@ -581,7 +619,47 @@ impl GitRegistry {
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU16, NonZeroU64};
+
+    use binstalk_downloader::test_server::{TestServer, empty_response};
+
     use super::*;
+
+    /// For a local upstream, which needs no HTTP client.
+    fn keep_http() -> ConfigureHttpClient {
+        Arc::new(|builder| builder)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetches_through_the_proxy_of_the_client() {
+        let server = TestServer::bind().await;
+        let client = Client::from_builder(
+            Client::default_builder(
+                "cargo-binstall-test",
+                None,
+                false,
+                Default::default(),
+                &mut std::iter::empty(),
+            )
+            .cargo_http_proxy(&server.addr().to_string())
+            .unwrap(),
+            NonZeroU16::MIN,
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+        let proxy = server.serve([empty_response("404 Not Found")]);
+
+        GitRegistry::new("http://index.invalid/git".parse().unwrap())
+            .find_crate_matched(client, None, "foo", &VersionReq::STAR, None)
+            .await
+            .unwrap_err();
+
+        let requests = proxy.requests().await;
+        assert!(
+            requests[0].starts_with("GET http://index.invalid/git/info/refs?"),
+            "{requests:?}"
+        );
+    }
 
     /// cargo names its index directory after the URL with its credentials,
     /// while `GitUrl`'s `Display` hides them.
@@ -645,9 +723,14 @@ mod tests {
         let (url, cargo_url) = (upstream.url.clone(), upstream.cargo_url.clone());
         let cargo_home = cargo_home.to_owned();
         spawn_blocking(move || {
-            let index =
-                GitIndex::cloned(url, Some(&cargo_url), Some(&cargo_home), Default::default())
-                    .unwrap();
+            let index = GitIndex::cloned(
+                url,
+                Some(&cargo_url),
+                Some(&cargo_home),
+                &keep_http(),
+                Default::default(),
+            )
+            .unwrap();
             assert!(matches!(index.dir, IndexDir::Cargo { .. }));
             assert_eq!(index.config.dl, "https://example.com");
             let _lock = index.dir.lock().unwrap();
@@ -744,6 +827,7 @@ mod tests {
                             registry.0.url.clone(),
                             registry.0.cargo_url.as_ref(),
                             registry.0.cargo_home.as_deref(),
+                            &keep_http(),
                             Default::default(),
                         )
                     })

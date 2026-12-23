@@ -136,3 +136,11 @@ with HttpsServer(serve_dir, routes) as server:
     )
     assert_resumed("stalled.tar")
     assert len(requests_for("stalled.tar")) == 2
+
+    # A git index is fetched with the same root certificates: the server isn't
+    # a git one, so this fails, but only once it got the request.
+    exit_code = binstall(
+        "--no-confirm", "--index", f"{server.url}/git-index", "signing-test", check=False
+    ).returncode
+    assert exit_code != 0
+    assert len(server.requests("/git-index/info/refs")) >= 1

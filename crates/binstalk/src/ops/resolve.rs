@@ -394,6 +394,7 @@ impl PackageInfo {
                             git_url,
                             dir.as_ref(),
                             reference.as_borrowed(),
+                            Some(Arc::new(move |builder| client.configure_blocking(builder))),
                             Some(cancellation_token),
                         )
                         .or_raise_err(Exit::Git)?;

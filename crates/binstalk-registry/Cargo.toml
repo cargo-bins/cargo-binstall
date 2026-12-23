@@ -45,10 +45,16 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml = { version = "1.0.0", default-features = false, features = ["std", "serde", "parse", "display"] }
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
     "rustls",
+    "__test-server",
 ] }
 
 [features]
-git = ["simple-git", "fs-lock", "rustc-stable-hash"]
+git = [
+    "simple-git",
+    "fs-lock",
+    "rustc-stable-hash",
+    "binstalk-downloader/blocking",
+]
 
 rustls = ["simple-git?/rustls"]
 native-tls = ["simple-git?/native-tls"]

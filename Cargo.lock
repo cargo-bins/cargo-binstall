@@ -6417,12 +6417,12 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "simple-git"
 version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4116f57bc6c5010d94c75381e1d07bdbd2f1aaba913bc66d283247ec8f9fc2b7"
+source = "git+https://github.com/cargo-bins/simple-git?rev=02b1d8020b09a166522c5dd1b441229ae6c51455#02b1d8020b09a166522c5dd1b441229ae6c51455"
 dependencies = [
  "compact_str",
  "derive_destructure2",
  "gix",
+ "reqwest",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
