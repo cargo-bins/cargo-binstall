@@ -227,9 +227,6 @@ fn open_cargo_clone(
         } else {
             match fetch_existing(remote, &shallow) {
                 Ok(repo) => return Ok(Some(repo)),
-                // The clone is fine, so keep it: the server can't be reached,
-                // or the user pressed Ctrl-C.
-                Err(err) if Repository::open(&shallow).is_ok() => return Err(err),
                 Err(err) => warn!(
                     "Failed to update shallow clone of git index {url} in {}: {}, cloning it again",
                     shallow.display(),
@@ -237,17 +234,26 @@ fn open_cargo_clone(
                 ),
             }
         }
-
-        // Cargo does the same when it cannot open the clone.
-        fs::remove_dir_all(&shallow)?;
     }
 
-    fs::create_dir_all(&shallow)?;
+    // Clone next to the old one, so that it is kept if this fails too, e.g.
+    // the server can't be reached or the user pressed Ctrl-C.
+    fs::create_dir_all(&index_root)?;
+    let tempdir = TempDir::new_in(&index_root)?;
+    // Not `tempdir` itself, only its owner may read that.
+    let new = tempdir.path().join("clone");
     let repo =
-        Repository::init(&shallow).or_raise_simple_msg("Failed to shallow clone git repository")?;
+        Repository::init(&new).or_raise_simple_msg("Failed to shallow clone git repository")?;
     remote.fetch_head(&repo, true)?;
+    // Windows can't rename a directory with open files.
+    drop(repo);
 
-    Ok(Some(repo))
+    if shallow.exists() {
+        fs::remove_dir_all(&shallow)?;
+    }
+    fs::rename(&new, &shallow)?;
+
+    Ok(Some(Repository::open(&shallow)?))
 }
 
 /// Fetch into an existing clone, keeping it shallow or full like cargo does.
@@ -738,10 +744,13 @@ mod tests {
         .unwrap()
     }
 
+    /// The clones in `cargo_home`, without the temporary directory of a new
+    /// one, which is removed in the background.
     fn index_entries(cargo_home: &Path) -> Vec<String> {
         let mut entries: Vec<_> = fs::read_dir(cargo_home.join("registry").join("index"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with(".tmp"))
             .collect();
         entries.sort();
         entries
@@ -775,6 +784,43 @@ mod tests {
         fs::remove_file(shallow.join(".git").join("HEAD")).unwrap();
         assert_eq!(read_foo(&upstream, cargo_home).await.unwrap(), b"v3");
         assert_eq!(index_entries(cargo_home), [&*shallow_name]);
+    }
+
+    /// A clone that opens can still fail to update forever, e.g. after a crash.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shallow_clone_is_only_replaced_by_a_working_one() {
+        let upstream = upstream();
+        let cargo_home = TempDir::new().unwrap();
+        let cargo_home = cargo_home.path();
+        read_foo(&upstream, cargo_home).await.unwrap();
+        let [name] = &*index_entries(cargo_home) else {
+            panic!("expected one clone");
+        };
+        let shallow = cargo_home.join("registry/index").join(name);
+        let lock = shallow.join(".git").join("shallow.lock");
+        fs::write(&lock, "").unwrap();
+        commit(upstream.dir.path(), Some("v2"));
+
+        let git_dir = upstream.dir.path().join(".git");
+        let hidden = upstream.dir.path().join("hidden");
+        fs::rename(&git_dir, &hidden).unwrap();
+        let (remote, cargo_url) = (
+            local_remote(upstream.url.clone()),
+            upstream.cargo_url.clone(),
+        );
+        let home = cargo_home.to_owned();
+        spawn_blocking(move || {
+            GitIndex::cloned(&remote, Some(&cargo_url), Some(&home)).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(lock.exists());
+        assert_eq!(index_entries(cargo_home), [&**name]);
+
+        fs::rename(&hidden, &git_dir).unwrap();
+        assert_eq!(read_foo(&upstream, cargo_home).await.unwrap(), b"v2");
+        assert!(!lock.exists());
+        assert_eq!(index_entries(cargo_home), [&**name]);
     }
 
     /// A full clone made the way cargo makes one is used, and kept full.
