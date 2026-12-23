@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use binstalk_types::errors::{Result, ResultExt};
 
@@ -77,6 +77,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Give up on connecting, or on waiting for more of a response, after
+    /// `timeout`. Zero turns it off.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.connection.timeout = Some(timeout);
+        if timeout.is_zero() {
+            return self;
+        }
+        self.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout))
+    }
+
     /// How often a request is sent again after a timeout, a failure to connect
     /// or a transient error status, 2 times unless set.
     ///
@@ -105,6 +115,7 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
 #[derive(Default)]
 pub(super) struct ConnectionSettings {
     pub(super) proxy: Option<reqwest::Proxy>,
+    pub(super) timeout: Option<Duration>,
     pub(super) min_tls: Option<TLSVersion>,
     pub(super) certificates: Vec<Certificate>,
 }

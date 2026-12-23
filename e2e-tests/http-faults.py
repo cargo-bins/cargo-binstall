@@ -7,6 +7,7 @@ tested in signing.py.
 import os
 import re
 import shutil
+import ssl
 import tempfile
 
 from lib.e2e import HttpsServer, binstall, build_target
@@ -137,10 +138,16 @@ with HttpsServer(serve_dir, routes) as server:
     assert_resumed("stalled.tar")
     assert len(requests_for("stalled.tar")) == 2
 
-    # A git index is fetched with the same root certificates: the server isn't
-    # a git one, so this fails, but only once it got the request.
-    exit_code = binstall(
-        "--no-confirm", "--index", f"{server.url}/git-index", "signing-test", check=False
-    ).returncode
-    assert exit_code != 0
-    assert len(server.requests("/git-index/info/refs")) >= 1
+# Git indexes and `--git` use the same root certificates and minimum TLS
+# version. The server isn't a git one, so each fails, but it only gets a
+# request if the TLS handshake works.
+with HttpsServer(serve_dir, max_tls=ssl.TLSVersion.TLSv1_2) as server:
+    for source in ["--index", "--git"]:
+        for min_tls, requested in [("1.2", True), ("1.3", False)]:
+            path = f"/{source}-{min_tls}"
+            exit_code = binstall(
+                "--no-confirm", "--min-tls-version", min_tls, source, server.url + path,
+                "signing-test", check=False,
+            ).returncode
+            assert exit_code != 0
+            assert bool(server.requests(f"{path}/info/refs")) == requested, path

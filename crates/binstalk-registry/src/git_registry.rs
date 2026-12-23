@@ -51,46 +51,42 @@ struct GitIndex {
     config: RegistryConfig,
 }
 
+/// Where a git index is fetched from, and how.
+struct Remote {
+    url: GitUrl,
+    configure_http: Option<ConfigureHttpClient>,
+    cancellation_token: GitCancellationToken,
+}
+
+impl Remote {
+    /// WARNING: This is a blocking operation.
+    fn fetch_head(&self, repo: &Repository, shallow: bool) -> Result<bool> {
+        repo.fetch_head(
+            self.url.clone(),
+            shallow,
+            self.configure_http.clone(),
+            Some(self.cancellation_token.clone()),
+        )
+        .or_raise_simple_msg("Failed to fetch git repository")
+    }
+}
+
 impl GitIndex {
     /// Read a `file://` index in place, and clone any other one.
     ///
     /// WARNING: This is a blocking operation.
-    fn new(
-        url: GitUrl,
-        cargo_url: Option<&Url>,
-        cargo_home: Option<&Path>,
-        configure_http: &ConfigureHttpClient,
-        cancellation_token: GitCancellationToken,
-    ) -> Result<Self> {
+    fn new(remote: &Remote, cargo_url: Option<&Url>, cargo_home: Option<&Path>) -> Result<Self> {
         if let Some(repo) = cargo_url.and_then(open_local) {
-            return Self::with_repo(&url, IndexDir::Local, repo);
+            return Self::with_repo(&remote.url, IndexDir::Local, repo);
         }
 
-        Self::cloned(
-            url,
-            cargo_url,
-            cargo_home,
-            configure_http,
-            cancellation_token,
-        )
+        Self::cloned(remote, cargo_url, cargo_home)
     }
 
     /// WARNING: This is a blocking operation.
-    fn cloned(
-        url: GitUrl,
-        cargo_url: Option<&Url>,
-        cargo_home: Option<&Path>,
-        configure_http: &ConfigureHttpClient,
-        cancellation_token: GitCancellationToken,
-    ) -> Result<Self> {
+    fn cloned(remote: &Remote, cargo_url: Option<&Url>, cargo_home: Option<&Path>) -> Result<Self> {
         let shared = cargo_home.and_then(|cargo_home| {
-            match open_cargo_clone(
-                &url,
-                cargo_url,
-                cargo_home,
-                configure_http,
-                cancellation_token.clone(),
-            ) {
+            match open_cargo_clone(remote, cargo_url, cargo_home) {
                 Ok(repo) => repo.map(|repo| {
                     let dir = IndexDir::Cargo {
                         cargo_home: cargo_home.to_owned(),
@@ -99,7 +95,8 @@ impl GitIndex {
                 }),
                 Err(err) => {
                     warn!(
-                        "Failed to use cargo's clone of git index {url} in {}: {}, cloning to a temporary directory instead",
+                        "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
+                        remote.url,
                         cargo_home.display(),
                         err.display_chain()
                     );
@@ -109,10 +106,10 @@ impl GitIndex {
         });
         let (dir, repo) = match shared {
             Some(shared) => shared,
-            None => clone_to_tempdir(&url, configure_http, cancellation_token)?,
+            None => clone_to_tempdir(remote)?,
         };
 
-        Self::with_repo(&url, dir, repo)
+        Self::with_repo(&remote.url, dir, repo)
     }
 
     /// WARNING: This is a blocking operation.
@@ -172,21 +169,11 @@ fn open_local(url: &Url) -> Option<Repository> {
 }
 
 /// WARNING: This is a blocking operation.
-fn clone_to_tempdir(
-    url: &GitUrl,
-    configure_http: &ConfigureHttpClient,
-    cancellation_token: GitCancellationToken,
-) -> Result<(IndexDir, Repository)> {
+fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
     let repo = Repository::init(tempdir.path())
         .or_raise_simple_msg("Failed to shallow clone git repository")?;
-    repo.fetch_head(
-        url.clone(),
-        true,
-        Some(configure_http.clone()),
-        Some(cancellation_token),
-    )
-    .or_raise_simple_msg("Failed to shallow clone git repository")?;
+    remote.fetch_head(&repo, true)?;
 
     Ok((IndexDir::Temp(tempdir), repo))
 }
@@ -204,12 +191,11 @@ fn clone_to_tempdir(
 ///
 /// WARNING: This is a blocking operation.
 fn open_cargo_clone(
-    url: &GitUrl,
+    remote: &Remote,
     cargo_url: Option<&Url>,
     cargo_home: &Path,
-    configure_http: &ConfigureHttpClient,
-    cancellation_token: GitCancellationToken,
 ) -> Result<Option<Repository>> {
+    let url = &remote.url;
     let Some(name) = cargo_url.and_then(|cargo_url| cargo_index_dir_name(cargo_url.clone())) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
         return Ok(None);
@@ -220,7 +206,7 @@ fn open_cargo_clone(
 
     let full = index_root.join(&*name);
     if full.exists() {
-        match fetch_existing(url, &full, configure_http, cancellation_token.clone()) {
+        match fetch_existing(remote, &full) {
             Ok(repo) => return Ok(Some(repo)),
             // It is cargo's to repair, a full clone is too expensive for us.
             Err(err) => warn!(
@@ -239,7 +225,7 @@ fn open_cargo_clone(
                 shallow.display()
             );
         } else {
-            match fetch_existing(url, &shallow, configure_http, cancellation_token.clone()) {
+            match fetch_existing(remote, &shallow) {
                 Ok(repo) => return Ok(Some(repo)),
                 Err(err) => warn!(
                     "Failed to update shallow clone of git index {url} in {}: {}, cloning it again",
@@ -256,13 +242,7 @@ fn open_cargo_clone(
     fs::create_dir_all(&shallow)?;
     let repo =
         Repository::init(&shallow).or_raise_simple_msg("Failed to shallow clone git repository")?;
-    repo.fetch_head(
-        url.clone(),
-        true,
-        Some(configure_http.clone()),
-        Some(cancellation_token),
-    )
-    .or_raise_simple_msg("Failed to shallow clone git repository")?;
+    remote.fetch_head(&repo, true)?;
 
     Ok(Some(repo))
 }
@@ -270,23 +250,10 @@ fn open_cargo_clone(
 /// Fetch into an existing clone, keeping it shallow or full like cargo does.
 ///
 /// WARNING: This is a blocking operation.
-fn fetch_existing(
-    url: &GitUrl,
-    path: &Path,
-    configure_http: &ConfigureHttpClient,
-    cancellation_token: GitCancellationToken,
-) -> Result<Repository> {
+fn fetch_existing(remote: &Remote, path: &Path) -> Result<Repository> {
     let repo = Repository::open(path)?;
     let shallow = repo.is_shallow()?;
-    if repo
-        .fetch_head(
-            url.clone(),
-            shallow,
-            Some(configure_http.clone()),
-            Some(cancellation_token),
-        )
-        .or_raise_simple_msg("Failed to fetch git repository")?
-    {
+    if remote.fetch_head(&repo, shallow)? {
         maybe_gc(&repo);
     }
 
@@ -565,11 +532,13 @@ impl GitRegistry {
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
             let GitIndex { dir, repo, config } = this.0.git_index.get_or_try_init(|| {
                 GitIndex::new(
-                    this.0.url.clone(),
+                    &Remote {
+                        url: this.0.url.clone(),
+                        configure_http: Some(configure_http),
+                        cancellation_token,
+                    },
                     this.0.cargo_url.as_ref(),
                     this.0.cargo_home.as_deref(),
-                    &configure_http,
-                    cancellation_token,
                 )
             })?;
             let _lock = dir.lock()?;
@@ -619,46 +588,77 @@ impl GitRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        num::{NonZeroU16, NonZeroU64},
+        time::Instant,
+    };
 
-    use binstalk_downloader::test_server::{TestServer, empty_response};
+    use binstalk_downloader::{
+        remote::ClientBuilder,
+        test_server::{TestServer, empty_response},
+    };
 
     use super::*;
 
-    /// For a local upstream, which needs no HTTP client.
-    fn keep_http() -> ConfigureHttpClient {
-        Arc::new(|builder| builder)
+    /// A local upstream, which needs no HTTP client.
+    fn local_remote(url: GitUrl) -> Remote {
+        Remote {
+            url,
+            configure_http: None,
+            cancellation_token: GitCancellationToken::default(),
+        }
+    }
+
+    /// Look a crate up in the index at `url`, which fails, with the client
+    /// `configure` makes.
+    async fn fail_to_fetch(url: &str, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) {
+        let builder = Client::default_builder(
+            "cargo-binstall-test",
+            None,
+            false,
+            Default::default(),
+            &mut std::iter::empty(),
+        );
+        let client =
+            Client::from_builder(configure(builder), NonZeroU16::MIN, NonZeroU64::MIN).unwrap();
+
+        GitRegistry::new(url.parse().unwrap())
+            .find_crate_matched(client, None, "foo", &VersionReq::STAR, None)
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn fetches_through_the_proxy_of_the_client() {
         let server = TestServer::bind().await;
-        let client = Client::from_builder(
-            Client::default_builder(
-                "cargo-binstall-test",
-                None,
-                false,
-                Default::default(),
-                &mut std::iter::empty(),
-            )
-            .cargo_http_proxy(&server.addr().to_string())
-            .unwrap(),
-            NonZeroU16::MIN,
-            NonZeroU64::MIN,
-        )
-        .unwrap();
+        let addr = server.addr().to_string();
         let proxy = server.serve([empty_response("404 Not Found")]);
 
-        GitRegistry::new("http://index.invalid/git".parse().unwrap())
-            .find_crate_matched(client, None, "foo", &VersionReq::STAR, None)
-            .await
-            .unwrap_err();
+        fail_to_fetch("http://index.invalid/git", |builder| {
+            builder.cargo_http_proxy(&addr).unwrap()
+        })
+        .await;
 
         let requests = proxy.requests().await;
         assert!(
             requests[0].starts_with("GET http://index.invalid/git/info/refs?"),
             "{requests:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetches_with_the_timeout_of_the_client() {
+        // Connecting to it works, but it never answers.
+        let server = TestServer::bind().await;
+        let start = Instant::now();
+
+        fail_to_fetch(server.url("/git").as_str(), |builder| {
+            builder.timeout(Duration::from_millis(100))
+        })
+        .await;
+
+        // The default of a blocking client is 30 s.
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     /// cargo names its index directory after the URL with its credentials,
@@ -723,14 +723,8 @@ mod tests {
         let (url, cargo_url) = (upstream.url.clone(), upstream.cargo_url.clone());
         let cargo_home = cargo_home.to_owned();
         spawn_blocking(move || {
-            let index = GitIndex::cloned(
-                url,
-                Some(&cargo_url),
-                Some(&cargo_home),
-                &keep_http(),
-                Default::default(),
-            )
-            .unwrap();
+            let index =
+                GitIndex::cloned(&local_remote(url), Some(&cargo_url), Some(&cargo_home)).unwrap();
             assert!(matches!(index.dir, IndexDir::Cargo { .. }));
             assert_eq!(index.config.dl, "https://example.com");
             let _lock = index.dir.lock().unwrap();
@@ -824,11 +818,9 @@ mod tests {
                     .git_index
                     .get_or_try_init(|| {
                         GitIndex::new(
-                            registry.0.url.clone(),
+                            &local_remote(registry.0.url.clone()),
                             registry.0.cargo_url.as_ref(),
                             registry.0.cargo_home.as_deref(),
-                            &keep_http(),
-                            Default::default(),
                         )
                     })
                     .unwrap();

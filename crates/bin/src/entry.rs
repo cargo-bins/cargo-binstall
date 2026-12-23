@@ -150,11 +150,7 @@ pub fn install_crates(
         .or(http.as_ref().and_then(|http| http.timeout))
         .or_else(|| non_empty_env("HTTP_TIMEOUT")?.parse().ok())
         .unwrap_or(30);
-    if timeout != 0 {
-        let timeout = Duration::from_secs(timeout);
-        client_builder =
-            client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
-    }
+    client_builder = client_builder.timeout(Duration::from_secs(timeout));
 
     if let Some(retry) = non_empty_env("CARGO_NET_RETRY")
         .and_then(|retry| retry.parse().ok())

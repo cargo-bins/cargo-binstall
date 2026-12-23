@@ -338,10 +338,13 @@ impl Client {
         })))
     }
 
-    /// Give a blocking client the proxy, root certificates and minimum TLS
-    /// version of this one, for a library that makes its own client.
+    /// Give a blocking client the proxy, timeout, root certificates and
+    /// minimum TLS version of this one, for a library that makes its own
+    /// client.
     ///
-    /// Settings made with [`ClientBuilder::map`] are not included.
+    /// Only what [`Client::default_builder`] and the methods of
+    /// [`ClientBuilder`] set is included, not what was set on a
+    /// [`reqwest::ClientBuilder`], e.g. with [`ClientBuilder::map`].
     #[cfg(feature = "blocking")]
     pub fn configure_blocking(
         &self,
@@ -349,11 +352,18 @@ impl Client {
     ) -> reqwest::blocking::ClientBuilder {
         let ConnectionSettings {
             proxy,
+            timeout,
             min_tls,
             certificates,
         } = &self.0.connection;
         if let Some(proxy) = proxy {
             builder = builder.proxy(proxy.clone());
+        }
+        if let Some(timeout) = *timeout {
+            let timeout = (!timeout.is_zero()).then_some(timeout);
+            // A blocking client applies it to each read, not to all of the
+            // response.
+            builder = builder.connect_timeout(timeout).timeout(timeout);
         }
         #[cfg(feature = "__tls")]
         {
