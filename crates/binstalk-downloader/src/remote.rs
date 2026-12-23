@@ -360,10 +360,15 @@ impl Client {
             builder = builder.proxy(proxy.clone());
         }
         if let Some(timeout) = *timeout {
-            let timeout = (!timeout.is_zero()).then_some(timeout);
-            // A blocking client applies it to each read, not to all of the
-            // response.
-            builder = builder.connect_timeout(timeout).timeout(timeout);
+            // `connect_timeout(None)` would keep the one `builder` has.
+            let (connect, read) = if timeout.is_zero() {
+                (Duration::MAX, None)
+            } else {
+                (timeout, Some(timeout))
+            };
+            // A blocking client applies `timeout` to each read, not to all of
+            // the response.
+            builder = builder.connect_timeout(connect).timeout(read);
         }
         #[cfg(feature = "__tls")]
         {
@@ -727,6 +732,37 @@ mod tests {
 
     fn epoch(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[cfg(feature = "blocking")]
+    #[tokio::test]
+    async fn zero_turns_off_the_timeout_of_a_blocking_client() {
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let served = server.serve([empty_response("200 OK")]);
+        let builder = Client::default_builder(
+            "cargo-binstall-test",
+            None,
+            true,
+            DnsResolver::default(),
+            &mut std::iter::empty(),
+        )
+        .timeout(Duration::ZERO);
+        let client = Client::from_builder(builder, NonZeroU16::MIN, NonZeroU64::MIN).unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            let builder = reqwest::blocking::Client::builder().timeout(Duration::from_nanos(1));
+            client
+                .configure_blocking(builder)
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(served.requests().await.len(), 1);
     }
 
     /// A client allowing plaintext HTTP, with `mirrors`.
