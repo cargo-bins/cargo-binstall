@@ -76,8 +76,8 @@ pub fn run_tokio_main(
 
     if res.is_err() {
         // Dropping the runtime waits for its blocking tasks. That lets them
-        // clean up, but a git fetch from a server that never answers may
-        // never end.
+        // clean up, or finish an install, but a git fetch from a server that
+        // never answers may never end.
         drop(guard);
         rt.shutdown_timeout(Duration::from_secs(5));
     }

@@ -78,7 +78,7 @@ impl ClientBuilder {
     }
 
     /// Give up on connecting, or on waiting for more of a response, after
-    /// `timeout`. There is no timeout if it is zero or never set.
+    /// `timeout`. There is no timeout if it is zero.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.connection.timeout = Some(timeout);
         if timeout.is_zero() {
