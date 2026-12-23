@@ -73,3 +73,9 @@ framework SystemConfiguration 1 \
     kSCPropNetProxiesHTTPPort kSCPropNetProxiesHTTPProxy \
     kSCPropNetProxiesHTTPSEnable kSCPropNetProxiesHTTPSPort \
     kSCPropNetProxiesHTTPSProxy
+
+# aws-lc-sys turns its CPU jitter entropy off if this header is missing, but
+# uses nothing from it.
+headers="$out/System/Library/Frameworks/CoreServices.framework/Headers"
+mkdir -p "$headers"
+: > "$headers/CoreServices.h"
