@@ -82,5 +82,5 @@ jit_config="$(github_api "$token" POST "/orgs/$org/actions/runners/generate-jitc
 } < <(
     # shellcheck disable=SC2016
     printf '%s\n' "$jit_config" | tart exec -i "$vm" /bin/zsh -lc \
-        'read -r config && cd ~/actions-runner && exec ./run.sh --jitconfig "$config"'
+        'read -r config && cd ~/actions-runner && exec ./run.sh --jitconfig "$config"' 2>&1
 )
