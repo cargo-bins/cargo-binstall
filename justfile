@@ -113,7 +113,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 #   C dependencies.
 # - windows, as lld-link (rust-lld -flavor link). clang-cl compiles the C
 #   dependencies instead of cl.exe, and the MSVC libraries are the same as
-#   link.exe's.
+#   link.exe's (on Linux, .github/scripts/windows-sdk.sh downloads them).
 # - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
 #   the link (SDK, libSystem) and compiles the C dependencies. On Linux that is
 #   clang, with SDKROOT set to what .github/scripts/macos-sdk.sh writes.

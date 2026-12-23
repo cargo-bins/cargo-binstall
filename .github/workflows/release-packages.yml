@@ -48,8 +48,8 @@ jobs:
           - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
           - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
           - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
-          - { o: windows-latest, t: x86_64-pc-windows-msvc }
-          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
+          - { o: ubuntu-latest, t: x86_64-pc-windows-msvc }
+          - { o: ubuntu-latest, t: aarch64-pc-windows-msvc }
           - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
@@ -110,11 +110,18 @@ jobs:
           .github/scripts/macos-sdk.sh "$RUNNER_TEMP/sdk"
           echo "SDKROOT=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
 
+      # Windows packages are built as on Windows, with clang-cl (from
+      # clang-tools), rust-lld and Microsoft's libraries. llvm has llvm-lib and
+      # llvm-rc.
+      - name: Set up the Windows SDK
+        if: contains(matrix.t, 'windows')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-tools llvm
+          .github/scripts/windows-sdk.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+
       - run: just package
-      - if: runner.os == 'Windows'
-        run: Get-ChildItem packages/
-      - if: runner.os != 'Windows'
-        run: ls -shal packages/
+      - run: ls -shal packages/
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -175,7 +182,7 @@ jobs:
       # Crates the tests expect prebuilt then fall back to `cargo install`
       # (or fail with that disabled), so resolutions get 120 s.
       - name: Run e2e tests on the release binary
-        if: inputs.e2e-tests && !contains(matrix.t, 'apple')
+        if: inputs.e2e-tests && contains(matrix.t, 'linux')
         run: just e2e-tests
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
@@ -221,15 +228,23 @@ jobs:
           path: packages/cargo-binstall-universal-*
           retention-days: 1
 
-  # The only job that needs a Mac, so that the other ones don't wait for one
-  # of GitHub's few macOS runners, and real releases don't need any.
-  e2e-macos:
+  # The only jobs that need macOS and Windows. GitHub is short of macOS
+  # runners, so there is just one job for both architectures. Real releases
+  # don't need any.
+  e2e:
     needs: lipo
     if: inputs.e2e-tests
-    name: e2e tests on macOS
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { o: macos-latest, t: universal-apple-darwin }
+          - { o: windows-latest, t: x86_64-pc-windows-msvc }
+          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
+    name: e2e tests of ${{ matrix.t }}
     permissions:
       contents: read
-    runs-on: macos-latest
+    runs-on: ${{ matrix.o }}
     env:
       BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
@@ -242,19 +257,23 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: package-universal-apple-darwin
+          name: package-${{ matrix.t }}
           path: packages/
-      - run: |
-          mkdir arm64 x64
-          unzip packages/cargo-binstall-universal-apple-darwin.zip -d arm64
-          lipo arm64/cargo-binstall -thin x86_64 -output x64/cargo-binstall
+      - run: 7z x "packages/cargo-binstall-$TARGET.zip" -opackages/bin
+        shell: bash
+        env:
+          TARGET: ${{ matrix.t }}
 
-      - name: Run e2e tests on the universal binary
-        run: just output-path=arm64/cargo-binstall e2e-tests
+      - name: Run e2e tests on the release binary
+        run: just output-folder=packages/bin e2e-tests
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
 
       - name: Run e2e tests on the x86_64 binary, through Rosetta
-        run: just output-path=x64/cargo-binstall e2e-tests
+        if: runner.os == 'macOS'
+        run: |
+          mkdir packages/x64
+          lipo packages/bin/cargo-binstall -thin x86_64 -output packages/x64/cargo-binstall
+          just output-folder=packages/x64 e2e-tests
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
