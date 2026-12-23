@@ -239,14 +239,20 @@ fn open_cargo_clone(
     // Clone next to the old one, so that it is kept if this fails too, e.g.
     // the server can't be reached or the user pressed Ctrl-C.
     fs::create_dir_all(&index_root)?;
-    let tempdir = TempDir::new_in(&index_root)?;
-    // Not `tempdir` itself, only its owner may read that.
-    let new = tempdir.path().join("clone");
-    let repo =
-        Repository::init(&new).or_raise_simple_msg("Failed to shallow clone git repository")?;
-    remote.fetch_head(&repo, true)?;
-    // Windows can't rename a directory with open files.
-    drop(repo);
+    let new = index_root.join(format!("{name}-shallow.new"));
+    // Left by a process that was killed: the lock is held, so nobody uses it.
+    if new.exists() {
+        fs::remove_dir_all(&new)?;
+    }
+    // This closes the repository, Windows can't rename a directory with open
+    // files.
+    let cloned = Repository::init(&new)
+        .or_raise_simple_msg("Failed to shallow clone git repository")
+        .and_then(|repo| remote.fetch_head(&repo, true));
+    if let Err(err) = cloned {
+        let _ = fs::remove_dir_all(&new);
+        return Err(err);
+    }
 
     if shallow.exists() {
         fs::remove_dir_all(&shallow)?;
@@ -744,13 +750,10 @@ mod tests {
         .unwrap()
     }
 
-    /// The clones in `cargo_home`, without the temporary directory of a new
-    /// one, which is removed in the background.
     fn index_entries(cargo_home: &Path) -> Vec<String> {
         let mut entries: Vec<_> = fs::read_dir(cargo_home.join("registry").join("index"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| !name.starts_with(".tmp"))
             .collect();
         entries.sort();
         entries
@@ -818,6 +821,9 @@ mod tests {
         assert_eq!(index_entries(cargo_home), [&**name]);
 
         fs::rename(&hidden, &git_dir).unwrap();
+        // Left by a process that was killed while cloning.
+        let killed = cargo_home.join(format!("registry/index/{name}.new"));
+        fs::create_dir_all(killed.join(".git")).unwrap();
         assert_eq!(read_foo(&upstream, cargo_home).await.unwrap(), b"v2");
         assert!(!lock.exists());
         assert_eq!(index_entries(cargo_home), [&**name]);
