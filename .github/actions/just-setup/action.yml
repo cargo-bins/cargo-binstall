@@ -35,6 +35,8 @@ runs:
 
   - name: Exclude workspace and cargo/rustup home from windows defender
     if: runner.os == 'Windows'
+    # Only for speed, and sometimes Defender isn't running: 0x800106ba.
+    continue-on-error: true
     run: |
       Add-MpPreference -ExclusionPath '${{ github.workspace }}'
     shell: pwsh
