@@ -11,7 +11,6 @@
 use std::{
     io,
     pin::{Pin, pin},
-    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -22,8 +21,7 @@ use binstalk_types::{
 use bytes::Bytes;
 use futures_util::Stream;
 use tar_framing::{
-    BLOCK_SIZE, DEFAULT_MAX_PAX_EXTENSION_SIZE, FrameError, FrameErrorInner, PaxKind, PaxRecord,
-    PaxState, PaxValue, StreamPolicy, TrailingDataPolicy, UstarKind,
+    BLOCK_SIZE, FrameError, FrameErrorInner, StreamPolicy, TrailingDataPolicy, UstarKind,
     logical::{MemberExtensions, MemberPayload, TarReader},
 };
 use tokio::io::{AsyncRead, ReadBuf};
@@ -33,6 +31,9 @@ use super::{
     archive::{ArchiveEntry, ArchiveVisitor, EntryKind, path_from_bytes},
     decompress,
 };
+
+mod sparse;
+use sparse::{Region, Sparse, check_pax_records, read_sparse_map};
 
 /// How much of a member's data is read at a time, whole blocks.
 const CHUNK: u64 = 1 << 16;
@@ -96,13 +97,15 @@ where
         };
         let mut payload = frame.payload;
 
-        let (path, regions) = match sparse {
+        buffer.clear();
+        let (path, regions, start) = match sparse {
             None => (
                 path,
                 vec![Region {
                     offset: 0,
                     len: stored,
                 }],
+                0,
             ),
             Some(Sparse { real_size, name }) => {
                 if !matches!(kind, UstarKind::Regular | UstarKind::Contiguous) {
@@ -110,9 +113,9 @@ where
                         "at byte {position}: a GNU sparse member that is not a file"
                     ));
                 }
-                let regions =
+                let (regions, start) =
                     read_sparse_map(&mut payload, &mut buffer, position, stored, real_size).await?;
-                (name.map_or(path, |name| name.to_vec()), regions)
+                (name.map_or(path, |name| name.to_vec()), regions, start)
             }
         };
 
@@ -139,227 +142,14 @@ where
             .visit(&mut ArchiveEntry {
                 path: &path,
                 kind,
-                content: &mut Content::new(payload, regions, &mut buffer),
+                content: &mut Content::new(payload, regions, &mut buffer, start),
             })
             .await?;
     }
 }
 
-/// A data region of a sparse file: where it is in the file, and its length.
-#[derive(Clone, Copy, Debug)]
-struct Region {
-    offset: u64,
-    len: u64,
-}
-
-/// What the pax records of a member say of it as a GNU sparse file.
-struct Sparse {
-    real_size: u64,
-    name: Option<Arc<[u8]>>,
-}
-
-/// Check the pax records of a member, and read the GNU sparse ones.
-fn check_pax_records(state: &PaxState<'_>, position: u64) -> Result<Option<Sparse>> {
-    let (mut major, mut minor, mut real_size, mut name) = (None, None, None, None);
-
-    for extension in state.extensions() {
-        let local = extension.kind == PaxKind::Local;
-        for record in extension.records() {
-            match record {
-                PaxRecord::Vendor {
-                    vendor,
-                    name: key,
-                    value,
-                } if &**vendor == "GNU" => {
-                    let (true, PaxValue::Value(value)) = (local, value) else {
-                        bail!(message!(
-                            "at byte {position}: pax record GNU.{key} is global or empty"
-                        ));
-                    };
-                    let field = match &**key {
-                        "sparse.major" => &mut major,
-                        "sparse.minor" => &mut minor,
-                        "sparse.realsize" => &mut real_size,
-                        "sparse.name" => &mut name,
-                        _ => bail!(message!(
-                            "at byte {position}: pax record GNU.{key} is not supported, of GNU sparse files only the pax 1.0 format is"
-                        )),
-                    };
-                    *field = Some(Arc::clone(value));
-                }
-                // Only `GNU.*` records change how data is read, so others,
-                // such as the xattrs bsdtar writes as `LIBARCHIVE.*` and
-                // `SCHILY.*`, are ignored, as tar implementations do.
-                PaxRecord::Vendor { .. } => {}
-                // Tar implementations disagree on which of these wins.
-                PaxRecord::Path(_) if name.is_some() => bail!(message!(
-                    "at byte {position}: a pax path record follows GNU.sparse.name"
-                )),
-                PaxRecord::Size(_) if real_size.is_some() => bail!(message!(
-                    "at byte {position}: a pax size record follows GNU.sparse.realsize"
-                )),
-                // Tar implementations disagree on which members these apply to.
-                PaxRecord::Path(_) | PaxRecord::LinkPath(_) | PaxRecord::Size(_) if !local => {
-                    bail!(message!(
-                        "at byte {position}: a global pax header sets a path, link path or size"
-                    ))
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if (&major, &minor, &real_size, &name) == (&None, &None, &None, &None) {
-        return Ok(None);
-    }
-    if major.as_deref() != Some(b"1") || minor.as_deref() != Some(b"0") {
-        bail!(message!(
-            "at byte {position}: of GNU sparse files only the pax 1.0 format is supported"
-        ));
-    }
-    let Some(real_size) = real_size.as_deref().and_then(parse_decimal) else {
-        bail!(message!(
-            "at byte {position}: GNU.sparse.realsize is missing or not a decimal number"
-        ));
-    };
-    if name.as_deref().is_some_and(|name| name.contains(&0)) {
-        bail!(message!("at byte {position}: GNU.sparse.name holds a NUL"));
-    }
-    Ok(Some(Sparse { real_size, name }))
-}
-
-/// Read the map at the start of the payload, of `stored` bytes, of a pax 1.0
-/// sparse file: decimal numbers, a line each, the number of data regions,
-/// then the offset and length of each, then NULs to the end of the block. The
-/// data regions follow, back to back.
-async fn read_sparse_map<R: AsyncRead + Unpin>(
-    payload: &mut MemberPayload<'_, R>,
-    buffer: &mut Vec<u8>,
-    position: u64,
-    stored: u64,
-    real_size: u64,
-) -> Result<Vec<Region>> {
-    let invalid = |what| message!("at byte {position}: invalid GNU sparse map: {what}");
-    buffer.clear();
-    let mut map = SparseMap {
-        payload,
-        block: buffer,
-        start: 0,
-        size: 0,
-        position,
-    };
-
-    let count = map.number().await?.ok_or_else(|| invalid("not a number"))?;
-    let mut regions = Vec::new();
-    for _ in 0..count {
-        let (Some(offset), Some(len)) = (map.number().await?, map.number().await?) else {
-            bail!(invalid("not a number"));
-        };
-        regions.push(Region { offset, len });
-    }
-    if map.block[map.start..].iter().any(|&byte| byte != 0) {
-        bail!(invalid("not padded with NULs"));
-    }
-    check_regions(&regions, stored - map.size, real_size).map_err(invalid)?;
-    Ok(regions)
-}
-
-/// The map of a pax 1.0 sparse file, read a block at a time.
-struct SparseMap<'p, 'a, 'b, R> {
-    payload: &'p mut MemberPayload<'a, R>,
-    /// The block read last, read up to `start`.
-    block: &'b mut Vec<u8>,
-    start: usize,
-    /// The bytes of the payload read.
-    size: u64,
-    /// Where the member is in the archive.
-    position: u64,
-}
-
-impl<R: AsyncRead + Unpin> SparseMap<'_, '_, '_, R> {
-    /// The next number of the map, or `None` if the next line is not a
-    /// number.
-    async fn number(&mut self) -> Result<Option<u64>> {
-        let mut digits = Vec::new();
-        loop {
-            if self.start == self.block.len() {
-                // Bounded like a pax header, which holds the map in the other
-                // formats.
-                if self.size >= DEFAULT_MAX_PAX_EXTENSION_SIZE {
-                    bail!(message!(
-                        "at byte {}: invalid GNU sparse map: too long",
-                        self.position
-                    ));
-                }
-                if !self.payload.next_chunk(self.block, BLOCK_SIZE).await? {
-                    bail!(message!(
-                        "at byte {}: invalid GNU sparse map: truncated",
-                        self.position
-                    ));
-                }
-                self.size += self.block.len() as u64;
-                self.start = 0;
-            }
-            let byte = self.block[self.start];
-            self.start += 1;
-            match byte {
-                b'\n' => return Ok(parse_decimal(&digits)),
-                b'0'..=b'9' if digits.len() < 20 => digits.push(byte),
-                _ => return Ok(None),
-            }
-        }
-    }
-}
-
-/// Check that the data regions of a sparse file are in order, don't overlap
-/// and are the `stored` bytes of data, and that the last one ends at the end
-/// of the file, as GNU tar makes the file only as long as it. Every one
-/// before the last must fill whole blocks: GNU tar reads each from a new
-/// block, others back to back.
-fn check_regions(regions: &[Region], stored: u64, real_size: u64) -> Result<(), &'static str> {
-    // As GNU tar, Go and Python do.
-    if real_size > i64::MAX as u64 {
-        return Err("file size larger than the largest signed 64-bit number");
-    }
-    let (mut end, mut total, mut partial_block) = (0, 0, false);
-    for region in regions {
-        if region.len > 0 {
-            if partial_block {
-                return Err("a data region follows one that ends within a block");
-            }
-            partial_block = region.len % BLOCK_SIZE as u64 != 0;
-        }
-        if region.offset < end {
-            return Err("data regions out of order or overlapping");
-        }
-        end = region
-            .offset
-            .checked_add(region.len)
-            .filter(|&end| end <= real_size)
-            .ok_or("a data region past the end of the file")?;
-        // Can't overflow: the regions are within `real_size`, and apart.
-        total += region.len;
-    }
-    if total != stored {
-        Err("data regions not the data stored")
-    } else if end != real_size {
-        Err("the last data region does not end the file")
-    } else {
-        Ok(())
-    }
-}
-
-/// `digits` as a decimal number, strictly: without a sign or leading zeros,
-/// which no writer puts in a sparse map.
-fn parse_decimal(digits: &[u8]) -> Option<u64> {
-    let valid = !digits.is_empty()
-        && digits.iter().all(u8::is_ascii_digit)
-        && (digits[0] != b'0' || digits.len() == 1);
-    valid.then(|| std::str::from_utf8(digits).ok()?.parse().ok())?
-}
-
-/// The content of a member: its data `regions`, read from its payload back
-/// to back, with zeros in the holes between them.
+/// The content of a member: its data `regions`, stored back to back, with
+/// zeros in the holes between them.
 struct Content<'a, 'b, R> {
     payload: MemberPayload<'a, R>,
     regions: std::vec::IntoIter<Region>,
@@ -367,7 +157,7 @@ struct Content<'a, 'b, R> {
     end: u64,
     /// The zeros left before the data of the current region.
     hole: u64,
-    /// The data of the current region left in the payload.
+    /// The data of the current region left.
     data: u64,
     /// The data read from the payload last, read up to `start`.
     buffer: &'b mut Vec<u8>,
@@ -375,16 +165,22 @@ struct Content<'a, 'b, R> {
 }
 
 impl<'a, 'b, R> Content<'a, 'b, R> {
-    fn new(payload: MemberPayload<'a, R>, regions: Vec<Region>, buffer: &'b mut Vec<u8>) -> Self {
-        buffer.clear();
+    fn new(
+        payload: MemberPayload<'a, R>,
+        regions: Vec<Region>,
+        buffer: &'b mut Vec<u8>,
+        start: usize,
+    ) -> Self {
+        let regions = regions.into_iter();
+        let (end, hole, data) = (0, 0, 0);
         Self {
             payload,
-            regions: regions.into_iter(),
-            end: 0,
-            hole: 0,
-            data: 0,
+            regions,
+            end,
+            hole,
+            data,
             buffer,
-            start: 0,
+            start,
         }
     }
 }
@@ -396,37 +192,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Content<'_, '_, R> {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        loop {
-            if this.start < this.buffer.len() {
-                let data = &this.buffer[this.start..];
-                let len = data.len().min(out.remaining());
-                out.put_slice(&data[..len]);
-                this.start += len;
-                return Poll::Ready(Ok(()));
-            }
-            if this.hole > 0 {
-                let len = this.hole.min(out.remaining() as u64) as usize;
-                out.initialize_unfilled_to(len).fill(0);
-                out.advance(len);
-                this.hole -= len as u64;
-                return Poll::Ready(Ok(()));
-            }
-            if this.data > 0 {
-                // Each region before the last fills whole blocks, so whole
-                // blocks of it are read, and only the last can end with the
-                // payload: no more than the region is ever read.
-                let len = this.data.min(CHUNK) as usize;
-                // A read cancelled here keeps what it read, and the buffer,
-                // for the next one.
-                let read = ready!(pin!(this.payload.next_chunk(this.buffer, len)).poll(cx))
-                    .map_err(IntoIo::into_io)?;
-                if !read || this.buffer.len() as u64 > this.data {
-                    return Poll::Ready(Err(io::Error::other("GNU sparse data region read wrong")));
-                }
-                this.data -= this.buffer.len() as u64;
-                this.start = 0;
-                continue;
-            }
+        while this.hole == 0 && this.data == 0 {
             let Some(region) = this.regions.next() else {
                 return Poll::Ready(Ok(()));
             };
@@ -434,6 +200,30 @@ impl<R: AsyncRead + Unpin> AsyncRead for Content<'_, '_, R> {
             this.data = region.len;
             this.end = region.offset + region.len;
         }
+
+        if this.hole > 0 {
+            let len = this.hole.min(out.remaining() as u64) as usize;
+            out.initialize_unfilled_to(len).fill(0);
+            out.advance(len);
+            this.hole -= len as u64;
+            return Poll::Ready(Ok(()));
+        }
+        // A read cancelled here, which may leave `buffer` empty, keeps what it
+        // read, and the buffer, for the next one.
+        if this.start >= this.buffer.len() {
+            let read = ready!(pin!(this.payload.next_chunk(this.buffer, CHUNK as usize)).poll(cx))
+                .map_err(IntoIo::into_io)?;
+            if !read {
+                return Poll::Ready(Err(io::Error::other("member data truncated")));
+            }
+            this.start = 0;
+        }
+        let data = &this.buffer[this.start..];
+        let len = (data.len().min(out.remaining()) as u64).min(this.data) as usize;
+        out.put_slice(&data[..len]);
+        this.start += len;
+        this.data -= len as u64;
+        Poll::Ready(Ok(()))
     }
 }
 

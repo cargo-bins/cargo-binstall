@@ -46,7 +46,8 @@ pub struct ArchiveEntry<'a> {
 /// What to do with each entry of an archive, whatever its format: tar and
 /// zip archives are both read as `&mut dyn ArchiveVisitor`.
 ///
-/// Implement it with `#[async_trait::async_trait]` too.
+/// Implement it with `#[async_trait::async_trait]` too. Every [`ExtractFs`]
+/// already is one, so a type implements only one of the two.
 #[async_trait::async_trait]
 pub trait ArchiveVisitor: Send {
     /// Called once per entry, not always in the archive's order. The content
