@@ -101,10 +101,7 @@ pub(super) fn visit<'a>(
     match fmt.decompose() {
         PkgFmtDecomposed::Tar(fmt) => Box::pin(read_tar(stream, fmt, visitor)),
         PkgFmtDecomposed::Zip => {
-            // Boxed, as the type of `into_io` in the future trips up the
-            // check that it is `Send` in generic code.
-            let reader: Box<dyn futures_util::io::AsyncBufRead + Unpin + Send + '_> =
-                Box::new(stream.map_err(IntoIo::into_io).into_async_read());
+            let reader = stream.map_err(IntoIo::into_io).into_async_read();
             Box::pin(read_zip(reader, visitor))
         }
         PkgFmtDecomposed::Bin | PkgFmtDecomposed::CompressedBin(_) => {

@@ -543,8 +543,8 @@ mod tests {
         }
     }
 
-    /// A tar compressed in two streams, one after the other, as `pigz`
-    /// or `pbzip2` write it, then padded with zeros, is read whole.
+    /// A tar compressed in two streams, one after the other, as `pbzip2`
+    /// or `bgzip` write it, then padded with zeros, is read whole.
     #[tokio::test]
     async fn concatenated_compressed_streams_are_read() {
         let tar = sparse_tar();
@@ -602,6 +602,17 @@ mod tests {
                 ("after".into(), b"hi".to_vec())
             ]
         );
+    }
+
+    /// A sparse map longer than a pax extension may be is not read to its
+    /// end.
+    #[tokio::test]
+    async fn sparse_map_too_long_is_rejected() {
+        let map = format!("300000\n{}", "0\n0\n".repeat(300_000));
+        let err = read(sparse_member(&records(0), &map, &[]))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("too long"), "{err:?}");
     }
 
     #[tokio::test]
@@ -808,7 +819,7 @@ mod tests {
                 // whole blocks, the last ending the file.
                 let mut regions = Vec::new();
                 let mut end = 0;
-                for _ in 0..rng.below(8) {
+                for _ in 0..rng.below(100) {
                     let offset =
                         end + rng.below(3) * BLOCK_SIZE as u64 + rng.below(2) * rng.below(700);
                     let len = rng.below(4) * BLOCK_SIZE as u64;
@@ -838,7 +849,7 @@ mod tests {
                 // binstall-tar reads one block too many after a map that
                 // ends its block.
                 if map.len() % BLOCK_SIZE == 0 {
-                    map += "\0";
+                    continue;
                 }
                 let data: Vec<u8> = (0..regions.iter().map(|(_, len)| len).sum::<u64>())
                     .map(|i| (i % 251 + 1) as u8)

@@ -19,7 +19,10 @@ pub(super) async fn extract_bin(
     fmt: Option<CompressionFmt>,
 ) -> Result<()> {
     let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
-    debug!("Writing {fmt:?} stream to `{}`", name.as_path().display());
+    debug!(
+        "Writing to `{}`, compression: {fmt:?}",
+        name.as_path().display()
+    );
     fs.write_file(&name, &mut decompress(stream_reader(stream), fmt))
         .await
         .into_exn()
