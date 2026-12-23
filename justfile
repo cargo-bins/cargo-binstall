@@ -532,7 +532,7 @@ clippy: print-env
     {{cargo-bin}} clippy --no-deps -- -D clippy::all
 
 doc: print-env
-    cargo doc --no-deps --workspace
+    {{cargo-bin}} doc --no-deps --workspace
 
 fmt: print-env
     cargo fmt --all -- --check
