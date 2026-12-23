@@ -83,7 +83,8 @@ if [ ${#packages[@]} -eq 0 ]; then
     exit 1
 fi
 
-rows=$(printf '%s\n' "${packages[@]}" | sort | cut -d'|' -f2-)
+# The e2e matrix lists some of the packages again, hence -u.
+rows=$(printf '%s\n' "${packages[@]}" | sort -u | cut -d'|' -f2-)
 
 table=$(awk -F'|' '
     function pad(s, w) {
