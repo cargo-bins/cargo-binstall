@@ -311,7 +311,8 @@ llvm-size-opts := llvm-codegen-size-opts + " " + min-jump-table-entries + "=6"
 #   `cmp` + `csel` pairs in functions not optimised for size (zlib-rs) to 64
 #   bytes, so that they fuse. A Mach-O object has one alignment for all of its
 #   code, so ld64.lld then also pads other functions (74 KB). Listing only the
-#   floating-point pairs turns the integer ones off.
+#   floating-point pairs, which the default apple-m1 doesn't fuse, turns it
+#   off.
 # - min-jump-table-entries: see llvm-size-opts
 # - jump-threading-threshold=10: duplicate fewer blocks to thread jumps
 # - enable-global-merge-func: turn functions that differ only in constants
@@ -358,9 +359,10 @@ lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") 
 # What ld64.lld gets besides the knobs:
 # - --bp-compression-sort-section: put similar functions and constants next to
 #   each other, so that the packages compress better (5% smaller). Not for
-#   __DATA_CONST, which gets bigger.
-# - -no_function_starts: leave out the table of function addresses, which only
-#   helps tools to tell functions apart in a binary without debug info.
+#   __DATA_CONST, which gets bigger. Needs LLD 23.
+# - -no_function_starts: leave out the table of function addresses. Only
+#   debuggers and profilers use it, to tell functions apart and to unwind,
+#   and with the `.full` package's debug info they don't need it.
 macos-lld-args := "--icf=safe --bp-compression-sort-section=__TEXT__* -no_function_starts"
 rust-lld := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
