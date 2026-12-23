@@ -111,13 +111,13 @@ jobs:
           echo "SDKROOT=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
 
       # Windows packages are built as on Windows, with clang-cl (from
-      # clang-tools), rust-lld and Microsoft's libraries. llvm has llvm-lib and
+      # clang), rust-lld and Microsoft's libraries. llvm has llvm-lib and
       # llvm-rc.
       - name: Set up the Windows SDK
         if: contains(matrix.t, 'windows')
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-tools llvm
+          sudo apt-get install -y --no-install-recommends clang llvm
           .github/scripts/windows-sdk.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
 
       - run: just package
