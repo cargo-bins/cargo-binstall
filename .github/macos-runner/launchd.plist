@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: README.md fills in SLOT, DIR and HOME. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>binstall-macos-runner-@SLOT@</string>
+    <!-- caffeinate keeps the Mac awake. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-is</string>
+        <string>@DIR@/run-vm.sh</string>
+        <string>@SLOT@</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- Wait this many seconds between starts, e.g. while offline. -->
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>@HOME@/Library/Logs/binstall-macos-runner-@SLOT@.log</string>
+    <key>StandardErrorPath</key>
+    <string>@HOME@/Library/Logs/binstall-macos-runner-@SLOT@.log</string>
+</dict>
+</plist>

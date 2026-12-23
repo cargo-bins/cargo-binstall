@@ -42,6 +42,44 @@ env:
   CARGO_PROFILE_CHECK_ONLY_CODEGEN_UNITS: 4
 
 jobs:
+  # Picks the runner for the macOS jobs: the self-hosted Mac when both of its
+  # VMs are idle, else GitHub's (Mac offline or busy, API error). See
+  # .github/macos-runner/README.md. Pull requests always use GitHub's: they
+  # run code nobody has reviewed yet. Deleting the MACOS_RUNNER_PROBE_CLIENT_ID
+  # variable turns the self-hosted runner off.
+  pick-macos:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      runner: ${{ steps.pick.outputs.runner || 'macos-latest' }}
+    steps:
+      # GITHUB_TOKEN can't list an organization's runners.
+      - id: token
+        if: github.event_name != 'pull_request' && vars.MACOS_RUNNER_PROBE_CLIENT_ID != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MACOS_RUNNER_PROBE_CLIENT_ID }}
+          private-key: ${{ secrets.MACOS_RUNNER_PROBE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-organization-self-hosted-runners: read
+      - id: pick
+        if: steps.token.outputs.token != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -euxo pipefail
+          idle="$(gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" --jq '
+            [.runners[]
+              | select(.status == "online" and (.busy | not))
+              | select(any(.labels[]; .name == "binstall-macos"))
+            ] | length')"
+          # One VM alone would take longer than GitHub's runners.
+          if [ "$idle" -ge 2 ]; then
+            echo runner=binstall-macos >> "$GITHUB_OUTPUT"
+          fi
+
   changed-files:
     runs-on: ubuntu-latest
     name: Test changed-files
@@ -123,6 +161,7 @@ jobs:
           CI_UNIT_TEST_GITHUB_TOKEN: ${{ secrets.CI_UNIT_TEST_GITHUB_TOKEN }}
 
   cross-check:
+    needs: pick-macos
     strategy:
       fail-fast: false
       matrix:
@@ -141,7 +180,7 @@ jobs:
             os: macos-latest
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && needs.pick-macos.outputs.runner || matrix.os }}
     env:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
@@ -163,6 +202,7 @@ jobs:
       - run: just check
 
   lint:
+    needs: pick-macos
     strategy:
       fail-fast: false
       matrix:
@@ -174,7 +214,7 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && needs.pick-macos.outputs.runner || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/just-setup
@@ -223,7 +263,9 @@ jobs:
           extract-notes-under: "### Release notes"
 
   release-dry-run:
-    needs: pr-info
+    needs:
+      - pr-info
+      - pick-macos
     uses: ./.github/workflows/release-cli.yml
     if: github.event_name != 'pull_request'
     permissions:
@@ -239,6 +281,7 @@ jobs:
       # job. Real releases never set this, so a flaky e2e test fails CI
       # without blocking a release.
       e2e-tests: ${{ github.repository_owner == 'cargo-bins' }}
+      macos-runner: ${{ needs.pick-macos.outputs.runner }}
       info: |
         {
           "is-release": false,
@@ -793,6 +836,8 @@ jobs:
   tests-pass:
     name: Tests pass
     needs:
+      # If it fails, the macOS jobs are skipped, which isn't a failure.
+      - pick-macos
       - unit-tests
       - cross-check
       - lint

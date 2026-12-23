@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: false
+      macos-runner:
+        description: "Runner for the macOS jobs; must stay the default for real releases"
+        required: false
+        type: string
+        default: macos-latest
     secrets:
       CI_RELEASE_TEST_GITHUB_TOKEN:
         required: false
@@ -53,7 +58,7 @@ jobs:
           - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
-    runs-on: ${{ matrix.o }}
+    runs-on: ${{ matrix.o == 'macos-latest' && inputs.macos-runner || matrix.o }}
     permissions:
       contents: read
     env:
@@ -179,7 +184,7 @@ jobs:
     name: universal-apple-darwin
     permissions:
       contents: read
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos-runner }}
     env:
       JUST_FOR_RELEASE: true
 
