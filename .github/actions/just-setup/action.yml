@@ -146,30 +146,6 @@ runs:
       ln -s "${python_package_path}/ziglang/zig" "$HOME/.local/bin/zig"
     shell: bash
 
-  - name: Cache make compiled
-    if: runner.os == 'macOS' && inputs.buildcache == 'true'
-    id: cache-make
-    uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-    with:
-      path: /usr/local/bin/make
-      key: ${{ runner.os }}-make-4.4.1
-
-  - name: Build and use make 4.4.1 on macOS, since cc requires make >=4.3
-    if: runner.os == 'macOS' && steps.cache-make.outputs.cache-hit != 'true'
-    run: |
-      curl "https://ftp.gnu.org/gnu/make/make-${MAKE_VERSION}.tar.gz" | tar xz
-      pushd "make-${MAKE_VERSION}"
-      ./configure
-      make -j 4
-      popd
-      cp -p "make-${MAKE_VERSION}/make" /usr/local/bin
-    env:
-      MAKE_VERSION: 4.4.1
-    shell: bash
-
-  - run: make -v
-    shell: bash
-
   - name: Install flock
     run: brew install flock
     shell: bash
