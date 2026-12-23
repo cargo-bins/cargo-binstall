@@ -9,14 +9,15 @@ use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, crate_errors, message,
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_errors,
+        message,
     },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client, UnpackLimit},
+        remote::{Certificate, Client, TLSVersion, UnpackLimit},
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -106,22 +107,32 @@ pub fn install_crates(
 
     let mut http = cargo_config.http.clone();
 
+    let min_tls_version = match args.min_tls_version {
+        Some(version) => Some(version.into()),
+        None => non_empty_env("CARGO_HTTP_SSL_VERSION")
+            .as_deref()
+            .or_else(|| http.as_ref()?.ssl_version.as_ref()?.min())
+            .map(parse_cargo_ssl_version)
+            .transpose()?
+            .flatten(),
+    };
+
     let mut client_builder = Client::default_builder(
         concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-        args.min_tls_version.map(|v| v.into()),
+        min_tls_version,
         args.allow_insecure_http,
         args.dns.into(),
         &mut read_root_certs(
             args.root_certificates,
-            http.as_mut().and_then(|http| http.cainfo.take()),
+            non_empty_env("CARGO_HTTP_CAINFO")
+                .map(PathBuf::from)
+                .or_else(|| http.as_mut().and_then(|http| http.cainfo.take())),
         ),
     );
 
     // As in Cargo, `CARGO_HTTP_PROXY` and then `http.proxy` take precedence
     // over the proxy environment variables reqwest reads otherwise.
-    if let Some(proxy) = env::var("CARGO_HTTP_PROXY")
-        .ok()
-        .filter(|proxy| !proxy.is_empty())
+    if let Some(proxy) = non_empty_env("CARGO_HTTP_PROXY")
         .map(CompactString::from)
         .or_else(|| http.as_mut().and_then(|http| http.proxy.take()))
         .filter(|proxy| !proxy.is_empty())
@@ -133,15 +144,23 @@ pub fn install_crates(
     }
 
     // As in Cargo: `--http-timeout`/`CARGO_HTTP_TIMEOUT`, then `http.timeout`,
-    // 30s by default. 0 turns it off.
+    // then `HTTP_TIMEOUT`, 30s by default. 0 turns it off.
     let timeout = args
         .http_timeout
         .or(http.as_ref().and_then(|http| http.timeout))
+        .or_else(|| non_empty_env("HTTP_TIMEOUT")?.parse().ok())
         .unwrap_or(30);
     if timeout != 0 {
         let timeout = Duration::from_secs(timeout);
         client_builder =
             client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
+    }
+
+    if let Some(retry) = non_empty_env("CARGO_NET_RETRY")
+        .and_then(|retry| retry.parse().ok())
+        .or(cargo_config.net.as_ref().and_then(|net| net.retry))
+    {
+        client_builder = client_builder.max_retries(retry);
     }
 
     let registry_name = args.registry.clone().or_else(|| {
@@ -462,6 +481,23 @@ pub fn install_crates(
             Ok(())
         })
     }))
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// The minimum TLS version for a value of Cargo's `http.ssl-version`, `None`
+/// for the ones up to TLS 1.2, which is the minimum anyway.
+fn parse_cargo_ssl_version(version: &str) -> Result<Option<TLSVersion>> {
+    match version {
+        "default" | "tlsv1" | "tlsv1.0" | "tlsv1.1" | "tlsv1.2" => Ok(None),
+        "tlsv1.3" => Ok(Some(TLSVersion::TLS_1_3)),
+        // Not ignored: that would allow an older version than asked for.
+        _ => bail!(message!(
+            "Invalid Cargo http.ssl-version `{version}`, expected `default`, `tlsv1`, `tlsv1.0`, `tlsv1.1`, `tlsv1.2` or `tlsv1.3`"
+        )),
+    }
 }
 
 fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
@@ -877,6 +913,16 @@ mod tests {
     use std::num::{NonZeroU16, NonZeroU64};
 
     use super::*;
+
+    #[test]
+    fn cargo_ssl_version() {
+        assert_eq!(
+            parse_cargo_ssl_version("tlsv1.3").unwrap(),
+            Some(TLSVersion::TLS_1_3)
+        );
+        assert_eq!(parse_cargo_ssl_version("tlsv1.0").unwrap(), None);
+        assert!(parse_cargo_ssl_version("1.3").is_err());
+    }
 
     #[test]
     #[cfg(any(feature = "rustls", feature = "native-tls"))]

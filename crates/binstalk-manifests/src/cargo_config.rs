@@ -68,7 +68,14 @@ pub struct Http {
     /// env: CARGO_HTTP_TIMEOUT or HTTP_TIMEOUT
     pub timeout: Option<u64>,
     /// path to Certificate Authority (CA) bundle
+    ///
+    /// env: CARGO_HTTP_CAINFO
     pub cainfo: Option<PathBuf>,
+    /// TLS version to use
+    ///
+    /// env: CARGO_HTTP_SSL_VERSION
+    #[serde(rename = "ssl-version")]
+    pub ssl_version: Option<SslVersion>,
 }
 
 impl Merge for Http {
@@ -77,10 +84,45 @@ impl Merge for Http {
             proxy,
             timeout,
             cainfo,
+            ssl_version,
         } = other;
         overwrite_none(&mut self.proxy, proxy);
         overwrite_none(&mut self.timeout, timeout);
         overwrite_none(&mut self.cainfo, cainfo);
+        overwrite_none(&mut self.ssl_version, ssl_version);
+    }
+}
+
+/// A TLS version such as `tlsv1.2`, or `default`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum SslVersion {
+    Min(CompactString),
+    Range { min: Option<CompactString> },
+}
+
+impl SslVersion {
+    /// The minimum TLS version.
+    pub fn min(&self) -> Option<&str> {
+        match self {
+            Self::Min(min) => Some(min),
+            Self::Range { min } => min.as_deref(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Net {
+    /// how many times to retry a request that failed with a network error
+    ///
+    /// env: CARGO_NET_RETRY
+    pub retry: Option<u32>,
+}
+
+impl Merge for Net {
+    fn merge(&mut self, other: Self) {
+        let Self { retry } = other;
+        overwrite_none(&mut self.retry, retry);
     }
 }
 
@@ -231,6 +273,7 @@ fn merge_btreemap_recursive<K: Ord, V: Merge>(left: &mut BTreeMap<K, V>, right: 
 pub struct Config {
     pub install: Option<Install>,
     pub http: Option<Http>,
+    pub net: Option<Net>,
     #[serde(default)]
     pub env: BTreeMap<CompactString, Env>,
     #[serde(default)]
@@ -250,6 +293,7 @@ impl Config {
         let Self {
             install,
             http,
+            net,
             env,
             registries,
             registry,
@@ -258,6 +302,7 @@ impl Config {
         } = other;
         merge_option(&mut self.install, install);
         merge_option(&mut self.http, http);
+        merge_option(&mut self.net, net);
         merge_btreemap(&mut self.env, env);
         merge_btreemap_recursive(&mut self.registries, registries);
         merge_option(&mut self.registry, registry);
@@ -448,6 +493,10 @@ debug = false               # HTTP debugging
 proxy = "host:port"         # HTTP proxy in libcurl format
 timeout = 30                # timeout for each HTTP request, in seconds
 cainfo = "cert.pem"         # path to Certificate Authority (CA) bundle
+ssl-version.min = "tlsv1.3" # minimum TLS version
+
+[net]
+retry = 5                   # network retries
 
 [install]
 root = "/some/path"         # `cargo install` destination directory
@@ -520,6 +569,8 @@ custom = ["cargo-credential-example", "--account", "test"]
         assert_eq!(http.proxy.unwrap(), CompactString::const_new("host:port"));
         assert_eq!(http.timeout.unwrap(), 30);
         assert_eq!(http.cainfo.unwrap(), Path::new("root").join("cert.pem"));
+        assert_eq!(http.ssl_version.unwrap().min(), Some("tlsv1.3"));
+        assert_eq!(config.net.unwrap().retry, Some(5));
 
         let env = config.env;
         assert_eq!(env.len(), 3);
@@ -594,6 +645,7 @@ custom = ["cargo-credential-example", "--account", "test"]
             // Covered by test_merge_install_http_include
             install: None,
             http: None,
+            net: None,
             include: Vec::new(),
             // Same strategy as env
             credential_alias: BTreeMap::new(),
@@ -629,6 +681,7 @@ custom = ["cargo-credential-example", "--account", "test"]
         config.merge(Config {
             install: None,
             http: None,
+            net: None,
             include: Vec::new(),
             credential_alias: BTreeMap::new(),
 
@@ -721,6 +774,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                 proxy: Some(CompactString::new("left:1")),
                 timeout: None,
                 cainfo: None,
+                ssl_version: None,
             }),
             include: vec![IncludedConfig::Path(PathBuf::from("left.toml"))],
             ..Default::default()
@@ -733,6 +787,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                 proxy: Some(CompactString::new("right:2")),
                 timeout: Some(7),
                 cainfo: Some(PathBuf::from("right.pem")),
+                ssl_version: Some(SslVersion::Min(CompactString::new("tlsv1.3"))),
             }),
             include: vec![IncludedConfig::Path(PathBuf::from("right.toml"))],
             ..Default::default()
@@ -749,6 +804,7 @@ custom = ["cargo-credential-example", "--account", "test"]
         assert_eq!(http.proxy.as_deref(), Some("left:1"));
         assert_eq!(http.timeout, Some(7));
         assert_eq!(http.cainfo.as_deref(), Some(Path::new("right.pem")));
+        assert_eq!(http.ssl_version.unwrap().min(), Some("tlsv1.3"));
 
         // `include` is never merged.
         assert_eq!(

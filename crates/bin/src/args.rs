@@ -332,7 +332,8 @@ pub struct Args {
     /// make progress, before giving up on a request, in seconds. `0` turns it off.
     ///
     /// Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable.
-    /// Defaults to Cargo's `http.timeout`, then 30 seconds.
+    /// Defaults to Cargo's `http.timeout`, then the `HTTP_TIMEOUT` environment
+    /// variable, then 30 seconds.
     #[clap(help_heading = "Overrides", long, value_name = "SECS")]
     pub(crate) http_timeout: Option<u64>,
 
@@ -531,8 +532,9 @@ pub struct Args {
 
     /// Require a minimum TLS version from remote endpoints.
     ///
-    /// The default is not to require any minimum TLS version, and use the negotiated highest
-    /// version available to both this client and the remote server.
+    /// Defaults to Cargo's `http.ssl-version` (or the `CARGO_HTTP_SSL_VERSION` environment
+    /// variable), then 1.2. The highest version available to both this client and the remote
+    /// server is negotiated.
     #[clap(help_heading = "Options", long, value_enum, value_name = "VERSION")]
     pub(crate) min_tls_version: Option<TLSVersion>,
 
@@ -572,7 +574,8 @@ pub struct Args {
     pub(crate) dns: DnsResolver,
 
     /// Specify the root certificates to use for https connections,
-    /// in addition to default system-wide ones.
+    /// in addition to default system-wide ones and Cargo's `http.cainfo`
+    /// (or the `CARGO_HTTP_CAINFO` environment variable).
     #[clap(
         help_heading = "Options",
         long,

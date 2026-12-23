@@ -13,7 +13,7 @@ from lib.e2e import HttpsServer, binstall, build_target
 
 serve_dir = tempfile.mkdtemp(prefix="http-faults")
 for name in [
-    "retry", "bad-gateway", "ratelimit", "down", "moved-to",
+    "retry", "bad-gateway", "ratelimit", "down", "no-retry", "moved-to",
     "truncated", "truncated-no-range", "silent", "stalled",
 ]:
     shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, f"{name}.tar"))
@@ -25,6 +25,7 @@ routes = {
     "/bad-gateway.tar": [{"status": 502}, {"status": 500}],
     "/ratelimit.tar": [{"status": 429, "headers": {"Retry-After": "1"}}],
     "/down.tar": [{"status": 503}] * 6,
+    "/no-retry.tar": [{"status": 503}] * 6,
     "/moved.tar": [{"redirect": "/moved-to.tar"}] * 2,
     "/truncated.tar": [{"truncate": 1000}],
     "/truncated-no-range.tar": [{"truncate": 1000}] + [{"ignore_range": True}] * 6,
@@ -45,8 +46,8 @@ with HttpsServer(serve_dir, routes) as server:
             "--pkg-url", f"{server.url}/{name}", *args, "signing-test", **kwargs,
         )
 
-    def expect_failure(name, *args):
-        exit_code = install(name, *args, check=False).returncode
+    def expect_failure(name, *args, **kwargs):
+        exit_code = install(name, *args, check=False, **kwargs).returncode
         assert exit_code == 94, f"Expected {name} to fail with exit code 94, got {exit_code}"
 
     def requests_for(name):
@@ -76,6 +77,10 @@ with HttpsServer(serve_dir, routes) as server:
     down_requests = len(requests_for("down.tar"))
     print(f"down.tar was requested {down_requests} times")
     assert 2 <= down_requests <= 6
+
+    # No retries with CARGO_NET_RETRY=0 (Cargo's net.retry).
+    expect_failure("no-retry.tar", env={"CARGO_NET_RETRY": "0"})
+    assert len(requests_for("no-retry.tar")) == 1
 
     # A redirect is followed.
     install("moved.tar")

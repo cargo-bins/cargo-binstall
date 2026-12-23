@@ -1,5 +1,5 @@
 use std::{
-    num::{NonZeroU8, NonZeroU16, NonZeroU64},
+    num::{NonZeroU16, NonZeroU64},
     ops::ControlFlow,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -62,7 +62,6 @@ use windows_resolver::WindowsResolver;
 pub use request_builder::JsonError;
 
 const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
-const MAX_RETRY_COUNT: u8 = 3;
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 #[allow(dead_code)]
@@ -181,6 +180,7 @@ struct Inner {
     service: DelayRequest,
     mirrors: Mirrors,
     unpack_limit: UnpackLimit,
+    max_retries: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +310,7 @@ impl Client {
             inner,
             mirrors,
             unpack_limit,
+            max_retries,
         }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
@@ -325,6 +326,7 @@ impl Client {
             ),
             mirrors: mirrors.into(),
             unpack_limit,
+            max_retries,
         })))
     }
 
@@ -432,7 +434,7 @@ impl Client {
 
                 // Transient server errors, e.g. a CDN in front of GitHub
                 // releases answering 502 now and then; retried like a timeout,
-                // still bounded by MAX_RETRY_COUNT.
+                // still bounded by `max_retries`.
                 StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY => {
                     add_delay_and_continue(response, RETRY_DURATION_FOR_TIMEOUT)
                 }
@@ -447,20 +449,13 @@ impl Client {
         &self,
         request: mirror::ToSend<'_>,
     ) -> Result<reqwest::Response, ReqwestError> {
-        let mut count = 0;
-        let max_retry_count = NonZeroU8::new(MAX_RETRY_COUNT).unwrap();
+        let mut retries = 0;
 
-        // Since max_retry_count is non-zero, there is at least one iteration.
         loop {
-            // Increment the counter before checking for terminal condition.
-            count += 1;
-
             match self.do_send_request(&request).await? {
                 ControlFlow::Break(response) => break Ok(response),
-                ControlFlow::Continue(res) if count >= max_retry_count.get() => {
-                    break res;
-                }
-                _ => (),
+                ControlFlow::Continue(res) if retries >= self.0.max_retries => break res,
+                ControlFlow::Continue(_) => retries += 1,
             }
         }
     }
@@ -1023,6 +1018,35 @@ mod tests {
                 .unwrap();
             assert_eq!(&body[..], b"ok", "after a {status}");
             assert_eq!(server.requests().await.len(), 2, "after a {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn max_retries_bounds_the_requests() {
+        for max_retries in [0, 1, 4] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            let requests = max_retries as usize + 1;
+            let server = server.serve(vec![empty_response("502 Bad Gateway"); requests]);
+
+            let builder = Client::default_builder(
+                "cargo-binstall-test",
+                None,
+                true,
+                DnsResolver::default(),
+                &mut std::iter::empty(),
+            )
+            .max_retries(max_retries);
+            let client = Client::from_builder(
+                builder,
+                NonZeroU16::new(10).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            )
+            .unwrap();
+
+            let err = client.get(url).send(true).await.unwrap_err();
+            assert_eq!(err.http_status(), Some(StatusCode::BAD_GATEWAY));
+            assert_eq!(server.requests().await.len(), requests);
         }
     }
 
