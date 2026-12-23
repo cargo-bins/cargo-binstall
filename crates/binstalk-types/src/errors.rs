@@ -178,16 +178,16 @@ impl StdError for Message {}
 /// Create a [`Message`] with the syntax of [`format!`].
 #[macro_export]
 macro_rules! message {
-    ($($arg:tt)*) => {
+    ($($arg:tt)*) => {{
         match ::std::format_args!($($arg)*) {
             // `Some` of the unescaped text for a literal without arguments, e.g.
-            // `"{{}}"`. The optimizer resolves this branch at compile time.
+            // `"{{}}"`. The optimizer usually resolves this branch at compile time.
             args => match args.as_str() {
                 Some(msg) => $crate::errors::Message::from_static(msg),
                 None => $crate::errors::Message::from_args(args),
             },
         }
-    };
+    }};
 }
 
 /// Walk the tree of an error, implemented for [`Frame`] and [`Exn`].
