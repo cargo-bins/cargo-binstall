@@ -25,7 +25,7 @@ Preferences the maintainer has asked for in reviews:
 - No one-line helper fns; no intermediate buffers without need.
 - Small diffs: don't re-indent or reorder moved code, no unrelated changes
   (see AGENTS.md).
-- Modern Rust is fine (let-else, let chains, edition 2024); check the crate's
-  `rust-version` before using newer std APIs.
+- Modern Rust is fine (let-else, let chains, edition 2024), and so is bumping
+  a crate's `rust-version` for a newer std API or language feature.
 - Tests may call `unsafe { env::set_var }`: nextest runs each test in its own
   process.
