@@ -24,6 +24,9 @@ pub use url::Url;
 
 pub use crate::download::UnpackLimit;
 
+mod transport;
+pub use transport::Transport;
+
 mod delay_request;
 use delay_request::DelayRequest;
 
@@ -310,6 +313,7 @@ impl Client {
             inner,
             mirrors,
             unpack_limit,
+            transport,
         }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
@@ -321,7 +325,7 @@ impl Client {
             service: DelayRequest::new(
                 num_request,
                 Duration::from_millis(per_millis.get() as u64),
-                client,
+                transport.unwrap_or_else(|| Arc::new(client)),
             ),
             mirrors: mirrors.into(),
             unpack_limit,

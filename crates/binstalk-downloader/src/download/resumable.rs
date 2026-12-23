@@ -55,7 +55,7 @@ pub(super) fn resumable_stream(
     client: Client,
     url: Url,
     response: Response,
-) -> impl Stream<Item = Result<Bytes>> + Send + Sync {
+) -> impl Stream<Item = Result<Bytes>> + Send {
     let headers = response.headers();
     let len = content_length(headers);
     let validator = headers

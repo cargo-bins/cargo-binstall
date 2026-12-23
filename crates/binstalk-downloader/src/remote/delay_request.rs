@@ -10,6 +10,8 @@ use reqwest::{Request, Url};
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::debug;
 
+use super::Transport;
+
 pub(super) type RequestResult = Result<reqwest::Response, reqwest::Error>;
 
 trait IterExt: Iterator {
@@ -149,7 +151,7 @@ impl HostLimit {
 /// that one host throttling us doesn't slow down requests to the others.
 #[derive(Debug)]
 pub(super) struct DelayRequest {
-    client: reqwest::Client,
+    transport: Arc<dyn Transport>,
     num_request: NonZeroU64,
     per: Duration,
     /// Never shrinks: it is bounded by the hosts contacted, and removing an
@@ -160,9 +162,13 @@ pub(super) struct DelayRequest {
 }
 
 impl DelayRequest {
-    pub(super) fn new(num_request: NonZeroU64, per: Duration, client: reqwest::Client) -> Self {
+    pub(super) fn new(
+        num_request: NonZeroU64,
+        per: Duration,
+        transport: Arc<dyn Transport>,
+    ) -> Self {
         Self {
-            client,
+            transport,
             num_request,
             per,
             hosts: Default::default(),
@@ -255,7 +261,7 @@ impl DelayRequest {
     /// * `req` - `Request::try_clone` must always return `Some`.
     pub(super) async fn call(&self, req: &Request) -> RequestResult {
         self.wait(req.url().host_str()).await;
-        self.client.execute(req.try_clone().unwrap()).await
+        self.transport.execute(req.try_clone().unwrap()).await
     }
 }
 
@@ -276,7 +282,7 @@ mod tests {
         DelayRequest::new(
             NonZeroU64::new(num_request).unwrap(),
             PER,
-            reqwest::Client::new(),
+            Arc::new(reqwest::Client::new()),
         )
     }
 

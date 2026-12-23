@@ -95,7 +95,7 @@ enum DownloadContent {
 }
 
 /// A response body, see [`DownloadContent::into_byte_stream`].
-type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + Sync>>;
+type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 
 impl DownloadContent {
     /// The body to read, continuing it with `Range` requests if it breaks

@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use binstalk_types::errors::{Result, ResultExt};
 
-use super::{Mirror, UnpackLimit, proxy::libcurl_proxy_url};
+use super::{Mirror, Transport, UnpackLimit, proxy::libcurl_proxy_url};
 
 /// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
 /// it, see [`Client::default_builder`](super::Client::default_builder).
@@ -12,6 +14,7 @@ pub struct ClientBuilder {
     pub(super) inner: reqwest::ClientBuilder,
     pub(super) mirrors: Vec<Mirror>,
     pub(super) unpack_limit: UnpackLimit,
+    pub(super) transport: Option<Arc<dyn Transport>>,
 }
 
 impl ClientBuilder {
@@ -70,6 +73,18 @@ impl ClientBuilder {
         self.unpack_limit = unpack_limit;
         self
     }
+
+    /// Send requests with `transport` instead of the [`reqwest::Client`], for
+    /// example to answer them from memory in a test.
+    ///
+    /// Mirrors, the rate limit and retries still apply. The settings of the
+    /// [`reqwest::ClientBuilder`], such as redirects, the user agent and
+    /// refusing plain HTTP, don't, nor do requests sent with
+    /// [`Client::get_inner`](super::Client::get_inner) go through it.
+    pub fn transport(mut self, transport: Arc<dyn Transport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
 }
 
 impl From<reqwest::ClientBuilder> for ClientBuilder {
@@ -78,6 +93,7 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
             inner,
             mirrors: Vec::new(),
             unpack_limit: UnpackLimit::DEFAULT,
+            transport: None,
         }
     }
 }
