@@ -99,21 +99,18 @@ where
         let mut payload = frame.payload;
 
         buffer.clear();
-        let (regions, start) = match &sparse {
-            None => (
-                vec![Region {
-                    offset: 0,
-                    len: stored,
-                }],
-                0,
-            ),
+        let (data, regions, start) = match &sparse {
+            None => (stored, Vec::new(), 0),
             Some(Sparse { real_size, .. }) => {
                 if !matches!(kind, UstarKind::Regular | UstarKind::Contiguous) {
                     bail!(message!(
                         "at byte {position}: a GNU sparse member that is not a file"
                     ));
                 }
-                read_sparse_map(&mut payload, &mut buffer, position, stored, *real_size).await?
+                let (regions, start) =
+                    read_sparse_map(&mut payload, &mut buffer, position, stored, *real_size)
+                        .await?;
+                (0, regions, start)
             }
         };
         let path = match sparse.as_ref().and_then(|sparse| sparse.name.as_deref()) {
@@ -144,7 +141,7 @@ where
             .visit(&mut ArchiveEntry {
                 path,
                 kind,
-                content: &mut Content::new(payload, regions, &mut buffer, start),
+                content: &mut Content::new(payload, data, regions, &mut buffer, start),
             })
             .await?;
     }
@@ -170,6 +167,7 @@ struct Content<'a, 'b, R> {
 impl<'a, 'b, R> Content<'a, 'b, R> {
     fn new(
         payload: MemberPayload<'a, R>,
+        data: u64,
         regions: Vec<Region>,
         buffer: &'b mut Vec<u8>,
         start: usize,
@@ -179,7 +177,7 @@ impl<'a, 'b, R> Content<'a, 'b, R> {
             regions: regions.into_iter(),
             end: 0,
             hole: 0,
-            data: 0,
+            data,
             buffer,
             start,
         }
@@ -458,8 +456,12 @@ mod tests {
                     // Read up to a read that is not ready: the data read
                     // along with the map is done by then.
                     let mut buf = [0; 100];
-                    while futures_util::poll!(pin!(entry.content.read(&mut buf))).is_ready() {
-                        content.extend_from_slice(&buf);
+                    while let Poll::Ready(len) =
+                        futures_util::poll!(pin!(entry.content.read(&mut buf)))
+                    {
+                        let len = len.into_exn()?;
+                        assert_ne!(len, 0, "read to the end");
+                        content.extend_from_slice(&buf[..len]);
                     }
                 }
                 self.0.push((entry.path.to_owned(), content));
