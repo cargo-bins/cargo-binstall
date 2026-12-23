@@ -1,6 +1,6 @@
 //! Concrete Binstall operations.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use compact_str::CompactString;
 use semver::Version;
@@ -105,6 +105,16 @@ pub struct Options {
     pub cargo_root: Option<PathBuf>,
     pub cargo_install_registry: Option<CompactString>,
     pub cargo_install_index: Option<CompactString>,
+
+    /// The cargo to run when falling back to installing from source, looked
+    /// up in the `PATH` of the process if it is only a name. Detecting the
+    /// targets runs `$CARGO` instead.
+    pub cargo: OsString,
+    /// `PATH`, searched for other executables with the name of an installed
+    /// one.
+    pub path_env: Option<OsString>,
+    /// `PATHEXT`, only used on Windows, where it has a default.
+    pub pathext_env: Option<String>,
 
     pub client: Client,
     pub gh_api_client: LazyGhApiClient,

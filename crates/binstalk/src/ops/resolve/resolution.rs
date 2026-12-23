@@ -179,11 +179,13 @@ impl ResolutionFetch {
             }
         }
 
-        let Some(path) = env::var_os("PATH") else {
+        let Some(path) = &opts.path_env else {
             return;
         };
+        let pathext = opts.pathext_env.as_deref().unwrap_or(DEFAULT_PATHEXT);
         for file in bin_files() {
-            let Some(other) = shadowing_file(&path, &opts.install_path, &file.base_name) else {
+            let Some(other) = shadowing_file(path, pathext, &opts.install_path, &file.base_name)
+            else {
                 continue;
             };
             warn!(
@@ -196,26 +198,32 @@ impl ResolutionFetch {
     }
 }
 
+/// `PATHEXT` where it isn't set.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
 /// An executable named `file_name` in a dir of `path` (a `PATH`-like list)
 /// that comes before `install_path`, so it runs instead of the one installed
 /// to `install_path`.
 ///
 /// If `install_path` is not in `path` at all, any such executable runs instead.
-fn shadowing_file(path: &OsStr, install_path: &Path, file_name: &str) -> Option<PathBuf> {
+fn shadowing_file(
+    path: &OsStr,
+    pathext: &str,
+    install_path: &Path,
+    file_name: &str,
+) -> Option<PathBuf> {
     // A closure can't tie the returned `Cow` to its argument's lifetime.
     fn canonicalize(dir: &Path) -> Cow<'_, Path> {
         fs::canonicalize(dir).map(Cow::Owned).unwrap_or(dir.into())
     }
 
     let canonical_install_path = canonicalize(install_path);
-    // Not set outside of Windows, so the default doesn't allocate there.
-    let pathext = env::var("PATHEXT").map_or(Cow::Borrowed(".COM;.EXE;.BAT;.CMD"), Cow::Owned);
 
     env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
         // Compare as is first, to skip `canonicalize` in the common case.
         .take_while(|dir| dir != install_path && canonicalize(dir) != canonical_install_path)
-        .find_map(|dir| find_executable(dir, file_name, &pathext))
+        .find_map(|dir| find_executable(dir, file_name, pathext))
 }
 
 /// The file in `dir` that running `file_name` from `PATH` would pick, if any.
@@ -292,11 +300,7 @@ impl ResolutionSource {
         let name = &self.name;
         let version = &self.version;
 
-        let cargo = env::var_os("CARGO")
-            .map(Cow::Owned)
-            .unwrap_or_else(|| Cow::Borrowed(OsStr::new("cargo")));
-
-        let mut cmd = Command::new(cargo);
+        let mut cmd = Command::new(&opts.cargo);
 
         cmd.arg("install").arg(name).kill_on_drop(true);
 
@@ -693,24 +697,30 @@ mod shadowing_tests {
 
         // Nothing earlier in PATH has it, and later ones don't matter.
         let p = path(&[&early, &install, &late]);
-        assert_eq!(shadowing_file(&p, &install, "fnm"), None);
+        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
 
         // An earlier dir has it.
         write_exe(early.join("fnm"));
-        assert_eq!(shadowing_file(&p, &install, "fnm"), Some(early.join("fnm")));
+        assert_eq!(
+            shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"),
+            Some(early.join("fnm"))
+        );
 
         // The install path comes first.
         let p = path(&[&install, &early]);
-        assert_eq!(shadowing_file(&p, &install, "fnm"), None);
+        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
 
         // The install path is not in PATH, so any match runs instead.
         let p = path(&[&late]);
-        assert_eq!(shadowing_file(&p, &install, "fnm"), Some(late.join("fnm")));
+        assert_eq!(
+            shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"),
+            Some(late.join("fnm"))
+        );
 
         // A dir with that name is not a file that runs.
         fs::create_dir(early.join("dir")).unwrap();
         let p = path(&[&early, &install]);
-        assert_eq!(shadowing_file(&p, &install, "dir"), None);
+        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "dir"), None);
     }
 
     /// A file without an execute bit can't run, so it doesn't shadow anything.
@@ -731,7 +741,7 @@ mod shadowing_tests {
         .unwrap();
 
         let p = env::join_paths([&early, &install]).unwrap();
-        assert_eq!(shadowing_file(&p, &install, "fnm"), None);
+        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
     }
 
     #[cfg(windows)]
@@ -746,7 +756,7 @@ mod shadowing_tests {
         fs::write(early.join("fnm.cmd"), b"").unwrap();
 
         let p = env::join_paths([&early, &install]).unwrap();
-        let found = shadowing_file(&p, &install, "fnm.exe").unwrap();
+        let found = shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm.exe").unwrap();
         assert!(
             found.file_name().unwrap().eq_ignore_ascii_case("fnm.cmd"),
             "{found:?}"
@@ -754,6 +764,6 @@ mod shadowing_tests {
 
         // A file without an extension listed in `PATHEXT` doesn't run.
         fs::write(early.join("fnm"), b"").unwrap();
-        assert_eq!(shadowing_file(&p, &install, "fnm"), None);
+        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
     }
 }
