@@ -13,6 +13,15 @@ release packages and runs `just e2e-tests` on them (`if: github.event_name !=
 stays green and is dequeued with a CI failure later, which also drops
 auto-merge.
 
+They run on every release package, foreign ones emulated (qemu-user for
+non-x86 Linux, Rosetta for x86_64 macOS), with all tests at once. An install
+there can take 10-30x longer than alone (`release-packages.yml` sets
+`JUST_JOBS` and a 120 s resolution timeout for this), so timing assertions
+need wide margins. Before blaming the code for a flake, check binstall's own
+`Done in` time in the log: slow emulation or runners caused most flakes so
+far. Merge-queue timeouts waiting for macOS runners are a runner shortage,
+not the PR; no workarounds.
+
 ## Running locally
 
 ```sh
@@ -27,8 +36,8 @@ older, `rustup toolchain install stable` (or the pinned version) first.
 Tests that serve the packages from a local HTTPS server (`HttpsServer` in
 `lib/e2e.py`, needs python3) are quick to run while iterating, e.g.
 `http-faults`, `target-arch`, `signing`, `unpack-limit`, `mirror`,
-`per-bin-pkg-url`, `host-compat` (Linux); `shared-package` and
-`candidate-repos` still resolve crates on crates.io. The rest hit crates.io /
+`per-bin-pkg-url`, `multicall-bins`, `host-compat` (Linux); `shared-package`
+and `candidate-repos` still resolve crates on crates.io. The rest hit crates.io /
 GitHub and may need `GITHUB_TOKEN` to avoid rate limits. `artifactory-mirror`
 needs docker and only runs in CI.
 

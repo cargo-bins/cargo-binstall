@@ -27,11 +27,20 @@ SUPPORT.md (crate-author metadata), HELP.md (CLI, generated), SIGNING.md.
 - e2e: `cargo build -p cargo-binstall && bash e2e-tests/run_tests.sh <name> target/debug/cargo-binstall`.
   `crates/bin` needs Rust >= its `rust-version`: `rustup toolchain install stable`
   if older. Details: [.claude/docs/e2e-tests.md](.claude/docs/e2e-tests.md).
+- Unit tests that need the network or `ssh-keygen` fail in bare sandboxes
+  (`apt-get install openssh-client`); check main fails the same way before
+  calling it a regression.
+- From a Linux sandbox, Windows- or macOS-only code can only be tested on CI
+  runners: push a temporary workflow to your branch, drop it before the PR.
 
 **PR CI doesn't run e2e** (the merge queue does), so a green PR can still be
 dequeued. When a diff changes log text or how many/which HTTP requests an
 install makes, grep `e2e-tests/` for it and run the affected scripts locally
 before pushing.
+
+**PR CI runs unit tests only for crates whose files changed**, so a
+dependency bump or `Cargo.lock`-only change can break another crate's tests
+while staying green: run all of them locally (`cargo nextest run`).
 
 ## Rules
 
@@ -42,18 +51,27 @@ before pushing.
 - Keep one shared `reqwest` client; keep HTTP/3 support.
 - Extractors need not reproduce the archive's layout, but symlinks stay real symlinks.
 - Fewer HTTP requests is a goal; don't trade simplicity for micro-savings.
+- One concern per PR: fixes, tests or dependency switches for other code go
+  in their own PR, even when found along the way.
+- Dependencies: no Dependabot ignore/pin rules. A crate whose types cross
+  another dependency's API (e.g. `digest`, `rand` for `pgp`) moves with it.
 - PR descriptions: `Closes #N` / `Fixes #N`, one keyword per issue, verify the issue exists.
+  In a release PR everything below `### Release notes` is published as the
+  release notes: add no footer or attribution there.
 
 ## Agent workflow
 
 - Don't comment on GitHub (comments, reviews, replies) on any PR or issue
   where anyone besides the person you're working for takes part. Give that
-  person the text instead; agents must not speak for them.
+  person the text instead; agents must not speak for them. One exception:
+  on a PR you opened, answer each of that person's own review comments with
+  one threaded reply.
 - Before opening a PR: have the branch reviewed hard by a separate reviewer
   session (bar in [.claude/docs/review.md](.claude/docs/review.md)) and fix
-  the findings. Then show the person you're working for the diff locally in
-  a PR-like view (e.g. `plannotator review`) and address their comments.
-  Open the PR only after that.
+  the findings. Then open it as a draft for the person you're working for
+  to review on GitHub (no local preview step).
+- After pushing review fixes or any larger change, get a fresh review of the
+  new commits; a reviewer only reviews, the author fixes.
 
 Code style: [.claude/docs/code-style.md](.claude/docs/code-style.md).
 Reviews (quality bar, tone, GitHub workflow): [.claude/docs/review.md](.claude/docs/review.md).

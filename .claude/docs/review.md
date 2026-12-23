@@ -14,12 +14,19 @@ Review (and write) changes for, in order:
    (e.g. hardcoded target lists).
 4. Consistency with the surrounding code and existing helpers.
 5. Performance: HTTP request count, memory, binary size, async future size.
-   Measure when a claim matters. Don't add complexity for micro-savings.
+   Measure when a claim matters and give the numbers (bytes of the release
+   binary, requests per install). Don't add complexity for micro-savings.
 6. Security: no token/credential in logs, errors, `--help` or install records;
    no executing downloaded binaries; symlinks and paths handled safely.
+   Archives, manifests and server responses are untrusted: bound the time and
+   memory one input can cost (deep paths, symlink or hard-link chains, entry
+   counts, decompressed size) and try a small crafted input. Verification
+   fails closed: an unreadable, unknown or malformed signature, key or
+   revocation is a refusal, never a skip.
 
-Tests: cover the behaviour, not the implementation. Remember PR CI doesn't run
-e2e ([e2e-tests.md](e2e-tests.md)).
+Tests: cover the behaviour, not the implementation, and check that a new test
+fails without the change (revert or mutate it); vacuous tests slip in often.
+Remember PR CI doesn't run e2e ([e2e-tests.md](e2e-tests.md)).
 
 ## Tone
 
@@ -37,5 +44,7 @@ Short and in the maintainer's own style:
   "Agent workflow" in AGENTS.md): post a review as one `COMMENT` review with
   inline comments, and reply to review comments on PRs you opened. Approving
   is theirs.
+- A review of someone else's PR: show the person you're working for the exact
+  text first, in the tone above.
 - Carrying over a fork PR that can't be pushed to: make a branch here that
   keeps the author's commit and the PR's closing keyword.

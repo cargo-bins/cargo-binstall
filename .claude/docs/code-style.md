@@ -11,8 +11,16 @@ Preferences the maintainer has asked for in reviews:
   call wrapped in a small safe fn inside `mod ffi`.
 - All code for one format in one module behind one trait impl; inner types
   expose simpler plain methods. Parsers in their own module.
-- Async all the way: no `block_on` or blocking threads for work that can be
-  async.
+- Async code stays async and blocking code stays separate. Where blocking
+  file I/O sits inside async code (writing extracted files), `block_in_place`
+  is the simple way; avoid hand-rolled `spawn_blocking` + channel plumbing.
+- Return `impl Future` (combinators) instead of an `async fn` that only wraps
+  one `.await`; take `&dyn Trait` where generics would only add copies.
+- Keep implementation details private: a trait exposes what callers need,
+  nothing more. Don't probe the internal structure of another crate's types.
+- Errors: the `exn` helpers in `binstalk_types::errors`
+  (`or_raise_msg(format_args!(..))`, `FrameExt::find`). Keep `io::Error`s
+  exact through a round trip; don't hide or remap error kinds.
 - Reuse in-repo helpers and existing dependencies instead of hand-rolling
   (e.g. `normalize-path`). Prefer a maintained crate over custom C or parsing
   code.
