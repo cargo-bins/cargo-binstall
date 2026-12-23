@@ -21,8 +21,9 @@ Review (and write) changes for, in order:
    Archives, manifests and server responses are untrusted: bound the time and
    memory one input can cost (deep paths, symlink or hard-link chains, entry
    counts, decompressed size) and try a small crafted input. Verification
-   fails closed: an unreadable, unknown or malformed signature, key or
-   revocation is a refusal, never a skip.
+   fails closed: an unreadable or malformed signature, key or revocation is
+   an error, never a skip. The only skips are the ones SIGNING.md documents
+   (unknown `algorithm` without `--only-signed`, `"if-present"` attestations).
 
 Tests: cover the behaviour, not the implementation, and check that a new test
 fails without the change (revert or mutate it); vacuous tests slip in often.
@@ -42,9 +43,8 @@ Short and in the maintainer's own style:
 
 - Only where nobody besides the person you're working for takes part (see
   "Agent workflow" in AGENTS.md): post a review as one `COMMENT` review with
-  inline comments, and reply to review comments on PRs you opened. Approving
-  is theirs.
-- A review of someone else's PR: show the person you're working for the exact
-  text first, in the tone above.
+  inline comments. Approving is theirs.
+- A review of someone else's PR: give the person you're working for the
+  exact text, in the tone above; don't post it.
 - Carrying over a fork PR that can't be pushed to: make a branch here that
   keeps the author's commit and the PR's closing keyword.
