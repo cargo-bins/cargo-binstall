@@ -130,3 +130,18 @@ pub struct Options {
     /// repository look it up once.
     pub fetch_context: Arc<FetchContext>,
 }
+
+/// The right to install crates to [`Options::install_path`], which
+/// [`ResolutionFetch::install`](resolve::ResolutionFetch::install) takes.
+///
+/// Make it once it is decided to install: nothing before that installs
+/// anything. The install path must exist.
+#[derive(Clone, Copy, Debug)]
+pub struct InstallRoot<'a>(pub(crate) &'a Options);
+
+impl<'a> InstallRoot<'a> {
+    /// `None` for a dry run.
+    pub fn new(opts: &'a Options) -> Option<Self> {
+        (!opts.dry_run).then_some(Self(opts))
+    }
+}

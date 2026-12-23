@@ -26,7 +26,7 @@ use crate::{
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     fetchers::Found,
     manifests::crate_info::{CrateInfo, CrateSource},
-    ops::Options,
+    ops::{InstallRoot, Options},
 };
 #[cfg(feature = "git")]
 use crate::{
@@ -74,9 +74,10 @@ impl Resolution {
 }
 
 impl ResolutionFetch {
-    pub fn install(self, opts: &Options) -> Result<CrateInfo> {
+    /// `root` is made from the [`Options`] it was resolved with.
+    pub fn install(self, root: InstallRoot<'_>) -> Result<CrateInfo> {
         let crate_name = self.name.clone();
-        self.install_inner(opts)
+        self.install_inner(root.0)
             .map_err(|err| crate_context(err, crate_name))
     }
 
