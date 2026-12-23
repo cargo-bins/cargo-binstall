@@ -4,8 +4,7 @@ Preferences the maintainer has asked for in reviews:
 
 - Plain data over wrapper types: public fields or tuples instead of a struct
   that only has accessors.
-- Platform details in `mod sys`, all variants side by side. Each `unsafe` FFI
-  call wrapped in a small safe fn inside `mod ffi`.
+- Wrap each `unsafe` FFI call in a small safe fn inside `mod ffi`.
 - All code for one format in one module behind one trait impl; inner types
   expose simpler plain methods. Parsers in their own module.
 - Async code stays async and blocking code stays separate. Where blocking
@@ -21,7 +20,7 @@ Preferences the maintainer has asked for in reviews:
   exact through a round trip; don't hide or remap error kinds.
 - Reuse in-repo helpers and existing dependencies instead of hand-rolling
   (e.g. `normalize-path`). Prefer a maintained crate over custom C or parsing
-  code; for binary size, use the subset you need and let LTO drop the rest.
+  code, even when size matters: use only the parts you need, LTO drops the rest.
 - Minimal visibility; encode invariants in types (`NonZero*`).
 - No one-line helper fns; no intermediate buffers without need.
 - Small diffs: don't re-indent or reorder moved code, no unrelated changes
