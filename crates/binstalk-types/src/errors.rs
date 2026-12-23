@@ -175,12 +175,15 @@ impl fmt::Display for Message {
 
 impl StdError for Message {}
 
+/// Whether [`format_args!`] would change `s`: `{` starts an argument, `{{` and
+/// `}}` are escapes.
+// TODO: remove once `format_args!` can be used in const contexts.
 #[doc(hidden)]
 pub const fn __has_brace(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'{' {
+        if matches!(bytes[i], b'{' | b'}') {
             return true;
         }
         i += 1;
@@ -191,8 +194,9 @@ pub const fn __has_brace(s: &str) -> bool {
 /// Create a [`Message`] with the syntax of [`format!`].
 #[macro_export]
 macro_rules! message {
-    // A literal without `{` has nothing to format, so the `Message` is built
-    // at compile time. With `{` it may capture variables, e.g. `"{path}"`.
+    // A literal without braces has nothing to format, so the `Message` is built
+    // at compile time. With them it may capture variables, e.g. `"{path}"`, or
+    // have escapes, e.g. `"{{}}"`.
     ($msg:literal $(,)?) => {{
         if const { $crate::errors::__has_brace($msg) } {
             $crate::errors::Message::from_args(::std::format_args!($msg))
@@ -603,10 +607,11 @@ mod tests {
                 .to_string()
         );
 
-        // A literal with `{` may capture variables.
+        // A literal with braces may capture variables or have escapes.
         let path = "some/path";
         assert_eq!(crate::message!("{path}").to_string(), "some/path");
         assert_eq!(crate::message!("{{}}").to_string(), "{}");
+        assert_eq!(crate::message!("a }} b").to_string(), "a } b");
 
         // A long string literal is borrowed, a short one is inlined, neither allocates.
         let msg = crate::message!("a string literal longer than 24 bytes");
