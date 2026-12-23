@@ -1,7 +1,10 @@
-use std::io::{self, Read};
+use std::{
+    future::Future,
+    io::{self, Read},
+};
 
 use binstalk_downloader::remote::{Client, Response, parse_url};
-use binstalk_types::errors::{Exn, IntoIo};
+use binstalk_types::errors::{IntoIo, Result};
 use bytes::{Buf, Bytes};
 use simple_git::{HttpBody, HttpClient};
 use tokio::runtime::Handle;
@@ -40,17 +43,14 @@ impl HttpClient for GitHttpClient {
         for (name, value) in &parts.headers {
             builder = builder.sensitive_header(name, value.clone());
         }
-        let response = self
-            .runtime
-            .block_on(builder.send(false))
-            .map_err(IntoIo::into_io)?;
+        let response = block_on(&self.runtime, builder.send(false))?;
 
         let url = response.url().to_string();
         let mut res = http::Response::new(());
         *res.status_mut() = response.status();
         res.headers_mut().clone_from(response.headers());
         let body = Body {
-            response,
+            response: Some(response),
             chunk: Bytes::new(),
             runtime: self.runtime.clone(),
         };
@@ -58,8 +58,23 @@ impl HttpClient for GitHttpClient {
     }
 }
 
+/// Wait for `future`, which is cancelled when the runtime shuts down.
+///
+/// It is run as a task, since polling a timer here once the runtime has shut
+/// down panics.
+fn block_on<T: Send + 'static>(
+    runtime: &Handle,
+    future: impl Future<Output = Result<T>> + Send + 'static,
+) -> io::Result<T> {
+    runtime
+        .block_on(runtime.spawn(future))
+        .map_err(io::Error::other)?
+        .map_err(IntoIo::into_io)
+}
+
 struct Body {
-    response: Response,
+    /// `None` once it has all been read, or failed.
+    response: Option<Response>,
     chunk: Bytes,
     runtime: Handle,
 }
@@ -67,17 +82,63 @@ struct Body {
 impl Read for Body {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.chunk.is_empty() {
-            match self
-                .runtime
-                .block_on(self.response.chunk())
-                .map_err(|err: Exn| err.into_io())?
-            {
-                Some(chunk) => self.chunk = chunk,
-                None => return Ok(0),
+            let Some(mut response) = self.response.take() else {
+                return Ok(0);
+            };
+            let next = block_on(&self.runtime, async move {
+                Ok(response.chunk().await?.map(|chunk| (response, chunk)))
+            })?;
+            if let Some((response, chunk)) = next {
+                self.response = Some(response);
+                self.chunk = chunk;
             }
         }
         let len = buf.len().min(self.chunk.len());
         self.chunk.copy_to_slice(&mut buf[..len]);
         Ok(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        num::{NonZeroU16, NonZeroU64},
+        time::Duration,
+    };
+
+    use binstalk_downloader::test_server::TestServer;
+    use tokio::runtime::Runtime;
+
+    use super::*;
+
+    /// Polling a timer of the client then would panic, which aborts a release
+    /// build.
+    #[test]
+    fn reading_after_the_runtime_shut_down_is_an_error() {
+        let runtime = Runtime::new().unwrap();
+        let (client, url) = runtime.block_on(async {
+            let builder = Client::default_builder(
+                "cargo-binstall-test",
+                None,
+                true,
+                Default::default(),
+                &mut std::iter::empty(),
+            )
+            .map(|builder| builder.read_timeout(Duration::from_secs(30)));
+            let client = Client::from_builder(builder, NonZeroU16::MIN, NonZeroU64::MIN).unwrap();
+
+            let server = TestServer::bind().await;
+            let url = server.url("/").to_string();
+            server.serve_forever("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart");
+            (GitHttpClient::new(client), url)
+        });
+
+        let request = || http::Request::get(&url).body(Vec::new()).unwrap();
+        let mut body = client.send(request()).unwrap().1.into_body();
+        body.read_exact(&mut [0; 4]).unwrap();
+
+        drop(runtime);
+        body.read_exact(&mut [0; 4]).unwrap_err();
+        assert!(client.send(request()).is_err());
     }
 }

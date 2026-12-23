@@ -227,6 +227,9 @@ fn open_cargo_clone(
         } else {
             match fetch_existing(remote, &shallow) {
                 Ok(repo) => return Ok(Some(repo)),
+                // The clone is fine, so keep it: the server can't be reached,
+                // or the user pressed Ctrl-C.
+                Err(err) if Repository::open(&shallow).is_ok() => return Err(err),
                 Err(err) => warn!(
                     "Failed to update shallow clone of git index {url} in {}: {}, cloning it again",
                     shallow.display(),
