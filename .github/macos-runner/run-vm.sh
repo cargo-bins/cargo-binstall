@@ -31,7 +31,7 @@ installation_token() {
     unsigned="$(printf '{"alg":"RS256","typ":"JWT"}' | base64url).$(
         printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 300)) "$CLIENT_ID" | base64url)"
     jwt="$unsigned.$(printf %s "$unsigned" | openssl dgst -sha256 -sign "$config_dir/private-key.pem" -binary | base64url)"
-    id="$(github_api "$jwt" GET "/orgs/$org/installation" | jq -er .id)"
+    id="$(github_api "$jwt" GET "/orgs/$org/installation" | jq -er .id)" || return
     github_api "$jwt" POST "/app/installations/$id/access_tokens" \
         '{"permissions":{"organization_self_hosted_runners":"write"}}' | jq -er .token
 }
@@ -43,7 +43,8 @@ delete_vm() {
 
 # Left over if the Mac lost power or launchd killed the last run.
 delete_vm
-trap delete_vm EXIT
+# shellcheck disable=SC2046
+trap 'delete_vm; kill $(jobs -p) 2>/dev/null || true' EXIT
 
 tart clone binstall-macos "$vm"
 # Softnet keeps the VM off the local network and away from the other VM.
@@ -65,7 +66,14 @@ jit_config="$(github_api "$token" POST "/orgs/$org/actions/runners/generate-jitc
     jq -n --arg name "$vm-$(date +%s)" --argjson group "$RUNNER_GROUP_ID" \
         '{name: $name, runner_group_id: $group, labels: ["binstall-macos"]}')" | jq -er .encoded_jit_config)"
 
+# A job can keep `tart exec` from returning, so stop the VM two hours after
+# the runner says that it has a job, which is before the job can do anything.
 # A login shell, for Homebrew's and rustup's PATH.
-# shellcheck disable=SC2016
-printf '%s\n' "$jit_config" | tart exec -i "$vm" /bin/zsh -lc \
-    'read -r config && cd ~/actions-runner && exec ./run.sh --jitconfig "$config"'
+while IFS= read -r line; do
+    printf '%s\n' "$line"
+    if [[ "$line" == *": Running job: "* ]]; then (sleep 7200; tart stop "$vm") & fi
+done < <(
+    # shellcheck disable=SC2016
+    printf '%s\n' "$jit_config" | tart exec -i "$vm" /bin/zsh -lc \
+        'read -r config && cd ~/actions-runner && exec ./run.sh --jitconfig "$config"'
+)

@@ -21,14 +21,19 @@ check in a workflow can stop that. So:
 
 - Require approval for workflow runs of **all external contributors**
   (organization or repository settings, Actions, General). Before approving,
-  look at changes to `.github/`, `justfile` and build scripts.
+  look at every change to `runs-on` in `.github/workflows`, also through a
+  matrix or an expression: it is the only way for a pull request to get here.
 - Give only cargo-binstall access to the runner group. In particular not
   cargo-quickinstall, whose builds run the build scripts of arbitrary crates.
 - Use a Mac user account just for this, with no other keys or accounts in it,
   and block incoming connections in the Mac's firewall.
 
-A job that does get in has a throwaway VM with internet access, from the
-Mac's public IP address. Softnet blocks private IPv4 addresses.
+A job that does get in has a throwaway VM for two hours at most, with internet
+access from the Mac's public IP address. Softnet blocks private IPv4 addresses
+other than the Mac's own, hence the firewall.
+
+Merge queue jobs bring `CI_TEST_GITHUB_TOKEN` and
+`CI_RELEASE_TEST_GITHUB_TOKEN` to the Mac.
 
 ## Setup
 
@@ -36,16 +41,19 @@ On GitHub:
 
 1. Create a runner group for the organization that allows public repositories
    and only cargo-binstall. Its ID is the last part of its settings page's URL.
+   If the organization's plan has no runner groups, stop here: the default
+   group would open the Mac to other repositories.
 2. Create two GitHub Apps owned by the organization, without a webhook, and
    install them there. Their only permission is the organization permission
    "Self-hosted runners":
    - **probe**, read-only. In this repository, set the variable
      `MACOS_RUNNER_PROBE_CLIENT_ID` and the secret
-     `MACOS_RUNNER_PROBE_PRIVATE_KEY`. Do this last: it turns the runner on.
+     `MACOS_RUNNER_PROBE_PRIVATE_KEY`. Set the variable last, see below.
    - **host**, read and write. Its private key stays on the Mac.
 
-On the Mac (macOS 15 or newer), in the dedicated account, with automatic login
-as Tart needs an unlocked login keychain:
+On the Mac (macOS 26 or newer, for Softnet), in the dedicated account, with
+automatic login as Tart needs an unlocked login keychain. That needs FileVault
+off, so the host App's key is on an unencrypted disk.
 
 ```shell
 brew install openai/tools/tart # also installs softnet
@@ -54,7 +62,7 @@ softnet="$(realpath "$(command -v softnet)")"
 sudo chown root "$softnet" && sudo chmod u+s "$softnet"
 
 mkdir -p -m 700 ~/.config/binstall-macos-runner
-# Put the host App's private key there as private-key.pem, and:
+# Move the host App's private key there from Downloads, as private-key.pem, and:
 cat > ~/.config/binstall-macos-runner/config <<EOF
 CLIENT_ID=<the host App's client ID>
 RUNNER_GROUP_ID=<the runner group's ID>
@@ -71,13 +79,15 @@ done
 ```
 
 Both runners should now be idle in the organization's settings. The logs are
-in `~/Library/Logs`. To try the runner, run the CI workflow by hand
-(`workflow_dispatch`).
+in `~/Library/Logs`. While the merge queue is empty, set the variable
+`MACOS_RUNNER_PROBE_CLIENT_ID`, which turns the runner on, and run the CI
+workflow by hand (`workflow_dispatch`) to try it. Delete the variable if that
+fails.
 
 ## Maintenance
 
 - Turn it off: delete the variable `MACOS_RUNNER_PROBE_CLIENT_ID`.
-- Stop the runners:
+- Stop the runners, after turning them off and letting running CI finish:
   `launchctl bootout "gui/$(id -u)/binstall-macos-runner-1"`, and `-2`.
 - Update macOS, Homebrew and the Actions runner in the VMs about once a month:
   stop the runners, run `brew upgrade` and `./build-image.sh`, then start them

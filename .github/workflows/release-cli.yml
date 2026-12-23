@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       macos-runner:
-        description: "Runner for the macOS jobs; never set for real releases"
+        description: "Runner for the macOS jobs; ignored for real releases"
         required: false
         type: string
         default: macos-latest
@@ -39,7 +39,7 @@ jobs:
       CI_TEST_GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
     with:
       e2e-tests: ${{ inputs.e2e-tests }}
-      macos-runner: ${{ inputs.macos-runner }}
+      macos-runner: ${{ fromJSON(inputs.info).is-release != 'true' && inputs.macos-runner || 'macos-latest' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.CARGO_PROFILE_RELEASE_CODEGEN_UNITS }}
       # Never restore caches when building binaries that get published:
       # anything that can write to the Actions cache on main could otherwise

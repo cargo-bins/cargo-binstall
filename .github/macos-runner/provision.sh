@@ -15,5 +15,6 @@ echo '. "$HOME/.cargo/env"' >> ~/.zprofile
 sudo mkdir -p /usr/local/bin
 sudo chown "$(id -un)" /usr/local/bin
 
-# How much room the jobs get.
-df -h /
+# As much room for the jobs as on GitHub's runners.
+free="$(df -g / | awk 'NR == 2 { print $4 }')"
+if [ "$free" -lt 14 ]; then echo "only $free GB free" >&2; exit 1; fi

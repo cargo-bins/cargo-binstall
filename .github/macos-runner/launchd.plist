@@ -22,6 +22,9 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <!-- Without this launchd limits the VM's CPU and I/O. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <!-- Wait this many seconds between starts, e.g. while offline. -->
     <key>ThrottleInterval</key>
     <integer>30</integer>
