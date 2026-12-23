@@ -441,7 +441,8 @@ check: print-env
 
 get-output file outdir=".":
     test -d "{{outdir}}" || mkdir -p {{outdir}}
-    cp -r {{ output-folder / file }} {{outdir}}/{{ file_name(file) }}
+    # -L: a .dSYM is a symlink.
+    cp -RL {{ output-folder / file }} {{outdir}}/{{ file_name(file) }}
     -ls -l {{outdir}}/{{ file_name(file) }}
 
 get-binary outdir=".": (get-output output-filename outdir)
