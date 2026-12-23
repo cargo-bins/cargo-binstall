@@ -126,7 +126,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - on Linux, lld's `-O2` (string tail merging)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
-# Gnu needs clang and Windows clang-cl on the build host.
+# Gnu needs clang and Windows clang-cl (LLVM 20 or newer) on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {
