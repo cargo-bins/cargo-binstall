@@ -66,13 +66,20 @@ jit_config="$(github_api "$token" POST "/orgs/$org/actions/runners/generate-jitc
     jq -n --arg name "$vm-$(date +%s)" --argjson group "$RUNNER_GROUP_ID" \
         '{name: $name, runner_group_id: $group, labels: ["binstall-macos"]}')" | jq -er .encoded_jit_config)"
 
-# A job can keep `tart exec` from returning, so stop the VM two hours after
-# the runner says that it has a job, which is before the job can do anything.
+# A job can keep `tart exec` from returning, so stop the VM an hour after the
+# runner says (in these words) that it has a job, which is before the job can
+# do anything. What comes after that may be the job's own output, so drop it.
 # A login shell, for Homebrew's and rustup's PATH.
-while IFS= read -r line; do
-    printf '%s\n' "$line"
-    if [[ "$line" == *": Running job: "* ]]; then (sleep 7200; tart stop "$vm") & fi
-done < <(
+{
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+        if [[ "$line" == *": Running job: "* ]]; then
+            (sleep 3600; tart stop "$vm") &
+            break
+        fi
+    done
+    cat > /dev/null
+} < <(
     # shellcheck disable=SC2016
     printf '%s\n' "$jit_config" | tart exec -i "$vm" /bin/zsh -lc \
         'read -r config && cd ~/actions-runner && exec ./run.sh --jitconfig "$config"'

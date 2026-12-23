@@ -21,14 +21,14 @@ check in a workflow can stop that. So:
 
 - Require approval for workflow runs of **all external contributors**
   (organization or repository settings, Actions, General). Before approving,
-  look at every change to `runs-on` in `.github/workflows`, also through a
-  matrix or an expression: it is the only way for a pull request to get here.
+  look at every change in `.github/workflows`: a pull request can get here
+  through `runs-on`, a matrix, `pick-macos` or a `macos-runner` input.
 - Give only cargo-binstall access to the runner group. In particular not
   cargo-quickinstall, whose builds run the build scripts of arbitrary crates.
 - Use a Mac user account just for this, with no other keys or accounts in it,
   and block incoming connections in the Mac's firewall.
 
-A job that does get in has a throwaway VM for two hours at most, with internet
+A job that does get in has a throwaway VM for one hour at most, with internet
 access from the Mac's public IP address. Softnet blocks private IPv4 addresses
 other than the Mac's own, hence the firewall.
 

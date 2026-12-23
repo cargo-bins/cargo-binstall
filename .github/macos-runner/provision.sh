@@ -17,4 +17,4 @@ sudo chown "$(id -un)" /usr/local/bin
 
 # As much room for the jobs as on GitHub's runners.
 free="$(df -g / | awk 'NR == 2 { print $4 }')"
-if [ "$free" -lt 14 ]; then echo "only $free GB free" >&2; exit 1; fi
+if [ "$free" -lt 14 ]; then echo "only $free GB free: use a larger disk (tart set --disk-size)" >&2; exit 1; fi
