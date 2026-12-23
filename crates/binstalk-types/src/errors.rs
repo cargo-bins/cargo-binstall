@@ -177,7 +177,8 @@ impl StdError for Message {}
 
 /// Whether [`format_args!`] would change `s`: `{` starts an argument, `{{` and
 /// `}}` are escapes.
-// TODO: remove once `format_args!` can be used in const contexts.
+// TODO: remove once `format_args!` with captured variables, e.g. `"{path}"`,
+// can be used in const contexts.
 #[doc(hidden)]
 pub const fn __has_brace(s: &str) -> bool {
     let bytes = s.as_bytes();
