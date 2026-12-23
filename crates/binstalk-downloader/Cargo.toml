@@ -164,6 +164,8 @@ tokio = { version = "1.52.3", features = [
     "io-util",
 ], default-features = false }
 tar = "0.4.45"
+# What binstall read tar archives with before, to check against.
+binstall-tar = "0.4.42"
 time = "0.3.55"
 zip = { version = "9.10.0", default-features = false, features = [
     "deflate-flate2",

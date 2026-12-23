@@ -1,14 +1,12 @@
 //! A single binary, compressed or not, extracted as one file.
 
-use std::{path::Path, pin::Pin};
+use std::path::Path;
 
-use async_compression::tokio::bufread;
 use binstalk_types::errors::{IntoExn, Result};
-use tokio::io::AsyncRead;
 use tracing::debug;
 
 use super::{
-    CompressionFmt, DynStream, PkgFmt,
+    CompressionFmt, DynStream, PkgFmt, decompress,
     extract_fs::{EntryName, ExtractFs},
 };
 use crate::utils::stream_reader;
@@ -21,32 +19,10 @@ pub(super) async fn extract_bin(
     fmt: Option<CompressionFmt>,
 ) -> Result<()> {
     let name = EntryName::new(Path::new(PkgFmt::SINGLE_FILE_NAME)).expect("a plain name");
-    let mut reader = stream_reader(stream);
-
-    let Some(fmt) = fmt else {
-        debug!("Writing to `{}`", name.as_path().display());
-        return fs.write_file(&name, &mut reader).await.into_exn();
-    };
-    debug!("Decompressing {fmt} stream");
-
-    // A file made by concatenating compressed streams, which `cat a.gz b.gz`
-    // gives and parallel compressors such as pigz and pbzip2 write, is still
-    // one valid file, so read past the end of the first stream.
-    macro_rules! decoder {
-        ($decoder:ident) => {{
-            let mut decoder = bufread::$decoder::new(reader);
-            decoder.multiple_members(true);
-            Box::pin(decoder) as Pin<Box<dyn AsyncRead + Send + '_>>
-        }};
-    }
-
-    let mut decoder = match fmt {
-        CompressionFmt::Gz => decoder!(GzipDecoder),
-        CompressionFmt::Bz2 => decoder!(BzDecoder),
-        CompressionFmt::Xz => decoder!(XzDecoder),
-        CompressionFmt::Zst => decoder!(ZstdDecoder),
-    };
-    fs.write_file(&name, &mut decoder).await.into_exn()
+    debug!("Writing {fmt:?} stream to `{}`", name.as_path().display());
+    fs.write_file(&name, &mut decompress(stream_reader(stream), fmt))
+        .await
+        .into_exn()
 }
 
 #[cfg(test)]

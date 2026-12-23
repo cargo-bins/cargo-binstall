@@ -1,7 +1,10 @@
 //! The one API tar and zip archives are both read through: an
 //! [`ArchiveVisitor`] is handed each [`ArchiveEntry`].
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 use binstalk_types::errors::{IntoExn, IntoIo, Result};
 use futures_util::TryStreamExt;
@@ -53,7 +56,7 @@ pub trait ArchiveVisitor: Send {
 
 /// Writes the regular files, directories, symlinks and hard links of an
 /// archive to an [`ExtractFs`].
-struct Extractor<'f, F>(&'f mut F);
+pub(super) struct Extractor<'f, F>(pub(super) &'f mut F);
 
 #[async_trait::async_trait]
 impl<F: ExtractFs> ArchiveVisitor for Extractor<'_, F> {
@@ -63,15 +66,15 @@ impl<F: ExtractFs> ArchiveVisitor for Extractor<'_, F> {
         };
 
         match entry.kind {
-            EntryKind::Regular => self.0.write_file(&name, entry.content).await.into_exn(),
-            EntryKind::Directory => self.0.create_dir(&name).into_exn(),
+            EntryKind::Regular => self.0.write_file(&name, entry.content).await,
+            EntryKind::Directory => self.0.create_dir(&name),
             EntryKind::Symlink(target) => match name.resolve(target) {
-                Some(target) => self.0.symlink(&name, &target).into_exn(),
+                Some(target) => self.0.symlink(&name, &target),
                 None => Ok(()),
             },
             // Its target, unlike a symlink's, is relative to the root.
             EntryKind::HardLink(target) => match EntryName::normalize(target) {
-                Some(target) => self.0.hard_link(&name, &target).into_exn(),
+                Some(target) => self.0.hard_link(&name, &target),
                 None => {
                     warn!(
                         "Skip archive hard link {} to {:?}, which is empty, too long, absolute or points outside, report to packager please",
@@ -83,35 +86,26 @@ impl<F: ExtractFs> ArchiveVisitor for Extractor<'_, F> {
             },
             EntryKind::Other => Ok(()),
         }
+        .into_exn()
     }
 }
 
-/// Extract the regular files, directories, symlinks and hard links of the
-/// `fmt` archive `stream` holds to `fs`.
-pub(super) async fn extract_archive(
-    stream: &mut DynStream<'_>,
-    fs: &mut impl ExtractFs,
-    fmt: PkgFmt,
-) -> Result<()> {
-    visit(stream, fmt, &mut Extractor(fs)).await
-}
-
 /// Hand each entry of the `fmt` archive `stream` holds to `visitor`.
-pub(super) async fn visit(
-    stream: &mut DynStream<'_>,
+pub(super) fn visit<'a>(
+    stream: &'a mut DynStream<'_>,
     fmt: PkgFmt,
-    visitor: &mut dyn ArchiveVisitor,
-) -> Result<()> {
+    visitor: &'a mut dyn ArchiveVisitor,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
     debug!("Reading {fmt} archive");
 
     match fmt.decompose() {
-        PkgFmtDecomposed::Tar(fmt) => read_tar(stream, fmt, visitor).await,
+        PkgFmtDecomposed::Tar(fmt) => Box::pin(read_tar(stream, fmt, visitor)),
         PkgFmtDecomposed::Zip => {
             // Boxed, as the type of `into_io` in the future trips up the
             // check that it is `Send` in generic code.
             let reader: Box<dyn futures_util::io::AsyncBufRead + Unpin + Send + '_> =
                 Box::new(stream.map_err(IntoIo::into_io).into_async_read());
-            read_zip(reader, visitor).await
+            Box::pin(read_zip(reader, visitor))
         }
         PkgFmtDecomposed::Bin | PkgFmtDecomposed::CompressedBin(_) => {
             unreachable!("single files are refused by the callers")

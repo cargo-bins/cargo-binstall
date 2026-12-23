@@ -4,12 +4,14 @@ use std::{
     time::SystemTime,
 };
 
+use async_compression::tokio::bufread;
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
 use binstalk_types::errors::{FrameExt, Result, bail};
 use binstalk_types::message;
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, TryFutureExt, stream::FusedStream};
 use thiserror::Error as ThisError;
+use tokio::io::{AsyncBufRead, AsyncRead};
 use tracing::{Instrument, error, info_span, instrument};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
@@ -21,7 +23,7 @@ type DynStream<'a> = dyn Stream<Item = Result<Bytes>> + Send + Unpin + 'a;
 
 mod archive;
 pub use archive::{ArchiveEntry, ArchiveVisitor, EntryKind};
-use archive::{extract_archive, visit};
+use archive::{Extractor, visit};
 
 mod bin;
 use bin::extract_bin;
@@ -341,7 +343,35 @@ async fn extract(stream: &mut DynStream<'_>, fs: &mut impl ExtractFs, fmt: PkgFm
     match fmt.decompose() {
         PkgFmtDecomposed::Bin => extract_bin(stream, fs, None).await,
         PkgFmtDecomposed::CompressedBin(fmt) => extract_bin(stream, fs, Some(fmt)).await,
-        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => extract_archive(stream, fs, fmt).await,
+        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => {
+            visit(stream, fmt, &mut Extractor(fs)).await
+        }
+    }
+}
+
+/// `reader`, decompressed as `fmt` says if it is compressed.
+///
+/// A file made by concatenating compressed streams, which `cat a.gz b.gz`
+/// gives and parallel compressors such as pbzip2 and bgzip write, is still
+/// one valid file, so it is read past the end of the first stream.
+fn decompress<'r>(
+    reader: impl AsyncBufRead + Send + 'r,
+    fmt: Option<CompressionFmt>,
+) -> Pin<Box<dyn AsyncRead + Send + 'r>> {
+    macro_rules! decoder {
+        ($decoder:ident) => {{
+            let mut decoder = bufread::$decoder::new(reader);
+            decoder.multiple_members(true);
+            Box::pin(decoder)
+        }};
+    }
+
+    match fmt {
+        None => Box::pin(reader),
+        Some(CompressionFmt::Gz) => decoder!(GzipDecoder),
+        Some(CompressionFmt::Bz2) => decoder!(BzDecoder),
+        Some(CompressionFmt::Xz) => decoder!(XzDecoder),
+        Some(CompressionFmt::Zst) => decoder!(ZstdDecoder),
     }
 }
 
