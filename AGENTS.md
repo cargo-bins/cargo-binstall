@@ -45,7 +45,8 @@ unseen: run `cargo nextest run` locally, or dispatch `ci.yml` on the branch.
   registry token, netrc/mirror passwords, credentials in URLs). Redact URLs.
 - Keep one shared `reqwest` client; keep HTTP/3 support.
 - Extractors need not reproduce the archive's layout, but symlinks stay real symlinks.
-- Fewer HTTP requests is a goal; don't trade simplicity for micro-savings.
+- Fewer HTTP requests and a smaller binary are goals: measure the release
+  binary's size for new dependencies; don't trade simplicity for micro-savings.
 - One concern per PR: fixes, tests or dependency switches for other code go
   in their own PR, even when found along the way.
 - Dependencies: no Dependabot ignore/pin rules. A crate whose types cross
