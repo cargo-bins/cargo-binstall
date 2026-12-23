@@ -13,8 +13,8 @@ from lib.e2e import HttpsServer, binstall, build_target
 
 serve_dir = tempfile.mkdtemp(prefix="http-faults")
 for name in [
-    "retry", "bad-gateway", "ratelimit", "down", "no-retry", "moved-to",
-    "truncated", "truncated-no-range", "silent", "stalled",
+    "retry", "bad-gateway", "ratelimit", "down", "no-retry", "cainfo",
+    "moved-to", "truncated", "truncated-no-range", "silent", "stalled",
 ]:
     shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, f"{name}.tar"))
 
@@ -81,6 +81,13 @@ with HttpsServer(serve_dir, routes) as server:
     # No retries with CARGO_NET_RETRY=0 (Cargo's net.retry).
     expect_failure("no-retry.tar", env={"CARGO_NET_RETRY": "0"})
     assert len(requests_for("no-retry.tar")) == 1
+
+    # The CA of the server is trusted with only CARGO_HTTP_CAINFO set to it.
+    install("cainfo.tar", env={
+        "BINSTALL_HTTPS_ROOT_CERTS": "../crates/bin/tests/root-certificates/isrg-root-x2.pem",
+        "CARGO_HTTP_CAINFO": os.environ["BINSTALL_HTTPS_ROOT_CERTS"],
+    })
+    assert len(requests_for("cainfo.tar")) >= 1
 
     # A redirect is followed.
     install("moved.tar")

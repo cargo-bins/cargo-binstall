@@ -16,10 +16,6 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
-    /// How often a request is retried by default, see
-    /// [`ClientBuilder::max_retries`].
-    pub const DEFAULT_MAX_RETRIES: u32 = 2;
-
     /// Apply `f` to the [`reqwest::ClientBuilder`].
     pub fn map(mut self, f: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
         self.inner = f(self.inner);
@@ -77,8 +73,7 @@ impl ClientBuilder {
     }
 
     /// How often a request is sent again after a timeout, a failure to connect
-    /// or a transient error status, [`ClientBuilder::DEFAULT_MAX_RETRIES`]
-    /// unless set.
+    /// or a transient error status, 2 times unless set.
     ///
     /// Continuing a download that broke partway is not counted.
     pub fn max_retries(mut self, max_retries: u32) -> Self {
@@ -93,7 +88,7 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
             inner,
             mirrors: Vec::new(),
             unpack_limit: UnpackLimit::DEFAULT,
-            max_retries: Self::DEFAULT_MAX_RETRIES,
+            max_retries: 2,
         }
     }
 }

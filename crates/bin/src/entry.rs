@@ -111,10 +111,9 @@ pub fn install_crates(
         Some(version) => Some(version.into()),
         None => non_empty_env("CARGO_HTTP_SSL_VERSION")
             .as_deref()
-            .or_else(|| http.as_ref()?.ssl_version.as_ref()?.min())
+            .or_else(|| http.as_ref()?.min_ssl_version.as_deref())
             .map(parse_cargo_ssl_version)
-            .transpose()?
-            .flatten(),
+            .transpose()?,
     };
 
     let mut client_builder = Client::default_builder(
@@ -124,7 +123,8 @@ pub fn install_crates(
         args.dns.into(),
         &mut read_root_certs(
             args.root_certificates,
-            non_empty_env("CARGO_HTTP_CAINFO")
+            env::var_os("CARGO_HTTP_CAINFO")
+                .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| http.as_mut().and_then(|http| http.cainfo.take())),
         ),
@@ -487,12 +487,12 @@ fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// The minimum TLS version for a value of Cargo's `http.ssl-version`, `None`
-/// for the ones up to TLS 1.2, which is the minimum anyway.
-fn parse_cargo_ssl_version(version: &str) -> Result<Option<TLSVersion>> {
+/// The minimum TLS version for a value of Cargo's `http.ssl-version`, at least
+/// TLS 1.2.
+fn parse_cargo_ssl_version(version: &str) -> Result<TLSVersion> {
     match version {
-        "default" | "tlsv1" | "tlsv1.0" | "tlsv1.1" | "tlsv1.2" => Ok(None),
-        "tlsv1.3" => Ok(Some(TLSVersion::TLS_1_3)),
+        "default" | "tlsv1" | "tlsv1.0" | "tlsv1.1" | "tlsv1.2" => Ok(TLSVersion::TLS_1_2),
+        "tlsv1.3" => Ok(TLSVersion::TLS_1_3),
         // Not ignored: that would allow an older version than asked for.
         _ => bail!(message!(
             "Invalid Cargo http.ssl-version `{version}`, expected `default`, `tlsv1`, `tlsv1.0`, `tlsv1.1`, `tlsv1.2` or `tlsv1.3`"
@@ -918,9 +918,12 @@ mod tests {
     fn cargo_ssl_version() {
         assert_eq!(
             parse_cargo_ssl_version("tlsv1.3").unwrap(),
-            Some(TLSVersion::TLS_1_3)
+            TLSVersion::TLS_1_3
         );
-        assert_eq!(parse_cargo_ssl_version("tlsv1.0").unwrap(), None);
+        assert_eq!(
+            parse_cargo_ssl_version("tlsv1.0").unwrap(),
+            TLSVersion::TLS_1_2
+        );
         assert!(parse_cargo_ssl_version("1.3").is_err());
     }
 
