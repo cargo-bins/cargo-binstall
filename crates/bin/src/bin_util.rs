@@ -67,20 +67,11 @@ pub fn run_tokio_main(
     f: impl FnOnce() -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
 ) -> Result<()> {
     let rt = Runtime::new().or_raise_io()?;
-    let guard = rt.enter();
+    let _guard = rt.enter();
 
-    let Some(handle) = f()? else {
-        return Ok(());
-    };
-    let res = rt.block_on(cancel_on_user_sig_term(handle)).flatten();
-
-    if res.is_err() {
-        // Dropping the runtime waits for its blocking tasks. That lets them
-        // clean up, or finish an install, but a git fetch from a server that
-        // never answers may never end.
-        drop(guard);
-        rt.shutdown_timeout(Duration::from_secs(5));
+    if let Some(handle) = f()? {
+        rt.block_on(cancel_on_user_sig_term(handle))?
+    } else {
+        Ok(())
     }
-
-    res
 }

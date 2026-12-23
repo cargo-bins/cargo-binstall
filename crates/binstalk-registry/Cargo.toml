@@ -11,6 +11,8 @@ authors = ["Jiahao_XU@outlook <Jiahao_XU@outlook.com>"]
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
+http = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
 async-trait = "0.1.88"
 base16 = "0.2.1"
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
@@ -53,7 +55,8 @@ git = [
     "simple-git",
     "fs-lock",
     "rustc-stable-hash",
-    "binstalk-downloader/blocking",
+    "dep:http",
+    "dep:bytes",
 ]
 
 rustls = ["simple-git?/rustls"]

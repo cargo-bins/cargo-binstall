@@ -1,8 +1,6 @@
-use std::{fmt, time::Duration};
-
 use binstalk_types::errors::{Result, ResultExt};
 
-use super::{Certificate, Mirror, TLSVersion, UnpackLimit, proxy::libcurl_proxy_url};
+use super::{Mirror, UnpackLimit, proxy::libcurl_proxy_url};
 
 /// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
 /// it, see [`Client::default_builder`](super::Client::default_builder).
@@ -15,7 +13,6 @@ pub struct ClientBuilder {
     pub(super) mirrors: Vec<Mirror>,
     pub(super) unpack_limit: UnpackLimit,
     pub(super) max_retries: u32,
-    pub(super) connection: ConnectionSettings,
 }
 
 impl ClientBuilder {
@@ -34,7 +31,7 @@ impl ClientBuilder {
     /// variables and the system settings, while hosts in `NO_PROXY` are still
     /// reached directly. An empty `proxy` leaves the builder unchanged, so
     /// reqwest's default proxies still apply.
-    pub fn cargo_http_proxy(mut self, proxy: &str) -> Result<Self> {
+    pub fn cargo_http_proxy(self, proxy: &str) -> Result<Self> {
         if proxy.is_empty() {
             return Ok(self);
         }
@@ -42,8 +39,6 @@ impl ClientBuilder {
         // Not in the message: the proxy may have a password in it.
         let proxy = libcurl_proxy_url(proxy).or_raise_simple_msg("invalid proxy URL")?;
         let proxy = reqwest::Proxy::all(proxy)?.no_proxy(reqwest::NoProxy::from_env());
-
-        self.connection.proxy = Some(proxy.clone());
 
         // `ClientBuilder::proxy` also turns off reqwest's default proxies,
         // which reqwest has no public API to add back. They would never be
@@ -77,16 +72,6 @@ impl ClientBuilder {
         self
     }
 
-    /// Give up on connecting, or on waiting for more of a response, after
-    /// `timeout`. There is no timeout if it is zero.
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.connection.timeout = Some(timeout);
-        if timeout.is_zero() {
-            return self;
-        }
-        self.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout))
-    }
-
     /// How often a request is sent again after a timeout, a failure to connect
     /// or a transient error status, 2 times unless set.
     ///
@@ -104,34 +89,13 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
             mirrors: Vec::new(),
             unpack_limit: UnpackLimit::DEFAULT,
             max_retries: 2,
-            connection: ConnectionSettings::default(),
         }
-    }
-}
-
-/// What [`Client::configure_blocking`](super::Client::configure_blocking)
-/// sets, as a [`reqwest::ClientBuilder`] can't be read back.
-#[cfg_attr(not(feature = "blocking"), allow(dead_code))]
-#[derive(Default)]
-pub(super) struct ConnectionSettings {
-    pub(super) proxy: Option<reqwest::Proxy>,
-    pub(super) timeout: Option<Duration>,
-    pub(super) min_tls: Option<TLSVersion>,
-    pub(super) certificates: Vec<Certificate>,
-}
-
-// Unlike reqwest's client, `reqwest::Proxy` prints the password of the proxy.
-impl fmt::Debug for ConnectionSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConnectionSettings").finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
-
-    use super::{super::Client, *};
+    use super::*;
 
     #[test]
     fn cargo_http_proxy_accepts_libcurl_formats() {
@@ -149,17 +113,6 @@ mod tests {
                 .build()
                 .unwrap();
         }
-    }
-
-    #[test]
-    fn debug_hides_the_proxy_credentials() {
-        let builder = ClientBuilder::from(reqwest::ClientBuilder::new())
-            .cargo_http_proxy("user:hunter2@proxy.example")
-            .unwrap();
-        assert!(!format!("{builder:?}").contains("hunter2"));
-
-        let client = Client::from_builder(builder, NonZeroU16::MIN, NonZeroU64::MIN).unwrap();
-        assert!(!format!("{client:?}").contains("hunter2"));
     }
 
     #[test]
