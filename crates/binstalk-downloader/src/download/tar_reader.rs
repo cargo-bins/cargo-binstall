@@ -33,7 +33,6 @@ use super::{
     archive::{ArchiveEntry, ArchiveVisitor, EntryKind, path_from_bytes},
     decompress,
 };
-use crate::utils::stream_reader;
 
 /// How much of a member's data is read at a time, whole blocks.
 const CHUNK: u64 = 1 << 16;
@@ -65,8 +64,7 @@ where
         // Nothing reads what follows the end of the archive, and a signature
         // that does not cover it is reported as such.
         .trailing_data_policy(TrailingDataPolicy::Ignore);
-    let mut tar =
-        TarReader::new(decompress(stream_reader(stream), compression)).with_policy(policy);
+    let mut tar = TarReader::new(decompress(stream, compression)).with_policy(policy);
     // What the data of every member is read into.
     let mut buffer = Vec::new();
 

@@ -9,21 +9,22 @@ use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
 use binstalk_types::errors::{FrameExt, Result, bail};
 use binstalk_types::message;
 use bytes::{Bytes, BytesMut};
-use futures_util::{Stream, StreamExt, TryFutureExt, stream::FusedStream};
+use futures_util::{Stream, StreamExt, TryFutureExt, future::Either, stream::FusedStream};
 use thiserror::Error as ThisError;
-use tokio::io::{AsyncBufRead, AsyncRead};
+use tokio::io::AsyncRead;
 use tracing::{Instrument, error, info_span, instrument};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
 
 use crate::remote::{Client, GetResponse, Response, Url};
+use crate::utils::stream_reader;
 
 /// A download, as the readers of archives and single binaries take it.
 type DynStream<'a> = dyn Stream<Item = Result<Bytes>> + Send + Unpin + 'a;
 
 mod archive;
+use archive::visit;
 pub use archive::{ArchiveEntry, ArchiveVisitor, EntryKind};
-use archive::{Extractor, visit};
 
 mod bin;
 use bin::extract_bin;
@@ -339,25 +340,28 @@ where
 }
 
 /// Extract the `fmt` download `stream` holds to `fs`.
-async fn extract(stream: &mut DynStream<'_>, fs: &mut impl ExtractFs, fmt: PkgFmt) -> Result<()> {
+fn extract<'a>(
+    stream: &'a mut DynStream<'_>,
+    fs: &'a mut impl ExtractFs,
+    fmt: PkgFmt,
+) -> impl Future<Output = Result<()>> + 'a {
     match fmt.decompose() {
-        PkgFmtDecomposed::Bin => extract_bin(stream, fs, None).await,
-        PkgFmtDecomposed::CompressedBin(fmt) => extract_bin(stream, fs, Some(fmt)).await,
-        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => {
-            visit(stream, fmt, &mut Extractor(fs)).await
-        }
+        PkgFmtDecomposed::Bin => Either::Left(extract_bin(stream, fs, None)),
+        PkgFmtDecomposed::CompressedBin(fmt) => Either::Left(extract_bin(stream, fs, Some(fmt))),
+        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => Either::Right(visit(stream, fmt, fs)),
     }
 }
 
-/// `reader`, decompressed as `fmt` says if it is compressed.
+/// `stream` read, decompressed as `fmt` says if it is compressed.
 ///
 /// A file made by concatenating compressed streams, which `cat a.gz b.gz`
 /// gives and parallel compressors such as pbzip2 and bgzip write, is still
 /// one valid file, so it is read past the end of the first stream.
 fn decompress<'r>(
-    reader: impl AsyncBufRead + Send + 'r,
+    stream: impl Stream<Item = Result<Bytes>> + Send + 'r,
     fmt: Option<CompressionFmt>,
 ) -> Pin<Box<dyn AsyncRead + Send + 'r>> {
+    let reader = stream_reader(stream);
     macro_rules! decoder {
         ($decoder:ident) => {{
             let mut decoder = bufread::$decoder::new(reader);

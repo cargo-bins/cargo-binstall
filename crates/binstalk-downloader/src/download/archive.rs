@@ -54,27 +54,25 @@ pub trait ArchiveVisitor: Send {
     async fn visit(&mut self, entry: &mut ArchiveEntry<'_>) -> Result<()>;
 }
 
-/// Writes the regular files, directories, symlinks and hard links of an
-/// archive to an [`ExtractFs`].
-pub(super) struct Extractor<'f, F>(pub(super) &'f mut F);
-
+/// An [`ExtractFs`] visits an archive by writing its regular files,
+/// directories, symlinks and hard links.
 #[async_trait::async_trait]
-impl<F: ExtractFs> ArchiveVisitor for Extractor<'_, F> {
+impl<F: ExtractFs> ArchiveVisitor for F {
     async fn visit(&mut self, entry: &mut ArchiveEntry<'_>) -> Result<()> {
         let Some(name) = EntryName::new(entry.path) else {
             return Ok(());
         };
 
         match entry.kind {
-            EntryKind::Regular => self.0.write_file(&name, entry.content).await,
-            EntryKind::Directory => self.0.create_dir(&name),
+            EntryKind::Regular => self.write_file(&name, entry.content).await,
+            EntryKind::Directory => self.create_dir(&name),
             EntryKind::Symlink(target) => match name.resolve(target) {
-                Some(target) => self.0.symlink(&name, &target),
+                Some(target) => self.symlink(&name, &target),
                 None => Ok(()),
             },
             // Its target, unlike a symlink's, is relative to the root.
             EntryKind::HardLink(target) => match EntryName::normalize(target) {
-                Some(target) => self.0.hard_link(&name, &target),
+                Some(target) => self.hard_link(&name, &target),
                 None => {
                     warn!(
                         "Skip archive hard link {} to {:?}, which is empty, too long, absolute or points outside, report to packager please",

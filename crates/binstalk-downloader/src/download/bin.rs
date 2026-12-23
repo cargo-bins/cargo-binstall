@@ -9,7 +9,6 @@ use super::{
     CompressionFmt, DynStream, PkgFmt, decompress,
     extract_fs::{EntryName, ExtractFs},
 };
-use crate::utils::stream_reader;
 
 /// Write the single binary `stream` holds, decompressed as `fmt` says if it
 /// is compressed, to `fs` as the file [`PkgFmt::SINGLE_FILE_NAME`].
@@ -23,7 +22,7 @@ pub(super) async fn extract_bin(
         "Writing to `{}`, compression: {fmt:?}",
         name.as_path().display()
     );
-    fs.write_file(&name, &mut decompress(stream_reader(stream), fmt))
+    fs.write_file(&name, &mut decompress(stream, fmt))
         .await
         .into_exn()
 }
