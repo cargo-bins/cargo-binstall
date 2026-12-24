@@ -334,6 +334,10 @@ pub struct Args {
     /// Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable.
     /// Defaults to Cargo's `http.timeout`, then the `HTTP_TIMEOUT` environment
     /// variable, then 30 seconds.
+    ///
+    /// A request that timed out, failed to connect or got a transient error status
+    /// is retried twice, or as often as Cargo's `net.retry` (or the `CARGO_NET_RETRY`
+    /// environment variable) says.
     #[clap(help_heading = "Overrides", long, value_name = "SECS")]
     pub(crate) http_timeout: Option<u64>,
 
