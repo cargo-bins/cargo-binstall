@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,14 +21,14 @@ use binstalk::{
         tasks::AutoAbortJoinHandle,
     },
     ops::{
-        self, CargoTomlFetchOverride, Options, Resolver,
+        self, CargoTomlFetchOverride, InstallRoot, Options, Resolver,
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
 use binstalk_manifests::{
     cargo_toml_binstall::{PkgOverride, Strategy},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
-    crates_manifests::Manifests,
+    crates_manifests::{InstalledCrates, Manifests},
 };
 use binstalk_types::TempDir;
 use compact_str::{CompactString, format_compact};
@@ -59,8 +60,7 @@ pub fn install_crates(
         settings,
         cargo_root,
         install_path,
-        manifests,
-        temp_dir,
+        manifests_root,
     } = crate::initialise::initialise(&mut args, &time_in_prompts)?;
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
@@ -78,25 +78,40 @@ pub fn install_crates(
         })
         .collect();
 
+    // Only locks the manifests while reading them: resolving can take a while
+    // (GitHub API, timeouts, ...), and concurrent `cargo-binstall` processes
+    // (e.g. spawned by cargo-update) shouldn't queue behind each other. They
+    // are opened, and locked, again right before installing.
+    let installed = manifests_root
+        .as_deref()
+        .map(InstalledCrates::load)
+        .transpose()?;
+
     // Remove installed crates
     let crate_names: Vec<_> = filter_out_installed_crates(
         args.crate_names,
         args.force,
-        manifests.as_ref(),
+        installed.as_ref(),
         args.version_req,
     )
     .collect();
-
-    // Release the manifest locks while resolving, which can take a while
-    // (GitHub API, timeouts, ...), so that concurrent `cargo-binstall`
-    // processes (e.g. spawned by cargo-update) don't queue behind each other.
-    // The manifests are opened, and locked, again right before installing.
-    let manifests_root = manifests.map(|_| cargo_root.clone());
 
     if crate_names.is_empty() {
         debug!("Nothing to do");
         return Ok(None);
     }
+
+    if !args.dry_run {
+        // Before downloading anything, so that it fails early.
+        for dir in [&cargo_root, &install_path] {
+            fs::create_dir_all(dir).or_raise_io()?;
+        }
+    }
+    // For downloads etc., cleaned up via RAII.
+    let temp_dir =
+        TempDir::with_prefix_in("cargo-binstall", temp_dir_parent(&cargo_root, args.dry_run))
+            .or_raise_io()
+            .or_raise_simple_msg("Creating a temporary directory failed.")?;
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -392,7 +407,6 @@ pub fn install_crates(
                 resolution_fetches,
                 manifests_root.as_deref(),
                 &binstall_opts,
-                dry_run,
                 temp_dir,
                 no_cleanup,
                 &mut errors,
@@ -449,7 +463,6 @@ pub fn install_crates(
                 resolution_fetches,
                 manifests_root.as_deref(),
                 &binstall_opts,
-                dry_run,
                 temp_dir,
                 no_cleanup,
             )?;
@@ -535,7 +548,7 @@ type PkgUrlHintForTarget = (CompactString, PkgUrlHint);
 fn filter_out_installed_crates<'a>(
     crate_names: Vec<CrateName>,
     force: bool,
-    manifests: Option<&'a Manifests>,
+    installed: Option<&'a InstalledCrates>,
     version_req: Option<VersionReq>,
 ) -> impl Iterator<
     Item = Result<(
@@ -544,18 +557,11 @@ fn filter_out_installed_crates<'a>(
         Option<PkgUrlHintForTarget>,
     )>,
 > + 'a {
-    let installed_crates = manifests.map(|m| m.installed_crates());
-
     CrateName::dedup(crate_names)
     .filter_map(move |mut crate_name| {
         let name = &crate_name.name;
 
-        let curr_version = installed_crates
-            // Since crate_name is deduped, every entry of installed_crates
-            // can be visited at most once.
-            //
-            // So here we take ownership of the version stored to avoid cloning.
-            .and_then(|crates| crates.get(name));
+        let curr_version = installed.and_then(|installed| installed.version(name));
 
         match (crate_name.version_req.is_some(), version_req.is_some()) {
             (false, true) => crate_name.version_req = version_req.clone(),
@@ -581,12 +587,12 @@ fn filter_out_installed_crates<'a>(
             (false, Some(curr_version), req)
                 if req.as_ref().is_none_or(|r| r.matches(curr_version)) =>
             {
-                let pkg_url_hint = pkg_url_hint(manifests, name);
+                let pkg_url_hint = pkg_url_hint(installed, name);
                 Some(Ok((crate_name, Some(curr_version.clone()), pkg_url_hint)))
             }
 
             _ => {
-                let pkg_url_hint = pkg_url_hint(manifests, name);
+                let pkg_url_hint = pkg_url_hint(installed, name);
                 Some(Ok((crate_name, None, pkg_url_hint)))
             }
         }
@@ -594,8 +600,8 @@ fn filter_out_installed_crates<'a>(
 }
 
 /// How binstall found the installed version, to try first when updating.
-fn pkg_url_hint(manifests: Option<&Manifests>, name: &str) -> Option<PkgUrlHintForTarget> {
-    let record = manifests?.binstall_record(name)?;
+fn pkg_url_hint(installed: Option<&InstalledCrates>, name: &str) -> Option<PkgUrlHintForTarget> {
+    let record = installed?.binstall_record(name)?;
     Some((record.target.clone(), record.pkg_url_hint.clone()?))
 }
 
@@ -604,7 +610,6 @@ fn do_install_fetches(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
-    dry_run: bool,
     temp_dir: TempDir,
     no_cleanup: bool,
 ) -> Result<()> {
@@ -612,10 +617,10 @@ fn do_install_fetches(
         return Ok(());
     }
 
-    if dry_run {
+    let Some(install_root) = InstallRoot::new(binstall_opts) else {
         info!("Dry-run: Not proceeding to install fetched binaries");
         return Ok(());
-    }
+    };
 
     block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
@@ -623,7 +628,7 @@ fn do_install_fetches(
 
         let metadata_vec = resolution_fetches
             .into_iter()
-            .map(|fetch| fetch.install(binstall_opts))
+            .map(|fetch| fetch.install(install_root))
             .collect::<Result<Vec<_>>>()?;
 
         update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
@@ -635,7 +640,6 @@ fn do_install_fetches_continue_on_failure(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
-    dry_run: bool,
     temp_dir: TempDir,
     no_cleanup: bool,
     errors: &mut Vec<Exn>,
@@ -644,10 +648,10 @@ fn do_install_fetches_continue_on_failure(
         return Ok(());
     }
 
-    if dry_run {
+    let Some(install_root) = InstallRoot::new(binstall_opts) else {
         info!("Dry-run: Not proceeding to install fetched binaries");
         return Ok(());
-    }
+    };
 
     block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
@@ -655,7 +659,7 @@ fn do_install_fetches_continue_on_failure(
 
         let metadata_vec = resolution_fetches
             .into_iter()
-            .filter_map(|fetch| match fetch.install(binstall_opts) {
+            .filter_map(|fetch| match fetch.install(install_root) {
                 Ok(crate_info) => Some(crate_info),
                 Err(err) => {
                     errors.push(err);
@@ -666,6 +670,19 @@ fn do_install_fetches_continue_on_failure(
 
         update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
     })
+}
+
+/// Where the temporary directory for downloads is created.
+///
+/// Put all binaries to a temporary directory under `cargo_root` first, catching
+/// some failure modes (e.g., out of space) before touching the existing
+/// binaries. A dry run leaves `cargo_root` alone.
+fn temp_dir_parent(cargo_root: &Path, dry_run: bool) -> Cow<'_, Path> {
+    if dry_run {
+        Cow::Owned(env::temp_dir())
+    } else {
+        Cow::Borrowed(cargo_root)
+    }
 }
 
 fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
@@ -697,9 +714,12 @@ fn update_manifest(
 pub fn self_install(mut args: Args) -> Result<()> {
     let Init {
         install_path,
-        manifests,
+        manifests_root,
         ..
     } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
+
+    fs::create_dir_all(&install_path).or_raise_io()?;
+    let manifests = open_manifests(manifests_root.as_deref())?;
 
     // `cargo uninstall` fails with "corrupt metadata" if a recorded binary does not
     // exist, so record the file name as written: with `.exe` on Windows.
@@ -740,27 +760,28 @@ fn print_divider(width: usize) {
     println!("{}", repeat_n("-", width).format(""));
 }
 
-fn load_manifests(args: &mut Args) -> Result<Option<Manifests>> {
-    let Init { manifests, .. } = crate::initialise::initialise(args, &TimeInPrompts::default())?;
+/// `None`, after saying so, if installs aren't tracked.
+fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
+    let Init { manifests_root, .. } =
+        crate::initialise::initialise(args, &TimeInPrompts::default())?;
 
-    let Some(manifests) = manifests else {
+    if manifests_root.is_none() {
         if args.json_output {
             println!("{}", serde_json::json!({ "message": "disabled" }));
         } else {
             println!("Installation tracking is disabled or using custom install path.");
         }
-        return Ok(None);
-    };
+    }
 
-    Ok(Some(manifests))
+    Ok(manifests_root)
 }
 
 pub fn list_crates(mut args: Args) -> Result<()> {
-    let Some(manifests) = load_manifests(&mut args)? else {
+    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
         return Ok(());
     };
 
-    let crates = manifests.list_crates();
+    let crates = InstalledCrates::load(&manifests_root)?.list_crates();
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&crates)?;
@@ -847,11 +868,11 @@ pub fn list_crates(mut args: Args) -> Result<()> {
 }
 
 pub fn prune_crates(mut args: Args) -> Result<()> {
-    let Some(manifests) = load_manifests(&mut args)? else {
+    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
         return Ok(());
     };
 
-    let pruned = manifests.prune_stale()?;
+    let pruned = Manifests::open_exclusive(&manifests_root)?.prune_stale()?;
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({
@@ -959,12 +980,17 @@ mod tests {
 "#,
         )
         .unwrap();
-        let manifests = Manifests::open_exclusive(root.path()).unwrap();
+        let installed_crates = InstalledCrates::load(root.path()).unwrap();
 
         let curr_version = |name: &str, force| {
-            filter_out_installed_crates(vec![name.parse().unwrap()], force, Some(&manifests), None)
-                .next()
-                .map(|res| res.unwrap().1)
+            filter_out_installed_crates(
+                vec![name.parse().unwrap()],
+                force,
+                Some(&installed_crates),
+                None,
+            )
+            .next()
+            .map(|res| res.unwrap().1)
         };
         let installed = Some(semver::Version::new(1, 1, 0));
 

@@ -17,7 +17,8 @@ pub(crate) type Settings = binstall_settings::Settings<Mirror>;
 ///
 /// Asks for the telemetry consent on the first run, saving the answer to
 /// the file. `--mirror` and `BINSTALL_MIRRORS` are taken out of `args` and
-/// parsed before that, so an invalid one fails without asking first.
+/// parsed before that, so an invalid one fails without asking first. A dry
+/// run neither asks nor creates the file, and nor does `--list`.
 pub(crate) fn load(
     args: &mut Args,
     dir: &Path,
@@ -35,7 +36,11 @@ pub(crate) fn load(
         .as_deref()
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(dir.join("binstall.toml")));
-    let settings = Settings::load_from_path(&path);
+    let settings = if (args.dry_run || args.list) && !path.exists() {
+        Ok(Settings::default())
+    } else {
+        Settings::load_from_path(&path)
+    };
     let mut settings = if args.settings.is_some() {
         settings?
     } else {
@@ -45,7 +50,8 @@ pub(crate) fn load(
     };
 
     #[allow(clippy::print_literal)]
-    if !args.self_install
+    if !args.dry_run
+        && !args.self_install
         && !args.list
         && !args.prune
         && !args.disable_telemetry
