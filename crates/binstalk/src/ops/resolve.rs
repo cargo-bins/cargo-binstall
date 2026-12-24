@@ -92,7 +92,7 @@ async fn resolve_inner(
     // binaries that have them here.
     let host_glibc_versions = package_info
         .overrides
-        .host_glibc_versions()
+        .collect_host_glibc_versions()
         .map_err(|version| {
             Exit::CargoManifest.with(
                 message!("`not(binstall_host_glibc_has = \"{version}\")` is not supported")

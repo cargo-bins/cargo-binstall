@@ -134,14 +134,14 @@ pkg-url = "{server.url}/have-{{ target }}.tar"
 """
     assert install_by_glibc(manifest) == b"have", f"the package for glibc {have} wasn't picked"
 
-    # A crate asking about more than 16 versions is refused.
+    # A crate asking about more than 255 versions is refused.
     manifest += "".join(
         f"""
 [package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "2.{minor}")']
 pkg-url = "{server.url}/have-{{ target }}.tar"
 """
-        for minor in range(100, 115)
+        for minor in range(100, 354)
     )
     result = install_by_glibc(manifest, check=False)
-    assert result.returncode != 0, "a crate asking about 17 glibc versions was installed"
-    assert "asks about 17 glibc versions" in result.stdout
+    assert result.returncode != 0, "a crate asking about 256 glibc versions was installed"
+    assert "asks about 256 glibc versions" in result.stdout

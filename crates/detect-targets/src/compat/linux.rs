@@ -45,6 +45,9 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
     }
 }
 
+// One probe holds every version available_glibc_versions asks about.
+const _: () = assert!(MAX_GLIBC_VERSIONS + 1 == GlibcVersions::MAX);
+
 /// The `versions`, e.g. `2.36` or `ABI_DT_RELR`, that dynamically linked
 /// binaries for the glibc `target` can need from `libc.so.6` and still run
 /// on this system, natively or under an emulator: those that the glibc

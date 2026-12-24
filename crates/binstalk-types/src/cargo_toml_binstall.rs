@@ -274,7 +274,7 @@ impl PkgOverrides {
     ///
     /// Errs with the version if one is inside `not(...)`, which Binstall
     /// before 1.32 matches whatever the host's glibc.
-    pub fn host_glibc_versions(&self) -> Result<Vec<&str>, &str> {
+    pub fn collect_host_glibc_versions(&self) -> Result<Vec<&str>, &str> {
         fn collect<'a>(
             expr: &'a CfgExpr,
             negated: bool,
@@ -310,7 +310,7 @@ const HOST_GLIBC_HAS: &str = "binstall_host_glibc_has";
 
 /// `cfg(binstall_host_glibc_has = "VERSION")`: binaries for the target that
 /// need `GLIBC_VERSION` from `libc.so.6`, e.g. `2.36` or `ABI_DT_RELR`, run
-/// on this host. See [`PkgOverrides::host_glibc_versions`].
+/// on this host. See [`PkgOverrides::collect_host_glibc_versions`].
 pub fn host_glibc_has(version: &str) -> Cfg {
     Cfg::KeyPair(
         cargo_platform::Ident {
@@ -647,7 +647,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            overrides.host_glibc_versions().unwrap(),
+            overrides.collect_host_glibc_versions().unwrap(),
             ["ABI_DT_RELR", "2.39"]
         );
 
@@ -671,7 +671,7 @@ mod tests {
             r#"cfg(all(target_env = "gnu", not(any(unix, binstall_host_glibc_has = "2.36"))))"#: {},
         }))
         .unwrap();
-        assert_eq!(negated.host_glibc_versions(), Err("2.36"));
+        assert_eq!(negated.collect_host_glibc_versions(), Err("2.36"));
     }
 
     #[test]
