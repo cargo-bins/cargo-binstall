@@ -258,9 +258,9 @@ jobs:
           path: packages/cargo-binstall-universal-*
           retention-days: 1
 
-  # The only jobs that need macOS and Windows. GitHub is short of macOS
-  # runners, so there is just one job for both architectures. Real releases
-  # don't need any.
+  # Only the e2e jobs need macOS and Windows, and real releases don't run
+  # them. GitHub is short of macOS runners, so one job tests both
+  # architectures.
   e2e-macos:
     needs: lipo
     if: inputs.e2e-tests
