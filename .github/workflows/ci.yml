@@ -1,6 +1,7 @@
 name: CI
 on: workflow_dispatch
-permissions: {}
+permissions:
+  contents: read
 jobs:
   release-dry-run:
     uses: ./.github/workflows/release-cli.yml

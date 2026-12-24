@@ -1,6 +1,7 @@
 name: outer
 on: workflow_call
-permissions: {}
+permissions:
+  contents: read
 jobs:
   package:
     uses: ./.github/workflows/release-packages.yml
