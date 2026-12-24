@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -102,9 +103,14 @@ pub fn install_crates(
 
     if !args.dry_run {
         // Before downloading anything, so that it fails early.
+        fs::create_dir_all(&cargo_root).or_raise_io()?;
         fs::create_dir_all(&install_path).or_raise_io()?;
     }
-    let temp_dir = create_temp_dir(&cargo_root, args.dry_run)?;
+    // For downloads etc., cleaned up via RAII.
+    let temp_dir =
+        TempDir::with_prefix_in("cargo-binstall", temp_dir_parent(&cargo_root, args.dry_run))
+            .or_raise_io()
+            .or_raise_simple_msg("Creating a temporary directory failed.")?;
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -665,23 +671,17 @@ fn do_install_fetches_continue_on_failure(
     })
 }
 
-/// A temporary directory for downloads etc., cleaned up via RAII.
+/// Where the temporary directory for downloads is created.
 ///
 /// Put all binaries to a temporary directory under `cargo_root` first, catching
 /// some failure modes (e.g., out of space) before touching the existing
 /// binaries. A dry run leaves `cargo_root` alone.
-fn create_temp_dir(cargo_root: &Path, dry_run: bool) -> Result<TempDir> {
-    let prefix = "cargo-binstall";
-    let temp_dir = if dry_run {
-        TempDir::with_prefix_in(prefix, env::temp_dir())
+fn temp_dir_parent(cargo_root: &Path, dry_run: bool) -> Cow<'_, Path> {
+    if dry_run {
+        Cow::Owned(env::temp_dir())
     } else {
-        fs::create_dir_all(cargo_root).or_raise_io()?;
-        TempDir::with_prefix_in(prefix, cargo_root)
-    };
-
-    temp_dir
-        .or_raise_io()
-        .or_raise_simple_msg("Creating a temporary directory failed.")
+        Cow::Borrowed(cargo_root)
+    }
 }
 
 fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
