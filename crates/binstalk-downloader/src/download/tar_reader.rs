@@ -149,7 +149,8 @@ where
 
 /// The content of a member. Its data is stored back to back: each of its
 /// `regions` says where in the file the next of it goes, and the rest of the
-/// file, the holes, is zeros.
+/// file, the holes, is zeros. A member that is not sparse has no regions,
+/// only `data`.
 struct Content<'a, 'b, R> {
     payload: MemberPayload<'a, R>,
     regions: std::vec::IntoIter<Region>,
