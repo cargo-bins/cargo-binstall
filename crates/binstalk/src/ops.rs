@@ -1,6 +1,6 @@
 //! Concrete Binstall operations.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use compact_str::CompactString;
 use semver::Version;
@@ -106,6 +106,16 @@ pub struct Options {
     pub cargo_install_registry: Option<CompactString>,
     pub cargo_install_index: Option<CompactString>,
 
+    /// The cargo to run when falling back to installing from source, looked
+    /// up in the `PATH` of the process if it is only a name. Detecting the
+    /// targets runs `$CARGO` instead.
+    pub cargo: OsString,
+    /// `PATH`, searched for other executables with the name of an installed
+    /// one.
+    pub path_env: Option<OsString>,
+    /// `PATHEXT`, only used on Windows, where it has a default.
+    pub pathext_env: Option<String>,
+
     pub client: Client,
     pub gh_api_client: LazyGhApiClient,
     pub jobserver_client: LazyJobserverClient,
@@ -119,4 +129,19 @@ pub struct Options {
     /// Shared by the fetchers of all crates, so that crates in the same
     /// repository look it up once.
     pub fetch_context: Arc<FetchContext>,
+}
+
+/// The right to install crates to [`Options::install_path`], which
+/// [`ResolutionFetch::install`](resolve::ResolutionFetch::install) takes.
+///
+/// Make it once it is decided to install: nothing before that installs
+/// anything. The install path must exist.
+#[derive(Clone, Copy, Debug)]
+pub struct InstallRoot<'a>(pub(crate) &'a Options);
+
+impl<'a> InstallRoot<'a> {
+    /// `None` for a dry run.
+    pub fn new(opts: &'a Options) -> Option<Self> {
+        (!opts.dry_run).then_some(Self(opts))
+    }
 }

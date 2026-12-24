@@ -123,6 +123,10 @@ jobs:
           CI_UNIT_TEST_GITHUB_TOKEN: ${{ secrets.CI_UNIT_TEST_GITHUB_TOKEN }}
 
   cross-check:
+    # The merge queue builds the release packages of all these targets.
+    # Other feature sets, and warnings on these targets, are only checked on
+    # PRs.
+    if: github.event_name != 'merge_group'
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +142,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: ubuntu-latest
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
@@ -167,8 +171,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            os: macos-latest
+          # On Linux, as GitHub is often short of macOS runners.
+          - target: aarch64-apple-darwin
+            os: ubuntu-latest
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - target: x86_64-pc-windows-msvc
@@ -177,6 +182,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cross-compile with cargo-zigbuild
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          echo CARGO_BUILD_TARGET=aarch64-apple-darwin >> "$GITHUB_ENV"
+          echo JUST_USE_CARGO_ZIGBUILD=true >> "$GITHUB_ENV"
+
       - uses: ./.github/actions/just-setup
         env:
           # just-setup use binstall to install sccache,
@@ -217,7 +229,7 @@ jobs:
       # PR body (with the release-pr comment) in its message.
       - id: meta
         if: github.event_name == 'merge_group'
-        uses: cargo-bins/release-meta@8ac87a95dfd0aa6903e06fc40fd9a7a26b766898 # v1.0.1
+        uses: cargo-bins/release-meta@6005ca1aead0badf18d15fe8ef4beb8d7253f0fc # main, after v1.0.1
         with:
           event-data: ${{ format('{{"pull_request":{{"body":{0}}}}}', toJSON(github.event.merge_group.head_commit.message)) }}
           extract-notes-under: "### Release notes"
@@ -793,6 +805,7 @@ jobs:
   tests-pass:
     name: Tests pass
     needs:
+      - changed-files
       - unit-tests
       - cross-check
       - lint
@@ -804,6 +817,7 @@ jobs:
       - detect-targets-windows-arm-test
       - detect-targets-ubuntu-x86_64-test
       - detect-targets-more-glibc-test
+      - detect-targets-more-glibc-test-arm
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
       - detect-targets-qemu-test
@@ -812,11 +826,20 @@ jobs:
       - detect-targets-android-check
       - atomic-file-install-windows-test
       - binstalk-downloader-windows-test
+      - fs-lock-cross-check
       - artifactory-mirror
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest
     steps:
-      # fail if ANY dependency has failed or cancelled
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      # A job that never got a runner is shown as cancelled, but its result
+      # here is the undocumented 'abandoned', so only accept known good ones.
+      - name: Fail unless every dependency succeeded or was skipped
+        run: jq -e 'map_values(.result) | ., all(. == "success" or . == "skipped")' <<<"$NEEDS"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      # The step above accepts skipped jobs, but only pull requests skip
+      # release-dry-run on purpose. In the merge queue, that would mean that no
+      # package was built or tested.
+      - name: Fail unless release-dry-run succeeded, outside pull requests
+        if: github.event_name != 'pull_request' && needs.release-dry-run.result != 'success'
         run: exit 1
-      - run: exit 0
