@@ -395,11 +395,11 @@ impl PackageInfo {
                     let name = name.clone();
                     move || {
                         let dir = binstalk_types::TempDir::new().or_raise_io()?;
-                        let repo = GitRepository::shallow_clone_reference(
+                        let repo = GitRepository::shallow_clone_reference_with_http_client(
                             git_url,
                             dir.as_ref(),
                             reference.as_borrowed(),
-                            Some(http_client),
+                            http_client,
                             Some(cancellation_token),
                         )
                         .or_raise_err(Exit::Git)?;

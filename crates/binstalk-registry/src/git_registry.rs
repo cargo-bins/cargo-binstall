@@ -59,12 +59,18 @@ struct Remote {
 }
 
 impl Remote {
+    fn set_http_client(&self, repo: Repository) -> Repository {
+        match &self.http_client {
+            Some(http_client) => repo.with_http_client(http_client.clone()),
+            None => repo,
+        }
+    }
+
     /// WARNING: This is a blocking operation.
     fn fetch_head(&self, repo: &Repository, shallow: bool) -> Result<bool> {
         repo.fetch_head(
             self.url.clone(),
             shallow,
-            self.http_client.clone(),
             Some(self.cancellation_token.clone()),
         )
         .or_raise_simple_msg("Failed to fetch git repository")
@@ -172,6 +178,7 @@ fn open_local(url: &Url) -> Option<Repository> {
 fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
     let repo = Repository::init(tempdir.path())
+        .map(|repo| remote.set_http_client(repo))
         .or_raise_simple_msg("Failed to shallow clone git repository")?;
     remote.fetch_head(&repo, true)?;
 
@@ -247,6 +254,7 @@ fn open_cargo_clone(
     // This closes the repository, Windows can't rename a directory with open
     // files.
     let cloned = Repository::init(&new)
+        .map(|repo| remote.set_http_client(repo))
         .or_raise_simple_msg("Failed to shallow clone git repository")
         .and_then(|repo| remote.fetch_head(&repo, true));
     if let Err(err) = cloned {
@@ -266,7 +274,7 @@ fn open_cargo_clone(
 ///
 /// WARNING: This is a blocking operation.
 fn fetch_existing(remote: &Remote, path: &Path) -> Result<Repository> {
-    let repo = Repository::open(path)?;
+    let repo = remote.set_http_client(Repository::open(path)?);
     let shallow = repo.is_shallow()?;
     if remote.fetch_head(&repo, shallow)? {
         maybe_gc(&repo);
