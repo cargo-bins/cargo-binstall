@@ -103,11 +103,14 @@ async fn resolve_inner(
             )
         })?;
     if host_glibc_versions.len() > MAX_GLIBC_VERSIONS {
-        return Err(Exit::CargoManifest.with(message!(
-            "`binstall_host_glibc_has` asks about {} glibc versions, at most \
-             {MAX_GLIBC_VERSIONS} are supported",
-            host_glibc_versions.len(),
-        )));
+        return Err(Exit::CargoManifest.with(
+            message!(
+                "`binstall_host_glibc_has` asks about {} glibc versions, at most \
+                 {MAX_GLIBC_VERSIONS} are supported",
+                host_glibc_versions.len(),
+            )
+            .with_help("ask about fewer versions in the crate's overrides"),
+        ));
     }
     let host_glibc_versions: Arc<[CompactString]> = host_glibc_versions
         .into_iter()
