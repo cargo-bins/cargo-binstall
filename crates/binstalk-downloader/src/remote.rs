@@ -1052,7 +1052,12 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok".to_vec();
 
         // `None` is redirected again until the client gives up.
-        for answer in [Some(not_found), Some(cut_short), None] {
+        for (answer, whole) in [
+            (Some(not_found), true),
+            (Some(cut_short.clone()), true),
+            (Some(cut_short), false),
+            (None, true),
+        ] {
             let server = TestServer::bind().await;
             let url = server.url("/");
             let target = format!("{}/to", server.addr());
@@ -1069,7 +1074,11 @@ mod tests {
 
             let err = async {
                 let mut response = test_client(true).get(url).send(true).await?;
-                while response.chunk().await?.is_some() {}
+                if whole {
+                    response.bytes().await?;
+                } else {
+                    while response.chunk().await?.is_some() {}
+                }
                 Ok::<_, Exn>(())
             }
             .await
