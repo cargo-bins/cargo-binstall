@@ -23,13 +23,14 @@ impl Client {
         reference: GitReference<'_>,
         cancellation_token: GitCancellationToken,
     ) -> Result<CompactString> {
-        let repo = self
-            .git_builder()
-            .cancellation_token(cancellation_token)
-            .shallow_clone_reference(url, path, reference)
-            .map_err(from_git)?;
-        let hash = repo.get_head_commit_hash().map_err(from_git)?;
-        Ok(hash.to_compact_string())
+        let inner = || {
+            self.git_builder()
+                .cancellation_token(cancellation_token)
+                .shallow_clone_reference(url, path, reference)?
+                .get_head_commit_hash()
+                .map(|hash| hash.to_compact_string())
+        };
+        inner().map_err(from_git)
     }
 
     /// Fetch the `HEAD` of `url` as [`Repository::FETCHED_HEAD`] into the clone at
@@ -42,19 +43,19 @@ impl Client {
         path: &Path,
         init: bool,
         cancellation_token: GitCancellationToken,
-    ) -> Result<(GitRepository, bool)> {
-        let builder = self.git_builder();
-        let repo = if init {
-            builder.init(path)
-        } else {
-            builder.open(path)
-        }
-        .map_err(from_git)?;
-        let shallow = init || repo.is_shallow().map_err(from_git)?;
-        let fetched = repo
-            .fetch_head(url, shallow, Some(cancellation_token))
-            .map_err(from_git)?;
-        Ok((GitRepository(repo), fetched))
+    ) -> Result<(Repository, bool)> {
+        let inner = || {
+            let builder = self.git_builder();
+            let repo = if init {
+                builder.init(path)?
+            } else {
+                builder.open(path)?
+            };
+            let shallow = init || repo.is_shallow()?;
+            let fetched = repo.fetch_head(url, shallow, Some(cancellation_token))?;
+            Ok((repo, fetched))
+        };
+        inner().map_err(from_git)
     }
 
     fn git_builder(&self) -> RepositoryBuilder {
@@ -62,29 +63,15 @@ impl Client {
     }
 }
 
-/// A [`Repository`] to read from, with our errors.
-#[derive(Debug)]
-pub struct GitRepository(Repository);
+/// [`Repository::open`] with our error.
+pub fn git_open(path: &Path) -> Result<Repository> {
+    Repository::open(path).map_err(from_git)
+}
 
-impl GitRepository {
-    pub fn open(path: &Path) -> Result<Self> {
-        Repository::open(path).map(Self).map_err(from_git)
-    }
-
-    pub fn git_dir(&self) -> &Path {
-        self.0.git_dir()
-    }
-
-    /// See [`Repository::get_entry_data_by_ref_and_path`].
-    pub fn get_entry_data_by_ref_and_path(
-        &self,
-        reference: &str,
-        path: impl AsRef<Path>,
-    ) -> Result<Option<Vec<u8>>> {
-        self.0
-            .get_entry_data_by_ref_and_path(reference, path)
-            .map_err(from_git)
-    }
+/// [`Repository::get_entry_data_by_ref_and_path`] with our error.
+pub fn git_read(repo: &Repository, reference: &str, path: &Path) -> Result<Option<Vec<u8>>> {
+    repo.get_entry_data_by_ref_and_path(reference, path)
+        .map_err(from_git)
 }
 
 /// The error of a [`Client`] as it raised it if that is the cause, else the tree
@@ -150,7 +137,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         Repository::init(dir.path()).unwrap();
         fs::write(dir.path().join(".git/config"), "[core").unwrap();
-        let err = GitRepository::open(dir.path()).unwrap_err();
+        let err = git_open(dir.path()).unwrap_err();
         let err = err.display_chain().to_string();
         assert!(err.contains("Could not parse configuration: "), "{err}");
         // `Error::from` also shows how gix classifies the error.

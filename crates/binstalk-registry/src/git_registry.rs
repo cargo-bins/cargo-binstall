@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::{Client, GitRepository, parse_url};
+use binstalk_downloader::remote::{Client, git_open, git_read, parse_url};
 use binstalk_types::{
     TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
@@ -47,7 +47,7 @@ enum IndexDir {
 #[derive(Debug)]
 struct GitIndex {
     dir: IndexDir,
-    repo: GitRepository,
+    repo: Repository,
     config: RegistryConfig,
 }
 
@@ -62,7 +62,7 @@ impl Remote {
     /// See [`Client::git_fetch_head`].
     ///
     /// WARNING: This is a blocking operation.
-    fn fetch_head(&self, path: &Path, init: bool) -> Result<(GitRepository, bool)> {
+    fn fetch_head(&self, path: &Path, init: bool) -> Result<(Repository, bool)> {
         self.client
             .git_fetch_head(
                 self.url.clone(),
@@ -116,11 +116,10 @@ impl GitIndex {
     }
 
     /// WARNING: This is a blocking operation.
-    fn with_repo(url: &GitUrl, dir: IndexDir, repo: GitRepository) -> Result<Self> {
+    fn with_repo(url: &GitUrl, dir: IndexDir, repo: Repository) -> Result<Self> {
         let config: RegistryConfig = {
             let _lock = dir.lock()?;
-            let config = repo
-                .get_entry_data_by_ref_and_path(dir.reference(), "config.json")
+            let config = git_read(&repo, dir.reference(), "config.json".as_ref())
                 .or_raise_simple_msg("Failed to read git index")?
                 .ok_or_raise_msg(format_args!("config.json not found in repository `{url}`"))?;
 
@@ -155,13 +154,13 @@ impl IndexDir {
 /// machine, so there is nothing to clone or cache.
 ///
 /// WARNING: This is a blocking operation.
-fn open_local(url: &Url) -> Option<GitRepository> {
+fn open_local(url: &Url) -> Option<Repository> {
     if url.scheme() != "file" {
         return None;
     }
     let path = url.to_file_path().ok()?;
 
-    GitRepository::open(&path)
+    git_open(&path)
         .inspect_err(|err| {
             debug!(
                 "Cannot read git index {url} in place from {}: {}, cloning it instead",
@@ -173,7 +172,7 @@ fn open_local(url: &Url) -> Option<GitRepository> {
 }
 
 /// WARNING: This is a blocking operation.
-fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
+fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
     let (repo, _) = remote.fetch_head(tempdir.path(), true)?;
 
@@ -196,7 +195,7 @@ fn open_cargo_clone(
     remote: &Remote,
     cargo_url: Option<&Url>,
     cargo_home: &Path,
-) -> Result<Option<GitRepository>> {
+) -> Result<Option<Repository>> {
     let url = &remote.url;
     let Some(name) = cargo_url.and_then(|cargo_url| cargo_index_dir_name(cargo_url.clone())) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
@@ -259,13 +258,13 @@ fn open_cargo_clone(
     }
     fs::rename(&new, &shallow)?;
 
-    GitRepository::open(&shallow).map(Some)
+    git_open(&shallow).map(Some)
 }
 
 /// Fetch into an existing clone, keeping it shallow or full like cargo does.
 ///
 /// WARNING: This is a blocking operation.
-fn fetch_existing(remote: &Remote, path: &Path) -> Result<GitRepository> {
+fn fetch_existing(remote: &Remote, path: &Path) -> Result<Repository> {
     let (repo, fetched) = remote.fetch_head(path, false)?;
     if fetched {
         maybe_gc(&repo);
@@ -277,7 +276,7 @@ fn fetch_existing(remote: &Remote, path: &Path) -> Result<GitRepository> {
 /// Run `git gc --auto` after a fetch, as cargo does, so that packs do not
 /// pile up. If git is not installed this does nothing, and
 /// [`has_too_much_garbage`] bounds the size of shallow clones instead.
-fn maybe_gc(repo: &GitRepository) {
+fn maybe_gc(repo: &Repository) {
     let git_dir = repo.git_dir();
     match Command::new("git")
         .args(["gc", "--auto", "--quiet"])
@@ -487,7 +486,7 @@ impl GitRegistry {
 
     /// WARNING: This is a blocking operation.
     fn find_crate_matched_ver(
-        repo: &GitRepository,
+        repo: &Repository,
         reference: &str,
         crate_name: &str,
         (c1, c2): &(CompactString, Option<CompactString>),
@@ -501,8 +500,7 @@ impl GitRegistry {
         }
 
         path.push(&*crate_name.to_lowercase());
-        let crate_versions = repo
-            .get_entry_data_by_ref_and_path(reference, path)
+        let crate_versions = git_read(repo, reference, &path)
             .or_raise_simple_msg("Failed to read git index")?
             .ok_or_raise_else(|| not_found(crate_name))?;
 
