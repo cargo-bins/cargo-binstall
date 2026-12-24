@@ -1,5 +1,5 @@
 use std::{
-    num::{NonZeroU16, NonZeroU64},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
     ops::ControlFlow,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -185,7 +185,7 @@ struct Inner {
     service: DelayRequest,
     mirrors: Mirrors,
     unpack_limit: UnpackLimit,
-    max_retries: u32,
+    max_attempts: NonZeroU32,
 }
 
 #[derive(Clone, Debug)]
@@ -315,7 +315,7 @@ impl Client {
             inner,
             mirrors,
             unpack_limit,
-            max_retries,
+            max_attempts,
         }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
@@ -331,7 +331,7 @@ impl Client {
             ),
             mirrors: mirrors.into(),
             unpack_limit,
-            max_retries,
+            max_attempts,
         })))
     }
 
@@ -439,7 +439,7 @@ impl Client {
 
                 // Transient server errors, e.g. a CDN in front of GitHub
                 // releases answering 502 now and then; retried like a timeout,
-                // still bounded by `max_retries`.
+                // still bounded by `max_attempts`.
                 StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY => {
                     add_delay_and_continue(response, RETRY_DURATION_FOR_TIMEOUT)
                 }
@@ -454,13 +454,19 @@ impl Client {
         &self,
         request: mirror::ToSend<'_>,
     ) -> Result<reqwest::Response, ReqwestError> {
-        let mut retries = 0;
+        let mut count = 0;
 
+        // Since max_attempts is non-zero, there is at least one iteration.
         loop {
+            // Increment the counter before checking for terminal condition.
+            count += 1;
+
             match self.do_send_request(&request).await? {
                 ControlFlow::Break(response) => break Ok(response),
-                ControlFlow::Continue(res) if retries >= self.0.max_retries => break res,
-                ControlFlow::Continue(_) => retries += 1,
+                ControlFlow::Continue(res) if count >= self.0.max_attempts.get() => {
+                    break res;
+                }
+                _ => (),
             }
         }
     }
