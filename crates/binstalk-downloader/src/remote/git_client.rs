@@ -1,29 +1,18 @@
-use binstalk_downloader::remote::{Client, parse_url};
 use binstalk_types::errors::IntoIo;
 use futures_util::TryStreamExt;
 use simple_git::{HttpBody, HttpClient, HttpResponseFuture};
 
-/// Sends the requests of git with a [`Client`], so that they use the same
-/// connections and settings as all others, except its mirrors, which may not
-/// speak the protocol of git.
-pub struct GitHttpClient(Client);
+use super::{Client, parse_url};
 
-impl GitHttpClient {
-    pub fn new(client: Client) -> Self {
-        Self(client)
-    }
-}
-
-impl HttpClient for GitHttpClient {
+/// The requests of git use the same connections and settings as all others,
+/// except the mirrors, which may not speak the protocol of git.
+impl HttpClient for Client {
     fn send(&self, request: http::Request<Vec<u8>>) -> HttpResponseFuture<'_> {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             let url = parse_url(&parts.uri.to_string()).map_err(IntoIo::into_io)?;
-            let mut builder = self
-                .0
-                .request(parts.method, url)
-                .without_mirrors()
-                .body(body);
+            let mut builder = self.request(parts.method, url).body(body);
+            builder.use_mirrors = false;
             for (name, value) in &parts.headers {
                 builder = builder.sensitive_header(name, value.clone());
             }
