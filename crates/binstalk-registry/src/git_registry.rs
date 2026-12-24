@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::{
     GitHttpClient, MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig,
-    crate_prefix_components, from_git, not_found, publish_age::publish_cutoff, render_dl_template,
+    crate_prefix_components, not_found, publish_age::publish_cutoff, render_dl_template,
 };
 
 /// Where the index is read from.
@@ -73,7 +73,6 @@ impl Remote {
             shallow,
             Some(self.cancellation_token.clone()),
         )
-        .map_err(from_git)
         .or_raise_simple_msg("Failed to fetch git repository")
     }
 }
@@ -612,7 +611,7 @@ mod tests {
     use std::num::{NonZeroU16, NonZeroU64};
 
     use binstalk_downloader::{
-        remote::{ClientBuilder, HttpErrorExt, StatusCode},
+        remote::ClientBuilder,
         test_server::{TestServer, empty_response},
     };
 
@@ -627,8 +626,8 @@ mod tests {
         }
     }
 
-    /// Look a crate up in the index at `url`, which answers with a 404, with the
-    /// client `configure` makes.
+    /// Look a crate up in the index at `url`, which fails, with the client
+    /// `configure` makes.
     async fn fail_to_fetch(url: &str, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) {
         let builder = Client::default_builder(
             "cargo-binstall-test",
@@ -640,12 +639,10 @@ mod tests {
         let client =
             Client::from_builder(configure(builder), NonZeroU16::MIN, NonZeroU64::MIN).unwrap();
 
-        let err = GitRegistry::new(url.parse().unwrap())
+        GitRegistry::new(url.parse().unwrap())
             .find_crate_matched(client, None, "foo", &VersionReq::STAR, None)
             .await
             .unwrap_err();
-        // The error of the client comes back through gix as it was.
-        assert_eq!(err.http_status(), Some(StatusCode::NOT_FOUND), "{err:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

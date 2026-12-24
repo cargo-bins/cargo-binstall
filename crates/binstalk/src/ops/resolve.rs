@@ -380,7 +380,7 @@ impl PackageInfo {
             Some(Git(git_url, reference)) => {
                 use crate::{
                     helpers::git::{GitCancellationToken, Repository as GitRepository},
-                    registry::{GitHttpClient, from_git},
+                    registry::GitHttpClient,
                 };
 
                 let cancellation_token = GitCancellationToken::default();
@@ -402,7 +402,6 @@ impl PackageInfo {
                             http_client,
                             Some(cancellation_token),
                         )
-                        .map_err(from_git)
                         .or_raise_err(Exit::Git)?;
 
                         Ok((
