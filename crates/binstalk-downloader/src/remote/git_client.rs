@@ -32,6 +32,8 @@ impl HttpClient for Client {
                 url,
                 status,
                 headers,
+                // The read timeout goes on while git unpacks what it read, so a very
+                // low one may expire in a big pack.
                 body: Box::pin(stream_reader(response.bytes_stream())),
             })
         })
