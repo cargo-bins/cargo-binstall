@@ -4,8 +4,7 @@
 # that clang-cl, llvm-rc (INCLUDE) and lld-link (LIB) find them with.
 #
 # xwin (which must be in PATH) downloads them from Microsoft, with the hashes
-# from the manifest of Visual Studio 2022, and accepts the license of its
-# Build Tools.
+# from Visual Studio's manifest, and accepts the license of its Build Tools.
 
 set -euo pipefail
 
