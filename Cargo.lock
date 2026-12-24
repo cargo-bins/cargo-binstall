@@ -6419,16 +6419,15 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "simple-git"
 version = "0.3.3"
-source = "git+https://github.com/cargo-bins/simple-git?rev=403d3a1a91f2a9d42cb135eb6f1d9160353d1688#403d3a1a91f2a9d42cb135eb6f1d9160353d1688"
+source = "git+https://github.com/cargo-bins/simple-git?rev=1cd71640719aa460c2091eb42eb82de493bab887#1cd71640719aa460c2091eb42eb82de493bab887"
 dependencies = [
- "bytes",
  "compact_str",
  "derive_destructure2",
- "futures-core",
  "gix",
  "http",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

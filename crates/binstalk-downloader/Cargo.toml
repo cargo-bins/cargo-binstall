@@ -111,7 +111,6 @@ rustls = [
     "__tls",
 
     "reqwest/rustls",
-    "simple-git?/rustls",
 
     # Enable the following features only if hickory-resolver is enabled.
     "hickory-resolver?/tls-aws-lc-rs",
@@ -123,7 +122,7 @@ rustls = [
     "rustls-crate",
     "rustls-platform-verifier",
 ]
-native-tls = ["__tls", "native-tls-crate", "reqwest/native-tls", "simple-git?/native-tls"]
+native-tls = ["__tls", "native-tls-crate", "reqwest/native-tls"]
 
 # Enable hickory-resolver so that features on it will also be enabled.
 hickory-dns = ["hickory-resolver", "netdev", "once_cell", "resolv-conf"]
