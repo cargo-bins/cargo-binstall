@@ -4,7 +4,7 @@ use std::{fs, io::Write, path::Path};
 
 use binstalk_types::errors::Result;
 use bytes::Bytes;
-use futures_util::{Stream, stream};
+use futures_util::{Stream, StreamExt, stream};
 
 use super::{ExtractFs, PkgFmt};
 
@@ -61,4 +61,47 @@ pub(super) fn stored(dir: &Path) -> u64 {
         .unwrap()
         .map(|entry| entry.unwrap().metadata().unwrap().len())
         .sum()
+}
+
+/// Feed `data` in pieces of `len` bytes, each ready only on its second
+/// poll, as a download read while it arrives.
+pub(super) fn slow_pieces(
+    data: &[u8],
+    len: usize,
+) -> impl Stream<Item = Result<Bytes>> + Send + Unpin + use<> {
+    let chunks: Vec<_> = data
+        .chunks(len)
+        .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+        .collect();
+    Box::pin(stream::iter(chunks).then(|chunk| async {
+        tokio::task::yield_now().await;
+        chunk
+    }))
+}
+
+/// A xorshift generator, for random but repeatable tests.
+pub(super) struct Rng(pub(super) u64);
+
+impl Rng {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    pub(super) fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    pub(super) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
+
+    /// Random bytes, fewer than `max`, compressible half the time.
+    pub(super) fn bytes(&mut self, max: u64) -> Vec<u8> {
+        let len = self.below(max);
+        let range = *self.pick(&[2, 256]);
+        (0..len).map(|_| self.below(range) as u8).collect()
+    }
 }
