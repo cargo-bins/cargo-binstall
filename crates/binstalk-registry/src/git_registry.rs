@@ -167,10 +167,12 @@ fn open_local(url: &Url) -> Option<Repository> {
     let path = url.to_file_path().ok()?;
 
     Repository::open(&path)
+        .map_err(from_git)
         .inspect_err(|err| {
             debug!(
-                "Cannot read git index {url} in place from {}: {err}, cloning it instead",
-                path.display()
+                "Cannot read git index {url} in place from {}: {}, cloning it instead",
+                path.display(),
+                err.display_chain()
             )
         })
         .ok()
