@@ -56,7 +56,7 @@ pub fn install_crates(
     time_in_prompts: TimeInPrompts,
 ) -> Result<Option<AutoAbortJoinHandle<Result<()>>>> {
     let Init {
-        cargo_config,
+        mut cargo_config,
         cargo_home,
         settings,
         cargo_root,
@@ -120,7 +120,7 @@ pub fn install_crates(
     // Initialize reqwest client
     let rate_limit = args.rate_limit;
 
-    let mut http = cargo_config.http.clone();
+    let mut http = cargo_config.http.take();
 
     let min_tls_version = match args.min_tls_version {
         Some(version) => Some(version.into()),

@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use binstalk_types::errors::{Result, ResultExt};
 
 use super::{Mirror, UnpackLimit, proxy::libcurl_proxy_url};
@@ -12,7 +14,8 @@ pub struct ClientBuilder {
     pub(super) inner: reqwest::ClientBuilder,
     pub(super) mirrors: Vec<Mirror>,
     pub(super) unpack_limit: UnpackLimit,
-    pub(super) max_retries: u32,
+    /// Including the first one, which is not a retry.
+    pub(super) max_attempts: NonZeroU32,
 }
 
 impl ClientBuilder {
@@ -77,7 +80,7 @@ impl ClientBuilder {
     ///
     /// Continuing a download that broke partway is not counted.
     pub fn max_retries(mut self, max_retries: u32) -> Self {
-        self.max_retries = max_retries;
+        self.max_attempts = NonZeroU32::MIN.saturating_add(max_retries);
         self
     }
 }
@@ -88,7 +91,7 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
             inner,
             mirrors: Vec::new(),
             unpack_limit: UnpackLimit::DEFAULT,
-            max_retries: 2,
+            max_attempts: NonZeroU32::new(3).unwrap(),
         }
     }
 }
