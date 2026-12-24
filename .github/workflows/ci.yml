@@ -828,12 +828,13 @@ jobs:
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest
     steps:
-      # fail if ANY dependency has failed or cancelled
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
-      # A job in a reusable workflow that never got a runner is cancelled,
-      # and what needs it is skipped, but the result here is neither
-      # 'failure' nor 'cancelled'. Only PRs may skip this one.
+      # A job that never got a runner shows up as cancelled, but its result is
+      # neither 'failure' nor 'cancelled' here, so only accept known good ones.
+      - name: Fail unless every dependency succeeded or was skipped
+        run: jq -e 'map_values(.result) | ., all(. == "success" or . == "skipped")' <<<"$NEEDS"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      # Only pull requests skip it on purpose. Otherwise it is skipped when a
+      # job in it never got a runner.
       - if: github.event_name != 'pull_request' && needs.release-dry-run.result != 'success'
         run: exit 1
-      - run: exit 0
