@@ -59,12 +59,6 @@ codegen-units = 32
 [profile.dev.package."*"]
 opt-level = 3
 
-[profile.dev.package."astral-tokio-tar"]
-opt-level = "z"
-
-[profile.dev.package."binstall-tar"]
-opt-level = "z"
-
 [profile.dev.build-override]
 inherits = "dev"
 debug = false
