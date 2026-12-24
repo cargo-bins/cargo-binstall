@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Linker for macOS release builds (see rust-lld in the justfile): runs cc
-# with rustup's ld64.lld, adapting two things rustc does for ELF lld.
+# (on Linux clang, with the SDK in SDKROOT) with rustup's ld64.lld, adapting
+# two things rustc does for ELF lld.
 #
 # - `-C linker-plugin-lto` passes `-plugin-opt=O2` and `-plugin-opt=mcpu=CPU`
 #   through `-Wl,`; ld64.lld only knows `--lto-O2` and `-mcpu CPU`.
@@ -35,4 +36,12 @@ for arg in "$@"; do
     args+=("$arg")
 done
 
-exec cc --ld-path="$lld" "${args[@]}" -Xlinker -object_path_lto -Xlinker "$out.lto"
+if [ "$(uname)" = Darwin ]; then
+    cc=(cc)
+else
+    # rustc passes -arch, which only an Apple --target takes. For a linker as
+    # old as clang assumes, it leaves out the SDK version, which lld needs.
+    cc=(clang --target=arm64-apple-darwin -mlinker-version=1000)
+fi
+
+exec "${cc[@]}" --ld-path="$lld" "${args[@]}" -Xlinker -object_path_lto -Xlinker "$out.lto"

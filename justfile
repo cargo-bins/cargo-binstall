@@ -115,7 +115,8 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 #   dependencies instead of cl.exe, and the MSVC libraries are the same as
 #   link.exe's.
 # - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
-#   the link (SDK, libSystem) and compiles the C dependencies.
+#   the link (SDK, libSystem) and compiles the C dependencies. On Linux that is
+#   clang, with SDKROOT set to what .github/scripts/macos-sdk.sh writes.
 # The binaries get smaller, mostly from:
 # - rust-lld optimising rustc's fat-LTO bitcode once more
 #   (`-C linker-plugin-lto`)
@@ -181,19 +182,20 @@ cflags-thumb := if thumb == "" { ""
     } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
     } else { " -mthumb" }
 # With rust-lld (see lld-build), C is compiled to bitcode (`-flto`, see
-# linker-plugin-lto), except on aarch64 macOS: Apple's clang marks every C
+# linker-plugin-lto), except for aarch64 on a Mac: Apple's clang marks every C
 # function there to probe the stack by calling `___chkstk_darwin` (in large
 # frames), which LLVM's arm64 backend can't do, so rust-lld's LTO aborts
 # ("Unsupported stack probing method").
 cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
     } else if musl-lld-build != "" { " -flto"
-    } else if (macos-lld-build / target-arch) == "true/arm64" { " -fno-lto"
+    } else if (macos-lld-build / target-arch / os()) == "true/arm64/macos" { " -fno-lto"
     } else if macos-lld-build != "" { " -flto"
     } else { "" }
 cflags := if windows-lld-build != "" { "-flto"
     } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld }
 cc := if glibc-sysroot-build != "" { "clang"
     } else if windows-lld-build != "" { "clang-cl"
+    } else if (macos-lld-build / os()) == "true/linux" { "clang"
     } else { "" }
 cargo-env := if release-buildstd == "" { "" } else {
     "env RUSTC_BOOTSTRAP=1 " + (if (no-unwind-tables + windows-lld-build) == "" { "" } else {
@@ -439,7 +441,8 @@ check: print-env
 
 get-output file outdir=".":
     test -d "{{outdir}}" || mkdir -p {{outdir}}
-    cp -r {{ output-folder / file }} {{outdir}}/{{ file_name(file) }}
+    # -L: a .dSYM is a symlink.
+    cp -RL {{ output-folder / file }} {{outdir}}/{{ file_name(file) }}
     -ls -l {{outdir}}/{{ file_name(file) }}
 
 get-binary outdir=".": (get-output output-filename outdir)
@@ -532,7 +535,7 @@ clippy: print-env
     {{cargo-bin}} clippy --no-deps -- -D clippy::all
 
 doc: print-env
-    cargo doc --no-deps --workspace
+    {{cargo-bin}} doc --no-deps --workspace
 
 fmt: print-env
     cargo fmt --all -- --check
@@ -580,7 +583,6 @@ package-dir:
 # strip the binary and point it at that file with a `.gnu_debuglink`, which
 # gdb and lldb look up in the binary's directory. llvm-objcopy from rustup
 # handles every target we cross-compile to, unlike the host's binutils.
-[linux]
 split-debuginfo bin:
     #!/usr/bin/env bash
     set -euxo pipefail
@@ -594,14 +596,16 @@ split-debuginfo bin:
 
 # The package recipes expect JUST_FOR_RELEASE, which is what produces the
 # debug files (see cargo-debuginfo).
-[macos]
 package-prepare: build package-dir
+    just package-prepare-{{target-os}}
+
+package-prepare-macos:
     just get-binary packages/prep
     just get-output cargo-binstall.dSYM packages/prep
     # The dSYM must hold the Rust code's line tables, not only the C
     # dependencies' (dsymutil succeeds either way, e.g. if it can't find
     # ld64.lld's LTO objects; see .github/scripts/macos-linker.sh).
-    dwarfdump --debug-line packages/prep/cargo-binstall.dSYM | grep '\.rs"' >/dev/null
+    {{dwarfdump}} --debug-line packages/prep/cargo-binstall.dSYM | grep '\.rs"' >/dev/null
 
     just get-output detect-wasi{{output-ext}} packages/prep
     just get-output detect-wasi.dSYM packages/prep
@@ -609,8 +613,7 @@ package-prepare: build package-dir
     just get-output detect-targets{{output-ext}} packages/prep
     just get-output detect-targets.dSYM packages/prep
 
-[linux]
-package-prepare: build package-dir
+package-prepare-linux:
     just get-binary packages/prep
     just split-debuginfo packages/prep/cargo-binstall
 
@@ -623,8 +626,7 @@ package-prepare: build package-dir
 # underscored pdb name needs to remain for debuggers to find the file properly
 # (cargo uplifts it under that name; since the build-dir layout v2 of cargo
 # 1.100 the deps folder is no longer next to the output folder)
-[windows]
-package-prepare: build package-dir
+package-prepare-windows:
     just get-binary packages/prep
     just get-output cargo_binstall.pdb packages/prep
 
@@ -659,21 +661,21 @@ lipo-prepare: package-dir
 # (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
 # for the macOS zips. Both are still plain gzip/zip that every tool reads.
 # The .full packages, which carry the large debug files, keep -9. Locally,
-# this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
-[linux]
+# this needs pigz for Linux and p7zip's `7z` for macOS (`brew install p7zip`).
 package: package-prepare
+    just package-{{target-os}}
+
+package-linux:
     cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}{{package-suffix}}.tgz"
     tar tvzf "packages/cargo-binstall-{{target}}{{package-suffix}}.tgz" | grep -q '^-rwx'
     cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}{{package-suffix}}.full.tgz"
 
-[macos]
-package: package-prepare
+package-macos:
     cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
     unzip -Z "packages/cargo-binstall-{{target}}.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.full.zip" *
 
-[windows]
-package: package-prepare
+package-windows:
     cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
     cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.full.zip" *
 
@@ -683,37 +685,38 @@ package-lipo: lipo-prepare
     unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
-# assuming x64 and arm64 packages are already built, extract and lipo them
-[macos]
-repackage-lipo: package-dir
-    set -euxo pipefail
+# Apple's tools, or LLVM's on other systems.
+lipo := if os() == "macos" { "lipo" } else { "llvm-lipo" }
+dwarfdump := if os() == "macos" { "dwarfdump" } else { "llvm-dwarfdump" }
 
-    mkdir -p packages/prep/{arm64,x64}
+# assuming x64 and arm64 packages are already built, extract and lipo them
+repackage-lipo: package-dir
+    mkdir -p packages/prep/arm64 packages/prep/x64
     cd packages/prep/x64 && unzip -o "../../cargo-binstall-x86_64-apple-darwin.full.zip"
     cd packages/prep/arm64 && unzip -o "../../cargo-binstall-aarch64-apple-darwin.full.zip"
 
-    lipo -create -output packages/prep/{{output-filename}} packages/prep/{arm64,x64}/{{output-filename}}
-    lipo -create -output packages/prep/detect-wasi packages/prep/{arm64,x64}/detect-wasi
-    lipo -create -output packages/prep/detect-targets packages/prep/{arm64,x64}/detect-targets
+    just lipo-bin cargo-binstall
+    just lipo-bin detect-wasi
+    just lipo-bin detect-targets
 
     just lipo-dsym cargo-binstall
     just lipo-dsym detect-wasi
     just lipo-dsym detect-targets
 
-    ./packages/prep/{{output-filename}} -vV
-
-    rm -rf packages/prep/{arm64,x64}
+    rm -rf packages/prep/arm64 packages/prep/x64
     cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
     unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
+lipo-bin bin:
+    {{lipo}} -create -output packages/prep/{{bin}} packages/prep/arm64/{{bin}} packages/prep/x64/{{bin}}
+
 # Merge the per-arch dSYM bundles of an extracted .full package into a
 # universal one; lldb picks the slice by the binary's UUID. The DWARF file in
 # a bundle is named after the crate (cargo_binstall), not the binary.
-[macos]
 lipo-dsym bin:
     rm -rf packages/prep/{{bin}}.dSYM
     cp -R packages/prep/arm64/{{bin}}.dSYM packages/prep/{{bin}}.dSYM
     -cp -R packages/prep/x64/{{bin}}.dSYM/Contents/Resources/Relocations/. packages/prep/{{bin}}.dSYM/Contents/Resources/Relocations/
-    cd packages/prep && for dwarf in {{bin}}.dSYM/Contents/Resources/DWARF/*; do lipo -create -output "$dwarf" "arm64/$dwarf" "x64/$dwarf"; done
-    dwarfdump --uuid packages/prep/{{bin}} packages/prep/{{bin}}.dSYM
+    cd packages/prep && for dwarf in {{bin}}.dSYM/Contents/Resources/DWARF/*; do {{lipo}} -create -output "$dwarf" "arm64/$dwarf" "x64/$dwarf"; done
+    {{dwarfdump}} --uuid packages/prep/{{bin}} packages/prep/{{bin}}.dSYM
