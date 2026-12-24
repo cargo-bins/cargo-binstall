@@ -395,12 +395,8 @@ impl PackageInfo {
                         let dir = binstalk_types::TempDir::new().or_raise_io()?;
                         let repo = GitRepository::builder()
                             .http_client(Arc::new(client))
-                            .shallow_clone_reference(
-                                git_url,
-                                dir.as_ref(),
-                                reference.as_borrowed(),
-                                Some(cancellation_token),
-                            )
+                            .cancellation_token(cancellation_token)
+                            .shallow_clone_reference(git_url, dir.as_ref(), reference.as_borrowed())
                             .map_err(from_git)
                             .or_raise_err(Exit::Git)?;
 
