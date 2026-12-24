@@ -33,7 +33,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
 
       - run: rustup toolchain install stable --no-self-update --profile minimal
-      - uses: cargo-bins/release-pr@dca4a39944c532bbde5e485142fb05a8158edec1 # v2.1.4
+      - uses: cargo-bins/release-pr@54ad03f4fdf391fae4c634cee2c8b398aa4fbc36 # main, after v2.1.4
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           version: ${{ inputs.version }}
