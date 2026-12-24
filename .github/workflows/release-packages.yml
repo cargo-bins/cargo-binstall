@@ -78,6 +78,8 @@ jobs:
         with:
           indexcache: ${{ inputs.cache }}
           buildcache: ${{ inputs.cache }}
+          # For .github/scripts/windows-sdk.sh
+          tools: ${{ contains(matrix.t, 'windows') && 'xwin' || '' }}
         env:
           # just-setup use binstall to install sccache,
           # which works better when we provide it with GITHUB_TOKEN.
