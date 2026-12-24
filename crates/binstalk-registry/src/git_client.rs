@@ -4,7 +4,7 @@ use std::{
 };
 
 use binstalk_downloader::remote::{Client, Response, parse_url};
-use binstalk_types::errors::{Error, IntoIo, Result, from_io};
+use binstalk_types::errors::{Error, IntoIo, IteratorExt, Result, from_io};
 use bytes::{Buf, Bytes};
 use simple_git::{GitError, HttpBody, HttpClient};
 use tokio::runtime::Handle;
@@ -29,11 +29,11 @@ impl GitHttpClient {
 }
 
 /// The error of a [`GitHttpClient`] as [`Client`] raised it if that is the
-/// cause, else `err` itself.
+/// cause, else the tree of errors of git.
 pub fn from_git(err: GitError) -> Error {
     match err.into_http_client_error() {
         Ok(err) => from_io(err),
-        Err(err) => err.into(),
+        Err(err) => err.fold(|frame, children| children.into_iter().raise(frame).into()),
     }
 }
 
@@ -120,9 +120,19 @@ mod tests {
     };
 
     use binstalk_downloader::test_server::TestServer;
+    use binstalk_types::errors::FrameExt;
+    use simple_git::Repository;
     use tokio::runtime::Runtime;
 
     use super::*;
+
+    #[test]
+    fn from_git_keeps_the_errors_of_git() {
+        let open = || Repository::open("/does/not/exist".as_ref()).unwrap_err();
+        let expected = Error::from(open()).display_chain().to_string();
+        assert!(expected.contains(": "), "{expected}");
+        assert_eq!(from_git(open()).display_chain().to_string(), expected);
+    }
 
     /// Polling a timer of the client then would panic, which aborts a release
     /// build.

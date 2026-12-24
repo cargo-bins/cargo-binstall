@@ -6419,7 +6419,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "simple-git"
 version = "0.3.3"
-source = "git+https://github.com/cargo-bins/simple-git?rev=1c528f12fca86ed60fe333fdf13f92af9b719188#1c528f12fca86ed60fe333fdf13f92af9b719188"
+source = "git+https://github.com/cargo-bins/simple-git?rev=e27269b2929d2df9033ce4f92679e2d706bfc86a#e27269b2929d2df9033ce4f92679e2d706bfc86a"
 dependencies = [
  "compact_str",
  "derive_destructure2",
