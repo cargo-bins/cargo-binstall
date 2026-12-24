@@ -29,7 +29,7 @@ pub enum GitReference {
 }
 
 impl GitReference {
-    pub fn as_borrowed(&self) -> Borrowed<'_> {
+    fn as_borrowed(&self) -> Borrowed<'_> {
         match self {
             Self::DefaultBranch => Borrowed::DefaultBranch,
             Self::Branch(branch) => Borrowed::Branch(branch),
@@ -50,10 +50,10 @@ impl Client {
         reference: GitReference,
     ) -> Result<(TempDir, CompactString)> {
         let cancellation_token = GitCancellationToken::default();
-        let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+        let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
         let builder = self.git_builder().cancellation_token(cancellation_token);
 
-        let ret = spawn_blocking(move || {
+        spawn_blocking(move || {
             let dir = TempDir::new()?;
             let inner = || {
                 builder
@@ -64,9 +64,7 @@ impl Client {
             let hash = inner().map_err(from_git)?;
             Ok((dir, hash))
         })
-        .await?;
-        cancel_on_drop.disarm();
-        ret
+        .await?
     }
 
     /// Fetch the `HEAD` of `url` as [`Repository::FETCHED_HEAD`] into the clone at

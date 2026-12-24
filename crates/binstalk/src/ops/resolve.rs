@@ -13,6 +13,8 @@ use tokio::time::timeout;
 use tracing::{Instrument, debug, info, info_span, warn};
 use url::Url;
 
+#[cfg(feature = "git")]
+use crate::ops::GitReference;
 use crate::{
     DesiredTargets, bins,
     errors::{
@@ -393,7 +395,7 @@ impl PackageInfo {
                     ret,
                     CrateSource::new(
                         SourceType::Git,
-                        git_source_url(git_url, reference.as_borrowed(), commit_hash)?,
+                        git_source_url(git_url, reference, commit_hash)?,
                     ),
                     None,
                 )
@@ -574,18 +576,16 @@ fn path_source_url(manifest_path: &Path) -> Result<Url> {
 #[cfg(feature = "git")]
 fn git_source_url(
     git_url: &crate::helpers::git::GitUrl,
-    reference: crate::helpers::git::GitReference<'_>,
+    reference: &GitReference,
     commit_hash: impl std::fmt::Display,
 ) -> Result<Url> {
-    use crate::helpers::git::GitReference::*;
-
     // `url::ParseError` does not include the url, which may hold credentials.
     let mut url = Url::parse(&git_url.unredacted().to_string()).or_raise_err(Exit::UrlParse)?;
     let query = match reference {
-        Branch(branch) => Some(("branch", branch)),
-        Tag(tag) => Some(("tag", tag)),
-        Rev(rev) => Some(("rev", rev)),
-        _ => None,
+        GitReference::DefaultBranch => None,
+        GitReference::Branch(branch) => Some(("branch", branch)),
+        GitReference::Tag(tag) => Some(("tag", tag)),
+        GitReference::Rev(rev) => Some(("rev", rev)),
     };
     if let Some((key, value)) = query {
         url.query_pairs_mut().append_pair(key, value);
@@ -647,7 +647,7 @@ mod path_source_tests {
 #[cfg(all(test, feature = "git"))]
 mod tests {
     use super::*;
-    use crate::helpers::git::{GitReference, GitUrl};
+    use crate::helpers::git::GitUrl;
 
     #[test]
     fn git_source_url_matches_cargo() {
@@ -658,13 +658,16 @@ mod tests {
 
         for (reference, expected) in [
             (GitReference::DefaultBranch, ""),
-            (GitReference::Branch("main"), "?branch=main"),
-            (GitReference::Tag("v1.0.0"), "?tag=v1.0.0"),
-            (GitReference::Rev("abc123"), "?rev=abc123"),
-            (GitReference::Branch("a b/c&d"), "?branch=a+b%2Fc%26d"),
+            (GitReference::Branch("main".into()), "?branch=main"),
+            (GitReference::Tag("v1.0.0".into()), "?tag=v1.0.0"),
+            (GitReference::Rev("abc123".into()), "?rev=abc123"),
+            (
+                GitReference::Branch("a b/c&d".into()),
+                "?branch=a+b%2Fc%26d",
+            ),
         ] {
             assert_eq!(
-                git_source_url(&url, reference, commit).unwrap().as_str(),
+                git_source_url(&url, &reference, commit).unwrap().as_str(),
                 format!("https://github.com/cargo-bins/cargo-binstall{expected}#{commit}"),
                 "{reference:?}"
             );
