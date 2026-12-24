@@ -43,6 +43,7 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36
 [dependencies]
 atomic-file-install = { version = "2.0.0", path = "../atomic-file-install" }
 binstalk = { path = "../binstalk", version = "0.34.0", default-features = false }
+binstalk-bins = { path = "../binstalk-bins", version = "0.11.0" }
 binstalk-manifests = { path = "../binstalk-manifests", version = "0.20.0" }
 binstalk-types = { path = "../binstalk-types", version = "0.14.0" }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }

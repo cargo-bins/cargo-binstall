@@ -10,7 +10,9 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
-use atomic_file_install::{atomic_hard_link_file, atomic_install, atomic_symlink_file};
+use atomic_file_install::{
+    atomic_hard_link_file, atomic_install, atomic_symlink_file, remove_file,
+};
 
 const RUN: &str = "ATOMIC_FILE_INSTALL_TEST_RUN";
 const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
@@ -180,4 +182,24 @@ fn installing_over_running_exes() {
     assert_eq!(fs::read(&alias).unwrap(), b"5");
     assert_eq!(names(&dir), ["alias.exe", "bin.exe"]);
     assert_eq!(names(&temp), Vec::<String>::new());
+
+    // A running exe is removed by moving it aside, as when replacing it.
+    let running_bin = run(&bin);
+    remove_file(&bin).unwrap();
+    assert_eq!(names(&dir), ["alias.exe"]);
+    assert_eq!(names(&temp), [".bin.exe.old"]);
+
+    // One that has stopped is deleted, along with what was moved aside for
+    // its name before.
+    drop(running_bin);
+    // Not `atomic_install`, which would remove what was moved aside itself.
+    fs::rename(write("6"), &bin).unwrap();
+    assert_eq!(names(&temp), [".bin.exe.old"]);
+    remove_file(&bin).unwrap();
+    remove_file(&alias).unwrap();
+    assert_eq!(names(&dir), Vec::<String>::new());
+    assert_eq!(names(&temp), Vec::<String>::new());
+    // A file that isn't there is an error, as with `fs::remove_file`.
+    let err = remove_file(&bin).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
 }
