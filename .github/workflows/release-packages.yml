@@ -32,31 +32,27 @@ env:
   JUST_TIMINGS: true
 
 jobs:
-  build:
+  build-linux:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { o: ubuntu-latest, t: x86_64-apple-darwin }
-          - { o: ubuntu-latest, t: aarch64-apple-darwin }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
-          - { o: ubuntu-latest, t: x86_64-pc-windows-msvc }
-          - { o: ubuntu-latest, t: aarch64-pc-windows-msvc }
-          - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
+          - { t: x86_64-unknown-linux-gnu, g: 2.17 }
+          - { t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
+          - { t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
+          - { t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
+          - { t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
+          - { t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
+          - { t: x86_64-unknown-linux-musl, c: true }
+          - { t: armv7-unknown-linux-musleabihf, c: true, e: true }
+          - { t: aarch64-unknown-linux-musl, c: true, e: true }
+          - { t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
-    runs-on: ${{ matrix.o }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
+    env: &build-env
       CARGO_BUILD_TARGET: ${{ matrix.t }}
       GLIBC_VERSION: ${{ matrix.g }}
       JUST_GLIBC_RELR: ${{ matrix.s && 'true' || '' }}
@@ -64,7 +60,7 @@ jobs:
       JUST_FOR_RELEASE: true
       JUST_ENABLE_H3: true
 
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Override release profile codegen-units settings
@@ -190,8 +186,27 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
           BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
+  # Its own job, so that the e2e tests on macOS and Windows, which often wait
+  # long for a macOS runner, don't also wait for the Linux packages.
+  build-macos-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { t: x86_64-apple-darwin }
+          - { t: aarch64-apple-darwin }
+          - { t: x86_64-pc-windows-msvc }
+          - { t: aarch64-pc-windows-msvc }
+
+    name: ${{ matrix.t }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env: *build-env
+    steps: *build-steps
+
   lipo:
-    needs: build
+    needs: build-macos-windows
     name: universal-apple-darwin
     permissions:
       contents: read
