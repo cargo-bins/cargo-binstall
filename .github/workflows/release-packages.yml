@@ -260,8 +260,8 @@ jobs:
 
   # Only the e2e jobs need macOS and Windows, and real releases don't run
   # them. GitHub is short of macOS runners, so one job tests both
-  # architectures, and the merge queue skips it. Run ci.yml manually to test a
-  # change on macOS.
+  # architectures, and the merge queue skips it. It still runs after merges
+  # that change Cargo.toml or Cargo.lock, or when ci.yml is run manually.
   # TODO: once macOS runners are easy to get, set the repository variable
   # MERGE_QUEUE_MACOS_E2E to true, or remove that condition.
   e2e-macos:
