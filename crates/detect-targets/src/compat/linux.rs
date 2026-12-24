@@ -316,6 +316,10 @@ mod tests {
             );
             assert_eq!(available_glibc_versions(TARGET, &["2.99"]).await, [""; 0]);
             assert_eq!(
+                available_glibc_versions(TARGET, &["2.17"; MAX_GLIBC_VERSIONS]).await,
+                ["2.17"; MAX_GLIBC_VERSIONS]
+            );
+            assert_eq!(
                 available_glibc_versions(TARGET, &["2.17"; MAX_GLIBC_VERSIONS + 1]).await,
                 [""; 0]
             );
