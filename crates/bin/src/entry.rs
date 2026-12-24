@@ -103,8 +103,9 @@ pub fn install_crates(
 
     if !args.dry_run {
         // Before downloading anything, so that it fails early.
-        fs::create_dir_all(&cargo_root).or_raise_io()?;
-        fs::create_dir_all(&install_path).or_raise_io()?;
+        for dir in [&cargo_root, &install_path] {
+            fs::create_dir_all(dir).or_raise_io()?;
+        }
     }
     // For downloads etc., cleaned up via RAII.
     let temp_dir =
