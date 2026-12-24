@@ -408,7 +408,9 @@ impl PackageInfo {
                         Ok((
                             load_manifest_from_workspace(dir.as_ref(), &name)
                                 .or_raise_err(Exit::LoadManifestFromWorkspace)?,
-                            repo.get_head_commit_hash().or_raise_err(Exit::Git)?,
+                            repo.get_head_commit_hash()
+                                .map_err(from_git)
+                                .or_raise_err(Exit::Git)?,
                         ))
                     }
                 })

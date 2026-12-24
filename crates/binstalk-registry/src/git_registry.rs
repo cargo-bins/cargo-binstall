@@ -125,6 +125,7 @@ impl GitIndex {
             let _lock = dir.lock()?;
             let config = repo
                 .get_entry_data_by_ref_and_path(dir.reference(), "config.json")
+                .map_err(from_git)
                 .or_raise_simple_msg("Failed to read git index")?
                 .ok_or_raise_msg(format_args!("config.json not found in repository `{url}`"))?;
 
@@ -180,6 +181,7 @@ fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
     let repo = Repository::init(tempdir.path())
         .map(|repo| remote.set_http_client(repo))
+        .map_err(from_git)
         .or_raise_simple_msg("Failed to shallow clone git repository")?;
     remote.fetch_head(&repo, true)?;
 
@@ -256,6 +258,7 @@ fn open_cargo_clone(
     // files.
     let cloned = Repository::init(&new)
         .map(|repo| remote.set_http_client(repo))
+        .map_err(from_git)
         .or_raise_simple_msg("Failed to shallow clone git repository")
         .and_then(|repo| remote.fetch_head(&repo, true));
     if let Err(err) = cloned {
@@ -268,15 +271,15 @@ fn open_cargo_clone(
     }
     fs::rename(&new, &shallow)?;
 
-    Ok(Some(Repository::open(&shallow)?))
+    Repository::open(&shallow).map(Some).map_err(from_git)
 }
 
 /// Fetch into an existing clone, keeping it shallow or full like cargo does.
 ///
 /// WARNING: This is a blocking operation.
 fn fetch_existing(remote: &Remote, path: &Path) -> Result<Repository> {
-    let repo = remote.set_http_client(Repository::open(path)?);
-    let shallow = repo.is_shallow()?;
+    let repo = remote.set_http_client(Repository::open(path).map_err(from_git)?);
+    let shallow = repo.is_shallow().map_err(from_git)?;
     if remote.fetch_head(&repo, shallow)? {
         maybe_gc(&repo);
     }
@@ -513,6 +516,7 @@ impl GitRegistry {
         path.push(&*crate_name.to_lowercase());
         let crate_versions = repo
             .get_entry_data_by_ref_and_path(reference, path)
+            .map_err(from_git)
             .or_raise_simple_msg("Failed to read git index")?
             .ok_or_raise_else(|| not_found(crate_name))?;
 

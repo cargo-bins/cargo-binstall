@@ -55,16 +55,22 @@ impl HttpClient for GitHttpClient {
 
 #[cfg(test)]
 mod tests {
-    use binstalk_types::errors::FrameExt;
+    use std::fs;
+
+    use binstalk_types::{TempDir, errors::FrameExt};
     use simple_git::Repository;
 
     use super::*;
 
     #[test]
     fn from_git_keeps_the_errors_of_git() {
-        let open = || Repository::open("/does/not/exist".as_ref()).unwrap_err();
-        let expected = Error::from(open()).display_chain().to_string();
-        assert!(expected.contains(": "), "{expected}");
-        assert_eq!(from_git(open()).display_chain().to_string(), expected);
+        let dir = TempDir::new().unwrap();
+        Repository::init(dir.path()).unwrap();
+        fs::write(dir.path().join(".git/config"), "[core").unwrap();
+        let err = from_git(Repository::open(dir.path()).unwrap_err());
+        let err = err.display_chain().to_string();
+        assert!(err.contains("Could not parse configuration: "), "{err}");
+        // `Error::from` also shows how gix classifies the error.
+        assert!(!err.contains("Validation"), "{err}");
     }
 }
