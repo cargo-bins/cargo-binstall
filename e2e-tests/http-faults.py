@@ -28,6 +28,7 @@ routes = {
     "/down.tar": [{"status": 503}] * 6,
     "/no-retry.tar": [{"status": 503}] * 6,
     "/moved.tar": [{"redirect": "/moved-to.tar"}] * 2,
+    "/moved-to-http.tar": [{"redirect": "http://user:SECRET@localhost/a.tar?SECRET"}] * 6,
     "/truncated.tar": [{"truncate": 1000}],
     "/truncated-no-range.tar": [{"truncate": 1000}] + [{"ignore_range": True}] * 6,
     "/silent.tar": [{"hang": True}],
@@ -93,6 +94,11 @@ with HttpsServer(serve_dir, routes) as server:
     # A redirect is followed.
     install("moved.tar")
     assert len(requests_for("moved-to.tar")) >= 1
+
+    # One to plain http is refused, without showing the secrets in its url.
+    output = install("moved-to-http.tar", check=False, capture=True).stdout
+    assert "URL scheme is not allowed" in output
+    assert "SECRET" not in output
 
     # A download cut short is continued with a Range request. The GET that
     # found the package is the download, so that is the only other request.
