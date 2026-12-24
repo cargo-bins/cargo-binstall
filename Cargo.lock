@@ -435,7 +435,6 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "hickory-resolver",
- "http",
  "httpdate",
  "liblzma",
  "native-tls",
@@ -6419,7 +6418,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "simple-git"
 version = "0.3.3"
-source = "git+https://github.com/cargo-bins/simple-git?rev=6fc20b3498a6a3f623569600d9e1652e5dcdff85#6fc20b3498a6a3f623569600d9e1652e5dcdff85"
+source = "git+https://github.com/cargo-bins/simple-git?rev=07047ada071076c20e990d0b936dc77de97556f9#07047ada071076c20e990d0b936dc77de97556f9"
 dependencies = [
  "compact_str",
  "derive_destructure2",
