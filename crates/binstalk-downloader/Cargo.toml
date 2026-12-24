@@ -47,7 +47,7 @@ reqwest = { version = "0.13.1", features = [
 ], default-features = false }
 serde = { version = "1.0.163", features = ["derive"], optional = true }
 serde_json = { version = "1.0.149", optional = true }
-simple-git = { version = "0.3.3", optional = true, default-features = false }
+simple-git = { version = "0.3.4", optional = true, default-features = false }
 tar-framing = "0.0.21"
 tempfile = "3.20.0"
 thiserror = "2.0.11"
