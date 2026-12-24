@@ -19,7 +19,7 @@ use compact_str::CompactString;
 use fs_lock::FileLock;
 use home::cargo_home;
 use normalize_path::NormalizePath;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// Merge a lower-precedence config into `self`.
 ///
@@ -68,7 +68,14 @@ pub struct Http {
     /// env: CARGO_HTTP_TIMEOUT or HTTP_TIMEOUT
     pub timeout: Option<u64>,
     /// path to Certificate Authority (CA) bundle
+    ///
+    /// env: CARGO_HTTP_CAINFO
     pub cainfo: Option<PathBuf>,
+    /// The minimum TLS version, e.g. `tlsv1.2` or `default`
+    ///
+    /// env: CARGO_HTTP_SSL_VERSION
+    #[serde(default, rename = "ssl-version", deserialize_with = "min_ssl_version")]
+    pub min_ssl_version: Option<CompactString>,
 }
 
 impl Merge for Http {
@@ -77,10 +84,44 @@ impl Merge for Http {
             proxy,
             timeout,
             cainfo,
+            min_ssl_version,
         } = other;
         overwrite_none(&mut self.proxy, proxy);
         overwrite_none(&mut self.timeout, timeout);
         overwrite_none(&mut self.cainfo, cainfo);
+        overwrite_none(&mut self.min_ssl_version, min_ssl_version);
+    }
+}
+
+/// `ssl-version` is either a version, which is the minimum, or a table.
+fn min_ssl_version<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CompactString>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SslVersion {
+        Min(CompactString),
+        Range { min: Option<CompactString> },
+    }
+
+    SslVersion::deserialize(deserializer).map(|version| match version {
+        SslVersion::Min(min) => Some(min),
+        SslVersion::Range { min } => min,
+    })
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Net {
+    /// how many times to retry a request that failed with a network error
+    ///
+    /// env: CARGO_NET_RETRY
+    pub retry: Option<u32>,
+}
+
+impl Merge for Net {
+    fn merge(&mut self, other: Self) {
+        let Self { retry } = other;
+        overwrite_none(&mut self.retry, retry);
     }
 }
 
@@ -231,6 +272,7 @@ fn merge_btreemap_recursive<K: Ord, V: Merge>(left: &mut BTreeMap<K, V>, right: 
 pub struct Config {
     pub install: Option<Install>,
     pub http: Option<Http>,
+    pub net: Option<Net>,
     #[serde(default)]
     pub env: BTreeMap<CompactString, Env>,
     #[serde(default)]
@@ -250,6 +292,7 @@ impl Config {
         let Self {
             install,
             http,
+            net,
             env,
             registries,
             registry,
@@ -258,6 +301,7 @@ impl Config {
         } = other;
         merge_option(&mut self.install, install);
         merge_option(&mut self.http, http);
+        merge_option(&mut self.net, net);
         merge_btreemap(&mut self.env, env);
         merge_btreemap_recursive(&mut self.registries, registries);
         merge_option(&mut self.registry, registry);
@@ -448,6 +492,10 @@ debug = false               # HTTP debugging
 proxy = "host:port"         # HTTP proxy in libcurl format
 timeout = 30                # timeout for each HTTP request, in seconds
 cainfo = "cert.pem"         # path to Certificate Authority (CA) bundle
+ssl-version.min = "tlsv1.3" # minimum TLS version
+
+[net]
+retry = 5                   # network retries
 
 [install]
 root = "/some/path"         # `cargo install` destination directory
@@ -520,6 +568,8 @@ custom = ["cargo-credential-example", "--account", "test"]
         assert_eq!(http.proxy.unwrap(), CompactString::const_new("host:port"));
         assert_eq!(http.timeout.unwrap(), 30);
         assert_eq!(http.cainfo.unwrap(), Path::new("root").join("cert.pem"));
+        assert_eq!(http.min_ssl_version.as_deref(), Some("tlsv1.3"));
+        assert_eq!(config.net.unwrap().retry, Some(5));
 
         let env = config.env;
         assert_eq!(env.len(), 3);
@@ -594,6 +644,7 @@ custom = ["cargo-credential-example", "--account", "test"]
             // Covered by test_merge_install_http_include
             install: None,
             http: None,
+            net: None,
             include: Vec::new(),
             // Same strategy as env
             credential_alias: BTreeMap::new(),
@@ -629,6 +680,7 @@ custom = ["cargo-credential-example", "--account", "test"]
         config.merge(Config {
             install: None,
             http: None,
+            net: None,
             include: Vec::new(),
             credential_alias: BTreeMap::new(),
 
@@ -721,6 +773,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                 proxy: Some(CompactString::new("left:1")),
                 timeout: None,
                 cainfo: None,
+                min_ssl_version: None,
             }),
             include: vec![IncludedConfig::Path(PathBuf::from("left.toml"))],
             ..Default::default()
@@ -733,7 +786,9 @@ custom = ["cargo-credential-example", "--account", "test"]
                 proxy: Some(CompactString::new("right:2")),
                 timeout: Some(7),
                 cainfo: Some(PathBuf::from("right.pem")),
+                min_ssl_version: Some(CompactString::new("tlsv1.3")),
             }),
+            net: Some(Net { retry: Some(3) }),
             include: vec![IncludedConfig::Path(PathBuf::from("right.toml"))],
             ..Default::default()
         });
@@ -743,12 +798,14 @@ custom = ["cargo-credential-example", "--account", "test"]
             config.install.unwrap().root.as_deref(),
             Some(Path::new("/right"))
         );
+        assert_eq!(config.net.unwrap().retry, Some(3));
 
         // `Some` on both sides merges field by field, left winning.
         let http = config.http.unwrap();
         assert_eq!(http.proxy.as_deref(), Some("left:1"));
         assert_eq!(http.timeout, Some(7));
         assert_eq!(http.cainfo.as_deref(), Some(Path::new("right.pem")));
+        assert_eq!(http.min_ssl_version.as_deref(), Some("tlsv1.3"));
 
         // `include` is never merged.
         assert_eq!(
@@ -758,6 +815,22 @@ custom = ["cargo-credential-example", "--account", "test"]
                 .map(IncludedConfig::path)
                 .collect::<Vec<_>>(),
             [Path::new("left.toml")]
+        );
+    }
+
+    /// As in Cargo, `ssl-version` tables are merged: one with only a `max`
+    /// doesn't hide the `min` of a lower-precedence config.
+    #[test]
+    fn test_merge_ssl_version_tables() {
+        let load =
+            |config: &str| Config::load_from_reader(config.as_bytes(), Path::new("")).unwrap();
+
+        let mut config = load("[http]\nssl-version.max = 'tlsv1.3'");
+        config.merge(load("[http]\nssl-version.min = 'tlsv1.3'"));
+
+        assert_eq!(
+            config.http.unwrap().min_ssl_version.as_deref(),
+            Some("tlsv1.3")
         );
     }
 }
