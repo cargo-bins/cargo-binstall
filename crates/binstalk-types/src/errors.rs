@@ -11,7 +11,7 @@
 use std::{
     error::Error as StdError,
     fmt, io,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use compact_str::{CompactString, ToCompactString};
@@ -291,7 +291,18 @@ impl fmt::Display for DisplayChain<'_> {
 /// Carries an [`Error`] through an [`io::Error`], e.g. through an
 /// [`AsyncRead`](https://docs.rs/tokio/latest/tokio/io/trait.AsyncRead.html)
 /// adapter, so that [`from_io`] can recover the whole tree.
-struct IoCarrier(Error);
+///
+/// Its clone recovers it from an error that only lends out the [`io::Error`].
+#[derive(Clone)]
+pub struct IoCarrier(Arc<Error>);
+
+impl IoCarrier {
+    /// The whole tree if this is the last clone, else only its text.
+    #[track_caller]
+    pub fn into_exn(self) -> Error {
+        Arc::try_unwrap(self.0).unwrap_or_else(|err| Exn::from(Self(err)))
+    }
+}
 
 impl fmt::Debug for IoCarrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -338,7 +349,7 @@ where
             {
                 return io_err;
             }
-            io::Error::new(io_kind(err.frame()), IoCarrier(err))
+            io::Error::new(io_kind(err.frame()), IoCarrier(Arc::new(err)))
         }
     }
 }
@@ -430,7 +441,7 @@ impl StdError for IoSource {}
 #[track_caller]
 pub fn from_io(err: io::Error) -> Error {
     let err = match err.downcast::<IoCarrier>() {
-        Ok(carrier) => return carrier.0,
+        Ok(carrier) => return carrier.into_exn(),
         Err(err) => err,
     };
     if err.raw_os_error().is_some() {

@@ -1,4 +1,4 @@
-use binstalk_types::errors::{Error, IntoIo, IteratorExt, from_io};
+use binstalk_types::errors::{Error, IntoIo, IoCarrier, IteratorExt};
 use simple_git::{GitError, HttpClient, HttpResponse, HttpResponseFuture};
 
 use super::{Client, Method, StatusCode, header::HeaderMap, parse_url};
@@ -7,10 +7,12 @@ use crate::utils::stream_reader;
 /// The error of a [`Client`] as it raised it if that is the cause, else the tree
 /// of errors of git.
 pub fn from_git(err: GitError) -> Error {
-    match err.into_http_client_error() {
-        Ok(err) => from_io(err),
-        Err(err) => err.fold(|frame, children| children.into_iter().raise(frame).into()),
+    if let Some(carrier) = err.downcast_any_ref::<IoCarrier>().cloned() {
+        // It has the other clone.
+        drop(err);
+        return carrier.into_exn();
     }
+    err.fold(|frame, children| children.into_iter().raise(frame).into())
 }
 
 /// The requests of git use the same connections and settings as all others,
