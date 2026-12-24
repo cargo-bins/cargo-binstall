@@ -129,7 +129,12 @@ impl Response {
     }
 
     pub fn bytes(self) -> impl Future<Output = Result<Bytes>> {
-        self.inner.bytes().map_err(Exn::from)
+        let url = Box::new(self.url().clone());
+        let method = self.method;
+
+        self.inner
+            .bytes()
+            .map_err(move |err| err.raise_http(&method, &url))
     }
 
     /// The next chunk of the body, or `None` once it has all been read.
