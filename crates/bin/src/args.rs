@@ -344,7 +344,12 @@ pub struct Args {
     pub(crate) no_symlinks: bool,
 
     /// Dry run, fetch and show changes without installing binaries.
-    #[clap(help_heading = "Options", long)]
+    // These don't support it, so refuse it rather than make changes.
+    #[clap(
+        help_heading = "Options",
+        long,
+        conflicts_with_all = ["prune", "self_install"]
+    )]
     pub(crate) dry_run: bool,
 
     /// Disable interactive mode / confirmation prompts.
@@ -1166,6 +1171,15 @@ mod test {
     #[test]
     fn verify_cli() {
         Args::command().debug_assert()
+    }
+
+    #[test]
+    fn dry_run_is_refused_where_it_is_not_supported() {
+        for flag in ["--prune", "--self-install"] {
+            Args::try_parse_from(["cargo-binstall", flag]).unwrap();
+            let err = Args::try_parse_from(["cargo-binstall", "--dry-run", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

@@ -32,31 +32,27 @@ env:
   JUST_TIMINGS: true
 
 jobs:
-  build:
+  build-linux:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { o: macos-latest, t: x86_64-apple-darwin, e: true }
-          - { o: macos-latest, t: aarch64-apple-darwin }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
-          - { o: windows-latest, t: x86_64-pc-windows-msvc }
-          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
-          - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
+          - { t: x86_64-unknown-linux-gnu, g: 2.17 }
+          - { t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
+          - { t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
+          - { t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
+          - { t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
+          - { t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
+          - { t: x86_64-unknown-linux-musl, c: true }
+          - { t: armv7-unknown-linux-musleabihf, c: true, e: true }
+          - { t: aarch64-unknown-linux-musl, c: true, e: true }
+          - { t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
-    runs-on: ${{ matrix.o }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
+    env: &build-env
       CARGO_BUILD_TARGET: ${{ matrix.t }}
       GLIBC_VERSION: ${{ matrix.g }}
       JUST_GLIBC_RELR: ${{ matrix.s && 'true' || '' }}
@@ -64,7 +60,7 @@ jobs:
       JUST_FOR_RELEASE: true
       JUST_ENABLE_H3: true
 
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Override release profile codegen-units settings
@@ -78,6 +74,8 @@ jobs:
         with:
           indexcache: ${{ inputs.cache }}
           buildcache: ${{ inputs.cache }}
+          # For .github/scripts/windows-sdk.sh
+          tools: ${{ contains(matrix.t, 'windows') && 'xwin' || '' }}
         env:
           # just-setup use binstall to install sccache,
           # which works better when we provide it with GITHUB_TOKEN.
@@ -99,11 +97,29 @@ jobs:
           .github/scripts/debian-sysroot.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sysroot"
           echo "JUST_GLIBC_SYSROOT=$RUNNER_TEMP/sysroot" >> "$GITHUB_ENV"
 
+      # macOS packages are built like the gnu ones, with clang and rust-lld,
+      # against a stub SDK. llvm has dsymutil and llvm-dwarfdump.
+      - name: Set up a macOS SDK
+        if: contains(matrix.t, 'apple')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm
+          pip3 install -r zigbuild-requirements.txt
+          .github/scripts/macos-sdk.sh "$RUNNER_TEMP/sdk"
+          echo "SDKROOT=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+
+      # Windows packages are built as on Windows, with clang-cl (from
+      # clang), rust-lld and Microsoft's libraries. llvm has llvm-lib and
+      # llvm-rc.
+      - name: Set up the Windows SDK
+        if: contains(matrix.t, 'windows')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
+          .github/scripts/windows-sdk.sh "$CARGO_BUILD_TARGET" "$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+
       - run: just package
-      - if: runner.os == 'Windows'
-        run: Get-ChildItem packages/
-      - if: runner.os != 'Windows'
-        run: ls -shal packages/
+      - run: ls -shal packages/
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -120,43 +136,39 @@ jobs:
           retention-days: 1
 
       # Packages for another architecture than the runner's (e) run emulated
-      # in the e2e tests: Linux ones through qemu-user (binfmt_misc), which
-      # also runs the binaries they install, with gnu ones getting that
-      # architecture's glibc and libgcc_s from the cross packages;
-      # x86_64-apple-darwin through Rosetta.
+      # in the e2e tests, through qemu-user (binfmt_misc), which also runs the
+      # binaries they install, with gnu ones getting that architecture's glibc
+      # and libgcc_s from the cross packages.
       - name: Set up emulation for the e2e tests
         if: inputs.e2e-tests && matrix.e
-        shell: bash
         run: |
           set -euxo pipefail
-          if [ "$RUNNER_OS" = Linux ]; then
-            packages=(qemu-user-binfmt)
-            sysroot=
-            case "$CARGO_BUILD_TARGET" in
-              armv7-unknown-linux-gnueabihf)
-                packages+=(libc6-armhf-cross libgcc-s1-armhf-cross)
-                sysroot=arm-linux-gnueabihf
-                ;;
-              aarch64-unknown-linux-gnu)
-                packages+=(libc6-arm64-cross libgcc-s1-arm64-cross)
-                sysroot=aarch64-linux-gnu
-                ;;
-            esac
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${packages[@]}"
-            # The e2e tests use cargo-zigbuild as $CARGO (see e2e-cargo in
-            # the justfile).
-            pip3 install -r zigbuild-requirements.txt
-            if [ -n "$sysroot" ]; then
-              echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
-            fi
-            # A cargo-binstall under qemu needs many times the CPU it needs
-            # natively: with all the tests at once, installing from a test's
-            # local server took 18 to 35 s (median) instead of about 1 s, and
-            # some requests to it more than the 30 s HTTP timeout. Run at most
-            # two tests per CPU at once.
-            echo "JUST_JOBS=$((2 * $(nproc)))" >> "$GITHUB_ENV"
+          packages=(qemu-user-binfmt)
+          sysroot=
+          case "$CARGO_BUILD_TARGET" in
+            armv7-unknown-linux-gnueabihf)
+              packages+=(libc6-armhf-cross libgcc-s1-armhf-cross)
+              sysroot=arm-linux-gnueabihf
+              ;;
+            aarch64-unknown-linux-gnu)
+              packages+=(libc6-arm64-cross libgcc-s1-arm64-cross)
+              sysroot=aarch64-linux-gnu
+              ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          # The e2e tests use cargo-zigbuild as $CARGO (see e2e-cargo in
+          # the justfile).
+          pip3 install -r zigbuild-requirements.txt
+          if [ -n "$sysroot" ]; then
+            echo "QEMU_LD_PREFIX=/usr/$sysroot" >> "$GITHUB_ENV"
           fi
+          # A cargo-binstall under qemu needs many times the CPU it needs
+          # natively: with all the tests at once, installing from a test's
+          # local server took 18 to 35 s (median) instead of about 1 s, and
+          # some requests to it more than the 30 s HTTP timeout. Run at most
+          # two tests per CPU at once.
+          echo "JUST_JOBS=$((2 * $(nproc)))" >> "$GITHUB_ENV"
 
       # After the uploads, so that a failing e2e test still leaves the
       # package and timings to look at.
@@ -168,18 +180,50 @@ jobs:
       # Crates the tests expect prebuilt then fall back to `cargo install`
       # (or fail with that disabled), so resolutions get 120 s.
       - name: Run e2e tests on the release binary
-        if: inputs.e2e-tests
+        if: inputs.e2e-tests && contains(matrix.t, 'linux')
         run: just e2e-tests
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
           BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
+  # Their own jobs, so that the e2e tests on macOS and Windows only wait for
+  # the packages they need. macOS runners are scarce, so queue for one early.
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { t: x86_64-apple-darwin }
+          - { t: aarch64-apple-darwin }
+
+    name: ${{ matrix.t }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env: *build-env
+    steps: *build-steps
+
+  build-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { t: x86_64-pc-windows-msvc }
+          - { t: aarch64-pc-windows-msvc }
+
+    name: ${{ matrix.t }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env: *build-env
+    steps: *build-steps
+
   lipo:
-    needs: build
+    needs: build-macos
     name: universal-apple-darwin
     permissions:
       contents: read
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     env:
       JUST_FOR_RELEASE: true
 
@@ -202,6 +246,8 @@ jobs:
           path: packages/
 
       - run: ls -shalr packages/
+      # for llvm-lipo and llvm-dwarfdump
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm
       - run: just repackage-lipo
       - run: ls -shal packages/
 
@@ -211,3 +257,70 @@ jobs:
           name: package-universal-apple-darwin
           path: packages/cargo-binstall-universal-*
           retention-days: 1
+
+  # Only the e2e jobs need macOS and Windows, and real releases don't run
+  # them. GitHub is short of macOS runners, so one job tests both
+  # architectures, and the merge queue skips it. It still runs after merges
+  # that change Cargo.toml or Cargo.lock, or when ci.yml is run manually.
+  # TODO: once macOS runners are easy to get, set the repository variable
+  # MERGE_QUEUE_MACOS_E2E to true, or remove that condition.
+  e2e-macos:
+    needs: lipo
+    if: inputs.e2e-tests && (github.event_name != 'merge_group' || vars.MERGE_QUEUE_MACOS_E2E == 'true')
+    name: e2e tests of universal-apple-darwin
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    env:
+      PACKAGE: universal-apple-darwin
+      BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
+
+    steps: &e2e-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Nothing here builds the workspace, so there is nothing to cache.
+      - uses: ./.github/actions/just-setup
+        with:
+          indexcache: false
+          buildcache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ env.PACKAGE }}
+          path: packages/
+      - run: 7z x "packages/cargo-binstall-$PACKAGE.zip" -opackages/bin
+        shell: bash
+
+      - name: Run e2e tests on the release binary
+        run: just output-folder=packages/bin e2e-tests
+        env:
+          GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
+
+      - name: Run e2e tests on the x86_64 binary, through Rosetta
+        if: runner.os == 'macOS'
+        run: |
+          mkdir packages/x64
+          lipo packages/bin/cargo-binstall -thin x86_64 -output packages/x64/cargo-binstall
+          just output-folder=packages/x64 e2e-tests
+        env:
+          GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
+
+  e2e-windows:
+    needs: build-windows
+    if: inputs.e2e-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { o: windows-latest, t: x86_64-pc-windows-msvc }
+          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
+    name: e2e tests of ${{ matrix.t }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.o }}
+    env:
+      PACKAGE: ${{ matrix.t }}
+      BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
+    steps: *e2e-steps
