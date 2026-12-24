@@ -298,6 +298,10 @@ pub fn install_crates(
         cargo_install_registry,
         cargo_install_index,
 
+        cargo: env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+        path_env: env::var_os("PATH"),
+        pathext_env: env::var("PATHEXT").ok(),
+
         client,
         gh_api_client,
         jobserver_client,
