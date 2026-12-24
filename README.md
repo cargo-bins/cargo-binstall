@@ -292,8 +292,8 @@ host works the same way, e.g.
 be replaced with `--registry`.
 The [Sigstore trusted roots](./SIGNING.md#sigstore) are updated from
 `https://tuf-repo-cdn.sigstore.dev/` and `https://tuf-repo.github.com/`, which
-can have a mirror too: if they can't be updated, the roots built into binstall
-are used.
+can have a mirror too. If the update fails, the roots built into binstall are
+used.
 
 ### What if a server stops answering?
 

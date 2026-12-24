@@ -44,7 +44,7 @@ serde_json = { version = "1.0.149", optional = true, features = ["raw_value"] }
 # To update the trusted roots through `remote::Client`, or from the TUF caches
 # of cosign and `gh`: bump together with sigstore-verify.
 sigstore-tuf = { version = "0.18.0", default-features = false, optional = true }
-# Its `tuf` feature reads the cached trusted roots.
+# Its `tuf` feature has the url and the TUF root of each instance.
 sigstore-verify = { version = "0.18.0", default-features = false, features = [
     "aws-lc-rs",
     "tuf",

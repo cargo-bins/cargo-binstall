@@ -75,13 +75,14 @@ async fn load(
 ) -> Result<TrustedRoot, sigstore_verify::trust_root::Error> {
     let dir = cache_dir(instance);
     if let Some(dir) = &dir {
-        let cached = StoreRepository::new(FileStore::new(dir));
+        let cached = Box::new(StoreRepository::new(FileStore::new(dir)));
         match update(instance, cached, Some(dir)).await {
             Ok(root) => return Ok(root),
             Err(err) => debug!("No up-to-date cached {instance:?} trusted root: {err}"),
         }
         for cache in sigstore_go_caches(instance) {
-            match update(instance, SigstoreGoCache(cache.clone()), Some(dir)).await {
+            let repository = Box::new(SigstoreGoCache(cache.clone()));
+            match update(instance, repository, Some(dir)).await {
                 Ok(root) => {
                     debug!(
                         "Using the trusted root in the TUF cache in {}",
@@ -96,10 +97,10 @@ async fn load(
             }
         }
     }
-    let repository = HttpRepository {
+    let repository = Box::new(HttpRepository {
         client: client.clone(),
         url: Url::parse(instance.tuf_url()).expect("a valid url"),
-    };
+    });
     let update = update(instance, repository, dir.as_deref());
     let err = match timeout(UPDATE_TIMEOUT, update).await {
         Ok(Ok(root)) => return Ok(root),
@@ -171,7 +172,7 @@ fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
 /// roll back.
 async fn update(
     instance: SigstoreInstance,
-    from: impl Repository + 'static,
+    from: Box<dyn Repository>,
     cache: Option<&Path>,
 ) -> Result<TrustedRoot, String> {
     let now = jiff::Timestamp::now();
@@ -484,7 +485,7 @@ mod tests {
         let before = files(from.path());
 
         let instance = SigstoreInstance::PublicGood;
-        let from_cache = SigstoreGoCache(from.path().into());
+        let from_cache = Box::new(SigstoreGoCache(from.path().into()));
         assert!(update(instance, from_cache, Some(to.path())).await.is_err());
         assert_eq!(files(from.path()), before);
         for name in ["timestamp.json", "snapshot.json", "targets.json", "targets"] {
