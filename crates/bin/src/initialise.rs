@@ -1,12 +1,10 @@
 use std::{
     env::{self, var_os},
-    fs,
     path::PathBuf,
 };
 
-use binstalk::errors::{IoResultExt, Result, ResultExt, bail, message};
-use binstalk_manifests::{cargo_config::Config as CargoConfig, crates_manifests::Manifests};
-use binstalk_types::TempDir;
+use binstalk::errors::{Result, bail, message};
+use binstalk_manifests::cargo_config::Config as CargoConfig;
 use home::cargo_home;
 use tracing::debug;
 
@@ -18,10 +16,12 @@ pub(crate) struct Init {
     pub(crate) settings: Settings,
     pub(crate) cargo_root: PathBuf,
     pub(crate) install_path: PathBuf,
-    pub(crate) manifests: Option<Manifests>,
-    pub(crate) temp_dir: TempDir,
+    /// The directory of the manifests, `None` if installs aren't tracked.
+    pub(crate) manifests_root: Option<PathBuf>,
 }
 
+/// Creates nothing but the settings file, and not even that for a dry run or
+/// `--list`.
 pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
         (
@@ -96,23 +96,8 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         ));
     };
 
-    fs::create_dir_all(&cargo_root).or_raise_io()?;
-    fs::create_dir_all(&install_path).or_raise_io()?;
-
-    let manifests = if settings.track_installs && !custom_install_path {
-        Some(Manifests::open_exclusive(&cargo_root)?)
-    } else {
-        None
-    };
-
-    // Create a temporary directory for downloads etc.
-    //
-    // Put all binaries to a temporary directory under `dst` first, catching
-    // some failure modes (e.g., out of space) before touching the existing
-    // binaries. This directory will get cleaned up via RAII.
-    let temp_dir = TempDir::with_prefix_in("cargo-binstall", &cargo_root)
-        .or_raise_io()
-        .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let manifests_root =
+        (settings.track_installs && !custom_install_path).then(|| cargo_root.clone());
 
     Ok(Init {
         cargo_config,
@@ -120,8 +105,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
         settings,
         cargo_root,
         install_path,
-        manifests,
-        temp_dir,
+        manifests_root,
     })
 }
 

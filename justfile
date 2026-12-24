@@ -298,14 +298,21 @@ llvm-size-opts := llvm-codegen-size-opts + " " + min-jump-table-entries + "=6"
 # compiles the C dependencies, see linker-plugin-lto). Windows runs it as lld-link, which takes only
 # the `-mllvm` knobs below (rustc already passes `/OPT:REF,ICF`). macOS runs
 # it as ld64.lld under cc, through .github/scripts/macos-linker.sh (see
-# there), with ICF and the `-mllvm` knobs.
+# there), with macos-lld-args and the `-mllvm` knobs.
 #
 # The `-mllvm` knobs apply to rust-lld's LTO: the codegen options of
 # llvm-size-opts (above), a lower inline call penalty, which makes
 # rust-lld's LTO smaller (unlike rustc's own), and less loop alignment.
 # The rest was tuned per architecture on its musl build (macOS and Windows
-# x86_64 use the x86_64 set):
+# x86_64 use the x86_64 set), and again on aarch64 macOS, which differs from
+# the other aarch64 builds in the first two:
 # - inline-threshold: how much the inliner may grow the code
+# - aarch64-code-layout-opt-enable=fcmp-fcsel: on Apple's CPUs, LLVM aligns
+#   `cmp` + `csel` pairs in functions not optimised for size (zlib-rs) to 64
+#   bytes, so that they fuse. A Mach-O object has one alignment for all of its
+#   code, so ld64.lld then also pads other functions (74 KB). Listing only the
+#   floating-point pairs, which the default apple-m1 doesn't fuse, turns it
+#   off.
 # - min-jump-table-entries: see llvm-size-opts
 # - jump-threading-threshold=10: duplicate fewer blocks to thread jumps
 # - enable-global-merge-func: turn functions that differ only in constants
@@ -325,7 +332,8 @@ llvm-size-opts := llvm-codegen-size-opts + " " + min-jump-table-entries + "=6"
 #   opt-level z either. In rust-lld's LTO for x86_64 macOS it produced
 #   invalid IR with a higher inline threshold (LLVM 23), failing the link.
 lld-mllvm := llvm-codegen-size-opts + " -inline-call-penalty=10 -align-loops=1" + (if target =~ "^aarch64" {
-    " -inline-threshold=10 " + min-jump-table-entries + "=6 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
+    (if target-os == "macos" { " -inline-threshold=15 -aarch64-code-layout-opt-enable=fcmp-fcsel " } else { " -inline-threshold=10 " })
+        + min-jump-table-entries + "=6 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
 } else if target =~ "^x86_64" {
     " -inline-threshold=15 " + min-jump-table-entries + "=13 -jump-threading-threshold=10 -enable-global-merge-func -x86-br-merging-base-cost=0 -vectorize-slp=false"
 } else if target =~ "^riscv" {
@@ -348,6 +356,14 @@ lld-mattr := if (musl-lld-build / target) =~ "^true/riscv64gc-" { " -plugin-opt=
 # once rustup's rust-lld has it.
 lld-icf := if target =~ "^(arm|thumb|i[3-6]86)" { "" } else { "--icf=safe " }
 lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+# What ld64.lld gets besides the knobs:
+# - --bp-compression-sort-section: put similar functions and constants next to
+#   each other, so that the packages compress better (5% smaller). Not for
+#   __DATA_CONST, which gets bigger. Needs LLD 23.
+# - -no_function_starts: leave out the table of function addresses. Only
+#   debuggers and profilers use it, to tell functions apart and to unwind,
+#   and with the `.full` package's debug info they don't need it.
+macos-lld-args := "--icf=safe --bp-compression-sort-section=__TEXT__* -no_function_starts"
 rust-lld := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
         + (if glibc-relr != "" { " -C link-arg=-Wl,-z,pack-relative-relocs" } else { "" })
@@ -355,7 +371,7 @@ rust-lld := if glibc-sysroot-build != "" {
 } else if musl-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
 } else if macos-lld-build != "" {
-    " -C linker=" + justfile_directory() / ".github/scripts/macos-linker.sh" + " -C link-arg=-Wl,--icf=safe" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
+    " -C linker=" + justfile_directory() / ".github/scripts/macos-linker.sh" + replace_regex(" " + macos-lld-args, " -", " -C link-arg=-Wl,-") + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
 } else if windows-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=lld-link" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-mllvm:-")
 } else { "" }
@@ -488,6 +504,7 @@ e2e-test-http-faults: (e2e-test "http-faults")
 e2e-test-target-arch: (e2e-test "target-arch")
 e2e-test-pkg-url-hint: (e2e-test "pkg-url-hint")
 e2e-test-manifest-lock: (e2e-test "manifest-lock")
+e2e-test-dry-run: (e2e-test "dry-run")
 e2e-test-shared-package: (e2e-test "shared-package")
 e2e-test-multicall-bins: (e2e-test "multicall-bins")
 e2e-test-candidate-repos: (e2e-test "candidate-repos")
@@ -522,7 +539,7 @@ e2e-test-host-compat: (e2e-test "host-compat")
 e2e-test-host-compat:
 
 [parallel]
-e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-github-attestations e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-shared-package e2e-test-multicall-bins e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
+e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-github-attestations e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-dry-run e2e-test-shared-package e2e-test-multicall-bins e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
 
 unit-tests: print-env
     cargo test --no-run --target {{target}}

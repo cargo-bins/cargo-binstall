@@ -19,7 +19,7 @@ use binstalk::{
         remote::{Client, ReqwestError, Transport},
     },
     ops::{
-        Options,
+        InstallRoot, Options,
         resolve::{Resolution, resolve},
     },
     registry::{Registry, ResolvedRegistry},
@@ -167,7 +167,7 @@ async fn resolves_and_installs_without_a_network() {
     let Resolution::Fetch(fetch) = resolution else {
         panic!("no package to fetch");
     };
-    fetch.install(&opts).unwrap();
+    fetch.install(InstallRoot::new(&opts).unwrap()).unwrap();
 
     assert_eq!(fs::read(install_path.join("demo")).unwrap(), BIN);
 }

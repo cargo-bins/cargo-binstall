@@ -140,27 +140,23 @@ pub struct Records {
     data: BTreeSet<Data>,
 }
 
-impl Records {
-    fn load_impl(&mut self) -> Result<()> {
-        let reader = io::BufReader::with_capacity(BUFFER_SIZE, &mut self.file);
-        let stream_deser = serde_json::Deserializer::from_reader(reader).into_iter();
+/// Of the records of the same crate, the last one is kept.
+pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
+    let mut records = BTreeSet::new();
+    let reader = io::BufReader::with_capacity(BUFFER_SIZE, file);
 
-        for res in stream_deser {
-            let item = res?;
-
-            self.data.replace(item);
-        }
-
-        Ok(())
+    for record in serde_json::Deserializer::from_reader(reader).into_iter() {
+        records.replace(record?);
     }
 
+    Ok(records)
+}
+
+impl Records {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let mut this = Self {
-            file: create_if_not_exist(path.as_ref())?,
-            data: BTreeSet::default(),
-        };
-        this.load_impl()?;
-        Ok(this)
+        let mut file = create_if_not_exist(path.as_ref())?;
+        let data = read_records(&mut file)?;
+        Ok(Self { file, data })
     }
 
     pub fn load() -> Result<Self> {

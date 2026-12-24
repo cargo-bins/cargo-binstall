@@ -79,8 +79,7 @@ impl ClientBuilder {
     ///
     /// Mirrors, the rate limit and retries still apply. The settings of the
     /// [`reqwest::ClientBuilder`], such as redirects, the user agent and
-    /// refusing plain HTTP, don't, nor do requests sent with
-    /// [`Client::get_inner`](super::Client::get_inner) go through it.
+    /// refusing plain HTTP, don't.
     pub fn transport(mut self, transport: Arc<dyn Transport>) -> Self {
         self.transport = Some(transport);
         self
