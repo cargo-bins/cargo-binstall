@@ -561,6 +561,9 @@ async fn check_central_directory(
 }
 
 #[cfg(test)]
+mod differential;
+
+#[cfg(test)]
 mod tests {
     use std::{
         fs,
