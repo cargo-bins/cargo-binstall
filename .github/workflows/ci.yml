@@ -123,6 +123,8 @@ jobs:
           CI_UNIT_TEST_GITHUB_TOKEN: ${{ secrets.CI_UNIT_TEST_GITHUB_TOKEN }}
 
   cross-check:
+    # The merge queue builds the release packages of all these targets.
+    if: github.event_name != 'merge_group'
     strategy:
       fail-fast: false
       matrix:
