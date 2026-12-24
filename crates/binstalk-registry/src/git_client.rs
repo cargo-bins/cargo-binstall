@@ -4,9 +4,9 @@ use std::{
 };
 
 use binstalk_downloader::remote::{Client, Response, parse_url};
-use binstalk_types::errors::{IntoIo, Result};
+use binstalk_types::errors::{Error, IntoIo, Result, from_io};
 use bytes::{Buf, Bytes};
-use simple_git::{HttpBody, HttpClient};
+use simple_git::{GitError, HttpBody, HttpClient};
 use tokio::runtime::Handle;
 
 /// Sends the requests of git with a [`Client`], so that they use the same
@@ -28,6 +28,15 @@ impl GitHttpClient {
     }
 }
 
+/// The error of a [`GitHttpClient`] as [`Client`] raised it if that is the
+/// cause, else `err` itself.
+pub fn from_git(err: GitError) -> Error {
+    match err.into_http_client_error() {
+        Ok(err) => from_io(err),
+        Err(err) => err.into(),
+    }
+}
+
 impl HttpClient for GitHttpClient {
     fn send(
         &self,
@@ -43,7 +52,11 @@ impl HttpClient for GitHttpClient {
         for (name, value) in &parts.headers {
             builder = builder.sensitive_header(name, value.clone());
         }
-        let response = block_on(&self.runtime, builder.send(false))?;
+        let mut response = block_on(&self.runtime, builder.send(false))?;
+        // gix asks for credentials on a 401.
+        if response.status() != http::StatusCode::UNAUTHORIZED {
+            response = response.error_for_status().map_err(IntoIo::into_io)?;
+        }
 
         let url = response.url().to_string();
         let mut res = http::Response::new(());
