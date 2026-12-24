@@ -192,8 +192,15 @@ cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
     } else if (macos-lld-build / target-arch) == "true/arm64" { " -fno-lto"
     } else if macos-lld-build != "" { " -flto"
     } else { "" }
+# On x86_64, aws-lc has two copies of its assembly for curve25519 (with and
+# without BMI2/ADX, picked at run time), each with the same big tables of
+# precomputed points, which don't compress. This define, which aws-lc's own
+# build sets for old assemblers, leaves both out. curve25519 then uses the
+# portable C code, as it always does on Windows, and RSA its assembly without
+# ADX: slower, but a TLS handshake needs only a few of these operations.
+cflags-aws-lc := if target-arch == "x64" { " -DMY_ASSEMBLER_IS_TOO_OLD_FOR_ADX_AVX2" } else { "" }
 cflags := if windows-lld-build != "" { "-flto"
-    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld }
+    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld + cflags-aws-lc }
 cc := if glibc-sysroot-build != "" { "clang"
     } else if windows-lld-build != "" { "clang-cl"
     } else { "" }
