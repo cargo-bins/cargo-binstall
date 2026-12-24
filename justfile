@@ -113,7 +113,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 #   C dependencies.
 # - windows, as lld-link (rust-lld -flavor link). clang-cl compiles the C
 #   dependencies instead of cl.exe, and the MSVC libraries are the same as
-#   link.exe's.
+#   link.exe's (on Linux, .github/scripts/windows-sdk.sh downloads them).
 # - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
 #   the link (SDK, libSystem) and compiles the C dependencies. On Linux that is
 #   clang, with SDKROOT set to what .github/scripts/macos-sdk.sh writes.
@@ -126,7 +126,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - on Linux, lld's `-O2` (string tail merging)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
-# Gnu needs clang and Windows clang-cl on the build host.
+# Gnu needs clang and Windows clang-cl (18 is too old) on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {

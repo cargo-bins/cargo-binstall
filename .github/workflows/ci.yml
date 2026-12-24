@@ -123,6 +123,10 @@ jobs:
           CI_UNIT_TEST_GITHUB_TOKEN: ${{ secrets.CI_UNIT_TEST_GITHUB_TOKEN }}
 
   cross-check:
+    # The merge queue builds the release packages of all these targets.
+    # Other feature sets, and warnings on these targets, are only checked on
+    # PRs.
+    if: github.event_name != 'merge_group'
     strategy:
       fail-fast: false
       matrix:
@@ -801,6 +805,7 @@ jobs:
   tests-pass:
     name: Tests pass
     needs:
+      - changed-files
       - unit-tests
       - cross-check
       - lint
@@ -812,6 +817,7 @@ jobs:
       - detect-targets-windows-arm-test
       - detect-targets-ubuntu-x86_64-test
       - detect-targets-more-glibc-test
+      - detect-targets-more-glibc-test-arm
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
       - detect-targets-qemu-test
@@ -820,11 +826,20 @@ jobs:
       - detect-targets-android-check
       - atomic-file-install-windows-test
       - binstalk-downloader-windows-test
+      - fs-lock-cross-check
       - artifactory-mirror
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest
     steps:
-      # fail if ANY dependency has failed or cancelled
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      # A job that never got a runner is shown as cancelled, but its result
+      # here is the undocumented 'abandoned', so only accept known good ones.
+      - name: Fail unless every dependency succeeded or was skipped
+        run: jq -e 'map_values(.result) | ., all(. == "success" or . == "skipped")' <<<"$NEEDS"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      # The step above accepts skipped jobs, but only pull requests skip
+      # release-dry-run on purpose. In the merge queue, that would mean that no
+      # package was built or tested.
+      - name: Fail unless release-dry-run succeeded, outside pull requests
+        if: github.event_name != 'pull_request' && needs.release-dry-run.result != 'success'
         run: exit 1
-      - run: exit 0
