@@ -1,42 +1,81 @@
 use std::{path::Path, sync::Arc};
 
-use binstalk_types::errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn};
+use binstalk_types::{
+    TempDir,
+    errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn},
+};
 use compact_str::{CompactString, ToCompactString};
 use simple_git::{
-    GitCancellationToken, GitError, GitReference, GitUrl, HttpClient, HttpResponse,
+    GitCancellationToken, GitError, GitReference as Borrowed, GitUrl, HttpClient, HttpResponse,
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
+use tokio::task::spawn_blocking;
 
 use super::{Client, Method, StatusCode, header::HeaderMap, parse_url};
 use crate::utils::stream_reader;
 
-/// The operations of git we use, all of them block. Their requests are sent by
-/// this client.
+/// Which commit to check out: the owned version of [`simple_git::GitReference`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GitReference {
+    /// The commit the remote `HEAD` points to.
+    #[default]
+    DefaultBranch,
+    /// `--branch`
+    Branch(CompactString),
+    /// `--tag`
+    Tag(CompactString),
+    /// `--rev`
+    Rev(CompactString),
+}
+
+impl GitReference {
+    pub fn as_borrowed(&self) -> Borrowed<'_> {
+        match self {
+            Self::DefaultBranch => Borrowed::DefaultBranch,
+            Self::Branch(branch) => Borrowed::Branch(branch),
+            Self::Tag(tag) => Borrowed::Tag(tag),
+            Self::Rev(rev) => Borrowed::Rev(rev),
+        }
+    }
+}
+
+/// The operations of git we use. Their requests are sent by this client.
 impl Client {
-    /// Clone only the commit of `reference` and check it out in `path`.
+    /// Clone only the commit of `reference` and check it out in a new directory.
     ///
-    /// Returns its hash.
-    pub fn git_shallow_clone(
+    /// Also returns its hash. Git stops if the future is dropped.
+    pub async fn git_shallow_clone(
         &self,
         url: GitUrl,
-        path: &Path,
-        reference: GitReference<'_>,
-        cancellation_token: GitCancellationToken,
-    ) -> Result<CompactString> {
-        let inner = || {
-            self.git_builder()
-                .cancellation_token(cancellation_token)
-                .shallow_clone_reference(url, path, reference)?
-                .get_head_commit_hash()
-                .map(|hash| hash.to_compact_string())
-        };
-        inner().map_err(from_git)
+        reference: GitReference,
+    ) -> Result<(TempDir, CompactString)> {
+        let cancellation_token = GitCancellationToken::default();
+        let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+        let builder = self.git_builder().cancellation_token(cancellation_token);
+
+        let ret = spawn_blocking(move || {
+            let dir = TempDir::new()?;
+            let inner = || {
+                builder
+                    .shallow_clone_reference(url, dir.path(), reference.as_borrowed())?
+                    .get_head_commit_hash()
+                    .map(|hash| hash.to_compact_string())
+            };
+            let hash = inner().map_err(from_git)?;
+            Ok((dir, hash))
+        })
+        .await?;
+        cancel_on_drop.disarm();
+        ret
     }
 
     /// Fetch the `HEAD` of `url` as [`Repository::FETCHED_HEAD`] into the clone at
     /// `path`, which stays shallow or full, or into a new shallow one if `init`.
     ///
-    /// Also returns what [`Repository::fetch_head`] does.
+    /// Also returns whether a pack was received.
+    ///
+    /// It blocks, as the caller may have to hold a lock until git has stopped: call
+    /// it in [`spawn_blocking`].
     pub fn git_fetch_head(
         &self,
         url: GitUrl,
@@ -128,7 +167,7 @@ impl HttpClient for GitClient {
 mod tests {
     use std::fs;
 
-    use binstalk_types::{TempDir, errors::FrameExt};
+    use binstalk_types::errors::FrameExt;
 
     use super::*;
 

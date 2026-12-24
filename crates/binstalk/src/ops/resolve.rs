@@ -378,38 +378,16 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                use crate::helpers::git::GitCancellationToken;
-
-                let cancellation_token = GitCancellationToken::default();
-                // Cancel git operation if the future is cancelled (dropped).
-                let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
-
-                let (ret, commit_hash) = spawn_blocking({
-                    let git_url = git_url.clone();
-                    let reference = reference.clone();
-                    let name = name.clone();
-                    move || {
-                        let dir = binstalk_types::TempDir::new().or_raise_io()?;
-                        let commit_hash = client
-                            .git_shallow_clone(
-                                git_url,
-                                dir.as_ref(),
-                                reference.as_borrowed(),
-                                cancellation_token,
-                            )
-                            .or_raise_err(Exit::Git)?;
-
-                        Ok((
-                            load_manifest_from_workspace(dir.as_ref(), &name)
-                                .or_raise_err(Exit::LoadManifestFromWorkspace)?,
-                            commit_hash,
-                        ))
-                    }
+                let (dir, commit_hash) = client
+                    .git_shallow_clone(git_url.clone(), reference.clone())
+                    .await
+                    .or_raise_err(Exit::Git)?;
+                let name = name.clone();
+                let ret = spawn_blocking(move || {
+                    load_manifest_from_workspace(dir.as_ref(), &name)
+                        .or_raise_err(Exit::LoadManifestFromWorkspace)
                 })
                 .await?;
-
-                // Git operation done, disarm it
-                cancel_on_drop.disarm();
 
                 (
                     ret,
