@@ -246,10 +246,10 @@ jobs:
       CI_RELEASE_TEST_GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
       CI_TEST_GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
     with:
-      # Run the e2e tests on the packages built here (except macOS, see
-      # e2e-macos), right after each one is built, instead of building
-      # another (dev) binary in a separate job. Real releases never set
-      # this, so a flaky e2e test fails CI without blocking a release.
+      # Run the e2e tests on the packages built here, right after each one
+      # is built, instead of building another (dev) binary in a separate
+      # job. Real releases never set this, so a flaky e2e test fails CI
+      # without blocking a release.
       e2e-tests: ${{ github.repository_owner == 'cargo-bins' }}
       info: |
         {
@@ -801,27 +801,9 @@ jobs:
       - if: failure()
         run: docker exec artifactory tail -200 /var/opt/jfrog/artifactory/log/artifactory-request.log
 
-  # The only job that needs a macOS runner. GitHub is so short of them that it
-  # may never start, so this is best effort: `Tests pass` doesn't wait for it,
-  # and in the merge queue it goes on after the merge. To test a change on
-  # macOS before merging it, run this workflow manually on its branch.
-  e2e-macos:
-    needs: release-dry-run
-    if: github.event_name != 'pull_request' && github.repository_owner == 'cargo-bins'
-    uses: ./.github/workflows/e2e-package.yml
-    permissions:
-      contents: read
-    secrets:
-      CI_RELEASE_TEST_GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
-      CI_TEST_GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
-    with:
-      runner: macos-latest
-      package: universal-apple-darwin
-
   # Dummy job to have a stable name for the "all tests pass" requirement
   tests-pass:
     name: Tests pass
-    # All but e2e-macos
     needs:
       - changed-files
       - unit-tests
