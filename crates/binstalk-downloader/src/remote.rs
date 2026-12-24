@@ -1,5 +1,6 @@
 use std::{
-    num::{NonZeroU8, NonZeroU16, NonZeroU64},
+    error::Error as StdError,
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
     ops::ControlFlow,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -65,7 +66,6 @@ use windows_resolver::WindowsResolver;
 pub use request_builder::JsonError;
 
 const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
-const MAX_RETRY_COUNT: u8 = 3;
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 #[allow(dead_code)]
@@ -99,15 +99,33 @@ pub(crate) trait ReqwestErrorExt {
 
 impl ReqwestErrorExt for ReqwestError {
     #[track_caller]
-    fn raise_http(self, method: &Method, url: &Url) -> Exn {
+    fn raise_http(mut self, method: &Method, url: &Url) -> Exn {
+        // Kept for the host of a mirror, but a redirect, which the server
+        // chooses, can have secrets in its url.
+        if let Some(url) = self.url_mut() {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+        }
         let status = self.status();
-        Exn::new(self)
-            .raise(HttpError {
-                method: method.clone(),
-                url: url.clone(),
-                status,
-            })
-            .into()
+        // The source of a refused redirect to plain http has the url again,
+        // which can't be changed there, so only its cause is kept.
+        let refused = self
+            .source()
+            .and_then(|source| source.downcast_ref::<Self>())
+            .filter(|source| source.url().is_some())
+            .and_then(StdError::source);
+        let err: Exn = match refused {
+            Some(cause) => Exn::new(message!("{self}: {cause}")).into(),
+            None => Exn::new(self).into(),
+        };
+        err.raise(HttpError {
+            method: method.clone(),
+            url: url.clone(),
+            status,
+        })
+        .into()
     }
 }
 
@@ -117,7 +135,7 @@ impl ReqwestErrorExt for ReqwestError {
 /// Find it in an error tree with [`FrameExt::find`] to inspect the status
 /// code.
 #[derive(Debug, ThisError)]
-#[error("could not {method} {url}")]
+#[error("could not {method} {}", redact_url(url.as_str()))]
 pub struct HttpError {
     method: reqwest::Method,
     url: url::Url,
@@ -184,6 +202,7 @@ struct Inner {
     service: DelayRequest,
     mirrors: Mirrors,
     unpack_limit: UnpackLimit,
+    max_attempts: NonZeroU32,
 }
 
 #[derive(Clone, Debug)]
@@ -314,6 +333,7 @@ impl Client {
             mirrors,
             unpack_limit,
             transport,
+            max_attempts,
         }: ClientBuilder,
         per_millis: NonZeroU16,
         num_request: NonZeroU64,
@@ -329,6 +349,7 @@ impl Client {
             ),
             mirrors: mirrors.into(),
             unpack_limit,
+            max_attempts,
         })))
     }
 
@@ -343,11 +364,6 @@ impl Client {
     /// relied on, e.g. a 404 may only mean that it doesn't proxy them.
     pub fn is_mirrored(&self, url: &Url) -> bool {
         self.0.mirrors.is_mirrored(url)
-    }
-
-    /// Return inner reqwest client.
-    pub fn get_inner(&self) -> &reqwest::Client {
-        &self.0.client
     }
 
     /// Return `Err(_)` for fatal error that cannot be retried.
@@ -436,7 +452,7 @@ impl Client {
 
                 // Transient server errors, e.g. a CDN in front of GitHub
                 // releases answering 502 now and then; retried like a timeout,
-                // still bounded by MAX_RETRY_COUNT.
+                // still bounded by `max_attempts`.
                 StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY => {
                     add_delay_and_continue(response, RETRY_DURATION_FOR_TIMEOUT)
                 }
@@ -452,16 +468,15 @@ impl Client {
         request: mirror::ToSend<'_>,
     ) -> Result<reqwest::Response, ReqwestError> {
         let mut count = 0;
-        let max_retry_count = NonZeroU8::new(MAX_RETRY_COUNT).unwrap();
 
-        // Since max_retry_count is non-zero, there is at least one iteration.
+        // Since max_attempts is non-zero, there is at least one iteration.
         loop {
             // Increment the counter before checking for terminal condition.
             count += 1;
 
             match self.do_send_request(&request).await? {
                 ControlFlow::Break(response) => break Ok(response),
-                ControlFlow::Continue(res) if count >= max_retry_count.get() => {
+                ControlFlow::Continue(res) if count >= self.0.max_attempts.get() => {
                     break res;
                 }
                 _ => (),
@@ -1027,6 +1042,82 @@ mod tests {
                 .unwrap();
             assert_eq!(&body[..], b"ok", "after a {status}");
             assert_eq!(server.requests().await.len(), 2, "after a {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn max_retries_bounds_the_requests() {
+        for max_retries in [0, 1, 4] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            let requests = max_retries as usize + 1;
+            let server = server.serve(vec![empty_response("502 Bad Gateway"); requests]);
+
+            let builder = Client::default_builder(
+                "cargo-binstall-test",
+                None,
+                true,
+                DnsResolver::default(),
+                &mut std::iter::empty(),
+            )
+            .max_retries(max_retries);
+            let client = Client::from_builder(
+                builder,
+                NonZeroU16::new(10).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            )
+            .unwrap();
+
+            let err = client.get(url).send(true).await.unwrap_err();
+            assert_eq!(err.http_status(), Some(StatusCode::BAD_GATEWAY));
+            assert_eq!(server.requests().await.len(), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_after_a_redirect_do_not_show_its_secrets() {
+        let not_found = empty_response("404 Not Found");
+        let cut_short =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok".to_vec();
+
+        // `None` is redirected again until the client gives up.
+        for (answer, whole) in [
+            (Some(not_found), true),
+            (Some(cut_short.clone()), true),
+            (Some(cut_short), false),
+            (None, true),
+        ] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            let target = format!("{}/to", server.addr());
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\n\
+                Location: http://SECRET-USER:SECRET-PASSWORD@{target}?SECRET-QUERY\r\n\
+                Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            let redirects = if answer.is_some() { 1 } else { 11 };
+            let mut responses = vec![redirect; redirects];
+            responses.extend(answer);
+            let server = server.serve(responses);
+
+            let err = async {
+                let mut response = test_client(true).get(url).send(true).await?;
+                if whole {
+                    response.bytes().await?;
+                } else {
+                    while response.chunk().await?.is_some() {}
+                }
+                Ok::<_, Exn>(())
+            }
+            .await
+            .unwrap_err();
+            server.requests().await;
+
+            for shown in [err.display_chain().to_string(), format!("{err:?}")] {
+                assert!(shown.contains(&target), "{shown}");
+                assert!(!shown.contains("SECRET"), "{shown}");
+            }
         }
     }
 

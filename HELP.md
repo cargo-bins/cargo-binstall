@@ -147,7 +147,9 @@ Some crate installation strategies may collect anonymized usage statistics by de
   Default value: `15`
 * `--http-timeout <SECS>` — How long to wait for a connection, and for a response or a download to make progress, before giving up on a request, in seconds. `0` turns it off.
 
-   Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable. Defaults to Cargo's `http.timeout`, then 30 seconds.
+   Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable. Defaults to Cargo's `http.timeout`, then the `HTTP_TIMEOUT` environment variable, then 30 seconds.
+
+   A request that timed out, failed to connect or got a transient error status is retried twice, or as often as Cargo's `net.retry` (or the `CARGO_NET_RETRY` environment variable) says.
 * `--no-symlinks` — This flag is now enabled by default thus a no-op.
 
    By default, Binstall will install a binary as-is in the install path.
@@ -228,7 +230,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 * `--force` — Force a crate to be installed even if it is already installed
 * `--min-tls-version <VERSION>` — Require a minimum TLS version from remote endpoints.
 
-   The default is not to require any minimum TLS version, and use the negotiated highest version available to both this client and the remote server.
+   Defaults to Cargo's `http.ssl-version` (or the `CARGO_HTTP_SSL_VERSION` environment variable), then 1.2. The highest version available to both this client and the remote server is negotiated.
 
   Possible values: `1.2`, `1.3`
 
@@ -247,7 +249,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
   Possible values: `system`, `hickory`
 
-* `--root-certificates <PATH>` — Specify the root certificates to use for https connections, in addition to default system-wide ones
+* `--root-certificates <PATH>` — Specify the root certificates to use for https connections, in addition to default system-wide ones and Cargo's `http.cainfo` (or the `CARGO_HTTP_CAINFO` environment variable)
 * `--mirror <FROM=TO>` — Send requests for urls under `FROM` to `TO` instead, e.g. a mirror or an Artifactory remote repository in a network that cannot reach GitHub. Can be given multiple times.
 
    For example `--mirror https://github.com/=https://artifactory.example.com/artifactory/github/` downloads `https://github.com/o/r/releases/download/v1/a.tgz` from `https://artifactory.example.com/artifactory/github/o/r/releases/download/v1/a.tgz`. QuickInstall also needs `https://raw.githubusercontent.com/`.

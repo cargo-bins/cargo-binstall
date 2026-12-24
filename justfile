@@ -191,8 +191,17 @@ cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
     } else if (macos-lld-build / target-arch / os()) == "true/arm64/macos" { " -fno-lto"
     } else if macos-lld-build != "" { " -flto"
     } else { "" }
+# On x86_64, aws-lc has two copies of its assembly for curve25519 (with and
+# without BMI2/ADX, picked at run time), each with the same big tables of
+# precomputed points, which don't compress. This define, which aws-lc's own
+# build sets for old assemblers, leaves both out. curve25519 then uses the
+# portable C code, as it always does on Windows. SHA-3 (used by ML-KEM) falls
+# back to C too, and RSA to its plain assembly. All of that is slower, but a TLS
+# handshake needs only a few of these operations.
+# It is an internal switch of aws-lc: check it again when aws-lc is upgraded.
+cflags-aws-lc := if target-arch == "x64" { " -DMY_ASSEMBLER_IS_TOO_OLD_FOR_ADX_AVX2" } else { "" }
 cflags := if windows-lld-build != "" { "-flto"
-    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld }
+    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld + cflags-aws-lc }
 cc := if glibc-sysroot-build != "" { "clang"
     } else if windows-lld-build != "" { "clang-cl"
     } else if (macos-lld-build / os()) == "true/linux" { "clang"
@@ -355,11 +364,15 @@ lld-mattr := if (musl-lld-build / target) =~ "^true/riscv64gc-" { " -plugin-opt=
 # objects. Fixed in LLD 24 (llvm/llvm-project#249038): re-enable ICF there
 # once rustup's rust-lld has it.
 lld-icf := if target =~ "^(arm|thumb|i[3-6]86)" { "" } else { "--icf=safe " }
-lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+# Put similar functions and constants next to each other. The binary keeps its
+# size, but the packages compress better: gzip and zip only find repetitions
+# within 32 KiB. The first start after a reboot reads a bit more of the file.
+# Needs LLD 23.
+lld-sort := "--bp-compression-sort-section=.text* --bp-compression-sort-section=.rodata*"
+lld-args := lld-icf + "-O2 " + lld-sort + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
 # What ld64.lld gets besides the knobs:
-# - --bp-compression-sort-section: put similar functions and constants next to
-#   each other, so that the packages compress better (5% smaller). Not for
-#   __DATA_CONST, which gets bigger. Needs LLD 23.
+# - --bp-compression-sort-section: the same as lld-sort. Not for __DATA_CONST,
+#   which gets bigger.
 # - -no_function_starts: leave out the table of function addresses. Only
 #   debuggers and profilers use it, to tell functions apart and to unwind,
 #   and with the `.full` package's debug info they don't need it.

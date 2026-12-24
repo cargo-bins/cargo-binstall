@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use binstalk_types::errors::{Result, ResultExt};
 
@@ -15,6 +15,8 @@ pub struct ClientBuilder {
     pub(super) mirrors: Vec<Mirror>,
     pub(super) unpack_limit: UnpackLimit,
     pub(super) transport: Option<Arc<dyn Transport>>,
+    /// Including the first one, which is not a retry.
+    pub(super) max_attempts: NonZeroU32,
 }
 
 impl ClientBuilder {
@@ -84,6 +86,15 @@ impl ClientBuilder {
         self.transport = Some(transport);
         self
     }
+
+    /// How often a request is sent again after a timeout, a failure to connect
+    /// or a transient error status, 2 times unless set.
+    ///
+    /// Continuing a download that broke partway is not counted.
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_attempts = NonZeroU32::MIN.saturating_add(max_retries);
+        self
+    }
 }
 
 impl From<reqwest::ClientBuilder> for ClientBuilder {
@@ -93,6 +104,7 @@ impl From<reqwest::ClientBuilder> for ClientBuilder {
             mirrors: Vec::new(),
             unpack_limit: UnpackLimit::DEFAULT,
             transport: None,
+            max_attempts: NonZeroU32::new(3).unwrap(),
         }
     }
 }
