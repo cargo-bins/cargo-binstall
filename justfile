@@ -124,8 +124,6 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - identical code folding (`--icf=safe`; on Windows rustc already passes
 #   `/OPT:REF,ICF`)
 # - on Linux, lld's `-O2` (string tail merging)
-# The packages also get smaller because lld sorts similar functions together
-# (lld-sort below).
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
 # Gnu needs clang and Windows clang-cl on the build host.
@@ -197,8 +195,10 @@ cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
 # without BMI2/ADX, picked at run time), each with the same big tables of
 # precomputed points, which don't compress. This define, which aws-lc's own
 # build sets for old assemblers, leaves both out. curve25519 then uses the
-# portable C code, as it always does on Windows, and RSA its assembly without
-# ADX: slower, but a TLS handshake needs only a few of these operations.
+# portable C code, as it always does on Windows. SHA-3 (used by ML-KEM) falls
+# back to C too, and RSA to its plain assembly. All of that is slower, but a TLS
+# handshake needs only a few of these operations.
+# It is an internal switch of aws-lc: check it again when aws-lc is upgraded.
 cflags-aws-lc := if target-arch == "x64" { " -DMY_ASSEMBLER_IS_TOO_OLD_FOR_ADX_AVX2" } else { "" }
 cflags := if windows-lld-build != "" { "-flto"
     } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld + cflags-aws-lc }
