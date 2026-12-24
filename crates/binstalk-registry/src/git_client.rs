@@ -3,7 +3,7 @@ use std::{
     io::{self, Read},
 };
 
-use binstalk_downloader::remote::{Client, Response, parse_url};
+use binstalk_downloader::remote::{Client, Response, StatusCode, parse_url};
 use binstalk_types::errors::{Error, IntoIo, IteratorExt, Result, from_io};
 use bytes::{Buf, Bytes};
 use simple_git::{GitError, HttpBody, HttpClient};
@@ -52,11 +52,12 @@ impl HttpClient for GitHttpClient {
         for (name, value) in &parts.headers {
             builder = builder.sensitive_header(name, value.clone());
         }
-        let mut response = block_on(&self.runtime, builder.send(false))?;
-        // gix asks for credentials on a 401.
-        if response.status() != http::StatusCode::UNAUTHORIZED {
-            response = response.error_for_status().map_err(IntoIo::into_io)?;
-        }
+        let response = block_on(&self.runtime, builder.send(false))?;
+        let response = match response.status() {
+            // gix asks for credentials.
+            StatusCode::UNAUTHORIZED => response,
+            _ => response.error_for_status().map_err(IntoIo::into_io)?,
+        };
 
         let url = response.url().to_string();
         let mut res = http::Response::new(());
