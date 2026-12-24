@@ -801,10 +801,29 @@ jobs:
       - if: failure()
         run: docker exec artifactory tail -200 /var/opt/jfrog/artifactory/log/artifactory-request.log
 
+  # The only job that needs a macOS runner. GitHub is so short of them that it
+  # may never start, so this is best effort: `Tests pass` doesn't wait for it,
+  # and in the merge queue it goes on after the merge. To test a change on
+  # macOS before merging it, run this workflow manually on its branch.
+  e2e-macos:
+    needs: release-dry-run
+    if: github.event_name != 'pull_request' && github.repository_owner == 'cargo-bins'
+    uses: ./.github/workflows/e2e-package.yml
+    permissions:
+      contents: read
+    secrets:
+      CI_RELEASE_TEST_GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
+      CI_TEST_GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
+    with:
+      runner: macos-latest
+      package: universal-apple-darwin
+
   # Dummy job to have a stable name for the "all tests pass" requirement
   tests-pass:
     name: Tests pass
+    # All but e2e-macos
     needs:
+      - changed-files
       - unit-tests
       - cross-check
       - lint
@@ -816,6 +835,7 @@ jobs:
       - detect-targets-windows-arm-test
       - detect-targets-ubuntu-x86_64-test
       - detect-targets-more-glibc-test
+      - detect-targets-more-glibc-test-arm
       - detect-targets-probe-multilib-test
       - detect-targets-nix-test
       - detect-targets-qemu-test
@@ -824,17 +844,18 @@ jobs:
       - detect-targets-android-check
       - atomic-file-install-windows-test
       - binstalk-downloader-windows-test
+      - fs-lock-cross-check
       - artifactory-mirror
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest
     steps:
-      # A job that never got a runner shows up as cancelled, but its result is
-      # neither 'failure' nor 'cancelled' here, so only accept known good ones.
+      # A job that never got a runner is shown as cancelled, but its result
+      # here is the undocumented 'abandoned', so only accept known good ones.
       - name: Fail unless every dependency succeeded or was skipped
         run: jq -e 'map_values(.result) | ., all(. == "success" or . == "skipped")' <<<"$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}
-      # Only pull requests skip it on purpose. Otherwise it is skipped when a
-      # job in it never got a runner.
-      - if: github.event_name != 'pull_request' && needs.release-dry-run.result != 'success'
+      # Only pull requests skip it on purpose.
+      - name: Fail unless release-dry-run succeeded, outside pull requests
+        if: github.event_name != 'pull_request' && needs.release-dry-run.result != 'success'
         run: exit 1

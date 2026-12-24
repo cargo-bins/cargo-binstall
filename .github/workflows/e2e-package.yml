@@ -1,0 +1,59 @@
+name: Run the e2e tests on a macOS or Windows release package
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      package:
+        required: true
+        type: string
+    secrets:
+      CI_RELEASE_TEST_GITHUB_TOKEN:
+        required: false
+      CI_TEST_GITHUB_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: e2e tests of ${{ inputs.package }}
+    runs-on: ${{ inputs.runner }}
+    env:
+      PACKAGE: ${{ inputs.package }}
+      BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Nothing here builds the workspace, so there is nothing to cache.
+      - uses: ./.github/actions/just-setup
+        with:
+          indexcache: false
+          buildcache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ env.PACKAGE }}
+          path: packages/
+      - run: 7z x "packages/cargo-binstall-$PACKAGE.zip" -opackages/bin
+        shell: bash
+
+      - name: Run e2e tests on the release binary
+        run: just output-folder=packages/bin e2e-tests
+        env:
+          GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
+
+      - name: Run e2e tests on the x86_64 binary, through Rosetta
+        if: runner.os == 'macOS'
+        run: |
+          mkdir packages/x64
+          lipo packages/bin/cargo-binstall -thin x86_64 -output packages/x64/cargo-binstall
+          just output-folder=packages/x64 e2e-tests
+        env:
+          GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}

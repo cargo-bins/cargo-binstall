@@ -186,8 +186,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
           BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
-  # Their own jobs, so that the e2e tests on macOS and Windows only wait for
-  # the packages they need. macOS runners are scarce, so queue for one early.
+  # Their own jobs, so that lipo and e2e-windows only wait for the packages
+  # they need.
   build-macos:
     strategy:
       fail-fast: false
@@ -258,52 +258,6 @@ jobs:
           path: packages/cargo-binstall-universal-*
           retention-days: 1
 
-  # Only the e2e jobs need macOS and Windows, and real releases don't run
-  # them. GitHub is short of macOS runners, so one job tests both
-  # architectures.
-  e2e-macos:
-    needs: lipo
-    if: inputs.e2e-tests
-    name: e2e tests of universal-apple-darwin
-    permissions:
-      contents: read
-    runs-on: macos-latest
-    env:
-      PACKAGE: universal-apple-darwin
-      BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
-
-    steps: &e2e-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # Nothing here builds the workspace, so there is nothing to cache.
-      - uses: ./.github/actions/just-setup
-        with:
-          indexcache: false
-          buildcache: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: package-${{ env.PACKAGE }}
-          path: packages/
-      - run: 7z x "packages/cargo-binstall-$PACKAGE.zip" -opackages/bin
-        shell: bash
-
-      - name: Run e2e tests on the release binary
-        run: just output-folder=packages/bin e2e-tests
-        env:
-          GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
-
-      - name: Run e2e tests on the x86_64 binary, through Rosetta
-        if: runner.os == 'macOS'
-        run: |
-          mkdir packages/x64
-          lipo packages/bin/cargo-binstall -thin x86_64 -output packages/x64/cargo-binstall
-          just output-folder=packages/x64 e2e-tests
-        env:
-          GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
-
   e2e-windows:
     needs: build-windows
     if: inputs.e2e-tests
@@ -313,11 +267,12 @@ jobs:
         include:
           - { o: windows-latest, t: x86_64-pc-windows-msvc }
           - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
-    name: e2e tests of ${{ matrix.t }}
+    uses: ./.github/workflows/e2e-package.yml
     permissions:
       contents: read
-    runs-on: ${{ matrix.o }}
-    env:
-      PACKAGE: ${{ matrix.t }}
-      BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
-    steps: *e2e-steps
+    secrets:
+      CI_RELEASE_TEST_GITHUB_TOKEN: ${{ secrets.CI_RELEASE_TEST_GITHUB_TOKEN }}
+      CI_TEST_GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
+    with:
+      runner: ${{ matrix.o }}
+      package: ${{ matrix.t }}
