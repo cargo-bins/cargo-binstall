@@ -23,9 +23,7 @@ use binstalk_types::{LinkKind, PackageFiles, TempDir};
 use bytes::Bytes;
 use futures_util::stream;
 
-use super::{
-    ExtractDir, ExtractedFiles, TarBasedFmt, UnpackLimit, async_extractor::extract_tar_based_stream,
-};
+use super::{ExtractDir, ExtractedFiles, PkgFmt, UnpackLimit, test_utils::extract};
 
 /// An entry name, as its components, empty for the root.
 type Name = Vec<String>;
@@ -440,10 +438,10 @@ async fn check(entries: &[Entry], queries: &[String], reached: &mut Reached) -> 
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("root");
     let chunks = stream::iter([Ok(Bytes::from(tar(entries)))]);
-    let extracted = extract_tar_based_stream(
+    let extracted = extract(
         chunks,
         ExtractDir::new(&root, UnpackLimit::DEFAULT),
-        TarBasedFmt::Tar,
+        PkgFmt::Tar,
     )
     .await;
 
@@ -503,7 +501,7 @@ impl Drop for Seed {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn extraction_refines_the_spec() {
     let queries = queries();
     let mut reached = Reached::default();
