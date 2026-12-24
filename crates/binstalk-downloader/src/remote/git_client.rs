@@ -1,6 +1,7 @@
 use binstalk_types::errors::IntoIo;
 use futures_util::TryStreamExt;
 use simple_git::{HttpBody, HttpClient, HttpResponseFuture};
+use tokio_util::io::StreamReader;
 
 use super::{Client, parse_url};
 
@@ -22,7 +23,7 @@ impl HttpClient for Client {
             let mut res = http::Response::new(());
             *res.status_mut() = response.status();
             res.headers_mut().clone_from(response.headers());
-            let body = response.bytes_stream().map_err(IntoIo::into_io);
+            let body = StreamReader::new(response.bytes_stream().map_err(IntoIo::into_io));
             Ok((url, res.map(|()| Box::pin(body) as HttpBody)))
         })
     }

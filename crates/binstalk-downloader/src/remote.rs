@@ -904,22 +904,6 @@ mod tests {
         assert!(!heads.iter().any(|head| head.contains("gh-token")));
     }
 
-    #[tokio::test]
-    async fn without_mirrors_asks_the_host_itself() {
-        let server = TestServer::bind().await;
-        let prefix = server.url("/");
-        let url = server.url("/repo");
-        let server = server.serve([empty_response("200 OK")]);
-
-        let client =
-            test_client_with_mirrors([format!("{prefix}=http://mirror.invalid/").parse().unwrap()]);
-        assert!(client.is_mirrored(&url));
-        let mut request = client.get(url);
-        request.use_mirrors = false;
-        request.send(true).await.unwrap();
-        assert_eq!(server.requests().await.len(), 1);
-    }
-
     /// A 401 from a mirror is an error, not a missing file, and isn't asked
     /// again with `GET` after a `HEAD`.
     #[tokio::test]

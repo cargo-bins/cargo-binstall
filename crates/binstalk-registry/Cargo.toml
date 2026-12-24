@@ -56,8 +56,8 @@ git = [
     "binstalk-downloader/git",
 ]
 
-rustls = ["simple-git?/rustls"]
-native-tls = ["simple-git?/native-tls"]
+rustls = ["binstalk-downloader/rustls"]
+native-tls = ["binstalk-downloader/native-tls"]
 
 crates_io_api = []
 
