@@ -39,7 +39,7 @@ pub use client_builder::ClientBuilder;
 #[cfg(feature = "git")]
 mod git;
 #[cfg(feature = "git")]
-pub use git::{Git, GitRepository};
+pub use git::GitRepository;
 
 mod mirror;
 use mirror::Mirrors;
