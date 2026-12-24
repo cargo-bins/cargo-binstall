@@ -20,7 +20,7 @@ members = [
 
 # Until the next simple-git is released.
 [patch.crates-io]
-simple-git = { git = "https://github.com/cargo-bins/simple-git", rev = "1cd71640719aa460c2091eb42eb82de493bab887" }
+simple-git = { git = "https://github.com/cargo-bins/simple-git", rev = "8a93c929e50556b84e8adbd3dcd447ecc0f58605" }
 
 [profile.release]
 # cargo-binstall is network-bound, so optimise for size: this makes the
