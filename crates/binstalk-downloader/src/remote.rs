@@ -362,11 +362,6 @@ impl Client {
         self.0.mirrors.is_mirrored(url)
     }
 
-    /// Return inner reqwest client.
-    pub fn get_inner(&self) -> &reqwest::Client {
-        &self.0.client
-    }
-
     /// Return `Err(_)` for fatal error that cannot be retried.
     ///
     /// Return `Ok(ControlFlow::Continue(res))` for retryable error, `res`
