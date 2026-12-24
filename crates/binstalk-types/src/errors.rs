@@ -175,34 +175,19 @@ impl fmt::Display for Message {
 
 impl StdError for Message {}
 
-#[doc(hidden)]
-pub const fn __has_brace(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Create a [`Message`] with the syntax of [`format!`].
 #[macro_export]
 macro_rules! message {
-    // A literal without `{` has nothing to format, so the `Message` is built
-    // at compile time. With `{` it may capture variables, e.g. `"{path}"`.
-    ($msg:literal $(,)?) => {{
-        if const { $crate::errors::__has_brace($msg) } {
-            $crate::errors::Message::from_args(::std::format_args!($msg))
-        } else {
-            const { $crate::errors::Message::from_static($msg) }
+    ($($arg:tt)*) => {{
+        match ::std::format_args!($($arg)*) {
+            // `Some` of the unescaped text for a literal without arguments, e.g.
+            // `"{{}}"`. The optimizer usually resolves this branch at compile time.
+            args => match args.as_str() {
+                Some(msg) => $crate::errors::Message::from_static(msg),
+                None => $crate::errors::Message::from_args(args),
+            },
         }
     }};
-    ($($arg:tt)*) => {
-        $crate::errors::Message::from_args(::std::format_args!($($arg)*))
-    };
 }
 
 /// Walk the tree of an error, implemented for [`Frame`] and [`Exn`].
@@ -603,10 +588,17 @@ mod tests {
                 .to_string()
         );
 
-        // A literal with `{` may capture variables.
+        // A literal may capture variables or have escapes.
         let path = "some/path";
         assert_eq!(crate::message!("{path}").to_string(), "some/path");
         assert_eq!(crate::message!("{{}}").to_string(), "{}");
+        assert_eq!(crate::message!("a }} b").to_string(), "a } b");
+        assert_eq!(
+            crate::message!("an escaped {{literal}} longer than 24 bytes")
+                .message
+                .as_static_str(),
+            Some("an escaped {literal} longer than 24 bytes")
+        );
 
         // A long string literal is borrowed, a short one is inlined, neither allocates.
         let msg = crate::message!("a string literal longer than 24 bytes");
