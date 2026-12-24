@@ -292,17 +292,8 @@ impl fmt::Display for DisplayChain<'_> {
 /// [`AsyncRead`](https://docs.rs/tokio/latest/tokio/io/trait.AsyncRead.html)
 /// adapter, so that [`from_io`] can recover the whole tree.
 ///
-/// Its clone recovers it from an error that only lends out the [`io::Error`].
-#[derive(Clone)]
+/// Look for it with [`downcast_into_exn`] in an error that has the [`io::Error`].
 pub struct IoCarrier(Arc<Error>);
-
-impl IoCarrier {
-    /// The whole tree if this is the last clone, else only its text.
-    #[track_caller]
-    pub fn into_exn(self) -> Error {
-        Arc::try_unwrap(self.0).unwrap_or_else(|err| Exn::from(Self(err)))
-    }
-}
 
 impl fmt::Debug for IoCarrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -441,7 +432,7 @@ impl StdError for IoSource {}
 #[track_caller]
 pub fn from_io(err: io::Error) -> Error {
     let err = match err.downcast::<IoCarrier>() {
-        Ok(carrier) => return carrier.into_exn(),
+        Ok(IoCarrier(err)) => return unwrap_carried(err),
         Err(err) => err,
     };
     if err.raw_os_error().is_some() {
@@ -471,6 +462,30 @@ fn io_sources(err: &dyn StdError) -> Option<Error> {
         Some(child) => child.raise(text).into(),
         None => Exn::from(text),
     })
+}
+
+/// Recover the [`Error`] wrapped by [`into_io`] from an `err` that only lends out
+/// the errors it has, or return `err` if `downcast` doesn't find one.
+///
+/// `downcast` is e.g. the `downcast_any_ref` of an error of gix.
+#[track_caller]
+pub fn downcast_into_exn<E>(
+    err: E,
+    downcast: impl FnOnce(&E) -> Option<&IoCarrier>,
+) -> Result<Error, E> {
+    let Some(IoCarrier(carried)) = downcast(&err) else {
+        return Err(err);
+    };
+    let carried = Arc::clone(carried);
+    // It has the only other reference.
+    drop(err);
+    Ok(unwrap_carried(carried))
+}
+
+/// Only the text of `err` is left if something else still refers to it.
+#[track_caller]
+fn unwrap_carried(err: Arc<Error>) -> Error {
+    Arc::try_unwrap(err).unwrap_or_else(|err| Exn::from(IoCarrier(err)))
 }
 
 /// [`into_io`] as a method.
@@ -604,6 +619,15 @@ mod tests {
         assert_eq!(io_err.to_string(), "context");
         assert_eq!(from_io(io_err).display_chain().to_string(), "context: gone");
         assert_eq!(into_io(Kind.raise()).kind(), io::ErrorKind::Other);
+
+        // From an error that only lends out what it has.
+        fn downcast(err: &io::Error) -> Option<&IoCarrier> {
+            err.get_ref()?.downcast_ref()
+        }
+        let io_err = into_io(Error::from(Kind.raise().raise(Message::new("context"))));
+        let err = downcast_into_exn(io_err, downcast).unwrap();
+        assert!(err.contains::<Kind>());
+        assert!(downcast_into_exn(io::Error::other("a"), downcast).is_err());
 
         // Sources of a held `io::Error` are its children, as with `Exn::new`.
         let nested = io::Error::other(Wrapper(Kind));

@@ -37,9 +37,9 @@ mod client_builder;
 pub use client_builder::ClientBuilder;
 
 #[cfg(feature = "git")]
-mod git_client;
+mod git;
 #[cfg(feature = "git")]
-pub use git_client::from_git;
+pub use git::{Git, GitRepository};
 
 mod mirror;
 use mirror::Mirrors;

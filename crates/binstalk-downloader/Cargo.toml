@@ -141,7 +141,7 @@ cross-lang-fat-lto = ["zstd/fat-lto"]
 
 json = ["serde", "serde_json"]
 
-# Implement `simple_git::HttpClient` for `remote::Client`.
+# `remote::Client::git`
 git = ["dep:simple-git"]
 
 # A local HTTP server for the tests of this crate and the ones using it, in

@@ -8,10 +8,10 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::{Client, from_git, parse_url};
+use binstalk_downloader::remote::{Client, Git, GitRepository, parse_url};
 use binstalk_types::{
     TempDir,
-    errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
+    errors::{FrameExt, OptionExt, Result, ResultExt, bail},
 };
 use compact_str::{CompactString, ToCompactString};
 use fs_lock::FileLock;
@@ -20,8 +20,7 @@ use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
-use simple_git::{GitCancellationToken, GitUrl, Repository, RepositoryBuilder};
-use tokio::task::spawn_blocking;
+use simple_git::{GitUrl, Repository};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
@@ -47,28 +46,22 @@ enum IndexDir {
 #[derive(Debug)]
 struct GitIndex {
     dir: IndexDir,
-    repo: Repository,
+    repo: GitRepository,
     config: RegistryConfig,
 }
 
 /// Where a git index is fetched from, and how.
 struct Remote {
     url: GitUrl,
-    /// Opens and creates clones of it, with the client to fetch with.
-    builder: RepositoryBuilder,
-    cancellation_token: GitCancellationToken,
+    git: Git,
 }
 
 impl Remote {
     /// WARNING: This is a blocking operation.
-    fn fetch_head(&self, repo: &Repository, shallow: bool) -> Result<bool> {
-        repo.fetch_head(
-            self.url.clone(),
-            shallow,
-            Some(self.cancellation_token.clone()),
-        )
-        .map_err(from_git)
-        .or_raise_simple_msg("Failed to fetch git repository")
+    fn fetch_head(&self, repo: &GitRepository, shallow: bool) -> Result<bool> {
+        self.git
+            .fetch_head(repo, self.url.clone(), shallow)
+            .or_raise_simple_msg("Failed to fetch git repository")
     }
 }
 
@@ -77,7 +70,7 @@ impl GitIndex {
     ///
     /// WARNING: This is a blocking operation.
     fn new(remote: &Remote, cargo_url: Option<&Url>, cargo_home: Option<&Path>) -> Result<Self> {
-        if let Some(repo) = cargo_url.and_then(open_local) {
+        if let Some(repo) = cargo_url.and_then(|url| open_local(&remote.git, url)) {
             return Self::with_repo(&remote.url, IndexDir::Local, repo);
         }
 
@@ -114,12 +107,11 @@ impl GitIndex {
     }
 
     /// WARNING: This is a blocking operation.
-    fn with_repo(url: &GitUrl, dir: IndexDir, repo: Repository) -> Result<Self> {
+    fn with_repo(url: &GitUrl, dir: IndexDir, repo: GitRepository) -> Result<Self> {
         let config: RegistryConfig = {
             let _lock = dir.lock()?;
             let config = repo
                 .get_entry_data_by_ref_and_path(dir.reference(), "config.json")
-                .map_err(from_git)
                 .or_raise_simple_msg("Failed to read git index")?
                 .ok_or_raise_msg(format_args!("config.json not found in repository `{url}`"))?;
 
@@ -154,14 +146,13 @@ impl IndexDir {
 /// machine, so there is nothing to clone or cache.
 ///
 /// WARNING: This is a blocking operation.
-fn open_local(url: &Url) -> Option<Repository> {
+fn open_local(git: &Git, url: &Url) -> Option<GitRepository> {
     if url.scheme() != "file" {
         return None;
     }
     let path = url.to_file_path().ok()?;
 
-    Repository::open(&path)
-        .map_err(from_git)
+    git.open(&path)
         .inspect_err(|err| {
             debug!(
                 "Cannot read git index {url} in place from {}: {}, cloning it instead",
@@ -173,12 +164,11 @@ fn open_local(url: &Url) -> Option<Repository> {
 }
 
 /// WARNING: This is a blocking operation.
-fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, Repository)> {
+fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
     let tempdir = TempDir::new()?;
     let repo = remote
-        .builder
+        .git
         .init(tempdir.path())
-        .map_err(from_git)
         .or_raise_simple_msg("Failed to shallow clone git repository")?;
     remote.fetch_head(&repo, true)?;
 
@@ -201,7 +191,7 @@ fn open_cargo_clone(
     remote: &Remote,
     cargo_url: Option<&Url>,
     cargo_home: &Path,
-) -> Result<Option<Repository>> {
+) -> Result<Option<GitRepository>> {
     let url = &remote.url;
     let Some(name) = cargo_url.and_then(|cargo_url| cargo_index_dir_name(cargo_url.clone())) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
@@ -254,9 +244,8 @@ fn open_cargo_clone(
     // This closes the repository, Windows can't rename a directory with open
     // files.
     let cloned = remote
-        .builder
+        .git
         .init(&new)
-        .map_err(from_git)
         .or_raise_simple_msg("Failed to shallow clone git repository")
         .and_then(|repo| remote.fetch_head(&repo, true));
     if let Err(err) = cloned {
@@ -269,15 +258,15 @@ fn open_cargo_clone(
     }
     fs::rename(&new, &shallow)?;
 
-    Repository::open(&shallow).map(Some).map_err(from_git)
+    remote.git.open(&shallow).map(Some)
 }
 
 /// Fetch into an existing clone, keeping it shallow or full like cargo does.
 ///
 /// WARNING: This is a blocking operation.
-fn fetch_existing(remote: &Remote, path: &Path) -> Result<Repository> {
-    let repo = remote.builder.open(path).map_err(from_git)?;
-    let shallow = repo.is_shallow().map_err(from_git)?;
+fn fetch_existing(remote: &Remote, path: &Path) -> Result<GitRepository> {
+    let repo = remote.git.open(path)?;
+    let shallow = repo.is_shallow()?;
     if remote.fetch_head(&repo, shallow)? {
         maybe_gc(&repo);
     }
@@ -288,7 +277,7 @@ fn fetch_existing(remote: &Remote, path: &Path) -> Result<Repository> {
 /// Run `git gc --auto` after a fetch, as cargo does, so that packs do not
 /// pile up. If git is not installed this does nothing, and
 /// [`has_too_much_garbage`] bounds the size of shallow clones instead.
-fn maybe_gc(repo: &Repository) {
+fn maybe_gc(repo: &GitRepository) {
     let git_dir = repo.git_dir();
     match Command::new("git")
         .args(["gc", "--auto", "--quiet"])
@@ -498,7 +487,7 @@ impl GitRegistry {
 
     /// WARNING: This is a blocking operation.
     fn find_crate_matched_ver(
-        repo: &Repository,
+        repo: &GitRepository,
         reference: &str,
         crate_name: &str,
         (c1, c2): &(CompactString, Option<CompactString>),
@@ -514,7 +503,6 @@ impl GitRegistry {
         path.push(&*crate_name.to_lowercase());
         let crate_versions = repo
             .get_entry_data_by_ref_and_path(reference, path)
-            .map_err(from_git)
             .or_raise_simple_msg("Failed to read git index")?
             .ok_or_raise_else(|| not_found(crate_name))?;
 
@@ -546,48 +534,39 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
-        let builder = Repository::builder().http_client(Arc::new(client.clone()));
+        let (matched_version, dl_url, auth_required) = client
+            .git(move |git| {
+                let GitIndex { dir, repo, config } = this.0.git_index.get_or_try_init(|| {
+                    GitIndex::new(
+                        &Remote {
+                            url: this.0.url.clone(),
+                            git,
+                        },
+                        this.0.cargo_url.as_ref(),
+                        this.0.cargo_home.as_deref(),
+                    )
+                })?;
+                let _lock = dir.lock()?;
 
-        let cancellation_token = GitCancellationToken::default();
-        // Cancel git operation if the future is cancelled (dropped).
-        let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+                let matched_version = Self::find_crate_matched_ver(
+                    repo,
+                    dir.reference(),
+                    &crate_name,
+                    &crate_prefix,
+                    &version_req,
+                    cutoff,
+                )?;
 
-        let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
-            let GitIndex { dir, repo, config } = this.0.git_index.get_or_try_init(|| {
-                GitIndex::new(
-                    &Remote {
-                        url: this.0.url.clone(),
-                        builder,
-                        cancellation_token,
-                    },
-                    this.0.cargo_url.as_ref(),
-                    this.0.cargo_home.as_deref(),
-                )
-            })?;
-            let _lock = dir.lock()?;
+                let url = parse_url(&render_dl_template(
+                    &config.dl,
+                    &crate_name,
+                    &crate_prefix,
+                    &matched_version,
+                )?)?;
 
-            let matched_version = Self::find_crate_matched_ver(
-                repo,
-                dir.reference(),
-                &crate_name,
-                &crate_prefix,
-                &version_req,
-                cutoff,
-            )?;
-
-            let url = parse_url(&render_dl_template(
-                &config.dl,
-                &crate_name,
-                &crate_prefix,
-                &matched_version,
-            )?)?;
-
-            Ok::<_, Exn>((matched_version, url, config.auth_required))
-        })
-        .await??;
-
-        // Git operation done, disarm it
-        cancel_on_drop.disarm();
+                Ok((matched_version, url, config.auth_required))
+            })
+            .await?;
 
         let auth = if auth_required {
             let Some(auth) = auth else {
@@ -618,14 +597,15 @@ mod tests {
         test_server::{TestServer, empty_response},
     };
 
+    use tokio::task::spawn_blocking;
+
     use super::*;
 
     /// A local upstream, which needs no HTTP client.
     fn local_remote(url: GitUrl) -> Remote {
         Remote {
             url,
-            builder: Repository::builder(),
-            cancellation_token: GitCancellationToken::default(),
+            git: Git::default(),
         }
     }
 

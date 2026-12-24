@@ -378,41 +378,29 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                use crate::helpers::{
-                    git::{GitCancellationToken, Repository as GitRepository},
-                    remote::from_git,
-                };
+                let (ret, commit_hash) = client
+                    .git({
+                        let git_url = git_url.clone();
+                        let reference = reference.clone();
+                        let name = name.clone();
+                        move |git| {
+                            let dir = binstalk_types::TempDir::new().or_raise_io()?;
+                            let repo = git
+                                .shallow_clone_reference(
+                                    git_url,
+                                    dir.as_ref(),
+                                    reference.as_borrowed(),
+                                )
+                                .or_raise_err(Exit::Git)?;
 
-                let cancellation_token = GitCancellationToken::default();
-                // Cancel git operation if the future is cancelled (dropped).
-                let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
-
-                let (ret, commit_hash) = spawn_blocking({
-                    let git_url = git_url.clone();
-                    let reference = reference.clone();
-                    let name = name.clone();
-                    move || {
-                        let dir = binstalk_types::TempDir::new().or_raise_io()?;
-                        let repo = GitRepository::builder()
-                            .http_client(Arc::new(client))
-                            .cancellation_token(cancellation_token)
-                            .shallow_clone_reference(git_url, dir.as_ref(), reference.as_borrowed())
-                            .map_err(from_git)
-                            .or_raise_err(Exit::Git)?;
-
-                        Ok((
-                            load_manifest_from_workspace(dir.as_ref(), &name)
-                                .or_raise_err(Exit::LoadManifestFromWorkspace)?,
-                            repo.get_head_commit_hash()
-                                .map_err(from_git)
-                                .or_raise_err(Exit::Git)?,
-                        ))
-                    }
-                })
-                .await?;
-
-                // Git operation done, disarm it
-                cancel_on_drop.disarm();
+                            Ok((
+                                load_manifest_from_workspace(dir.as_ref(), &name)
+                                    .or_raise_err(Exit::LoadManifestFromWorkspace)?,
+                                repo.get_head_commit_hash().or_raise_err(Exit::Git)?,
+                            ))
+                        }
+                    })
+                    .await?;
 
                 (
                     ret,
