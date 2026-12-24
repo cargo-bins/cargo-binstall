@@ -211,23 +211,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
-name = "astral-tokio-tar"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "821ed36daf7c40d00a7b62759f9833fb279fb7c87dd989ec0a4d626dcd8d1dca"
-dependencies = [
- "futures-core",
- "libc",
- "portable-atomic",
- "rustc-hash",
- "rustix",
- "tokio",
- "tokio-stream",
- "xattr",
- "zerocopy 0.8.66",
-]
-
-[[package]]
 name = "astral_async_zip"
 version = "0.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -421,7 +404,6 @@ dependencies = [
 name = "binstalk-downloader"
 version = "0.17.0"
 dependencies = [
- "astral-tokio-tar",
  "astral_async_zip",
  "async-compression",
  "async-trait",
@@ -448,6 +430,8 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "tar",
+ "tar-framing",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -456,6 +440,7 @@ dependencies = [
  "tracing",
  "url",
  "windows-sys 0.101.0",
+ "winnow",
  "zeroize",
  "zip",
  "zstd",
@@ -808,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-binstall"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "atomic-file-install",
  "binstalk",
@@ -6745,6 +6730,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
+name = "tar-framing"
+version = "0.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "757e71f3fdfec8b8e40d4ee7c179b22dbfacc6eb1a5b5b2f618613457e105dac"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6950,17 +6956,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-stream"
-version = "0.1.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
-dependencies = [
- "futures-core",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6968,6 +6963,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "futures-util",
  "libc",

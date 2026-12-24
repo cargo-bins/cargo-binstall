@@ -11,11 +11,10 @@ use compact_str::CompactString;
 use crate::FetchContext;
 use binstalk_types::errors::Result;
 
-/// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
-/// extracted, maybe for other crates in the same package too.
+/// A package that a [`Found`](crate::Found) extracted, maybe for other crates
+/// in the same package too.
 #[derive(Debug)]
 pub struct Extracted {
-    dir: PathBuf,
     files: ExtractedFiles,
 }
 
@@ -28,11 +27,14 @@ impl Extracted {
     /// cancelled one. One that extracted is removed with the install's temp
     /// dir, or, file by file, once its [`ExtractedFiles`] is dropped, unless
     /// `extract` keeps them as well.
-    pub(crate) async fn extract_to(
+    pub(crate) async fn extract_to<F>(
         context: &FetchContext,
         dst: &Path,
-        extract: impl AsyncFnOnce(&Path) -> Result<ExtractedFiles>,
-    ) -> Result<Self> {
+        extract: impl FnOnce(PathBuf) -> F,
+    ) -> Result<Self>
+    where
+        F: Future<Output = Result<ExtractedFiles>>,
+    {
         let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             panic!("{} is not a file name in a directory", dst.display());
         };
@@ -48,17 +50,11 @@ impl Extracted {
             },
             None => TempDir::with_prefix_in(name, parent),
         }?;
-        let dir = temp_dir.path().join(name);
-        let res = extract(&dir).await;
+        let res = extract(temp_dir.path().join(name)).await;
         if res.is_ok() || context.keep_extracted {
             temp_dir.keep();
         }
-        res.map(|files| Self { dir, files })
-    }
-
-    /// Where it was extracted to.
-    pub fn dir(&self) -> &Path {
-        &self.dir
+        res.map(|files| Self { files })
     }
 
     pub fn files(&self) -> &ExtractedFiles {
@@ -66,8 +62,7 @@ impl Extracted {
     }
 }
 
-/// A package that [`Found::fetch_and_extract`](crate::Found::fetch_and_extract)
-/// fetched.
+/// A package that a [`Found`](crate::Found) fetched.
 #[derive(Debug)]
 pub struct Fetched {
     /// The binary it is the package of, when each binary is in its own

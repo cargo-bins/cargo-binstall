@@ -8,11 +8,7 @@
 //! do recover from keep their own type and are looked up with
 //! [`FrameExt::find`].
 
-use std::{
-    error::Error as StdError,
-    fmt, io,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use std::{error::Error as StdError, fmt, io, sync::Arc};
 
 use compact_str::{CompactString, ToCompactString};
 
@@ -175,34 +171,19 @@ impl fmt::Display for Message {
 
 impl StdError for Message {}
 
-#[doc(hidden)]
-pub const fn __has_brace(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Create a [`Message`] with the syntax of [`format!`].
 #[macro_export]
 macro_rules! message {
-    // A literal without `{` has nothing to format, so the `Message` is built
-    // at compile time. With `{` it may capture variables, e.g. `"{path}"`.
-    ($msg:literal $(,)?) => {{
-        if const { $crate::errors::__has_brace($msg) } {
-            $crate::errors::Message::from_args(::std::format_args!($msg))
-        } else {
-            const { $crate::errors::Message::from_static($msg) }
+    ($($arg:tt)*) => {{
+        match ::std::format_args!($($arg)*) {
+            // `Some` of the unescaped text for a literal without arguments, e.g.
+            // `"{{}}"`. The optimizer usually resolves this branch at compile time.
+            args => match args.as_str() {
+                Some(msg) => $crate::errors::Message::from_static(msg),
+                None => $crate::errors::Message::from_args(args),
+            },
         }
     }};
-    ($($arg:tt)*) => {
-        $crate::errors::Message::from_args(::std::format_args!($($arg)*))
-    };
 }
 
 /// Walk the tree of an error, implemented for [`Frame`] and [`Exn`].
@@ -328,10 +309,11 @@ where
         Ok(err) => err,
         Err(err) => {
             let err = Error::from(err);
-            if let Some(slot) = err.downcast_ref::<IoSlot>()
-                && let Some(io_err) = slot.lock().take()
-            {
-                return io_err;
+            if let Some(io_err) = err.downcast_ref::<Arc<io::Error>>().cloned() {
+                // It has the only other reference, if it is from `from_io`.
+                drop(err);
+                return Arc::try_unwrap(io_err)
+                    .unwrap_or_else(|io_err| io::Error::new(io_err.kind(), io_err));
             }
             if err.frame().children().is_empty()
                 && let Some(io_err) = err.downcast_ref::<io::Error>().and_then(rebuild_io)
@@ -364,11 +346,8 @@ fn io_kind(mut frame: &Frame) -> io::ErrorKind {
         if let Some(err) = err.downcast_ref::<io::Error>() {
             break err.kind();
         }
-        if let Some(kind) = err
-            .downcast_ref::<IoSlot>()
-            .and_then(|slot| Some(slot.lock().as_ref()?.kind()))
-        {
-            break kind;
+        if let Some(err) = err.downcast_ref::<Arc<io::Error>>() {
+            break err.kind();
         }
         match frame.children() {
             [child] => frame = child,
@@ -377,56 +356,12 @@ fn io_kind(mut frame: &Frame) -> io::ErrorKind {
     }
 }
 
-/// Holds an [`io::Error`] that is not an OS error, which can't be rebuilt from
-/// its parts, for [`into_io`] to take it back.
-///
-/// Unlike an [`io::Error`] frame, it is not found by [`FrameExt::find`].
-struct IoSlot(Mutex<Option<io::Error>>);
-
-impl IoSlot {
-    fn lock(&self) -> MutexGuard<'_, Option<io::Error>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl fmt::Debug for IoSlot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &*self.lock() {
-            Some(err) => fmt::Debug::fmt(err, f),
-            None => Ok(()),
-        }
-    }
-}
-
-impl fmt::Display for IoSlot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &*self.lock() {
-            Some(err) => fmt::Display::fmt(err, f),
-            None => Ok(()),
-        }
-    }
-}
-
-/// Its sources are children of its frame, as [`Exn::new`] makes them.
-impl StdError for IoSlot {}
-
-/// A source of an [`io::Error`] held by an [`IoSlot`], as text like
-/// [`Exn::new`] keeps sources.
-#[derive(Debug)]
-struct IoSource(String);
-
-impl fmt::Display for IoSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl StdError for IoSource {}
-
 /// Recover the [`Error`] wrapped by [`into_io`], or wrap `err` itself, so
 /// that [`into_io`] gives it back as it is.
 ///
-/// An OS error stays an [`io::Error`] frame, found by [`FrameExt::find`].
+/// An OS error stays an [`io::Error`] frame, found by [`FrameExt::find`]. Any
+/// other can't be rebuilt from its parts, so it is held in an [`Arc`] for
+/// [`into_io`] to take it back, since a frame only lends out its error.
 #[track_caller]
 pub fn from_io(err: io::Error) -> Error {
     let err = match err.downcast::<IoCarrier>() {
@@ -437,29 +372,7 @@ pub fn from_io(err: io::Error) -> Error {
         return Exn::from(err);
     }
 
-    let sources = io_sources(&err);
-    let slot = IoSlot(Mutex::new(Some(err)));
-    match sources {
-        Some(child) => child.raise(slot).into(),
-        None => Exn::from(slot),
-    }
-}
-
-/// The sources of `err` as a chain of [`IoSource`] frames, for the children of
-/// an [`IoSlot`].
-///
-/// [`Exn::new`] turns the [`source()`](StdError::source) chain of an error
-/// into its children. An [`IoSlot`] has no `source()`, as it can't lend out
-/// the [`io::Error`] behind its lock, so the children are built here the same
-/// way, and the causes are still printed.
-#[track_caller]
-fn io_sources(err: &dyn StdError) -> Option<Error> {
-    let source = err.source()?;
-    let text = IoSource(source.to_string());
-    Some(match io_sources(source) {
-        Some(child) => child.raise(text).into(),
-        None => Exn::from(text),
-    })
+    Exn::from(Arc::new(err))
 }
 
 /// [`into_io`] as a method.
@@ -594,7 +507,7 @@ mod tests {
         assert_eq!(from_io(io_err).display_chain().to_string(), "context: gone");
         assert_eq!(into_io(Kind.raise()).kind(), io::ErrorKind::Other);
 
-        // Sources of a held `io::Error` are its children, as with `Exn::new`.
+        // The sources of a held `io::Error` are its children too.
         let nested = io::Error::other(Wrapper(Kind));
         assert_eq!(
             from_io(nested).display_chain().to_string(),
@@ -603,10 +516,17 @@ mod tests {
                 .to_string()
         );
 
-        // A literal with `{` may capture variables.
+        // A literal may capture variables or have escapes.
         let path = "some/path";
         assert_eq!(crate::message!("{path}").to_string(), "some/path");
         assert_eq!(crate::message!("{{}}").to_string(), "{}");
+        assert_eq!(crate::message!("a }} b").to_string(), "a } b");
+        assert_eq!(
+            crate::message!("an escaped {{literal}} longer than 24 bytes")
+                .message
+                .as_static_str(),
+            Some("an escaped {literal} longer than 24 bytes")
+        );
 
         // A long string literal is borrowed, a short one is inlined, neither allocates.
         let msg = crate::message!("a string literal longer than 24 bytes");

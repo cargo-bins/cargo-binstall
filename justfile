@@ -113,9 +113,10 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 #   C dependencies.
 # - windows, as lld-link (rust-lld -flavor link). clang-cl compiles the C
 #   dependencies instead of cl.exe, and the MSVC libraries are the same as
-#   link.exe's.
+#   link.exe's (on Linux, .github/scripts/windows-sdk.sh downloads them).
 # - macos, as ld64.lld, through .github/scripts/macos-linker.sh. cc still drives
-#   the link (SDK, libSystem) and compiles the C dependencies.
+#   the link (SDK, libSystem) and compiles the C dependencies. On Linux that is
+#   clang, with SDKROOT set to what .github/scripts/macos-sdk.sh writes.
 # The binaries get smaller, mostly from:
 # - rust-lld optimising rustc's fat-LTO bitcode once more
 #   (`-C linker-plugin-lto`)
@@ -125,7 +126,7 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - on Linux, lld's `-O2` (string tail merging)
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
-# Gnu needs clang and Windows clang-cl on the build host.
+# Gnu needs clang and Windows clang-cl (18 is too old) on the build host.
 glibc-sysroot-build := if glibc-sysroot == "" { ""
     } else if (cargo-profile / target-libc) != "release/gnu" { ""
     } else if no-unwind-tables == "" {
@@ -181,19 +182,29 @@ cflags-thumb := if thumb == "" { ""
     } else if use-cargo-zigbuild != "" { " -Xclang -target-feature -Xclang +thumb-mode"
     } else { " -mthumb" }
 # With rust-lld (see lld-build), C is compiled to bitcode (`-flto`, see
-# linker-plugin-lto), except on aarch64 macOS: Apple's clang marks every C
+# linker-plugin-lto), except for aarch64 on a Mac: Apple's clang marks every C
 # function there to probe the stack by calling `___chkstk_darwin` (in large
 # frames), which LLVM's arm64 backend can't do, so rust-lld's LTO aborts
 # ("Unsupported stack probing method").
 cflags-lld := if glibc-sysroot-build != "" { " -flto --sysroot=" + glibc-sysroot
     } else if musl-lld-build != "" { " -flto"
-    } else if (macos-lld-build / target-arch) == "true/arm64" { " -fno-lto"
+    } else if (macos-lld-build / target-arch / os()) == "true/arm64/macos" { " -fno-lto"
     } else if macos-lld-build != "" { " -flto"
     } else { "" }
+# On x86_64, aws-lc has two copies of its assembly for curve25519 (with and
+# without BMI2/ADX, picked at run time), each with the same big tables of
+# precomputed points, which don't compress. This define, which aws-lc's own
+# build sets for old assemblers, leaves both out. curve25519 then uses the
+# portable C code, as it always does on Windows. SHA-3 (used by ML-KEM) falls
+# back to C too, and RSA to its plain assembly. All of that is slower, but a TLS
+# handshake needs only a few of these operations.
+# It is an internal switch of aws-lc: check it again when aws-lc is upgraded.
+cflags-aws-lc := if target-arch == "x64" { " -DMY_ASSEMBLER_IS_TOO_OLD_FOR_ADX_AVX2" } else { "" }
 cflags := if windows-lld-build != "" { "-flto"
-    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld }
+    } else { "-fno-asynchronous-unwind-tables -fno-unwind-tables" + cflags-thumb + cflags-lld + cflags-aws-lc }
 cc := if glibc-sysroot-build != "" { "clang"
     } else if windows-lld-build != "" { "clang-cl"
+    } else if (macos-lld-build / os()) == "true/linux" { "clang"
     } else { "" }
 cargo-env := if release-buildstd == "" { "" } else {
     "env RUSTC_BOOTSTRAP=1 " + (if (no-unwind-tables + windows-lld-build) == "" { "" } else {
@@ -296,14 +307,21 @@ llvm-size-opts := llvm-codegen-size-opts + " " + min-jump-table-entries + "=6"
 # compiles the C dependencies, see linker-plugin-lto). Windows runs it as lld-link, which takes only
 # the `-mllvm` knobs below (rustc already passes `/OPT:REF,ICF`). macOS runs
 # it as ld64.lld under cc, through .github/scripts/macos-linker.sh (see
-# there), with ICF and the `-mllvm` knobs.
+# there), with macos-lld-args and the `-mllvm` knobs.
 #
 # The `-mllvm` knobs apply to rust-lld's LTO: the codegen options of
 # llvm-size-opts (above), a lower inline call penalty, which makes
 # rust-lld's LTO smaller (unlike rustc's own), and less loop alignment.
 # The rest was tuned per architecture on its musl build (macOS and Windows
-# x86_64 use the x86_64 set):
+# x86_64 use the x86_64 set), and again on aarch64 macOS, which differs from
+# the other aarch64 builds in the first two:
 # - inline-threshold: how much the inliner may grow the code
+# - aarch64-code-layout-opt-enable=fcmp-fcsel: on Apple's CPUs, LLVM aligns
+#   `cmp` + `csel` pairs in functions not optimised for size (zlib-rs) to 64
+#   bytes, so that they fuse. A Mach-O object has one alignment for all of its
+#   code, so ld64.lld then also pads other functions (74 KB). Listing only the
+#   floating-point pairs, which the default apple-m1 doesn't fuse, turns it
+#   off.
 # - min-jump-table-entries: see llvm-size-opts
 # - jump-threading-threshold=10: duplicate fewer blocks to thread jumps
 # - enable-global-merge-func: turn functions that differ only in constants
@@ -323,7 +341,8 @@ llvm-size-opts := llvm-codegen-size-opts + " " + min-jump-table-entries + "=6"
 #   opt-level z either. In rust-lld's LTO for x86_64 macOS it produced
 #   invalid IR with a higher inline threshold (LLVM 23), failing the link.
 lld-mllvm := llvm-codegen-size-opts + " -inline-call-penalty=10 -align-loops=1" + (if target =~ "^aarch64" {
-    " -inline-threshold=10 " + min-jump-table-entries + "=6 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
+    (if target-os == "macos" { " -inline-threshold=15 -aarch64-code-layout-opt-enable=fcmp-fcsel " } else { " -inline-threshold=10 " })
+        + min-jump-table-entries + "=6 -jump-threading-threshold=10 -enable-global-merge-func -enable-misched=false"
 } else if target =~ "^x86_64" {
     " -inline-threshold=15 " + min-jump-table-entries + "=13 -jump-threading-threshold=10 -enable-global-merge-func -x86-br-merging-base-cost=0 -vectorize-slp=false"
 } else if target =~ "^riscv" {
@@ -345,7 +364,19 @@ lld-mattr := if (musl-lld-build / target) =~ "^true/riscv64gc-" { " -plugin-opt=
 # objects. Fixed in LLD 24 (llvm/llvm-project#249038): re-enable ICF there
 # once rustup's rust-lld has it.
 lld-icf := if target =~ "^(arm|thumb|i[3-6]86)" { "" } else { "--icf=safe " }
-lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+# Put similar functions and constants next to each other. The binary keeps its
+# size, but the packages compress better: gzip and zip only find repetitions
+# within 32 KiB. The first start after a reboot reads a bit more of the file.
+# Needs LLD 23.
+lld-sort := "--bp-compression-sort-section=.text* --bp-compression-sort-section=.rodata*"
+lld-args := lld-icf + "-O2 " + lld-sort + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+# What ld64.lld gets besides the knobs:
+# - --bp-compression-sort-section: the same as lld-sort. Not for __DATA_CONST,
+#   which gets bigger.
+# - -no_function_starts: leave out the table of function addresses. Only
+#   debuggers and profilers use it, to tell functions apart and to unwind,
+#   and with the `.full` package's debug info they don't need it.
+macos-lld-args := "--icf=safe --bp-compression-sort-section=__TEXT__* -no_function_starts"
 rust-lld := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
         + (if glibc-relr != "" { " -C link-arg=-Wl,-z,pack-relative-relocs" } else { "" })
@@ -353,7 +384,7 @@ rust-lld := if glibc-sysroot-build != "" {
 } else if musl-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes" + replace_regex(" " + lld-args, " ", " -C link-arg=")
 } else if macos-lld-build != "" {
-    " -C linker=" + justfile_directory() / ".github/scripts/macos-linker.sh" + " -C link-arg=-Wl,--icf=safe" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
+    " -C linker=" + justfile_directory() / ".github/scripts/macos-linker.sh" + replace_regex(" " + macos-lld-args, " -", " -C link-arg=-Wl,-") + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-Wl,-mllvm,-")
 } else if windows-lld-build != "" {
     " -C linker=rust-lld -C linker-flavor=lld-link" + replace_regex(" " + lld-mllvm, " -", " -C link-arg=-mllvm:-")
 } else { "" }
@@ -439,7 +470,8 @@ check: print-env
 
 get-output file outdir=".":
     test -d "{{outdir}}" || mkdir -p {{outdir}}
-    cp -r {{ output-folder / file }} {{outdir}}/{{ file_name(file) }}
+    # -L: a .dSYM is a symlink.
+    cp -RL {{ output-folder / file }} {{outdir}}/{{ file_name(file) }}
     -ls -l {{outdir}}/{{ file_name(file) }}
 
 get-binary outdir=".": (get-output output-filename outdir)
@@ -485,6 +517,7 @@ e2e-test-http-faults: (e2e-test "http-faults")
 e2e-test-target-arch: (e2e-test "target-arch")
 e2e-test-pkg-url-hint: (e2e-test "pkg-url-hint")
 e2e-test-manifest-lock: (e2e-test "manifest-lock")
+e2e-test-dry-run: (e2e-test "dry-run")
 e2e-test-shared-package: (e2e-test "shared-package")
 e2e-test-multicall-bins: (e2e-test "multicall-bins")
 e2e-test-candidate-repos: (e2e-test "candidate-repos")
@@ -519,7 +552,7 @@ e2e-test-host-compat: (e2e-test "host-compat")
 e2e-test-host-compat:
 
 [parallel]
-e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-github-attestations e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-shared-package e2e-test-multicall-bins e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
+e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-github-attestations e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-dry-run e2e-test-shared-package e2e-test-multicall-bins e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
 
 unit-tests: print-env
     cargo test --no-run --target {{target}}
@@ -532,7 +565,7 @@ clippy: print-env
     {{cargo-bin}} clippy --no-deps -- -D clippy::all
 
 doc: print-env
-    cargo doc --no-deps --workspace
+    {{cargo-bin}} doc --no-deps --workspace
 
 fmt: print-env
     cargo fmt --all -- --check
@@ -580,7 +613,6 @@ package-dir:
 # strip the binary and point it at that file with a `.gnu_debuglink`, which
 # gdb and lldb look up in the binary's directory. llvm-objcopy from rustup
 # handles every target we cross-compile to, unlike the host's binutils.
-[linux]
 split-debuginfo bin:
     #!/usr/bin/env bash
     set -euxo pipefail
@@ -594,14 +626,16 @@ split-debuginfo bin:
 
 # The package recipes expect JUST_FOR_RELEASE, which is what produces the
 # debug files (see cargo-debuginfo).
-[macos]
 package-prepare: build package-dir
+    just package-prepare-{{target-os}}
+
+package-prepare-macos:
     just get-binary packages/prep
     just get-output cargo-binstall.dSYM packages/prep
     # The dSYM must hold the Rust code's line tables, not only the C
     # dependencies' (dsymutil succeeds either way, e.g. if it can't find
     # ld64.lld's LTO objects; see .github/scripts/macos-linker.sh).
-    dwarfdump --debug-line packages/prep/cargo-binstall.dSYM | grep '\.rs"' >/dev/null
+    {{dwarfdump}} --debug-line packages/prep/cargo-binstall.dSYM | grep '\.rs"' >/dev/null
 
     just get-output detect-wasi{{output-ext}} packages/prep
     just get-output detect-wasi.dSYM packages/prep
@@ -609,8 +643,7 @@ package-prepare: build package-dir
     just get-output detect-targets{{output-ext}} packages/prep
     just get-output detect-targets.dSYM packages/prep
 
-[linux]
-package-prepare: build package-dir
+package-prepare-linux:
     just get-binary packages/prep
     just split-debuginfo packages/prep/cargo-binstall
 
@@ -623,8 +656,7 @@ package-prepare: build package-dir
 # underscored pdb name needs to remain for debuggers to find the file properly
 # (cargo uplifts it under that name; since the build-dir layout v2 of cargo
 # 1.100 the deps folder is no longer next to the output folder)
-[windows]
-package-prepare: build package-dir
+package-prepare-windows:
     just get-binary packages/prep
     just get-output cargo_binstall.pdb packages/prep
 
@@ -659,21 +691,21 @@ lipo-prepare: package-dir
 # (`pigz -11`) for the .tgz and 7-Zip's deflate (`7z a -mx9`, as on Windows)
 # for the macOS zips. Both are still plain gzip/zip that every tool reads.
 # The .full packages, which carry the large debug files, keep -9. Locally,
-# this needs pigz on Linux and p7zip's `7z` on macOS (`brew install p7zip`).
-[linux]
+# this needs pigz for Linux and p7zip's `7z` for macOS (`brew install p7zip`).
 package: package-prepare
+    just package-{{target-os}}
+
+package-linux:
     cd packages/prep && tar cv {{output-filename}} | pigz -11 > "../cargo-binstall-{{target}}{{package-suffix}}.tgz"
     tar tvzf "packages/cargo-binstall-{{target}}{{package-suffix}}.tgz" | grep -q '^-rwx'
     cd packages/prep && tar cv * | gzip -9 > "../cargo-binstall-{{target}}{{package-suffix}}.full.tgz"
 
-[macos]
-package: package-prepare
+package-macos:
     cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
     unzip -Z "packages/cargo-binstall-{{target}}.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-{{target}}.full.zip" *
 
-[windows]
-package: package-prepare
+package-windows:
     cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.zip" {{output-filename}}
     cd packages/prep && 7z a -mx9 "../cargo-binstall-{{target}}.full.zip" *
 
@@ -683,37 +715,38 @@ package-lipo: lipo-prepare
     unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
-# assuming x64 and arm64 packages are already built, extract and lipo them
-[macos]
-repackage-lipo: package-dir
-    set -euxo pipefail
+# Apple's tools, or LLVM's on other systems.
+lipo := if os() == "macos" { "lipo" } else { "llvm-lipo" }
+dwarfdump := if os() == "macos" { "dwarfdump" } else { "llvm-dwarfdump" }
 
-    mkdir -p packages/prep/{arm64,x64}
+# assuming x64 and arm64 packages are already built, extract and lipo them
+repackage-lipo: package-dir
+    mkdir -p packages/prep/arm64 packages/prep/x64
     cd packages/prep/x64 && unzip -o "../../cargo-binstall-x86_64-apple-darwin.full.zip"
     cd packages/prep/arm64 && unzip -o "../../cargo-binstall-aarch64-apple-darwin.full.zip"
 
-    lipo -create -output packages/prep/{{output-filename}} packages/prep/{arm64,x64}/{{output-filename}}
-    lipo -create -output packages/prep/detect-wasi packages/prep/{arm64,x64}/detect-wasi
-    lipo -create -output packages/prep/detect-targets packages/prep/{arm64,x64}/detect-targets
+    just lipo-bin cargo-binstall
+    just lipo-bin detect-wasi
+    just lipo-bin detect-targets
 
     just lipo-dsym cargo-binstall
     just lipo-dsym detect-wasi
     just lipo-dsym detect-targets
 
-    ./packages/prep/{{output-filename}} -vV
-
-    rm -rf packages/prep/{arm64,x64}
+    rm -rf packages/prep/arm64 packages/prep/x64
     cd packages/prep && 7z a -mx9 "../cargo-binstall-universal-apple-darwin.zip" {{output-filename}}
     unzip -Z "packages/cargo-binstall-universal-apple-darwin.zip" | grep -q '^-rwx'
     cd packages/prep && zip -r -9 "../cargo-binstall-universal-apple-darwin.full.zip" *
 
+lipo-bin bin:
+    {{lipo}} -create -output packages/prep/{{bin}} packages/prep/arm64/{{bin}} packages/prep/x64/{{bin}}
+
 # Merge the per-arch dSYM bundles of an extracted .full package into a
 # universal one; lldb picks the slice by the binary's UUID. The DWARF file in
 # a bundle is named after the crate (cargo_binstall), not the binary.
-[macos]
 lipo-dsym bin:
     rm -rf packages/prep/{{bin}}.dSYM
     cp -R packages/prep/arm64/{{bin}}.dSYM packages/prep/{{bin}}.dSYM
     -cp -R packages/prep/x64/{{bin}}.dSYM/Contents/Resources/Relocations/. packages/prep/{{bin}}.dSYM/Contents/Resources/Relocations/
-    cd packages/prep && for dwarf in {{bin}}.dSYM/Contents/Resources/DWARF/*; do lipo -create -output "$dwarf" "arm64/$dwarf" "x64/$dwarf"; done
-    dwarfdump --uuid packages/prep/{{bin}} packages/prep/{{bin}}.dSYM
+    cd packages/prep && for dwarf in {{bin}}.dSYM/Contents/Resources/DWARF/*; do {{lipo}} -create -output "$dwarf" "arm64/$dwarf" "x64/$dwarf"; done
+    {{dwarfdump}} --uuid packages/prep/{{bin}} packages/prep/{{bin}}.dSYM

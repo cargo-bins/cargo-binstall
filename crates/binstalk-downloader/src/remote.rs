@@ -1,4 +1,5 @@
 use std::{
+    error::Error as StdError,
     num::{NonZeroU8, NonZeroU16, NonZeroU64},
     ops::ControlFlow,
     sync::Arc,
@@ -96,15 +97,33 @@ pub(crate) trait ReqwestErrorExt {
 
 impl ReqwestErrorExt for ReqwestError {
     #[track_caller]
-    fn raise_http(self, method: &Method, url: &Url) -> Exn {
+    fn raise_http(mut self, method: &Method, url: &Url) -> Exn {
+        // Kept for the host of a mirror, but a redirect, which the server
+        // chooses, can have secrets in its url.
+        if let Some(url) = self.url_mut() {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+        }
         let status = self.status();
-        Exn::new(self)
-            .raise(HttpError {
-                method: method.clone(),
-                url: url.clone(),
-                status,
-            })
-            .into()
+        // The source of a refused redirect to plain http has the url again,
+        // which can't be changed there, so only its cause is kept.
+        let refused = self
+            .source()
+            .and_then(|source| source.downcast_ref::<Self>())
+            .filter(|source| source.url().is_some())
+            .and_then(StdError::source);
+        let err: Exn = match refused {
+            Some(cause) => Exn::new(message!("{self}: {cause}")).into(),
+            None => Exn::new(self).into(),
+        };
+        err.raise(HttpError {
+            method: method.clone(),
+            url: url.clone(),
+            status,
+        })
+        .into()
     }
 }
 
@@ -114,7 +133,7 @@ impl ReqwestErrorExt for ReqwestError {
 /// Find it in an error tree with [`FrameExt::find`] to inspect the status
 /// code.
 #[derive(Debug, ThisError)]
-#[error("could not {method} {url}")]
+#[error("could not {method} {}", redact_url(url.as_str()))]
 pub struct HttpError {
     method: reqwest::Method,
     url: url::Url,
@@ -1023,6 +1042,53 @@ mod tests {
                 .unwrap();
             assert_eq!(&body[..], b"ok", "after a {status}");
             assert_eq!(server.requests().await.len(), 2, "after a {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_after_a_redirect_do_not_show_its_secrets() {
+        let not_found = empty_response("404 Not Found");
+        let cut_short =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok".to_vec();
+
+        // `None` is redirected again until the client gives up.
+        for (answer, whole) in [
+            (Some(not_found), true),
+            (Some(cut_short.clone()), true),
+            (Some(cut_short), false),
+            (None, true),
+        ] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            let target = format!("{}/to", server.addr());
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\n\
+                Location: http://SECRET-USER:SECRET-PASSWORD@{target}?SECRET-QUERY\r\n\
+                Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            let redirects = if answer.is_some() { 1 } else { 11 };
+            let mut responses = vec![redirect; redirects];
+            responses.extend(answer);
+            let server = server.serve(responses);
+
+            let err = async {
+                let mut response = test_client(true).get(url).send(true).await?;
+                if whole {
+                    response.bytes().await?;
+                } else {
+                    while response.chunk().await?.is_some() {}
+                }
+                Ok::<_, Exn>(())
+            }
+            .await
+            .unwrap_err();
+            server.requests().await;
+
+            for shown in [err.display_chain().to_string(), format!("{err:?}")] {
+                assert!(shown.contains(&target), "{shown}");
+                assert!(!shown.contains("SECRET"), "{shown}");
+            }
         }
     }
 

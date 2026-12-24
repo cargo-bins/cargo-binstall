@@ -7,7 +7,7 @@ use binstalk_downloader::{
     remote::{Client, RequestBuilder, Url},
 };
 use binstalk_types::{
-    cargo_toml_binstall::{Meta, TarBasedFmt},
+    cargo_toml_binstall::{Meta, PkgFmt},
     errors::{Exn, Result, ResultExt, bail},
     message,
 };
@@ -63,7 +63,7 @@ async fn parse_manifest(
         apply_auth(client.get(crate_url), auth).send(true).await?,
         &mut digest,
     )
-    .and_visit_tar(TarBasedFmt::Tgz, &mut manifest_visitor)
+    .and_visit(PkgFmt::Tgz, &mut manifest_visitor)
     .await
     .or_raise_simple_msg("Failed to download crate")?;
 

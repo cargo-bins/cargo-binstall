@@ -1,7 +1,10 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// For the boxed `Found::fetch_bins` futures, see rust-lang/rust#159228.
+#![recursion_limit = "256"]
 
 use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
+use binstalk_bins::BinFile;
 use binstalk_downloader::remote::{HttpErrorExt, MirrorUnauthorized, StatusCode, parse_url};
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
@@ -12,7 +15,7 @@ use binstalk_types::{
     errors::{Exn, FrameExt, Result},
     message,
 };
-use futures_util::TryFutureExt;
+use futures_util::{TryFutureExt, future::BoxFuture};
 use thiserror::Error as ThisError;
 use tokio::{sync::OnceCell, time::sleep};
 use tracing::{Instrument, info_span};
@@ -38,7 +41,9 @@ mod fetch_context;
 pub use fetch_context::FetchContext;
 
 mod extracted;
-pub use extracted::{Extracted, Fetched};
+use extracted::{Extracted, Fetched};
+
+mod bin_files;
 
 use gh_crate_meta::hosting::RepositoryHost;
 
@@ -131,7 +136,7 @@ pub trait Fetcher: Send + Sync {
     /// Find the package, if it is available for download.
     ///
     /// This may look for multiple remote targets, and returns the best one,
-    /// which [`Found::fetch_and_extract`] downloads without additional work.
+    /// which [`Found::fetch_bins`] downloads without additional work.
     ///
     /// Must return `None` if no package is available, and reserve errors to
     /// fatal conditions only.
@@ -141,7 +146,7 @@ pub trait Fetcher: Send + Sync {
     /// and numbers and it also must be unique.
     ///
     /// It is used to create a temporary dir where it is used for
-    /// [`Found::fetch_and_extract`].
+    /// [`Found::fetch_bins`].
     fn fetcher_name(&self) -> &'static str;
 
     /// The strategy used by this fetcher
@@ -149,19 +154,28 @@ pub trait Fetcher: Send + Sync {
 }
 
 /// A package [`Fetcher::find`] found.
-#[async_trait::async_trait]
 pub trait Found: Send + Sync {
-    /// Fetch the package and extract it to a new temporary directory next
-    /// to `dst`, named after it, unless it was extracted for another crate
-    /// already, see [`FetchContext`]: then that one is returned. See
-    /// [`Extracted::dir`] for where it is.
+    /// Fetch the package and find the binaries of [`Data::with_bins`] in
+    /// it, to be installed to `install_path`. A missing one is an error,
+    /// unless it is optional.
     ///
-    /// Returns one package, or one per binary when `pkg-url` contains
-    /// `{ bin }`, each next to `dst-BIN`.
-    async fn fetch_and_extract(&mut self, dst: &Path) -> Result<Vec<Fetched>>;
-
-    /// Return the package format
-    fn pkg_fmt(&self) -> PkgFmt;
+    /// The package is extracted to a new temporary directory next to `dst`,
+    /// named after it, unless it was extracted for another crate already,
+    /// see [`FetchContext`]. When `pkg-url` contains `{ bin }`, there is one
+    /// package per binary, each next to `dst-BIN`.
+    ///
+    /// The bins of the same file in the package, such as a multicall binary
+    /// under several names, are added to one of them, see
+    /// [`binstalk_bins::link_bins`].
+    ///
+    /// Can return an empty `Vec` if all of them are optional and none is in
+    /// the package.
+    fn fetch_bins<'a>(
+        &'a mut self,
+        dst: &'a Path,
+        install_path: &'a Path,
+        no_symlinks: bool,
+    ) -> BoxFuture<'a, Result<Vec<BinFile>>>;
 
     /// Return finalized target meta.
     fn target_meta(&self) -> PkgMeta;
@@ -175,18 +189,6 @@ pub trait Found: Send + Sync {
     /// Return the target of the package
     fn target(&self) -> &str;
 
-    fn target_data(&self) -> &Arc<TargetDataErased>;
-
-    /// The name `{ target-arch }` was rendered as in the package's URL, if
-    /// [`Fetcher::find`] picked an alias rather than the name from
-    /// [`TargetData::target_related_info`].
-    ///
-    /// Templates rendered for the package, such as `bin-dir`, should use it
-    /// too, see [`TargetArchOverride`].
-    fn resolved_target_arch(&self) -> Option<&str> {
-        None
-    }
-
     /// How [`Fetcher::find`] found the package, worth trying first next time,
     /// see [`Data::with_pkg_url_hint`].
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
@@ -194,12 +196,15 @@ pub trait Found: Send + Sync {
     }
 }
 
-/// [`leon::Values`] that gives `target-arch` from
-/// [`Found::resolved_target_arch`] when it is set, and everything else
-/// from `values`.
-pub struct TargetArchOverride<'a> {
-    pub values: &'a dyn leon::Values,
-    pub target_arch: Option<&'a str>,
+/// [`leon::Values`] that gives `target-arch` from `target_arch` when it is
+/// set, and everything else from `values`.
+pub(crate) struct TargetArchOverride<'a> {
+    pub(crate) values: &'a dyn leon::Values,
+    /// The name `{ target-arch }` was rendered as in the package's URL, if
+    /// [`Fetcher::find`] picked an alias rather than the name from
+    /// [`TargetData::target_related_info`]. Templates rendered for the
+    /// package, such as `bin-dir`, use it too.
+    pub(crate) target_arch: Option<&'a str>,
 }
 
 impl leon::Values for TargetArchOverride<'_> {
@@ -259,8 +264,15 @@ pub struct Data {
 #[derive(Clone, Debug)]
 pub struct BinInfo {
     pub name: CompactString,
-    /// Whether the binary may be missing, e.g. if it has `required-features`.
-    pub optional: bool,
+    /// The binary's `required-features`: if any, it may be missing.
+    pub required_features: Vec<CompactString>,
+}
+
+impl BinInfo {
+    /// Whether the binary may be missing, as it has `required-features`.
+    pub fn optional(&self) -> bool {
+        !self.required_features.is_empty()
+    }
 }
 
 impl Data {
