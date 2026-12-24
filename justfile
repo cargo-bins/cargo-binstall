@@ -123,6 +123,8 @@ rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" 
 # - identical code folding (`--icf=safe`; on Windows rustc already passes
 #   `/OPT:REF,ICF`)
 # - on Linux, lld's `-O2` (string tail merging)
+# The packages also get smaller because lld sorts similar functions together
+# (lld-sort below).
 # Unlike the zig-linked binary, the gnu one needs libgcc_s.so.1 (std's
 # backtrace), like any Rust gnu binary.
 # Gnu needs clang and Windows clang-cl on the build host.
@@ -345,7 +347,12 @@ lld-mattr := if (musl-lld-build / target) =~ "^true/riscv64gc-" { " -plugin-opt=
 # objects. Fixed in LLD 24 (llvm/llvm-project#249038): re-enable ICF there
 # once rustup's rust-lld has it.
 lld-icf := if target =~ "^(arm|thumb|i[3-6]86)" { "" } else { "--icf=safe " }
-lld-args := lld-icf + "-O2" + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
+# Put similar functions and constants next to each other. The binary keeps its
+# size, but the packages compress better: gzip only finds repetitions within
+# 32 KiB. The first start after a reboot reads a bit more of the file. Needs
+# LLD 23.
+lld-sort := "--bp-compression-sort-section=.text* --bp-compression-sort-section=.rodata*"
+lld-args := lld-icf + "-O2 " + lld-sort + replace_regex(" " + lld-mllvm, " -", " -mllvm=-") + lld-mattr
 rust-lld := if glibc-sysroot-build != "" {
     " -C linker=clang -C link-arg=--target=" + target + " -C link-arg=--sysroot=" + glibc-sysroot + " -Z unstable-options -C link-self-contained=+linker -C linker-features=+lld"
         + (if glibc-relr != "" { " -C link-arg=-Wl,-z,pack-relative-relocs" } else { "" })
