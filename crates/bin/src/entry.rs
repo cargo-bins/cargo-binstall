@@ -937,10 +937,11 @@ pub fn uninstall_crates(mut args: Args) -> Result<()> {
             [] => bail!(message!("package `{name}` is not installed")),
             [package] => package,
             // cargo records a package once per version if they install
-            // different binaries, and refuses to guess which one is meant too.
+            // different binaries. `cargo uninstall name@version` can remove
+            // one of them, which needs the record kept for the other.
             _ => bail!(message!(
                 "package `{name}` is installed in more than one version ({}), \
-                 which --uninstall does not support",
+                 which --uninstall does not support; use `cargo uninstall {name}@VERSION`",
                 versions
                     .iter()
                     .map(|p| format!("v{}", p.version))
@@ -973,23 +974,26 @@ pub fn uninstall_crates(mut args: Args) -> Result<()> {
     let mut failed = Vec::new();
 
     for package in packages {
-        let removed_all = match installed_bin_files(&install_path, package, &kept_bins) {
-            Ok(files) => files.iter().fold(true, |removed_all, path| {
-                if args.dry_run {
-                    info!("Dry-run: would remove {}", path.display());
-                    return removed_all;
+        let mut removed_all = true;
+        match installed_bin_files(&install_path, package, &kept_bins) {
+            Ok(files) => {
+                for path in files {
+                    if args.dry_run {
+                        info!("Dry-run: would remove {}", path.display());
+                    } else {
+                        info!("Removing {}", path.display());
+                        if let Err(err) = remove_file(&path) {
+                            warn!("Failed to remove {}: {err}", path.display());
+                            removed_all = false;
+                        }
+                    }
                 }
-                info!("Removing {}", path.display());
-                remove_file(path)
-                    .inspect_err(|err| warn!("Failed to remove {}: {err}", path.display()))
-                    .is_ok()
-                    && removed_all
-            }),
+            }
             Err(err) => {
                 warn!("Failed to find the files of {}: {err}", package.name);
-                false
+                removed_all = false;
             }
-        };
+        }
 
         if removed_all {
             uninstalled.push(package);
@@ -1088,8 +1092,10 @@ fn installed_bin_files(
 
         let stem = bin.strip_suffix(ext).unwrap_or(bin);
         let versioned = install_path.join(format!("{stem}-v{}{ext}", package.version));
-        if fs::symlink_metadata(&path)?.is_symlink()
-            && install_path.join(fs::read_link(&path)?) == versioned
+        if fs::symlink_metadata(&path)
+            .map_err(with_path(&path))?
+            .is_symlink()
+            && install_path.join(fs::read_link(&path).map_err(with_path(&path))?) == versioned
             && is_there(&versioned)?
             && !files.contains(&versioned)
         {
@@ -1109,8 +1115,13 @@ fn is_there(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+        Err(err) => Err(with_path(path)(err)),
     }
+}
+
+/// Add `path` to an error about it.
+fn with_path(path: &Path) -> impl FnOnce(io::Error) -> io::Error + '_ {
+    move |err| io::Error::new(err.kind(), format!("{}: {err}", path.display()))
 }
 
 #[cfg(test)]

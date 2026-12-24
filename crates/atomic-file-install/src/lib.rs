@@ -248,7 +248,8 @@ fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
 /// Remove the file `path`, or a symlink at it.
 ///
 /// On Windows, a running `path` can't be deleted: it is moved aside as with
-/// [`atomic_install`], and left there while it runs.
+/// [`atomic_install`], and left there until the next install or removal of
+/// a file of the same name, after it stops.
 ///
 /// This is a blocking function, must be called in `block_in_place` mode.
 pub fn remove_file(path: &Path) -> io::Result<()> {
@@ -379,8 +380,9 @@ mod win {
     /// temp dir, as self-replace does, which Windows' temp file cleanup may
     /// empty too, and in the dir of `dst`, where it doesn't run from `PATH`.
     ///
-    /// The names are fixed, so that the next install finds them without
-    /// listing the dirs. One is moved over, unless it is still running.
+    /// The names are fixed, so that the next install or removal finds them
+    /// without listing the dirs. One is moved over, unless it is still
+    /// running.
     fn moved_aside(dst: &Path) -> io::Result<[PathBuf; 2]> {
         let name = dst.file_name().ok_or_else(|| {
             io::Error::new(
@@ -394,8 +396,8 @@ mod win {
         Ok([env::temp_dir().join(&aside), parent(dst)?.join(aside)])
     }
 
-    /// Remove what `dst` was moved aside to by [`rename_replacing`] before,
-    /// unless it is still running.
+    /// Remove what `dst` was moved aside to by [`move_aside`] before, unless
+    /// it is still running.
     pub(super) fn remove_moved_aside(dst: &Path) {
         for aside in moved_aside(dst).into_iter().flatten() {
             match fs::remove_file(&aside) {

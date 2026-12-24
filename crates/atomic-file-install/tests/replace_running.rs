@@ -192,7 +192,9 @@ fn installing_over_running_exes() {
     // One that has stopped is deleted, along with what was moved aside for
     // its name before.
     drop(running_bin);
-    atomic_install(&write("6"), &bin).unwrap();
+    // Not `atomic_install`, which would remove what was moved aside itself.
+    fs::rename(write("6"), &bin).unwrap();
+    assert_eq!(names(&temp), [".bin.exe.old"]);
     remove_file(&bin).unwrap();
     remove_file(&alias).unwrap();
     assert_eq!(names(&dir), Vec::<String>::new());

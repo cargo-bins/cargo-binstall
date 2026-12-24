@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Seek,
+    mem,
     path::Path,
 };
 
@@ -256,7 +257,7 @@ impl Manifests {
         let mut sorted_names = names.to_vec();
         sorted_names.sort_unstable();
 
-        let mut v1 = self.cargo_crates_v1_toml.clone();
+        let mut v1 = mem::take(&mut self.cargo_crates_v1_toml);
         v1.remove_all(&sorted_names);
         self.rewind_cargo_crates_v1()?;
         v1.write_to_file(&mut self.cargo_crates_v1)
