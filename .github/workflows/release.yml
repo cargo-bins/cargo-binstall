@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - id: meta
-      uses: cargo-bins/release-meta@6005ca1aead0badf18d15fe8ef4beb8d7253f0fc # main
+      uses: cargo-bins/release-meta@6005ca1aead0badf18d15fe8ef4beb8d7253f0fc # main, after v1.0.1
       with:
         event-data: ${{ toJSON(github.event) }}
         extract-notes-under: '### Release notes'
