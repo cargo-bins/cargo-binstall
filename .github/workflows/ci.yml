@@ -855,7 +855,9 @@ jobs:
         run: jq -e 'map_values(.result) | ., all(. == "success" or . == "skipped")' <<<"$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}
-      # Only pull requests skip it on purpose.
+      # The step above accepts skipped jobs, but only pull requests skip
+      # release-dry-run on purpose. In the merge queue, that would mean that no
+      # package was built or tested.
       - name: Fail unless release-dry-run succeeded, outside pull requests
         if: github.event_name != 'pull_request' && needs.release-dry-run.result != 'success'
         run: exit 1
