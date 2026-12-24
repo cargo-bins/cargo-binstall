@@ -14,7 +14,7 @@ use crate::{
     binstall_crates_v1::{
         Data as BinstallRecord, Records as BinstallCratesV1Records, read_records,
     },
-    cargo_crates_v1::{CratesDetailsMap, CratesToml, Source},
+    cargo_crates_v1::{CrateVersionSource, CratesDetailsMap, CratesToml, Source},
     cargo_crates_v2::{CratesV2, CratesV2ParseError},
     crate_info::CrateInfo,
     helpers::{create_if_not_exist, open_if_exists},
@@ -88,12 +88,6 @@ impl InstalledCrates {
         self.binstall.get(name).map(|record| &record.crate_info)
     }
 
-    /// Each crate recorded in `.crates.toml` with its version, source and
-    /// binaries.
-    pub fn into_details(self) -> CratesDetailsMap {
-        self.details
-    }
-
     pub fn list_crates(&self) -> Vec<InstalledCrateInfo> {
         self.details
             .iter()
@@ -126,10 +120,48 @@ impl InstalledCrates {
     }
 }
 
+/// A package recorded in `.crates.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedPackage {
+    pub name: CompactString,
+    pub version: Version,
+    /// The file names recorded for it in the install dir.
+    pub bins: Vec<CompactString>,
+}
+
+/// The packages recorded in `.crates.toml` under `cargo_root`, in its
+/// order. A name is there more than once if cargo recorded it in several
+/// versions, each with some of its binaries.
+///
+/// Like [`InstalledCrates::load`], this creates and changes no file.
+pub fn recorded_packages(cargo_root: &Path) -> Result<Vec<RecordedPackage>> {
+    let v1 = open_if_exists(&cargo_root.join(CARGO_CRATES_V1))?
+        .map_or_else(|| Ok(CratesToml::default()), CratesToml::load_from_reader)
+        .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
+    packages_in(&v1)
+}
+
+fn packages_in(v1: &CratesToml<'_>) -> Result<Vec<RecordedPackage>> {
+    v1.entries()
+        .map(|(id, bins)| {
+            let cvs = id
+                .parse::<CrateVersionSource>()
+                .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
+            Ok(RecordedPackage {
+                name: cvs.name,
+                version: cvs.version,
+                bins: bins.to_vec(),
+            })
+        })
+        .collect()
+}
+
 /// The manifests, locked to record installed crates in them.
 pub struct Manifests {
     binstall: BinstallCratesV1Records,
     cargo_crates_v1: FileLock,
+    /// `.crates.toml` as read when it was locked.
+    cargo_crates_v1_toml: CratesToml<'static>,
     /// `None` if `.crates2.json` could not be parsed, in which case it is
     /// left alone.
     cargo_crates_v2: Option<(FileLock, CratesV2)>,
@@ -148,8 +180,11 @@ impl Manifests {
         // Read cargo_install_v1_metadata
         let mut cargo_crates_v1 = create_if_not_exist(&cargo_roots.join(CARGO_CRATES_V1))?;
 
-        let installed_crates = CratesToml::load_from_reader(&mut cargo_crates_v1)
-            .and_then(CratesToml::collect_into_crates_versions)
+        let cargo_crates_v1_toml = CratesToml::load_from_reader(&mut cargo_crates_v1)
+            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
+        let installed_crates = cargo_crates_v1_toml
+            .clone()
+            .collect_into_crates_versions()
             .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         // Read cargo_install_v2_metadata.
@@ -175,6 +210,7 @@ impl Manifests {
         Ok(Self {
             binstall,
             cargo_crates_v1,
+            cargo_crates_v1_toml,
             cargo_crates_v2,
             installed_crates,
         })
@@ -206,14 +242,9 @@ impl Manifests {
         Ok(pruned)
     }
 
-    /// Each crate recorded in `.crates.toml` with its version, source and
-    /// binaries, read from the locked file.
-    pub fn installed_crates_details(&mut self) -> Result<CratesDetailsMap> {
-        self.rewind_cargo_crates_v1()?;
-        let (_, details) = CratesToml::load_from_reader(&mut *self.cargo_crates_v1)
-            .and_then(CratesToml::collect_into_crates_details)
-            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
-        Ok(details)
+    /// The packages recorded in `.crates.toml`, see [`recorded_packages`].
+    pub fn recorded_packages(&self) -> Result<Vec<RecordedPackage>> {
+        packages_in(&self.cargo_crates_v1_toml)
     }
 
     /// Forget the crates in `names`: remove them from `.crates.toml`,
@@ -225,9 +256,7 @@ impl Manifests {
         let mut sorted_names = names.to_vec();
         sorted_names.sort_unstable();
 
-        self.rewind_cargo_crates_v1()?;
-        let mut v1 = CratesToml::load_from_reader(&mut *self.cargo_crates_v1)
-            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
+        let mut v1 = self.cargo_crates_v1_toml.clone();
         v1.remove_all(&sorted_names);
         self.rewind_cargo_crates_v1()?;
         v1.write_to_file(&mut self.cargo_crates_v1)
@@ -425,6 +454,46 @@ mod tests {
             // Once without a root, and once with an empty one.
             fs::create_dir_all(&cargo_root).unwrap();
         }
+    }
+
+    #[test]
+    fn recorded_packages_lists_every_version() {
+        let tempdir = TempDir::new().unwrap();
+        let cargo_root = tempdir.path().join("root");
+
+        // Nothing is created for a missing root.
+        assert_eq!(recorded_packages(&cargo_root).unwrap(), []);
+        assert!(!cargo_root.exists());
+
+        fs::create_dir(&cargo_root).unwrap();
+        fs::write(
+            cargo_root.join(".crates.toml"),
+            br#"[v1]
+"foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)" = ["a"]
+"foo 2.0.0 (registry+https://github.com/rust-lang/crates.io-index)" = ["b"]
+"bar 0.1.0 (path+file:///bar)" = ["bar", "baz"]
+"#,
+        )
+        .unwrap();
+
+        let package = |name: &str, version, bins: &[&str]| RecordedPackage {
+            name: name.into(),
+            version,
+            bins: bins.iter().map(|&bin| bin.into()).collect(),
+        };
+        let expected = [
+            package("foo", Version::new(1, 0, 0), &["a"]),
+            package("foo", Version::new(2, 0, 0), &["b"]),
+            package("bar", Version::new(0, 1, 0), &["bar", "baz"]),
+        ];
+        assert_eq!(recorded_packages(&cargo_root).unwrap(), expected);
+        assert_eq!(
+            Manifests::open_exclusive(&cargo_root)
+                .unwrap()
+                .recorded_packages()
+                .unwrap(),
+            expected
+        );
     }
 
     #[test]

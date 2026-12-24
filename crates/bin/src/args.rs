@@ -746,7 +746,11 @@ pub struct Args {
     ///
     /// `crate@version` only uninstalls the package if the installed version
     /// matches. Use `--dry-run` to see what would be removed.
-    #[clap(help_heading = "Package selection", long = "uninstall")]
+    #[clap(
+        help_heading = "Package selection",
+        long = "uninstall",
+        conflicts_with = "self_install"
+    )]
     pub(crate) uninstall: bool,
 
     /// Print shell completions for the given shell to stdout and exit.

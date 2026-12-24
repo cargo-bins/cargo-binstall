@@ -1,12 +1,13 @@
 use std::{
     borrow::Cow,
-    env, fs,
+    collections::BTreeSet,
+    env, fs, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use atomic_file_install::atomic_install;
+use atomic_file_install::{atomic_install, remove_file};
 use binstalk::{
     TARGET,
     errors::{
@@ -26,10 +27,11 @@ use binstalk::{
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
+use binstalk_bins::is_valid_bin_name;
 use binstalk_manifests::{
     cargo_toml_binstall::{PkgOverride, Strategy},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
-    crates_manifests::{InstalledCrates, Manifests},
+    crates_manifests::{InstalledCrates, Manifests, RecordedPackage, recorded_packages},
 };
 use binstalk_types::TempDir;
 use compact_str::{CompactString, format_compact};
@@ -913,12 +915,12 @@ pub fn uninstall_crates(mut args: Args) -> Result<()> {
     };
 
     // A dry run only reads the manifests, so that it creates nothing.
-    let (manifests, installed) = if args.dry_run {
-        (None, InstalledCrates::load(&manifests_root)?.into_details())
+    let (manifests, recorded) = if args.dry_run {
+        (None, recorded_packages(&manifests_root)?)
     } else {
-        let mut manifests = Manifests::open_exclusive(&manifests_root)?;
-        let installed = manifests.installed_crates_details()?;
-        (Some(manifests), installed)
+        let manifests = Manifests::open_exclusive(&manifests_root)?;
+        let recorded = manifests.recorded_packages()?;
+        (Some(manifests), recorded)
     };
 
     let mut packages = Vec::with_capacity(args.crate_names.len());
@@ -930,49 +932,69 @@ pub fn uninstall_crates(mut args: Args) -> Result<()> {
         };
 
         let name = &crate_name.name;
-        let Some((name, (version, _source, bins))) = installed.get_key_value(name) else {
-            bail!(message!("package `{name}` is not installed"));
+        let versions: Vec<_> = recorded.iter().filter(|p| p.name == *name).collect();
+        let package = match versions[..] {
+            [] => bail!(message!("package `{name}` is not installed")),
+            [package] => package,
+            // cargo records a package once per version if they install
+            // different binaries, and refuses to guess which one is meant too.
+            _ => bail!(message!(
+                "package `{name}` is installed in more than one version ({}), \
+                 which --uninstall does not support",
+                versions
+                    .iter()
+                    .map(|p| format!("v{}", p.version))
+                    .join(", ")
+            )),
         };
 
         if let Some(version_req) = version_req
-            && !version_req.matches(version)
+            && !version_req.matches(&package.version)
         {
             bail!(message!(
-                "package `{name}@{version_req}` is not installed, v{version} is"
+                "package `{name}@{version_req}` is not installed, v{} is",
+                package.version
             ));
         }
 
-        packages.push(InstalledPackage {
-            name,
-            version,
-            bins,
-        });
+        packages.push(package);
     }
 
-    let current_exe = env::current_exe().and_then(fs::canonicalize).ok();
+    // A file recorded for a package that stays installed is kept, as
+    // installing over another package's binary doesn't drop it from that
+    // package's record.
+    let kept_bins: BTreeSet<&str> = recorded
+        .iter()
+        .filter(|p| !packages.iter().any(|package| package.name == p.name))
+        .flat_map(|p| p.bins.iter().map(CompactString::as_str))
+        .collect();
 
     let mut uninstalled = Vec::with_capacity(packages.len());
     let mut failed = Vec::new();
 
-    for info in packages {
-        let mut removed_all = true;
-
-        for path in installed_bin_files(&install_path, &info) {
-            if args.dry_run {
-                info!("Dry-run: would remove {}", path.display());
-            } else {
-                info!("Removing {}", path.display());
-                if let Err(err) = remove_bin_file(&path, current_exe.as_deref()) {
-                    warn!("Failed to remove {}: {err}", path.display());
-                    removed_all = false;
+    for package in packages {
+        let removed_all = match installed_bin_files(&install_path, package, &kept_bins) {
+            Ok(files) => files.iter().fold(true, |removed_all, path| {
+                if args.dry_run {
+                    info!("Dry-run: would remove {}", path.display());
+                    return removed_all;
                 }
+                info!("Removing {}", path.display());
+                remove_file(path)
+                    .inspect_err(|err| warn!("Failed to remove {}: {err}", path.display()))
+                    .is_ok()
+                    && removed_all
+            }),
+            Err(err) => {
+                warn!("Failed to find the files of {}: {err}", package.name);
+                false
             }
-        }
+        };
 
         if removed_all {
-            uninstalled.push(info);
+            uninstalled.push(package);
         } else {
-            failed.push(info.name.as_str());
+            failed.push(package.name.as_str());
         }
     }
 
@@ -982,13 +1004,13 @@ pub fn uninstall_crates(mut args: Args) -> Result<()> {
         manifests.remove(
             &uninstalled
                 .iter()
-                .map(|info| info.name.as_str())
+                .map(|package| package.name.as_str())
                 .collect::<Vec<_>>(),
         )?;
     }
 
     if args.json_output {
-        let names: Vec<_> = uninstalled.iter().map(|info| &info.name).collect();
+        let names: Vec<_> = uninstalled.iter().map(|package| &package.name).collect();
         println!(
             "{}",
             serde_json::json!({
@@ -998,11 +1020,14 @@ pub fn uninstall_crates(mut args: Args) -> Result<()> {
             })
         );
     } else {
-        for info in &uninstalled {
+        for package in &uninstalled {
             if args.dry_run {
-                info!("Dry-run: would uninstall {} v{}", info.name, info.version);
+                info!(
+                    "Dry-run: would uninstall {} v{}",
+                    package.name, package.version
+                );
             } else {
-                info!("Uninstalled {} v{}", info.name, info.version);
+                info!("Uninstalled {} v{}", package.name, package.version);
             }
         }
     }
@@ -1017,85 +1042,75 @@ pub fn uninstall_crates(mut args: Args) -> Result<()> {
     Ok(())
 }
 
-/// A package recorded in `.crates.toml`.
-struct InstalledPackage<'a> {
-    name: &'a CompactString,
-    version: &'a Version,
-    bins: &'a [CompactString],
-}
-
-/// The files in `install_path` that belong to `info`: each binary (aliases
-/// are recorded as binaries too) and, if it was installed with `--symlink`,
-/// the versioned file it links to.
+/// The files in `install_path` that belong to `package`: each binary
+/// (aliases are recorded as binaries too) and, if it is the symlink that
+/// `--symlink` used to make, the versioned file it links to.
 ///
-/// Files that are already gone are skipped with a warning, so that a package
-/// whose binaries were deleted by hand can still be uninstalled.
-fn installed_bin_files(install_path: &Path, info: &InstalledPackage<'_>) -> Vec<PathBuf> {
+/// Binaries that are already gone are skipped with a warning, so that a
+/// package whose binaries were deleted by hand can still be uninstalled, and
+/// so are those in `kept_bins`.
+fn installed_bin_files(
+    install_path: &Path,
+    package: &RecordedPackage,
+    kept_bins: &BTreeSet<&str>,
+) -> io::Result<Vec<PathBuf>> {
     let ext = env::consts::EXE_SUFFIX;
-    let mut files = Vec::with_capacity(info.bins.len());
+    let mut files = Vec::with_capacity(package.bins.len());
 
-    let mut push_if_exists = |file_name: &str| {
-        let path = install_path.join(file_name);
-        let exists = fs::symlink_metadata(&path).is_ok();
-        if exists && !files.contains(&path) {
-            files.push(path);
-        }
-        exists
-    };
-
-    for bin in info.bins {
+    for bin in &package.bins {
         // `.crates.toml` is user-editable: never let a recorded name point
         // outside of the install path.
-        if !matches!(
-            Path::new(bin.as_str())
-                .components()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [std::path::Component::Normal(_)]
-        ) {
+        if !is_valid_bin_name(bin) {
             warn!(
                 "Skipping invalid binary name {bin:?} recorded for {}",
-                info.name
+                package.name
+            );
+            continue;
+        }
+        if kept_bins.contains(bin.as_str()) {
+            warn!(
+                "Keeping {}, which another installed package records too",
+                install_path.join(bin.as_str()).display()
             );
             continue;
         }
 
         // Binaries are recorded with their extension, except in the record
         // that `cargo-binstall --self-install` used to write.
-        let found =
-            push_if_exists(bin) || (!bin.ends_with(ext) && push_if_exists(&format!("{bin}{ext}")));
-        if !found {
-            warn!(
-                "{} is already gone, skipping",
-                install_path.join(bin.as_str()).display()
-            );
+        let mut path = install_path.join(bin.as_str());
+        if !is_there(&path)? && !bin.ends_with(ext) {
+            path = install_path.join(format!("{bin}{ext}"));
+        }
+        if !is_there(&path)? {
+            warn!("{} is already gone, skipping", path.display());
+            continue;
         }
 
         let stem = bin.strip_suffix(ext).unwrap_or(bin);
-        push_if_exists(&format!("{stem}-v{}{ext}", info.version));
+        let versioned = install_path.join(format!("{stem}-v{}{ext}", package.version));
+        if fs::symlink_metadata(&path)?.is_symlink()
+            && install_path.join(fs::read_link(&path)?) == versioned
+            && is_there(&versioned)?
+            && !files.contains(&versioned)
+        {
+            files.push(versioned);
+        }
+        if !files.contains(&path) {
+            files.push(path);
+        }
     }
 
-    files
+    Ok(files)
 }
 
-/// Remove an installed binary, which may be the running cargo-binstall.
-///
-/// * `current_exe` - canonicalized path of the running executable.
-#[cfg_attr(not(windows), allow(unused_variables))]
-fn remove_bin_file(path: &Path, current_exe: Option<&Path>) -> std::io::Result<()> {
-    // A running executable cannot be deleted on Windows: have a copy of it
-    // delete it once this process exits.
-    //
-    // A symlink to it can be removed like any other file.
-    #[cfg(windows)]
-    if let Some(current_exe) = current_exe
-        && !fs::symlink_metadata(path)?.is_symlink()
-        && fs::canonicalize(path)? == current_exe
-    {
-        return self_replace::self_delete_at(path);
+/// Whether there is a file, or a symlink, at `path`. Only `NotFound` means
+/// there is none, any other error is returned.
+fn is_there(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
-
-    fs::remove_file(path)
 }
 
 #[cfg(test)]

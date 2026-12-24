@@ -797,6 +797,7 @@ version = "1.31.0"
 dependencies = [
  "atomic-file-install",
  "binstalk",
+ "binstalk-bins",
  "binstalk-manifests",
  "binstalk-types",
  "clap",
@@ -813,7 +814,6 @@ dependencies = [
  "mimalloc",
  "ref-cast",
  "rlimit",
- "self-replace",
  "semver",
  "serde_json",
  "strum",
@@ -5977,17 +5977,6 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
-]
-
-[[package]]
-name = "self-replace"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
-dependencies = [
- "fastrand",
- "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

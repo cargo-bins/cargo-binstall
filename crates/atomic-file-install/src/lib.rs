@@ -1,7 +1,7 @@
 //! Atomically install a regular file or a symlink to destination,
 //! can be either noclobber (fail if destination already exists) or
 //! replacing it atomically if it exists, except for a running destination
-//! on Windows, as [`atomic_install`] says.
+//! on Windows, as [`atomic_install`] says. [`remove_file`] removes one.
 
 use std::{fs, io, path::Path};
 
@@ -245,6 +245,29 @@ fn symlink_target(dest: &Path, link: &Path) -> std::path::PathBuf {
     link.parent().unwrap_or(Path::new("")).join(dest)
 }
 
+/// Remove the file `path`, or a symlink at it.
+///
+/// On Windows, a running `path` can't be deleted: it is moved aside as with
+/// [`atomic_install`], and left there while it runs.
+///
+/// This is a blocking function, must be called in `block_in_place` mode.
+pub fn remove_file(path: &Path) -> io::Result<()> {
+    debug!("Removing '{}'", path.display());
+    match fs::remove_file(path) {
+        Ok(()) => (),
+        #[cfg(windows)]
+        Err(err) => {
+            debug!("Removing failed: {err}");
+            win::move_aside(path, err)?;
+        }
+        #[cfg(not(windows))]
+        Err(err) => return Err(err),
+    }
+    #[cfg(windows)]
+    win::remove_moved_aside(path);
+    Ok(())
+}
+
 fn persist(mut temp_path: TempPath, to: &Path) -> io::Result<()> {
     debug!("Persisting '{}' to '{}'", temp_path.display(), to.display());
     // Not `TempPath::persist`, which marks the file temporary again on
@@ -299,6 +322,27 @@ mod win {
     /// symlink or junction to one, which can't be removed as a file. If moving
     /// `src` in fails, `dst` is moved back.
     pub(super) fn rename_replacing(src: &Path, dst: &Path, err: io::Error) -> io::Result<()> {
+        let aside = move_aside(dst, err)?;
+
+        fs::rename(src, dst).inspect_err(|_| {
+            // So that `dst` is not left missing.
+            if let Err(err) = fs::rename(&aside, dst) {
+                error!(
+                    "'{}' is missing: failed to move it back from '{}': {err}",
+                    dst.display(),
+                    aside.display()
+                );
+            }
+        })
+    }
+
+    /// Move `dst` aside to [`moved_aside`] after deleting or overwriting it
+    /// failed with `err`, returning where it is now.
+    ///
+    /// `err` is returned for any error but `PermissionDenied`, which a
+    /// running `dst` gives, and for a dir `dst`, or a symlink or junction to
+    /// one, which can't be removed as a file.
+    pub(super) fn move_aside(dst: &Path, err: io::Error) -> io::Result<PathBuf> {
         if err.kind() != io::ErrorKind::PermissionDenied
             || fs::symlink_metadata(dst)
                 .is_ok_and(|metadata| metadata.is_dir() || metadata.file_type().is_symlink_dir())
@@ -328,16 +372,7 @@ mod win {
         };
         debug!("Moved '{}' aside to '{}'", dst.display(), aside.display());
 
-        fs::rename(src, dst).inspect_err(|_| {
-            // So that `dst` is not left missing.
-            if let Err(err) = fs::rename(aside, dst) {
-                error!(
-                    "'{}' is missing: failed to move it back from '{}': {err}",
-                    dst.display(),
-                    aside.display()
-                );
-            }
-        })
+        Ok(aside.clone())
     }
 
     /// Where `dst` is moved aside to, in this order: `.{name}.old` in the
@@ -400,6 +435,23 @@ mod tests {
         let mode = fs::metadata(&copy).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o751);
         assert_eq!(fs::read(&copy).unwrap(), b"bin");
+    }
+
+    /// A symlink is removed, not what it leads to.
+    #[test]
+    fn remove_file_removes_a_symlink_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, link) = (tmp.path().join("file"), tmp.path().join("link"));
+        fs::write(&file, b"bin").unwrap();
+        symlink("file", &link).unwrap();
+
+        remove_file(&link).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"bin");
+        assert_eq!(
+            remove_file(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]
