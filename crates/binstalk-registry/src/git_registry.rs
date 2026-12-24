@@ -20,7 +20,7 @@ use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
-use simple_git::{GitCancellationToken, GitUrl, HttpClient, Repository};
+use simple_git::{GitCancellationToken, GitUrl, Repository, RepositoryBuilder};
 use tokio::task::spawn_blocking;
 use tracing::{debug, info, instrument, warn};
 use url::Url;
@@ -54,18 +54,12 @@ struct GitIndex {
 /// Where a git index is fetched from, and how.
 struct Remote {
     url: GitUrl,
-    http_client: Option<Arc<dyn HttpClient>>,
+    /// Opens and creates clones of it, with the client to fetch with.
+    builder: RepositoryBuilder,
     cancellation_token: GitCancellationToken,
 }
 
 impl Remote {
-    fn set_http_client(&self, repo: Repository) -> Repository {
-        match &self.http_client {
-            Some(http_client) => repo.with_http_client(http_client.clone()),
-            None => repo,
-        }
-    }
-
     /// WARNING: This is a blocking operation.
     fn fetch_head(&self, repo: &Repository, shallow: bool) -> Result<bool> {
         repo.fetch_head(
@@ -177,8 +171,9 @@ fn open_local(url: &Url) -> Option<Repository> {
 /// WARNING: This is a blocking operation.
 fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, Repository)> {
     let tempdir = TempDir::new()?;
-    let repo = Repository::init(tempdir.path())
-        .map(|repo| remote.set_http_client(repo))
+    let repo = remote
+        .builder
+        .init(tempdir.path())
         .or_raise_simple_msg("Failed to shallow clone git repository")?;
     remote.fetch_head(&repo, true)?;
 
@@ -253,8 +248,9 @@ fn open_cargo_clone(
     }
     // This closes the repository, Windows can't rename a directory with open
     // files.
-    let cloned = Repository::init(&new)
-        .map(|repo| remote.set_http_client(repo))
+    let cloned = remote
+        .builder
+        .init(&new)
         .or_raise_simple_msg("Failed to shallow clone git repository")
         .and_then(|repo| remote.fetch_head(&repo, true));
     if let Err(err) = cloned {
@@ -274,7 +270,7 @@ fn open_cargo_clone(
 ///
 /// WARNING: This is a blocking operation.
 fn fetch_existing(remote: &Remote, path: &Path) -> Result<Repository> {
-    let repo = remote.set_http_client(Repository::open(path)?);
+    let repo = remote.builder.open(path)?;
     let shallow = repo.is_shallow()?;
     if remote.fetch_head(&repo, shallow)? {
         maybe_gc(&repo);
@@ -543,7 +539,7 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
-        let http_client = Arc::new(client.clone());
+        let builder = Repository::builder().http_client(Arc::new(client.clone()));
 
         let cancellation_token = GitCancellationToken::default();
         // Cancel git operation if the future is cancelled (dropped).
@@ -554,7 +550,7 @@ impl GitRegistry {
                 GitIndex::new(
                     &Remote {
                         url: this.0.url.clone(),
-                        http_client: Some(http_client),
+                        builder,
                         cancellation_token,
                     },
                     this.0.cargo_url.as_ref(),
@@ -621,7 +617,7 @@ mod tests {
     fn local_remote(url: GitUrl) -> Remote {
         Remote {
             url,
-            http_client: None,
+            builder: Repository::builder(),
             cancellation_token: GitCancellationToken::default(),
         }
     }
