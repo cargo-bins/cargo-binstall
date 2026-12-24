@@ -551,10 +551,10 @@ dependencies = [
  "base16",
  "binstalk-downloader",
  "binstalk-types",
- "bytes",
  "cargo-toml-workspace",
  "compact_str",
  "fs-lock",
+ "futures-util",
  "http",
  "jiff",
  "leon",
@@ -6419,10 +6419,12 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "simple-git"
 version = "0.3.3"
-source = "git+https://github.com/cargo-bins/simple-git?rev=3d4b327f56b31d97a7bcca05f1bb4f9c6e78eac1#3d4b327f56b31d97a7bcca05f1bb4f9c6e78eac1"
+source = "git+https://github.com/cargo-bins/simple-git?rev=954c775b65e61e063e41f69737dc99c82501532f#954c775b65e61e063e41f69737dc99c82501532f"
 dependencies = [
+ "bytes",
  "compact_str",
  "derive_destructure2",
+ "futures-core",
  "gix",
  "http",
  "thiserror 1.0.69",
