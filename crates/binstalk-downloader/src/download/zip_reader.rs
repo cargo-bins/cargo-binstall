@@ -4,12 +4,13 @@
 //!
 //! Every entry is read from its local file header, and checked against its
 //! data descriptor. Once the central directory is reached, every entry is
-//! checked against it: names, compression method, CRC32 and sizes must agree,
-//! every local file header must have a central directory entry and vice
-//! versa, the entry count must match, and nothing may follow the archive
-//! (`async_zip` also rejects zip-in-comment and a central directory not bound
-//! to the end record). Any disagreement is an error, and so are two entries
-//! with the same name, as implementations disagree on which one wins.
+//! checked against it: names (also those a Unicode path extra field
+//! replaces) and whether they are UTF-8, compression method, CRC32 and sizes
+//! must agree, every local file header must have a central directory entry
+//! and vice versa, the entry count must match, and nothing may follow the
+//! archive (`async_zip` also rejects zip-in-comment and a central directory
+//! not bound to the end record). Any disagreement is an error, and so are two
+//! entries with the same name, as implementations disagree on which one wins.
 //!
 //! Symlinks are only known from the central directory (unix mode), so
 //! entries small enough to be one are held in memory until then, and visited
@@ -29,6 +30,7 @@ use std::{
 };
 
 use async_zip::{
+    ZipString,
     base::read::{
         cd::{CentralDirectoryReader, Entry},
         stream::ZipFileReader,
@@ -91,6 +93,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for Content<R> {
     }
 }
 
+/// The name in the header itself, which a Unicode path extra field may
+/// replace.
+fn header_name(name: &ZipString) -> &[u8] {
+    name.alternative().unwrap_or(name.as_bytes())
+}
+
 /// The name `raw_name` of an entry as a path, if it is UTF-8 by the
 /// archive's own account.
 fn utf8_path<'a>(raw_name: &[u8], name: Option<&'a str>) -> Option<&'a Path> {
@@ -111,7 +119,7 @@ struct Held {
 
 /// What [`read_zip`] has checked of one local entry.
 struct Local {
-    name: Vec<u8>,
+    name: ZipString,
     compression: u16,
     crc32: u32,
     compressed_size: u64,
@@ -148,7 +156,7 @@ pub(super) async fn read_zip(
         let Some(Held { name, data }) = local.held else {
             continue;
         };
-        let Some(path) = utf8_path(&local.name, name.as_deref()) else {
+        let Some(path) = utf8_path(local.name.as_bytes(), name.as_deref()) else {
             continue;
         };
         if !is_symlink {
@@ -207,9 +215,10 @@ async fn read_local_entries(
             compressed_size: header.compressed_size(),
         };
         let data_descriptor = header.data_descriptor();
-        let raw_name = header.filename().as_bytes().to_vec();
-        let utf8_name = header.filename().as_str().ok().map(CompactString::from);
-        let name = String::from_utf8_lossy(&raw_name).into_owned();
+        let zip_name = header.filename().clone();
+        let raw_name = zip_name.as_bytes();
+        let utf8_name = zip_name.as_str().ok().map(CompactString::from);
+        let name = String::from_utf8_lossy(raw_name).into_owned();
         let dir = raw_name.ends_with(b"/");
         if !dir {
             kept.check_unique(utf8_name.as_deref())?;
@@ -227,7 +236,7 @@ async fn read_local_entries(
             },
         };
         let held = kept
-            .read_entry(&mut content, &raw_name, &name, dir, utf8_name, visitor)
+            .read_entry(&mut content, raw_name, &name, dir, utf8_name, visitor)
             .await?;
 
         let size = content.read;
@@ -255,7 +264,7 @@ async fn read_local_entries(
         kept.keep(
             file_offset,
             Local {
-                name: raw_name,
+                name: zip_name,
                 compression,
                 crc32: actual.crc32,
                 compressed_size: actual.compressed_size,
@@ -379,7 +388,9 @@ impl Kept {
     }
 
     fn keep(&mut self, offset: u64, local: Local) -> Result<()> {
-        self.size += size_of::<(u64, Local)>() + local.name.len();
+        self.size += size_of::<(u64, Local)>()
+            + local.name.as_bytes().len()
+            + local.name.alternative().map_or(0, <[u8]>::len);
         if self.size > MAX_HELD {
             bail!(message!(
                 "zip archive has more entries than can be kept until its central directory"
@@ -470,11 +481,25 @@ async fn check_central_directory(
                         String::from_utf8_lossy(cd_name)
                     ));
                 };
-                let name = String::from_utf8_lossy(&local.name);
-                if cd_name != local.name.as_slice() {
+                let name = String::from_utf8_lossy(local.name.as_bytes());
+                if cd_name != local.name.as_bytes() {
                     bail!(message!(
                         "zip entry is {name} in its local file header but {} in the central directory",
                         String::from_utf8_lossy(cd_name)
+                    ));
+                }
+                // Else readers that don't know the extra field name it
+                // otherwise.
+                if header_name(entry.filename()) != header_name(&local.name) {
+                    bail!(message!(
+                        "zip entry {name}: a Unicode path extra field hides that its local file header and the central directory name it otherwise"
+                    ));
+                }
+                // Else one reader skips it, or names it otherwise, as not
+                // UTF-8, and another doesn't.
+                if entry.filename().as_str().is_ok() != local.name.as_str().is_ok() {
+                    bail!(message!(
+                        "zip entry {name}: its local file header and the central directory disagree on whether its name is UTF-8"
                     ));
                 }
                 for (what, in_cd, in_local) in [
@@ -528,7 +553,7 @@ async fn check_central_directory(
     if let Some((_, local)) = by_offset.values().next() {
         bail!(message!(
             "zip local file header {} has no central directory entry",
-            String::from_utf8_lossy(&local.name)
+            String::from_utf8_lossy(local.name.as_bytes())
         ));
     }
 
@@ -1052,6 +1077,57 @@ mod tests {
             err.contains("compression method is 8 in the central directory but 0"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn utf8_flag_mismatch_is_rejected() {
+        // Parsers going by the central directory would skip the entry, or
+        // name it otherwise, while the local header names it as UTF-8, or
+        // the other way around.
+        for (signature, field) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+            let mut zip = build_zip(&[TestEntry::file("é.txt", b"a")]);
+            let at = field_offset(&zip, signature, field);
+            zip[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+
+            let sb = Sandbox::new();
+            let err = extract_err(&sb, &zip);
+            assert!(
+                err.contains("disagree on whether its name is UTF-8"),
+                "{err}"
+            );
+            sb.assert_out_is_empty();
+        }
+    }
+
+    #[test]
+    fn name_mismatch_by_a_unicode_path_is_rejected() {
+        // Named evil in the central directory, but for an extra field there
+        // that says it is a.txt. The local file header, without one, names
+        // it as either.
+        for (local, expected) in [
+            ("a.txt", "Unicode path extra field"),
+            ("evil", "is evil in its local file header but a.txt"),
+        ] {
+            let mut zip = build_zip(&[TestEntry {
+                local_name: Some(local.into()),
+                ..TestEntry::file("evil", b"a")
+            }]);
+            let mut crc = flate2::Crc::new();
+            crc.update(b"evil");
+            let mut extra = vec![0x75, 0x70, 10, 0, 1];
+            extra.extend(crc.sum().to_le_bytes());
+            extra.extend(b"a.txt");
+            let len = extra.len() as u8;
+
+            let central = field_offset(&zip, b"PK\x01\x02", 0);
+            zip[central + 30] = len;
+            zip.splice(central + 50..central + 50, extra);
+            let end = field_offset(&zip, b"PK\x05\x06", 0);
+            zip[end + 12] += len;
+
+            let err = extract_err(&Sandbox::new(), &zip);
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]
