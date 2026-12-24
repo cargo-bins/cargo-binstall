@@ -35,7 +35,9 @@ runs:
 
   - name: Exclude workspace and cargo/rustup home from windows defender
     if: runner.os == 'Windows'
-    # Only for speed, and sometimes Defender isn't running: 0x800106ba.
+    # The exclusion only makes CI faster, so don't fail the job when this
+    # fails, as it sometimes does on windows-11-arm (error 0x800106ba,
+    # probably because the Defender service isn't running).
     continue-on-error: true
     run: |
       Add-MpPreference -ExclusionPath '${{ github.workspace }}'
