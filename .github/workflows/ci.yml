@@ -124,6 +124,8 @@ jobs:
 
   cross-check:
     # The merge queue builds the release packages of all these targets.
+    # Other feature sets, and warnings on these targets, are only checked on
+    # PRs.
     if: github.event_name != 'merge_group'
     strategy:
       fail-fast: false

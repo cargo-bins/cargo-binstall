@@ -186,8 +186,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
           BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
-  # Its own job, so that the e2e tests on macOS and Windows, which often wait
-  # long for a macOS runner, don't also wait for the Linux packages.
+  # Its own job, so that lipo, and the macOS and Windows e2e tests after it,
+  # don't wait for the Linux packages. macOS runners are scarce, so queue for
+  # one early.
   build-macos-windows:
     strategy:
       fail-fast: false
