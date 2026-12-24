@@ -262,9 +262,11 @@ jobs:
   # them. GitHub is short of macOS runners, so one job tests both
   # architectures, and the merge queue skips it. Run ci.yml manually to test a
   # change on macOS.
+  # TODO: once macOS runners are easy to get, set the repository variable
+  # MERGE_QUEUE_MACOS_E2E to true, or remove that condition.
   e2e-macos:
     needs: lipo
-    if: inputs.e2e-tests && github.event_name != 'merge_group'
+    if: inputs.e2e-tests && (github.event_name != 'merge_group' || vars.MERGE_QUEUE_MACOS_E2E == 'true')
     name: e2e tests of universal-apple-darwin
     permissions:
       contents: read
