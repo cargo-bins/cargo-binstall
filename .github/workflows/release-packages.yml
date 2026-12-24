@@ -32,31 +32,27 @@ env:
   JUST_TIMINGS: true
 
 jobs:
-  build:
+  build-linux:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { o: ubuntu-latest, t: x86_64-apple-darwin }
-          - { o: ubuntu-latest, t: aarch64-apple-darwin }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.17 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
-          - { o: ubuntu-latest, t: x86_64-unknown-linux-musl, c: true }
-          - { o: ubuntu-latest, t: armv7-unknown-linux-musleabihf, c: true, e: true }
-          - { o: ubuntu-latest, t: aarch64-unknown-linux-musl, c: true, e: true }
-          - { o: ubuntu-latest, t: x86_64-pc-windows-msvc }
-          - { o: ubuntu-latest, t: aarch64-pc-windows-msvc }
-          - { o: ubuntu-latest, t: riscv64gc-unknown-linux-musl, c: true, e: true }
+          - { t: x86_64-unknown-linux-gnu, g: 2.17 }
+          - { t: armv7-unknown-linux-gnueabihf, g: 2.17, e: true }
+          - { t: aarch64-unknown-linux-gnu, g: 2.17, e: true }
+          - { t: x86_64-unknown-linux-gnu, g: 2.36, s: -glibc2.36 }
+          - { t: armv7-unknown-linux-gnueabihf, g: 2.36, s: -glibc2.36, e: true }
+          - { t: aarch64-unknown-linux-gnu, g: 2.36, s: -glibc2.36, e: true }
+          - { t: x86_64-unknown-linux-musl, c: true }
+          - { t: armv7-unknown-linux-musleabihf, c: true, e: true }
+          - { t: aarch64-unknown-linux-musl, c: true, e: true }
+          - { t: riscv64gc-unknown-linux-musl, c: true, e: true }
 
     name: ${{ matrix.t }}${{ matrix.s }}
-    runs-on: ${{ matrix.o }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
+    env: &build-env
       CARGO_BUILD_TARGET: ${{ matrix.t }}
       GLIBC_VERSION: ${{ matrix.g }}
       JUST_GLIBC_RELR: ${{ matrix.s && 'true' || '' }}
@@ -64,7 +60,7 @@ jobs:
       JUST_FOR_RELEASE: true
       JUST_ENABLE_H3: true
 
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Override release profile codegen-units settings
@@ -190,8 +186,40 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
           BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
+  # Their own jobs, so that the e2e tests on macOS and Windows only wait for
+  # the packages they need. macOS runners are scarce, so queue for one early.
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { t: x86_64-apple-darwin }
+          - { t: aarch64-apple-darwin }
+
+    name: ${{ matrix.t }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env: *build-env
+    steps: *build-steps
+
+  build-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { t: x86_64-pc-windows-msvc }
+          - { t: aarch64-pc-windows-msvc }
+
+    name: ${{ matrix.t }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env: *build-env
+    steps: *build-steps
+
   lipo:
-    needs: build
+    needs: build-macos
     name: universal-apple-darwin
     permissions:
       contents: read
@@ -230,27 +258,24 @@ jobs:
           path: packages/cargo-binstall-universal-*
           retention-days: 1
 
-  # The only jobs that need macOS and Windows. GitHub is short of macOS
-  # runners, so there is just one job for both architectures. Real releases
-  # don't need any.
-  e2e:
+  # Only the e2e jobs need macOS and Windows, and real releases don't run
+  # them. GitHub is short of macOS runners, so one job tests both
+  # architectures, and the merge queue skips it. It still runs after merges
+  # that change Cargo.toml or Cargo.lock, or when ci.yml is run manually.
+  # TODO: once macOS runners are easy to get, set the repository variable
+  # MERGE_QUEUE_MACOS_E2E to true, or remove that condition.
+  e2e-macos:
     needs: lipo
-    if: inputs.e2e-tests
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { o: macos-latest, t: universal-apple-darwin }
-          - { o: windows-latest, t: x86_64-pc-windows-msvc }
-          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
-    name: e2e tests of ${{ matrix.t }}
+    if: inputs.e2e-tests && (github.event_name != 'merge_group' || vars.MERGE_QUEUE_MACOS_E2E == 'true')
+    name: e2e tests of universal-apple-darwin
     permissions:
       contents: read
-    runs-on: ${{ matrix.o }}
+    runs-on: macos-latest
     env:
+      PACKAGE: universal-apple-darwin
       BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
 
-    steps:
+    steps: &e2e-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Nothing here builds the workspace, so there is nothing to cache.
@@ -263,12 +288,10 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: package-${{ matrix.t }}
+          name: package-${{ env.PACKAGE }}
           path: packages/
-      - run: 7z x "packages/cargo-binstall-$TARGET.zip" -opackages/bin
+      - run: 7z x "packages/cargo-binstall-$PACKAGE.zip" -opackages/bin
         shell: bash
-        env:
-          TARGET: ${{ matrix.t }}
 
       - name: Run e2e tests on the release binary
         run: just output-folder=packages/bin e2e-tests
@@ -283,3 +306,21 @@ jobs:
           just output-folder=packages/x64 e2e-tests
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TEST_GITHUB_TOKEN }}
+
+  e2e-windows:
+    needs: build-windows
+    if: inputs.e2e-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { o: windows-latest, t: x86_64-pc-windows-msvc }
+          - { o: windows-11-arm, t: aarch64-pc-windows-msvc }
+    name: e2e tests of ${{ matrix.t }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.o }}
+    env:
+      PACKAGE: ${{ matrix.t }}
+      BINSTALL_MAXIMUM_RESOLUTION_TIMEOUT: 120
+    steps: *e2e-steps

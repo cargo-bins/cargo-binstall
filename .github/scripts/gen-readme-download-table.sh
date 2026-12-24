@@ -16,7 +16,7 @@ base_url=https://github.com/cargo-bins/cargo-binstall/releases/latest/download/c
 # Prints `<target> <glibc version or -> <package name suffix>` for each
 # released package.
 released_packages() {
-    # Matrix entries look like `{ o: ubuntu-latest, t: TARGET, g: 2.36, s: -glibc2.36 }`,
+    # Matrix entries look like `{ t: TARGET, g: 2.36, s: -glibc2.36 }`,
     # possibly spread over several lines.
     tr '\n' ' ' <"$workflow" |
         grep -oE '\{[^{}]* t: [a-z0-9_-]+[^{}]*\}' |
