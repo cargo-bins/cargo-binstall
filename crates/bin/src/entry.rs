@@ -363,122 +363,73 @@ pub fn install_crates(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(Some(if continue_on_failure {
-        AutoAbortJoinHandle::spawn(async move {
-            // Collect results
-            let mut resolution_fetches = Vec::new();
-            let mut resolution_sources = Vec::new();
-            let mut errors = Vec::new();
+    Ok(Some(AutoAbortJoinHandle::spawn(async move {
+        // Collect results
+        let mut resolution_fetches = Vec::new();
+        let mut resolution_sources = Vec::new();
+        let mut errors = Vec::new();
 
-            for task in tasks {
-                match task.await.or_raise_join().flatten() {
-                    Ok(Resolution::AlreadyUpToDate) => {}
-                    Ok(Resolution::Fetch(fetch)) => {
-                        fetch.print(&binstall_opts);
-                        resolution_fetches.push(fetch)
-                    }
-                    Ok(Resolution::InstallFromSource(source)) => {
-                        source.print();
-                        resolution_sources.push(source)
-                    }
-                    Err(err) => errors.push(err),
+        for task in tasks {
+            match task.await.or_raise_join().flatten() {
+                Ok(Resolution::AlreadyUpToDate) => {}
+                Ok(Resolution::Fetch(fetch)) => {
+                    fetch.print(&binstall_opts);
+                    resolution_fetches.push(fetch)
                 }
-            }
-
-            if resolution_fetches.is_empty() && resolution_sources.is_empty() {
-                return if let Some(err) = crate_errors(errors) {
-                    Err(err)
-                } else {
-                    debug!("Nothing to do");
-                    Ok(())
-                };
-            }
-
-            // Confirm
-            if !dry_run
-                && !no_confirm
-                && let Err(abort_err) = confirm(&time_in_prompts).await
-            {
-                errors.push(abort_err);
-                return Err(crate_errors(errors).expect("errors is not empty"));
-            }
-
-            let manifest_update_res = do_install_fetches_continue_on_failure(
-                resolution_fetches,
-                manifests_root.as_deref(),
-                &binstall_opts,
-                temp_dir,
-                no_cleanup,
-                &mut errors,
-            );
-
-            let tasks: Vec<_> = resolution_sources
-                .into_iter()
-                .map(|source| AutoAbortJoinHandle::spawn(source.install(binstall_opts.clone())))
-                .collect();
-
-            for task in tasks {
-                match task.await.or_raise_join().flatten() {
-                    Ok(_) => (),
-                    Err(err) => errors.push(err),
+                Ok(Resolution::InstallFromSource(source)) => {
+                    source.print();
+                    resolution_sources.push(source)
                 }
+                Err(err) if continue_on_failure => errors.push(err),
+                Err(err) => return Err(err),
             }
+        }
 
-            if let Err(err) = manifest_update_res {
-                errors.push(err);
-            }
-            crate_errors(errors).map_or(Ok(()), Err)
-        })
-    } else {
-        AutoAbortJoinHandle::spawn(async move {
-            // Collect results
-            let mut resolution_fetches = Vec::new();
-            let mut resolution_sources = Vec::new();
-
-            for task in tasks {
-                match task.await.or_raise_join()?? {
-                    Resolution::AlreadyUpToDate => {}
-                    Resolution::Fetch(fetch) => {
-                        fetch.print(&binstall_opts);
-                        resolution_fetches.push(fetch)
-                    }
-                    Resolution::InstallFromSource(source) => {
-                        source.print();
-                        resolution_sources.push(source)
-                    }
-                }
-            }
-
-            if resolution_fetches.is_empty() && resolution_sources.is_empty() {
+        if resolution_fetches.is_empty() && resolution_sources.is_empty() {
+            return if let Some(err) = crate_errors(errors) {
+                Err(err)
+            } else {
                 debug!("Nothing to do");
-                return Ok(());
+                Ok(())
+            };
+        }
+
+        // Confirm
+        if !dry_run
+            && !no_confirm
+            && let Err(abort_err) = confirm(&time_in_prompts).await
+        {
+            errors.push(abort_err);
+            return Err(crate_errors(errors).expect("errors is not empty"));
+        }
+
+        match do_install_fetches(
+            resolution_fetches,
+            manifests_root.as_deref(),
+            &binstall_opts,
+            temp_dir,
+            no_cleanup,
+            continue_on_failure,
+            &mut errors,
+        ) {
+            Err(err) if continue_on_failure => errors.push(err),
+            res => res?,
+        }
+
+        let tasks: Vec<_> = resolution_sources
+            .into_iter()
+            .map(|source| AutoAbortJoinHandle::spawn(source.install(binstall_opts.clone())))
+            .collect();
+
+        for task in tasks {
+            match task.await.or_raise_join().flatten() {
+                Err(err) if continue_on_failure => errors.push(err),
+                res => res?,
             }
+        }
 
-            // Confirm
-            if !dry_run && !no_confirm {
-                confirm(&time_in_prompts).await?;
-            }
-
-            do_install_fetches(
-                resolution_fetches,
-                manifests_root.as_deref(),
-                &binstall_opts,
-                temp_dir,
-                no_cleanup,
-            )?;
-
-            let tasks: Vec<_> = resolution_sources
-                .into_iter()
-                .map(|source| AutoAbortJoinHandle::spawn(source.install(binstall_opts.clone())))
-                .collect();
-
-            for task in tasks {
-                task.await.or_raise_join()??;
-            }
-
-            Ok(())
-        })
-    }))
+        crate_errors(errors).map_or(Ok(()), Err)
+    })))
 }
 
 fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
@@ -612,36 +563,7 @@ fn do_install_fetches(
     binstall_opts: &Options,
     temp_dir: TempDir,
     no_cleanup: bool,
-) -> Result<()> {
-    if resolution_fetches.is_empty() {
-        return Ok(());
-    }
-
-    let Some(install_root) = InstallRoot::new(binstall_opts) else {
-        info!("Dry-run: Not proceeding to install fetched binaries");
-        return Ok(());
-    };
-
-    block_in_place(|| {
-        // Hold the manifest locks while replacing binaries and recording them.
-        let manifests = open_manifests(manifests_root)?;
-
-        let metadata_vec = resolution_fetches
-            .into_iter()
-            .map(|fetch| fetch.install(install_root))
-            .collect::<Result<Vec<_>>>()?;
-
-        update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
-    })
-}
-
-#[allow(clippy::vec_box)]
-fn do_install_fetches_continue_on_failure(
-    resolution_fetches: Vec<Box<ResolutionFetch>>,
-    manifests_root: Option<&Path>,
-    binstall_opts: &Options,
-    temp_dir: TempDir,
-    no_cleanup: bool,
+    continue_on_failure: bool,
     errors: &mut Vec<Exn>,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
@@ -657,16 +579,14 @@ fn do_install_fetches_continue_on_failure(
         // Hold the manifest locks while replacing binaries and recording them.
         let manifests = open_manifests(manifests_root)?;
 
-        let metadata_vec = resolution_fetches
-            .into_iter()
-            .filter_map(|fetch| match fetch.install(install_root) {
-                Ok(crate_info) => Some(crate_info),
-                Err(err) => {
-                    errors.push(err);
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
+        for fetch in resolution_fetches {
+            match fetch.install(install_root) {
+                Ok(crate_info) => metadata_vec.push(crate_info),
+                Err(err) if continue_on_failure => errors.push(err),
+                Err(err) => return Err(err),
+            }
+        }
 
         update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
     })
