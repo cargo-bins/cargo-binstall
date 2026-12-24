@@ -5,7 +5,7 @@ use binstalk_types::{
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
 use compact_str::{CompactString, ToCompactString};
-use detect_targets::compat::available_glibc_versions;
+use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
 use futures_util::future;
 use itertools::Itertools;
 use maybe_owned::MaybeOwned;
@@ -90,7 +90,7 @@ async fn resolve_inner(
 
     // The glibc versions overrides ask the host about, and the targets'
     // binaries that have them here.
-    let host_glibc_versions: Arc<[CompactString]> = package_info
+    let host_glibc_versions = package_info
         .overrides
         .host_glibc_versions()
         .map_err(|version| {
@@ -101,7 +101,15 @@ async fn resolve_inner(
                          keep the metadata for older glibc versions as the default",
                     ),
             )
-        })?
+        })?;
+    if host_glibc_versions.len() > MAX_GLIBC_VERSIONS {
+        return Err(Exit::CargoManifest.with(message!(
+            "`binstall_host_glibc_has` asks about {} glibc versions, at most \
+             {MAX_GLIBC_VERSIONS} are supported",
+            host_glibc_versions.len(),
+        )));
+    }
+    let host_glibc_versions: Arc<[CompactString]> = host_glibc_versions
         .into_iter()
         .map(CompactString::from)
         .collect();

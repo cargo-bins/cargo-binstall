@@ -18,6 +18,10 @@
 
 use std::{error::Error, fmt};
 
+/// The most versions [`available_glibc_versions`] asks the host about.
+/// Each one makes its probe a little larger.
+pub const MAX_GLIBC_VERSIONS: usize = 16;
+
 cfg_select! {
     any(target_os = "linux", target_os = "android") => {
         mod linux;

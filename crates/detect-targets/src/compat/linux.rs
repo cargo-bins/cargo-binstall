@@ -9,7 +9,7 @@ use goblin::{
 use memmap2::Mmap;
 use tokio::task::spawn_blocking;
 
-use super::Incompatible;
+use super::{Incompatible, MAX_GLIBC_VERSIONS};
 use crate::{
     TARGET,
     probe::{GlibcVersions, Probe, find, missing_versions, probes},
@@ -54,8 +54,8 @@ pub async fn check(path: &Path) -> Result<(), Incompatible> {
 /// no glibc defines: a loader that doesn't report that one missing doesn't
 /// check versions at all, e.g. musl's under gcompat, so then none count.
 /// Anything that can't be established, including an unknown target, a
-/// target without glibc or an invalid version, leaves versions out, as
-/// does asking for more than 16: only the first 16 are probed.
+/// target without glibc or an invalid version, leaves versions out.
+/// Asking for more than [`MAX_GLIBC_VERSIONS`] probes none.
 ///
 /// A glibc defines a numbered version only if that release added symbols
 /// for the architecture, so ask for one that exists on `target`, e.g.
@@ -64,16 +64,16 @@ pub async fn available_glibc_versions<'a, V: AsRef<str>>(
     target: &str,
     versions: &'a [V],
 ) -> Vec<&'a str> {
-    // Each one makes the probe a little larger.
-    const MAX_VERSIONS: usize = 16;
     const CANARY: &str = "GLIBC_BINSTALL_CANARY";
 
     let Some(probe) = find(target).filter(|_| target.contains("-linux-gnu")) else {
         return Vec::new();
     };
+    if versions.len() > MAX_GLIBC_VERSIONS {
+        return Vec::new();
+    }
     let (asked, mut names): (Vec<&'a str>, Vec<String>) = versions
         .iter()
-        .take(MAX_VERSIONS)
         .map(|version| (version.as_ref(), format!("GLIBC_{}", version.as_ref())))
         .filter(|(_, name)| GlibcVersions::is_glibc_like(name) && name != CANARY)
         .unzip();
@@ -312,6 +312,10 @@ mod tests {
                 ["2.17"]
             );
             assert_eq!(available_glibc_versions(TARGET, &["2.99"]).await, [""; 0]);
+            assert_eq!(
+                available_glibc_versions(TARGET, &["2.17"; MAX_GLIBC_VERSIONS + 1]).await,
+                [""; 0]
+            );
         }
         assert_eq!(available_glibc_versions::<&str>(TARGET, &[]).await, [""; 0]);
         assert_eq!(

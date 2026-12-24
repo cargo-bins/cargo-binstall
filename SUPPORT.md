@@ -138,7 +138,7 @@ Keep the metadata for older versions as the default, as above.
 `cargo-binstall` asks the system's glibc loader, with a small program of its own needing that version, before downloading anything.
 Use a version your binary needs and glibc defines for that architecture: glibc only defines `GLIBC_X.Y` when that release added functions for it, e.g. there is no `GLIBC_2.37` on x86_64.
 Where it can't tell, e.g. on another OS, for a musl target, with no glibc loader for the target, or with musl's loader standing in for glibc's (gcompat), it doesn't match.
-Only the first 16 versions a crate asks about are checked; the others never match.
+A crate can ask about at most 16 different versions; `cargo-binstall` refuses to install one that asks about more.
 
 ```toml
 [package.metadata.binstall]
