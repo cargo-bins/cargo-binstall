@@ -260,11 +260,11 @@ jobs:
 
   # Only the e2e jobs need macOS and Windows, and real releases don't run
   # them. GitHub is short of macOS runners, so one job tests both
-  # architectures, and it doesn't block merges.
+  # architectures, and the merge queue skips it. Run ci.yml manually to test a
+  # change on macOS.
   e2e-macos:
     needs: lipo
-    if: inputs.e2e-tests
-    continue-on-error: true
+    if: inputs.e2e-tests && github.event_name != 'merge_group'
     name: e2e tests of universal-apple-darwin
     permissions:
       contents: read
