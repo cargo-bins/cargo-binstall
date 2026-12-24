@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::{Client, parse_url};
+use binstalk_downloader::remote::{Client, from_git, parse_url};
 use binstalk_types::{
     TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
@@ -26,8 +26,8 @@ use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 use crate::{
-    GitHttpClient, MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig,
-    crate_prefix_components, from_git, not_found, publish_age::publish_cutoff, render_dl_template,
+    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, crate_prefix_components, not_found,
+    publish_age::publish_cutoff, render_dl_template,
 };
 
 /// Where the index is read from.
@@ -550,7 +550,7 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
-        let http_client = Arc::new(GitHttpClient::new(client.clone()));
+        let http_client = Arc::new(client.clone());
 
         let cancellation_token = GitCancellationToken::default();
         // Cancel git operation if the future is cancelled (dropped).

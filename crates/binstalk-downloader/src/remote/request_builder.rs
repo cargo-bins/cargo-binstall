@@ -99,16 +99,6 @@ impl RequestBuilder {
         }
     }
 
-    /// Send the request to the host of its url even if that has a
-    /// [`Mirror`](super::Mirror), for what a mirror can't be expected to
-    /// answer.
-    pub fn without_mirrors(self) -> Self {
-        Self {
-            use_mirrors: false,
-            ..self
-        }
-    }
-
     pub fn send(self, error_for_status: bool) -> impl Future<Output = Result<Response>> {
         let Self {
             client,

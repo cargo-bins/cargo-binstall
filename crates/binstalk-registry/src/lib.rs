@@ -34,11 +34,6 @@ mod publish_age;
 pub use publish_age::{InvalidMinPublishAge, parse_min_publish_age};
 
 #[cfg(feature = "git")]
-mod git_client;
-#[cfg(feature = "git")]
-pub use git_client::{GitHttpClient, from_git};
-
-#[cfg(feature = "git")]
 mod git_registry;
 #[cfg(feature = "git")]
 pub use git_registry::GitRegistry;

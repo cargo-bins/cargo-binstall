@@ -36,6 +36,11 @@ pub use dns_resolver::{DnsResolver, HickoryDnsError, is_hickory_dns_error};
 mod client_builder;
 pub use client_builder::ClientBuilder;
 
+#[cfg(feature = "git")]
+mod git_client;
+#[cfg(feature = "git")]
+pub use git_client::from_git;
+
 mod mirror;
 use mirror::Mirrors;
 pub use mirror::{Mirror, MirrorError};
@@ -461,7 +466,7 @@ impl Client {
     }
 
     /// * `request` - `Request::try_clone` must always return `Some`.
-    /// * `use_mirrors` - see [`RequestBuilder::without_mirrors`].
+    /// * `use_mirrors` - `false` for what a [`Mirror`] can't be expected to answer.
     fn send_request<'a>(
         &'a self,
         request: &'a Request,
@@ -911,7 +916,9 @@ mod tests {
         let client =
             test_client_with_mirrors([format!("{prefix}=http://mirror.invalid/").parse().unwrap()]);
         assert!(client.is_mirrored(&url));
-        client.get(url).without_mirrors().send(true).await.unwrap();
+        let mut request = client.get(url);
+        request.use_mirrors = false;
+        request.send(true).await.unwrap();
         assert_eq!(server.requests().await.len(), 1);
     }
 

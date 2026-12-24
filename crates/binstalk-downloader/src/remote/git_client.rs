@@ -1,21 +1,11 @@
-use binstalk_downloader::remote::{Client, StatusCode, parse_url};
 use binstalk_types::errors::{Error, IntoIo, IteratorExt, from_io};
 use futures_util::TryStreamExt;
 use simple_git::{GitError, HttpBody, HttpClient, HttpResponseFuture};
 
-/// Sends the requests of git with a [`Client`], so that they use the same
-/// connections and settings as all others, except its mirrors, which may not
-/// speak the protocol of git.
-pub struct GitHttpClient(Client);
+use super::{Client, StatusCode, parse_url};
 
-impl GitHttpClient {
-    pub fn new(client: Client) -> Self {
-        Self(client)
-    }
-}
-
-/// The error of a [`GitHttpClient`] as [`Client`] raised it if that is the
-/// cause, else the tree of errors of git.
+/// The error of a [`Client`] as it raised it if that is the cause, else the tree
+/// of errors of git.
 pub fn from_git(err: GitError) -> Error {
     match err.into_http_client_error() {
         Ok(err) => from_io(err),
@@ -23,16 +13,15 @@ pub fn from_git(err: GitError) -> Error {
     }
 }
 
-impl HttpClient for GitHttpClient {
+/// The requests of git use the same connections and settings as all others,
+/// except the mirrors, which may not speak the protocol of git.
+impl HttpClient for Client {
     fn send(&self, request: http::Request<Vec<u8>>) -> HttpResponseFuture<'_> {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             let url = parse_url(&parts.uri.to_string()).map_err(IntoIo::into_io)?;
-            let mut builder = self
-                .0
-                .request(parts.method, url)
-                .without_mirrors()
-                .body(body);
+            let mut builder = self.request(parts.method, url).body(body);
+            builder.use_mirrors = false;
             for (name, value) in &parts.headers {
                 builder = builder.sensitive_header(name, value.clone());
             }

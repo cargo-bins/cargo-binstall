@@ -22,8 +22,6 @@ compact_str = { version = "0.10.0", features = ["serde"] }
 fs-lock = { version = "0.1.17", path = "../fs-lock", features = [
     "tracing",
 ], optional = true }
-futures-util = { version = "0.3.30", optional = true }
-http = { version = "1.4.0", optional = true }
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }
 leon = "3.0.0"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
@@ -55,8 +53,7 @@ git = [
     "simple-git",
     "fs-lock",
     "rustc-stable-hash",
-    "dep:http",
-    "dep:futures-util",
+    "binstalk-downloader/git",
 ]
 
 rustls = ["simple-git?/rustls"]
