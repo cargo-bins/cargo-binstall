@@ -268,7 +268,7 @@ This does not protect against a forged package: attestations are looked up by th
 It only catches a package swapped for another one whose attestations don't match this release, such as one from another immutable release that has only GitHub's release attestation.
 A package from another release that also has provenance from the repository's workflows still passes, as it would with `true`.
 Use `true` to require them.
-It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 5 s, the attestations are skipped.
+It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 2 minutes, the attestations are skipped.
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
 A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.
 

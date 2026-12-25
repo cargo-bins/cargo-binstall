@@ -246,7 +246,8 @@ not.
 
 If the proxy or network re-signs HTTPS traffic with its own certificate
 authority, pass its certificate with `--root-certificates` (or
-`BINSTALL_HTTPS_ROOT_CERTS`), or set Cargo's `http.cainfo` to it.
+`BINSTALL_HTTPS_ROOT_CERTS`), or set Cargo's `http.cainfo` (or
+`CARGO_HTTP_CAINFO`) to it.
 
 To install from a private registry instead of crates.io, pass `--registry` or
 `--index`, as with `cargo install`.
@@ -290,16 +291,20 @@ mirror may not serve it, so more possible package names may be tried. Any other
 host works the same way, e.g.
 `https://raw.githubusercontent.com/` for QuickInstall, and crates.io itself can
 be replaced with `--registry`.
-The [Sigstore trusted roots](./SIGNING.md#sigstore) are not updated through a
-mirror: without their hosts, the roots built into binstall are used.
+The [Sigstore trusted roots](./SIGNING.md#sigstore) are updated from
+`https://tuf-repo-cdn.sigstore.dev/` and `https://tuf-repo.github.com/`, which
+can have a mirror too. If the update fails, the roots built into binstall are
+used.
 
 ### What if a server stops answering?
 
 As with Cargo, a request is given up on when connecting, or waiting for more of
 the response, takes longer than the timeout. It is read from `--http-timeout`
-(or `CARGO_HTTP_TIMEOUT`), then Cargo's `http.timeout`, in seconds, and is 30
-seconds by default. `0` turns it off. A request that timed
-out is retried a few times, and a download is continued from where it stopped.
+(or `CARGO_HTTP_TIMEOUT`), then Cargo's `http.timeout`, then `HTTP_TIMEOUT`, in
+seconds, and is 30 seconds by default. `0` turns it off. A request that timed
+out is retried twice, or as often as Cargo's `net.retry` (or `CARGO_NET_RETRY`)
+says, and a download is continued from where it stopped. This also applies
+to git, for a git index or `--git`, except that a download is not continued.
 
 ### What do the error codes mean?
 

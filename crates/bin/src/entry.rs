@@ -10,14 +10,15 @@ use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, crate_errors, message,
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_errors,
+        message,
     },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
         lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client, UnpackLimit},
+        remote::{Certificate, Client, TLSVersion, UnpackLimit},
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -26,7 +27,7 @@ use binstalk::{
     },
 };
 use binstalk_manifests::{
-    cargo_toml_binstall::{PkgOverride, Strategy},
+    cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
@@ -55,7 +56,7 @@ pub fn install_crates(
     time_in_prompts: TimeInPrompts,
 ) -> Result<Option<AutoAbortJoinHandle<Result<()>>>> {
     let Init {
-        cargo_config,
+        mut cargo_config,
         cargo_home,
         settings,
         cargo_root,
@@ -101,6 +102,14 @@ pub fn install_crates(
         return Ok(None);
     }
 
+    // Before any request, so that a typo is reported right away.
+    for target in settings.targets.iter().flatten() {
+        target.parse::<TargetTriple>().map_err(|err| {
+            Exit::TargetTripleParse
+                .with(message!("Failed to parse target triple `{target}`: {err}"))
+        })?;
+    }
+
     if !args.dry_run {
         // Before downloading anything, so that it fails early.
         for dir in [&cargo_root, &install_path] {
@@ -119,24 +128,34 @@ pub fn install_crates(
     // Initialize reqwest client
     let rate_limit = args.rate_limit;
 
-    let mut http = cargo_config.http.clone();
+    let mut http = cargo_config.http.take();
+
+    let min_tls_version = match args.min_tls_version {
+        Some(version) => Some(version.into()),
+        None => non_empty_env("CARGO_HTTP_SSL_VERSION")
+            .as_deref()
+            .or_else(|| http.as_ref()?.min_ssl_version.as_deref())
+            .map(parse_cargo_ssl_version)
+            .transpose()?,
+    };
 
     let mut client_builder = Client::default_builder(
         concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-        args.min_tls_version.map(|v| v.into()),
+        min_tls_version,
         args.allow_insecure_http,
         args.dns.into(),
         &mut read_root_certs(
             args.root_certificates,
-            http.as_mut().and_then(|http| http.cainfo.take()),
+            env::var_os("CARGO_HTTP_CAINFO")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| http.as_mut().and_then(|http| http.cainfo.take())),
         ),
     );
 
     // As in Cargo, `CARGO_HTTP_PROXY` and then `http.proxy` take precedence
     // over the proxy environment variables reqwest reads otherwise.
-    if let Some(proxy) = env::var("CARGO_HTTP_PROXY")
-        .ok()
-        .filter(|proxy| !proxy.is_empty())
+    if let Some(proxy) = non_empty_env("CARGO_HTTP_PROXY")
         .map(CompactString::from)
         .or_else(|| http.as_mut().and_then(|http| http.proxy.take()))
         .filter(|proxy| !proxy.is_empty())
@@ -148,15 +167,23 @@ pub fn install_crates(
     }
 
     // As in Cargo: `--http-timeout`/`CARGO_HTTP_TIMEOUT`, then `http.timeout`,
-    // 30s by default. 0 turns it off.
+    // then `HTTP_TIMEOUT`, 30s by default. 0 turns it off.
     let timeout = args
         .http_timeout
         .or(http.as_ref().and_then(|http| http.timeout))
+        .or_else(|| non_empty_env("HTTP_TIMEOUT")?.parse().ok())
         .unwrap_or(30);
     if timeout != 0 {
         let timeout = Duration::from_secs(timeout);
         client_builder =
             client_builder.map(|builder| builder.connect_timeout(timeout).read_timeout(timeout));
+    }
+
+    if let Some(retry) = non_empty_env("CARGO_NET_RETRY")
+        .and_then(|retry| retry.parse().ok())
+        .or(cargo_config.net.as_ref().and_then(|net| net.retry))
+    {
+        client_builder = client_builder.max_retries(retry);
     }
 
     let registry_name = args.registry.clone().or_else(|| {
@@ -363,122 +390,92 @@ pub fn install_crates(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(Some(if continue_on_failure {
-        AutoAbortJoinHandle::spawn(async move {
-            // Collect results
-            let mut resolution_fetches = Vec::new();
-            let mut resolution_sources = Vec::new();
-            let mut errors = Vec::new();
+    Ok(Some(AutoAbortJoinHandle::spawn(async move {
+        // Collect results
+        let mut resolution_fetches = Vec::new();
+        let mut resolution_sources = Vec::new();
+        let mut errors = Vec::new();
 
-            for task in tasks {
-                match task.await.or_raise_join().flatten() {
-                    Ok(Resolution::AlreadyUpToDate) => {}
-                    Ok(Resolution::Fetch(fetch)) => {
-                        fetch.print(&binstall_opts);
-                        resolution_fetches.push(fetch)
-                    }
-                    Ok(Resolution::InstallFromSource(source)) => {
-                        source.print();
-                        resolution_sources.push(source)
-                    }
-                    Err(err) => errors.push(err),
+        for task in tasks {
+            match task.await.or_raise_join().flatten() {
+                Ok(Resolution::AlreadyUpToDate) => {}
+                Ok(Resolution::Fetch(fetch)) => {
+                    fetch.print(&binstall_opts);
+                    resolution_fetches.push(fetch)
                 }
-            }
-
-            if resolution_fetches.is_empty() && resolution_sources.is_empty() {
-                return if let Some(err) = crate_errors(errors) {
-                    Err(err)
-                } else {
-                    debug!("Nothing to do");
-                    Ok(())
-                };
-            }
-
-            // Confirm
-            if !dry_run
-                && !no_confirm
-                && let Err(abort_err) = confirm(&time_in_prompts).await
-            {
-                errors.push(abort_err);
-                return Err(crate_errors(errors).expect("errors is not empty"));
-            }
-
-            let manifest_update_res = do_install_fetches_continue_on_failure(
-                resolution_fetches,
-                manifests_root.as_deref(),
-                &binstall_opts,
-                temp_dir,
-                no_cleanup,
-                &mut errors,
-            );
-
-            let tasks: Vec<_> = resolution_sources
-                .into_iter()
-                .map(|source| AutoAbortJoinHandle::spawn(source.install(binstall_opts.clone())))
-                .collect();
-
-            for task in tasks {
-                match task.await.or_raise_join().flatten() {
-                    Ok(_) => (),
-                    Err(err) => errors.push(err),
+                Ok(Resolution::InstallFromSource(source)) => {
+                    source.print();
+                    resolution_sources.push(source)
                 }
+                Err(err) if continue_on_failure => errors.push(err),
+                Err(err) => return Err(err),
             }
+        }
 
-            if let Err(err) = manifest_update_res {
-                errors.push(err);
-            }
-            crate_errors(errors).map_or(Ok(()), Err)
-        })
-    } else {
-        AutoAbortJoinHandle::spawn(async move {
-            // Collect results
-            let mut resolution_fetches = Vec::new();
-            let mut resolution_sources = Vec::new();
-
-            for task in tasks {
-                match task.await.or_raise_join()?? {
-                    Resolution::AlreadyUpToDate => {}
-                    Resolution::Fetch(fetch) => {
-                        fetch.print(&binstall_opts);
-                        resolution_fetches.push(fetch)
-                    }
-                    Resolution::InstallFromSource(source) => {
-                        source.print();
-                        resolution_sources.push(source)
-                    }
-                }
-            }
-
-            if resolution_fetches.is_empty() && resolution_sources.is_empty() {
+        if resolution_fetches.is_empty() && resolution_sources.is_empty() {
+            return if let Some(err) = crate_errors(errors) {
+                Err(err)
+            } else {
                 debug!("Nothing to do");
-                return Ok(());
+                Ok(())
+            };
+        }
+
+        // Confirm
+        if !dry_run
+            && !no_confirm
+            && let Err(abort_err) = confirm(&time_in_prompts).await
+        {
+            errors.push(abort_err);
+            return Err(crate_errors(errors).expect("errors is not empty"));
+        }
+
+        if let Err(err) = do_install_fetches(
+            resolution_fetches,
+            manifests_root.as_deref(),
+            &binstall_opts,
+            temp_dir,
+            no_cleanup,
+            continue_on_failure,
+            &mut errors,
+        ) {
+            errors.push(err);
+        }
+        if !errors.is_empty() && !continue_on_failure {
+            return Err(crate_errors(errors).expect("errors is not empty"));
+        }
+
+        let tasks: Vec<_> = resolution_sources
+            .into_iter()
+            .map(|source| AutoAbortJoinHandle::spawn(source.install(binstall_opts.clone())))
+            .collect();
+
+        for task in tasks {
+            match task.await.or_raise_join().flatten() {
+                Err(err) if continue_on_failure => errors.push(err),
+                res => res?,
             }
+        }
 
-            // Confirm
-            if !dry_run && !no_confirm {
-                confirm(&time_in_prompts).await?;
-            }
+        crate_errors(errors).map_or(Ok(()), Err)
+    })))
+}
 
-            do_install_fetches(
-                resolution_fetches,
-                manifests_root.as_deref(),
-                &binstall_opts,
-                temp_dir,
-                no_cleanup,
-            )?;
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
 
-            let tasks: Vec<_> = resolution_sources
-                .into_iter()
-                .map(|source| AutoAbortJoinHandle::spawn(source.install(binstall_opts.clone())))
-                .collect();
-
-            for task in tasks {
-                task.await.or_raise_join()??;
-            }
-
-            Ok(())
-        })
-    }))
+/// The minimum TLS version for a value of Cargo's `http.ssl-version`, at least
+/// TLS 1.2.
+fn parse_cargo_ssl_version(version: &str) -> Result<TLSVersion> {
+    match version {
+        "default" | "tlsv1" | "tlsv1.0" | "tlsv1.1" | "tlsv1.2" => Ok(TLSVersion::TLS_1_2),
+        "tlsv1.3" => Ok(TLSVersion::TLS_1_3),
+        // Not ignored: that would allow an older version than asked for.
+        _ => bail!(message!(
+            "Invalid Cargo http.ssl-version `{version}`, expected `default`, `tlsv1`, `tlsv1.0`, `tlsv1.1`, `tlsv1.2` or `tlsv1.3`"
+        )),
+    }
 }
 
 fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
@@ -612,36 +609,7 @@ fn do_install_fetches(
     binstall_opts: &Options,
     temp_dir: TempDir,
     no_cleanup: bool,
-) -> Result<()> {
-    if resolution_fetches.is_empty() {
-        return Ok(());
-    }
-
-    let Some(install_root) = InstallRoot::new(binstall_opts) else {
-        info!("Dry-run: Not proceeding to install fetched binaries");
-        return Ok(());
-    };
-
-    block_in_place(|| {
-        // Hold the manifest locks while replacing binaries and recording them.
-        let manifests = open_manifests(manifests_root)?;
-
-        let metadata_vec = resolution_fetches
-            .into_iter()
-            .map(|fetch| fetch.install(install_root))
-            .collect::<Result<Vec<_>>>()?;
-
-        update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
-    })
-}
-
-#[allow(clippy::vec_box)]
-fn do_install_fetches_continue_on_failure(
-    resolution_fetches: Vec<Box<ResolutionFetch>>,
-    manifests_root: Option<&Path>,
-    binstall_opts: &Options,
-    temp_dir: TempDir,
-    no_cleanup: bool,
+    continue_on_failure: bool,
     errors: &mut Vec<Exn>,
 ) -> Result<()> {
     if resolution_fetches.is_empty() {
@@ -657,17 +625,20 @@ fn do_install_fetches_continue_on_failure(
         // Hold the manifest locks while replacing binaries and recording them.
         let manifests = open_manifests(manifests_root)?;
 
-        let metadata_vec = resolution_fetches
-            .into_iter()
-            .filter_map(|fetch| match fetch.install(install_root) {
-                Ok(crate_info) => Some(crate_info),
+        let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
+        for fetch in resolution_fetches {
+            match fetch.install(install_root) {
+                Ok(crate_info) => metadata_vec.push(crate_info),
                 Err(err) => {
                     errors.push(err);
-                    None
+                    if !continue_on_failure {
+                        break;
+                    }
                 }
-            })
-            .collect::<Vec<_>>();
+            }
+        }
 
+        // Also after a failure: the crates before it are installed.
         update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
     })
 }
@@ -902,6 +873,19 @@ mod tests {
     use std::num::{NonZeroU16, NonZeroU64};
 
     use super::*;
+
+    #[test]
+    fn cargo_ssl_version() {
+        assert_eq!(
+            parse_cargo_ssl_version("tlsv1.3").unwrap(),
+            TLSVersion::TLS_1_3
+        );
+        assert_eq!(
+            parse_cargo_ssl_version("tlsv1.0").unwrap(),
+            TLSVersion::TLS_1_2
+        );
+        assert!(parse_cargo_ssl_version("1.3").is_err());
+    }
 
     #[test]
     #[cfg(any(feature = "rustls", feature = "native-tls"))]

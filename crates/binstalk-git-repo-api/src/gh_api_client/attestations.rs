@@ -1,5 +1,6 @@
 use binstalk_types::errors::Result;
 use compact_str::format_compact;
+use futures_util::TryFutureExt;
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{GhRepo, common::issue_restful_api, remote};
@@ -16,22 +17,22 @@ struct Attestation<T> {
     bundle: Option<T>,
 }
 
-pub(super) async fn fetch_attestations_restful_api<T: DeserializeOwned>(
+pub(super) fn fetch_attestations_restful_api<T: DeserializeOwned>(
     client: &remote::Client,
     GhRepo { owner, repo }: &GhRepo,
     sha256: &str,
     auth_token: Option<&str>,
-) -> Result<Vec<T>> {
+) -> impl Future<Output = Result<Vec<T>>> + use<T> {
     let subject_digest = format_compact!("sha256:{sha256}");
-    let Attestations { attestations } = issue_restful_api(
+    issue_restful_api(
         client,
         &["repos", owner, repo, "attestations", &subject_digest],
         auth_token,
     )
-    .await?;
-
-    Ok(attestations
-        .into_iter()
-        .filter_map(|attestation| attestation.bundle)
-        .collect())
+    .map_ok(|Attestations { attestations }| {
+        attestations
+            .into_iter()
+            .filter_map(|attestation| attestation.bundle)
+            .collect()
+    })
 }

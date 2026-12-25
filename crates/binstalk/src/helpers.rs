@@ -10,5 +10,3 @@ pub mod tasks;
 pub use binstalk_git_repo_api::gh_api_client;
 
 pub(crate) use cargo_toml_workspace::{self, cargo_toml};
-#[cfg(feature = "git")]
-pub(crate) use simple_git as git;

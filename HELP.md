@@ -139,7 +139,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
   Possible values: `crate-meta-data`, `quick-install`, `compile`
 
-* `--no-discover-github-token` — If `--github-token` or environment variable `GITHUB_TOKEN`/`GH_TOKEN` is not specified, then cargo-binstall will try to extract github token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml` by default.
+* `--no-discover-github-token` — If `--github-token` or environment variable `GITHUB_TOKEN`/`GH_TOKEN` is not specified, then cargo-binstall will try to get a github token from `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`, `gh auth token` or `git credential fill` by default.
 
    This option can be used to disable that behavior.
 * `--maximum-resolution-timeout <TIMEOUT>` — Maximum time each resolution (one for each possible target and each strategy), in seconds
@@ -147,7 +147,9 @@ Some crate installation strategies may collect anonymized usage statistics by de
   Default value: `15`
 * `--http-timeout <SECS>` — How long to wait for a connection, and for a response or a download to make progress, before giving up on a request, in seconds. `0` turns it off.
 
-   Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable. Defaults to Cargo's `http.timeout`, then 30 seconds.
+   Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable. Defaults to Cargo's `http.timeout`, then the `HTTP_TIMEOUT` environment variable, then 30 seconds.
+
+   A request that timed out, failed to connect or got a transient error status is retried twice, or as often as Cargo's `net.retry` (or the `CARGO_NET_RETRY` environment variable) says.
 * `--no-symlinks` — This flag is now enabled by default thus a no-op.
 
    By default, Binstall will install a binary as-is in the install path.
@@ -228,13 +230,13 @@ Some crate installation strategies may collect anonymized usage statistics by de
 * `--force` — Force a crate to be installed even if it is already installed
 * `--min-tls-version <VERSION>` — Require a minimum TLS version from remote endpoints.
 
-   The default is not to require any minimum TLS version, and use the negotiated highest version available to both this client and the remote server.
+   Defaults to Cargo's `http.ssl-version` (or the `CARGO_HTTP_SSL_VERSION` environment variable), then 1.2. The highest version available to both this client and the remote server is negotiated.
 
   Possible values: `1.2`, `1.3`
 
 * `--allow-insecure-http` — Allow plaintext HTTP requests to remote endpoints.
 
-   The default is to only allow HTTPS, rejecting any plaintext HTTP url. This option relaxes that so registries and download urls served over plain HTTP can be used, which is handy for talking to a local registry during testing.
+   The default is to only allow HTTPS, rejecting any plaintext HTTP url. This option relaxes that so registries, git repositories and download urls served over plain HTTP can be used, which is handy for talking to a local registry during testing.
 
    Note that this is insecure and not recommended outside of testing.
 * `--dns <RESOLVER>` — Select the DNS resolver used for all network requests.
@@ -247,7 +249,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
   Possible values: `system`, `hickory`
 
-* `--root-certificates <PATH>` — Specify the root certificates to use for https connections, in addition to default system-wide ones
+* `--root-certificates <PATH>` — Specify the root certificates to use for https connections, in addition to default system-wide ones and Cargo's `http.cainfo` (or the `CARGO_HTTP_CAINFO` environment variable)
 * `--mirror <FROM=TO>` — Send requests for urls under `FROM` to `TO` instead, e.g. a mirror or an Artifactory remote repository in a network that cannot reach GitHub. Can be given multiple times.
 
    For example `--mirror https://github.com/=https://artifactory.example.com/artifactory/github/` downloads `https://github.com/o/r/releases/download/v1/a.tgz` from `https://artifactory.example.com/artifactory/github/o/r/releases/download/v1/a.tgz`. QuickInstall also needs `https://raw.githubusercontent.com/`.
@@ -264,7 +266,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
    Fallback to environment variable `GITHUB_TOKEN` if this option is not specified (which is also shown by clap's auto generated doc below), or try environment variable `GH_TOKEN`, which is also used by `gh` cli, if that is not specified or is empty.
 
-   If none of them are present, then binstall will try to extract github token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml` unless `--no-discover-github-token` is specified.
+   If none of them are present, then binstall will try to get a github token from `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`, `gh auth token` or `git credential fill`, unless `--no-discover-github-token` is specified.
 * `--only-signed` — Only install packages that are signed
 
    The default is to verify signatures if they are available, but to allow unsigned packages as well.

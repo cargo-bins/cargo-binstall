@@ -141,7 +141,7 @@ pub struct Args {
         conflicts_with("manifest_path"),
         value_name = "URL"
     )]
-    pub(crate) git: Option<binstalk::registry::GitUrl>,
+    pub(crate) git: Option<binstalk::helpers::remote::Url>,
 
     #[cfg(feature = "git")]
     /// Branch to use when installing from git.
@@ -307,8 +307,9 @@ pub struct Args {
     pub(crate) disable_strategies: Vec<StrategyWrapped>,
 
     /// If `--github-token` or environment variable `GITHUB_TOKEN`/`GH_TOKEN`
-    /// is not specified, then cargo-binstall will try to extract github token from
-    /// `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml` by default.
+    /// is not specified, then cargo-binstall will try to get a github token from
+    /// `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`, `gh auth token`
+    /// or `git credential fill` by default.
     ///
     /// This option can be used to disable that behavior.
     #[clap(
@@ -332,7 +333,12 @@ pub struct Args {
     /// make progress, before giving up on a request, in seconds. `0` turns it off.
     ///
     /// Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable.
-    /// Defaults to Cargo's `http.timeout`, then 30 seconds.
+    /// Defaults to Cargo's `http.timeout`, then the `HTTP_TIMEOUT` environment
+    /// variable, then 30 seconds.
+    ///
+    /// A request that timed out, failed to connect or got a transient error status
+    /// is retried twice, or as often as Cargo's `net.retry` (or the `CARGO_NET_RETRY`
+    /// environment variable) says.
     #[clap(help_heading = "Overrides", long, value_name = "SECS")]
     pub(crate) http_timeout: Option<u64>,
 
@@ -536,16 +542,17 @@ pub struct Args {
 
     /// Require a minimum TLS version from remote endpoints.
     ///
-    /// The default is not to require any minimum TLS version, and use the negotiated highest
-    /// version available to both this client and the remote server.
+    /// Defaults to Cargo's `http.ssl-version` (or the `CARGO_HTTP_SSL_VERSION` environment
+    /// variable), then 1.2. The highest version available to both this client and the remote
+    /// server is negotiated.
     #[clap(help_heading = "Options", long, value_enum, value_name = "VERSION")]
     pub(crate) min_tls_version: Option<TLSVersion>,
 
     /// Allow plaintext HTTP requests to remote endpoints.
     ///
     /// The default is to only allow HTTPS, rejecting any plaintext HTTP url. This option relaxes
-    /// that so registries and download urls served over plain HTTP can be used, which is handy for
-    /// talking to a local registry during testing.
+    /// that so registries, git repositories and download urls served over plain HTTP can be used,
+    /// which is handy for talking to a local registry during testing.
     ///
     /// Note that this is insecure and not recommended outside of testing.
     #[clap(help_heading = "Options", long)]
@@ -577,7 +584,8 @@ pub struct Args {
     pub(crate) dns: DnsResolver,
 
     /// Specify the root certificates to use for https connections,
-    /// in addition to default system-wide ones.
+    /// in addition to default system-wide ones and Cargo's `http.cainfo`
+    /// (or the `CARGO_HTTP_CAINFO` environment variable).
     #[clap(
         help_heading = "Options",
         long,
@@ -639,9 +647,10 @@ pub struct Args {
     /// try environment variable `GH_TOKEN`, which is also used by `gh` cli, if
     /// that is not specified or is empty.
     ///
-    /// If none of them are present, then binstall will try to extract github
-    /// token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml`
-    /// unless `--no-discover-github-token` is specified.
+    /// If none of them are present, then binstall will try to get a github
+    /// token from `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`,
+    /// `gh auth token` or `git credential fill`, unless
+    /// `--no-discover-github-token` is specified.
     #[clap(
         help_heading = "Options",
         long,

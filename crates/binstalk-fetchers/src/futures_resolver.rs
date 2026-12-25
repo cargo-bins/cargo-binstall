@@ -76,7 +76,7 @@ impl<T: Send + 'static> FuturesResolver<T> {
                     Some(Ok(ret)) => return Ok(Some(ret)),
                     Some(Err(err)) if is_fatal(&err) => return Err(err),
                     Some(Err(err)) => {
-                        warn!(err = %err.display_chain(), "Fail to resolve the future")
+                        warn!("Failed to check for a package: {}", err.display_chain())
                     }
                     None => return Ok(None),
                 }

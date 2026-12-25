@@ -6,7 +6,7 @@ use binstalk_types::{
 };
 use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
-use futures_util::future;
+use futures_util::{TryFutureExt, future};
 use itertools::Itertools;
 use maybe_owned::MaybeOwned;
 use normalize_path::NormalizePath;
@@ -32,6 +32,8 @@ use crate::{
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
 };
+#[cfg(feature = "git")]
+use crate::{helpers::remote::GitCancellationToken, ops::GitReference};
 
 mod crate_name;
 #[doc(inline)]
@@ -55,13 +57,10 @@ pub fn resolve(
 ) -> impl Future<Output = Result<Resolution>> {
     // Not `#[instrument]`: it awaits the future at two places, with and
     // without the span, and `resolve_inner` got compiled once for each.
-    async move {
-        let crate_name_name = crate_name.name.clone();
-        resolve_inner(opts, crate_name, curr_version, pkg_url_hint)
-            .await
-            .map_err(|err| crate_context(err, crate_name_name))
-    }
-    .instrument(info_span!("resolve"))
+    let crate_name_name = crate_name.name.clone();
+    resolve_inner(opts, crate_name, curr_version, pkg_url_hint)
+        .map_err(|err| crate_context(err, crate_name_name))
+        .instrument(info_span!("resolve"))
 }
 
 async fn resolve_inner(
@@ -428,43 +427,33 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                use crate::helpers::git::{GitCancellationToken, Repository as GitRepository};
-
                 let cancellation_token = GitCancellationToken::default();
                 // Cancel git operation if the future is cancelled (dropped).
-                let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+                let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
 
                 let (ret, commit_hash) = spawn_blocking({
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
                     move || {
-                        let dir = binstalk_types::TempDir::new().or_raise_io()?;
-                        let repo = GitRepository::shallow_clone_reference(
-                            git_url,
-                            dir.as_ref(),
-                            reference.as_borrowed(),
-                            Some(cancellation_token),
-                        )
-                        .or_raise_err(Exit::Git)?;
+                        let (dir, commit_hash) = client
+                            .git_shallow_clone(&git_url, &reference, cancellation_token)
+                            .or_raise_err(Exit::Git)?;
 
                         Ok((
                             load_manifest_from_workspace(dir.as_ref(), &name)
                                 .or_raise_err(Exit::LoadManifestFromWorkspace)?,
-                            repo.get_head_commit_hash().or_raise_err(Exit::Git)?,
+                            commit_hash,
                         ))
                     }
                 })
                 .await?;
 
-                // Git operation done, disarm it
-                cancel_on_drop.disarm();
-
                 (
                     ret,
                     CrateSource::new(
                         SourceType::Git,
-                        git_source_url(git_url, reference.as_borrowed(), commit_hash)?,
+                        git_source_url(git_url.clone(), reference, commit_hash),
                     ),
                     None,
                 )
@@ -493,11 +482,7 @@ impl PackageInfo {
                     .await
                     .or_raise_err(Exit::Registry)?;
 
-                (
-                    manifest,
-                    opts.registry.crate_source().or_raise_err(Exit::UrlParse)?,
-                    pubtime,
-                )
+                (manifest, opts.registry.crate_source(), pubtime)
             }
         };
 
@@ -644,25 +629,21 @@ fn path_source_url(manifest_path: &Path) -> Result<Url> {
 /// nothing for the default branch).
 #[cfg(feature = "git")]
 fn git_source_url(
-    git_url: &crate::helpers::git::GitUrl,
-    reference: crate::helpers::git::GitReference<'_>,
+    mut url: Url,
+    reference: &GitReference,
     commit_hash: impl std::fmt::Display,
-) -> Result<Url> {
-    use crate::helpers::git::GitReference::*;
-
-    // `url::ParseError` does not include the url, which may hold credentials.
-    let mut url = Url::parse(&git_url.unredacted().to_string()).or_raise_err(Exit::UrlParse)?;
+) -> Url {
     let query = match reference {
-        Branch(branch) => Some(("branch", branch)),
-        Tag(tag) => Some(("tag", tag)),
-        Rev(rev) => Some(("rev", rev)),
-        _ => None,
+        GitReference::DefaultBranch => None,
+        GitReference::Branch(branch) => Some(("branch", branch)),
+        GitReference::Tag(tag) => Some(("tag", tag)),
+        GitReference::Rev(rev) => Some(("rev", rev)),
     };
     if let Some((key, value)) = query {
         url.query_pairs_mut().append_pair(key, value);
     }
     url.set_fragment(Some(&commit_hash.to_string()));
-    Ok(url)
+    url
 }
 
 /// Load binstall metadata from the crate `Cargo.toml` at the provided path
@@ -718,24 +699,26 @@ mod path_source_tests {
 #[cfg(all(test, feature = "git"))]
 mod tests {
     use super::*;
-    use crate::helpers::git::{GitReference, GitUrl};
 
     #[test]
     fn git_source_url_matches_cargo() {
-        let url: GitUrl = "https://github.com/cargo-bins/cargo-binstall"
+        let url: Url = "https://github.com/cargo-bins/cargo-binstall"
             .parse()
             .unwrap();
         let commit = "0123456789abcdef0123456789abcdef01234567";
 
         for (reference, expected) in [
             (GitReference::DefaultBranch, ""),
-            (GitReference::Branch("main"), "?branch=main"),
-            (GitReference::Tag("v1.0.0"), "?tag=v1.0.0"),
-            (GitReference::Rev("abc123"), "?rev=abc123"),
-            (GitReference::Branch("a b/c&d"), "?branch=a+b%2Fc%26d"),
+            (GitReference::Branch("main".into()), "?branch=main"),
+            (GitReference::Tag("v1.0.0".into()), "?tag=v1.0.0"),
+            (GitReference::Rev("abc123".into()), "?rev=abc123"),
+            (
+                GitReference::Branch("a b/c&d".into()),
+                "?branch=a+b%2Fc%26d",
+            ),
         ] {
             assert_eq!(
-                git_source_url(&url, reference, commit).unwrap().as_str(),
+                git_source_url(url.clone(), &reference, commit).as_str(),
                 format!("https://github.com/cargo-bins/cargo-binstall{expected}#{commit}"),
                 "{reference:?}"
             );

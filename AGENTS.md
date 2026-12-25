@@ -47,6 +47,14 @@ unseen: run `cargo nextest run` locally, or dispatch `ci.yml` on the branch.
 - Extractors need not reproduce the archive's layout, but symlinks stay real symlinks.
 - Fewer HTTP requests and a smaller binary are goals: measure the release
   binary's size for new dependencies; don't trade simplicity for micro-savings.
+- Rate limits: `api.github.com` is the scarce one (60/h per IP without a
+  token, 1,000/h per repository for an Actions `GITHUB_TOKEN`). For public
+  repos prefer git ls-refs, `github.com` pages and release downloads, which
+  cost no API quota. Use the shared `Client`: it limits per host and waits
+  out short limits (up to 2 minutes). Ask once per run, and remember a
+  refusal (401/403/429) too; then fall back (never past a required
+  verification) or fail with a message that says what to do. Never wait out
+  an hourly limit.
 - One concern per PR: fixes, tests or dependency switches for other code go
   in their own PR, even when found along the way.
 - Dependencies: no Dependabot ignore/pin rules. A crate whose types cross
