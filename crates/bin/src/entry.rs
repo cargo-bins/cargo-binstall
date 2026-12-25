@@ -2,7 +2,6 @@ use std::{
     borrow::Cow,
     env, fs,
     path::{Path, PathBuf},
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -105,7 +104,7 @@ pub fn install_crates(
 
     // Before any request, so that a typo is reported right away.
     for target in settings.targets.iter().flatten() {
-        TargetTriple::from_str(target).map_err(|err| {
+        target.parse::<TargetTriple>().map_err(|err| {
             Exit::TargetTripleParse
                 .with(message!("Failed to parse target triple `{target}`: {err}"))
         })?;
