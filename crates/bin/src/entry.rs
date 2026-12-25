@@ -3,6 +3,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
     time::Duration,
 };
 
@@ -37,7 +38,7 @@ use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
 use semver::{Version, VersionReq};
 use terminal_size::{Width, terminal_size};
-use tokio::task::block_in_place;
+use tokio::{sync::oneshot, task::block_in_place};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -424,13 +425,15 @@ pub fn install_crates(
 
         match do_install_fetches(
             resolution_fetches,
-            manifests_root.as_deref(),
+            manifests_root,
             &binstall_opts,
             temp_dir,
             no_cleanup,
             continue_on_failure,
             &mut errors,
-        ) {
+        )
+        .await
+        {
             Err(err) if continue_on_failure => errors.push(err),
             res => res?,
         }
@@ -593,9 +596,9 @@ fn pkg_url_hint(installed: Option<&InstalledCrates>, name: &str) -> Option<PkgUr
 }
 
 #[allow(clippy::vec_box)]
-fn do_install_fetches(
+async fn do_install_fetches(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
-    manifests_root: Option<&Path>,
+    manifests_root: Option<PathBuf>,
     binstall_opts: &Options,
     temp_dir: TempDir,
     no_cleanup: bool,
@@ -611,10 +614,18 @@ fn do_install_fetches(
         return Ok(());
     };
 
-    block_in_place(|| {
-        // Hold the manifest locks while replacing binaries and recording them.
-        let manifests = open_manifests(manifests_root)?;
+    // Hold the manifest locks while replacing binaries and recording them.
+    //
+    // Wait for them on a thread of our own: tokio waits for its blocking pool
+    // on exit, so Ctrl-C would do nothing until they are released.
+    let (sender, manifests) = oneshot::channel();
+    thread::spawn(move || {
+        // Fails if cancelled, which releases the locks.
+        let _ = sender.send(open_manifests(manifests_root.as_deref()));
+    });
+    let manifests = manifests.await.expect("only dropped by a panic")?;
 
+    block_in_place(|| {
         let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
         for fetch in resolution_fetches {
             match fetch.install(install_root) {
