@@ -11,7 +11,6 @@ authors = ["Jiahao XU <Jiahao_XU@outlook.com>"]
 license = "GPL-3.0-only"
 
 [dependencies]
-atomic-file-install = { version = "2.0.0", path = "../atomic-file-install" }
 binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
 itertools = "0.15.0"
@@ -22,3 +21,4 @@ thiserror = "2.0.11"
 tracing = "0.1.43"
 
 [dev-dependencies]
+binstalk = { path = "../binstalk", default-features = false }

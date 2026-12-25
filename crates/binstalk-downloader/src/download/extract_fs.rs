@@ -3,7 +3,6 @@
 //! what the archive holds.
 
 use std::{
-    fs::{self, File},
     future::Future,
     io::{self, Write},
     num::NonZeroU32,
@@ -11,10 +10,12 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_types::errors::IntoIo;
+use binstalk_types::{
+    errors::IntoIo,
+    fs::{Fs, NamedTempFile},
+};
 use bytes::BufMut;
 use normalize_path::NormalizePath;
-use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     task::block_in_place,
@@ -81,6 +82,7 @@ pub trait ExtractFs: Send {
 /// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
 #[derive(Debug)]
 pub struct ExtractDir {
+    fs: Arc<dyn Fs>,
     root: PathBuf,
     keep: bool,
     files_written: u32,
@@ -98,11 +100,12 @@ impl ExtractDir {
     /// How many files are written at most, far more than packages have.
     pub const MAX_FILES: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
-    /// Extract to `root`, which is created when the first file is written,
+    /// Extract with `fs` to `root`, which is created when the first file is written,
     /// up to `limit`, such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
     /// of the client downloading.
-    pub fn new(root: &Path, limit: UnpackLimit) -> Self {
+    pub fn new(fs: Arc<dyn Fs>, root: &Path, limit: UnpackLimit) -> Self {
         Self {
+            fs,
             root: root.to_owned(),
             keep: false,
             files_written: 0,
@@ -229,6 +232,7 @@ impl ExtractFs for ExtractDir {
             .into_io());
         }
         let Self {
+            fs,
             root,
             keep,
             files_written,
@@ -262,19 +266,20 @@ impl ExtractFs for ExtractDir {
             }
             let done = block_in_place(|| {
                 if file.is_none() {
-                    file = Some(create_file(root, *keep, *files_written == 0)?);
+                    file = Some(create_file(&**fs, root, *keep, *files_written == 0)?);
                     *files_written += 1;
                 }
                 let written = file.as_ref().expect("made above");
-                budget.writer(written.as_file()).write_all(&buf[..filled])?;
+                budget.writer(&written.file).write_all(&buf[..filled])?;
                 if n > 0 {
                     return Ok(None);
                 }
                 // Held open only for reading, or a bin installed as a hard
                 // link to it can't be run while it is (ETXTBSY).
-                let (file, path) = file.take().expect("made above").into_parts();
+                let NamedTempFile { file, path } = file.take().expect("made above");
                 drop(file);
-                io::Result::Ok(Some(NamedTempFile::from_parts(File::open(&path)?, path)))
+                let file = fs.open(path.path())?;
+                io::Result::Ok(Some(NamedTempFile { file, path }))
             })?;
             filled = 0;
             if let Some(file) = done {
@@ -312,15 +317,15 @@ impl ExtractFs for ExtractDir {
 }
 
 /// A new file in `root`, created with it if `first`, kept if `keep`.
-fn create_file(root: &Path, keep: bool, first: bool) -> io::Result<NamedTempFile> {
+fn create_file(fs: &dyn Fs, root: &Path, keep: bool, first: bool) -> io::Result<NamedTempFile> {
     if first {
-        fs::create_dir_all(root)?;
+        fs.create_dir_all(root)?;
     }
-    // A plain file, which `tempfile` would mark temporary on Windows, for
-    // the bin installed as a hard link to it.
-    tempfile::Builder::new()
-        .disable_cleanup(keep)
-        .make_in(root, |path| File::create_new(path))
+    let mut file = fs.create_temp_file(root)?;
+    if keep {
+        file.path.keep();
+    }
+    Ok(file)
 }
 
 /// An [`ExtractFs`] that keeps what is written in memory, as named by the
@@ -379,6 +384,9 @@ pub(super) mod mem {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use binstalk::fs::NativeFs;
     use binstalk_types::{
         LinkKind, PackageFiles, TempDir,
         errors::{FrameExt, IntoExn},
@@ -393,7 +401,7 @@ mod tests {
     }
 
     fn extract_dir(root: &Path) -> ExtractDir {
-        ExtractDir::new(root, UnpackLimit::DEFAULT)
+        ExtractDir::new(Arc::new(NativeFs::default()), root, UnpackLimit::DEFAULT)
     }
 
     async fn write(dir: &mut ExtractDir, path: &str, data: &[u8]) -> io::Result<()> {
@@ -653,7 +661,11 @@ mod tests {
     #[test]
     fn the_tree_draws_from_the_budget() {
         let tmp = TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::new(600));
+        let mut dir = ExtractDir::new(
+            Arc::new(NativeFs::default()),
+            tmp.path(),
+            UnpackLimit::new(600),
+        );
 
         // About 256 bytes for each entry, plus its name and symlink target.
         dir.create_dir(&name("dddd")).unwrap();

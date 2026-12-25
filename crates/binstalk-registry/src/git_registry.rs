@@ -1,5 +1,6 @@
 use std::{
-    fs,
+    env,
+    ffi::OsStr,
     hash::{Hash, Hasher},
     io,
     path::{Path, PathBuf},
@@ -105,7 +106,7 @@ impl GitIndex {
             }
         }
 
-        let (dir, repo) = clone_to_tempdir(remote)?;
+        let (dir, repo) = clone_to_tempdir(remote, cargo_home)?;
         Self::with_repo(&remote.url, dir, repo)
     }
 
@@ -173,8 +174,16 @@ fn open_local(remote: &Remote) -> Option<GitRepository> {
 }
 
 /// WARNING: This is a blocking operation.
-fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
-    let tempdir = TempDir::new()?;
+fn clone_to_tempdir(
+    remote: &Remote,
+    cargo_home: Option<&CargoHome>,
+) -> Result<(IndexDir, GitRepository)> {
+    let tempdir = match cargo_home {
+        Some(cargo_home) => cargo_home
+            .fs
+            .create_temp_dir(OsStr::new(".tmp"), &env::temp_dir())?,
+        None => TempDir::new()?,
+    };
     let (repo, _) = remote.fetch_head(tempdir.path(), true)?;
 
     Ok((IndexDir::Temp(tempdir), repo))
@@ -198,12 +207,13 @@ fn open_cargo_clone(remote: &Remote, cargo_home: &CargoHome) -> Result<Option<Gi
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
         return Ok(None);
     };
+    let fs = &*cargo_home.fs;
     let index_root = cargo_home.path.join("registry").join("index");
 
     let _lock = cargo_home.lock_package_cache()?;
 
     let full = index_root.join(&*name);
-    if full.exists() {
+    if fs.exists(&full) {
         match fetch_existing(remote, &full) {
             Ok(repo) => return Ok(Some(repo)),
             // It is cargo's to repair, a full clone is too expensive for us.
@@ -216,8 +226,8 @@ fn open_cargo_clone(remote: &Remote, cargo_home: &CargoHome) -> Result<Option<Gi
     }
 
     let shallow = index_root.join(format!("{name}-shallow"));
-    if shallow.exists() {
-        if has_too_much_garbage(&shallow) {
+    if fs.exists(&shallow) {
+        if has_too_much_garbage(fs, &shallow) {
             debug!(
                 "Shallow clone {} holds too many outdated objects, cloning it again",
                 shallow.display()
@@ -236,24 +246,24 @@ fn open_cargo_clone(remote: &Remote, cargo_home: &CargoHome) -> Result<Option<Gi
 
     // Clone next to the old one, so that it is kept if this fails too, e.g.
     // the server can't be reached or the user pressed Ctrl-C.
-    cargo_home.fs.create_dir_all(&index_root)?;
+    fs.create_dir_all(&index_root)?;
     let new = index_root.join(format!("{name}-shallow.new"));
     // Left by a process that was killed: the lock is held, so nobody uses it.
-    if new.exists() {
-        fs::remove_dir_all(&new)?;
+    if fs.exists(&new) {
+        fs.remove_dir_all(&new)?;
     }
     // This closes the repository, Windows can't rename a directory with open
     // files.
     let cloned = remote.fetch_head(&new, true).map(drop);
     if let Err(err) = cloned {
-        let _ = fs::remove_dir_all(&new);
+        let _ = fs.remove_dir_all(&new);
         return Err(err);
     }
 
-    if shallow.exists() {
-        fs::remove_dir_all(&shallow)?;
+    if fs.exists(&shallow) {
+        fs.remove_dir_all(&shallow)?;
     }
-    fs::rename(&new, &shallow)?;
+    fs.rename(&new, &shallow)?;
 
     remote.client.git_open(&shallow).map(Some)
 }
@@ -298,9 +308,9 @@ fn maybe_gc(repo: &GitRepository) {
 ///
 /// That bounds a shallow clone to about twice the size of a fresh one when
 /// `git gc` is not available.
-fn has_too_much_garbage(path: &Path) -> bool {
+fn has_too_much_garbage(fs: &dyn Fs, path: &Path) -> bool {
     let pack_dir = path.join(".git").join("objects").join("pack");
-    let Ok(entries) = fs::read_dir(pack_dir) else {
+    let Ok(entries) = fs.read_dir(&pack_dir) else {
         return false;
     };
 
@@ -565,7 +575,10 @@ impl GitRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        fs,
+        num::{NonZeroU16, NonZeroU64},
+    };
 
     use binstalk_downloader::{
         remote::{ClientBuilder, HttpErrorExt, StatusCode},
@@ -871,11 +884,11 @@ mod tests {
         };
 
         add_pack("clone", 100);
-        assert!(!has_too_much_garbage(dir.path()));
+        assert!(!has_too_much_garbage(&NativeFs::default(), dir.path()));
         add_pack("fetch1", 60);
-        assert!(!has_too_much_garbage(dir.path()));
+        assert!(!has_too_much_garbage(&NativeFs::default(), dir.path()));
         add_pack("fetch2", 41);
-        assert!(has_too_much_garbage(dir.path()));
+        assert!(has_too_much_garbage(&NativeFs::default(), dir.path()));
     }
 
     /// The values from cargo's `test_stable_hash` (`SourceId::for_registry`

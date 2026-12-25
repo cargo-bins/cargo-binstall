@@ -460,7 +460,10 @@ impl Download<'_> {
 
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+
     use super::*;
+    use binstalk::fs::NativeFs;
 
     use binstalk_types::TempDir;
     use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
@@ -519,7 +522,11 @@ mod test {
                     download
                         .and_extract(
                             PkgFmt::Bin,
-                            ExtractDir::new(dir.path(), UnpackLimit::DEFAULT),
+                            ExtractDir::new(
+                                Arc::new(NativeFs::default()),
+                                dir.path(),
+                                UnpackLimit::DEFAULT,
+                            ),
                         )
                         .await
                         .unwrap();
@@ -592,7 +599,11 @@ mod test {
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
                 .and_extract(
                     PkgFmt::Tgz,
-                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                    ExtractDir::new(
+                        Arc::new(NativeFs::default()),
+                        TempDir::new().unwrap().path(),
+                        UnpackLimit::DEFAULT,
+                    ),
                 )
                 .await
                 .unwrap()
@@ -612,7 +623,11 @@ mod test {
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
             .and_extract(
                 PkgFmt::Txz,
-                ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                ExtractDir::new(
+                    Arc::new(NativeFs::default()),
+                    TempDir::new().unwrap().path(),
+                    UnpackLimit::DEFAULT,
+                ),
             )
             .await
             .unwrap()
@@ -671,7 +686,11 @@ mod test {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
                 .and_extract(
                     fmt,
-                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                    ExtractDir::new(
+                        Arc::new(NativeFs::default()),
+                        TempDir::new().unwrap().path(),
+                        UnpackLimit::DEFAULT,
+                    ),
                 )
                 .await
                 .unwrap()

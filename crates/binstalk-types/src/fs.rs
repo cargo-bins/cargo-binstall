@@ -11,10 +11,9 @@ use std::{
 
 pub use fs_lock::FileLock;
 
-use crate::{
-    TempDir,
-    errors::{Result, ResultExt},
-};
+use crate::TempDir;
+#[cfg(feature = "exn")]
+use crate::errors::{Result, ResultExt};
 
 /// How to lock a file, see [`Fs::lock`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,12 +85,14 @@ pub trait Fs: fmt::Debug + Send + Sync {
         self.metadata(path).is_ok_and(|metadata| metadata.is_file())
     }
 
+    #[cfg(feature = "exn")]
     /// The file locked for reading and writing, created if there is none.
     fn create_if_not_exist(&self, path: &Path) -> Result<FileLock> {
         self.lock(path, Lock::Exclusive)
             .or_raise_msg(format_args!("Failed to open {}", path.display()))
     }
 
+    #[cfg(feature = "exn")]
     /// The file locked for reading, or `None` if there is none.
     fn open_if_exists(&self, path: &Path) -> Result<Option<FileLock>> {
         match self.lock(path, Lock::Shared) {
@@ -109,6 +110,12 @@ pub struct NamedTempFile {
     // Dropped first: Windows can't remove an open file.
     pub file: File,
     pub path: Box<dyn TempPath>,
+}
+
+impl NamedTempFile {
+    pub fn path(&self) -> &Path {
+        self.path.path()
+    }
 }
 
 /// The path of a [`NamedTempFile`], which is removed when this is dropped.

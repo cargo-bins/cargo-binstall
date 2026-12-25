@@ -120,6 +120,8 @@ pub(super) fn path_from_bytes(bytes: &[u8]) -> Option<&Path> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::download::{
         TooManyFiles, UnpackLimit, UnpackLimitExceeded,
@@ -129,6 +131,7 @@ mod tests {
         },
         test_utils::{NAMES, chunked, compress, extract, stored},
     };
+    use binstalk::fs::NativeFs;
 
     use std::{fs, io};
 
@@ -154,7 +157,12 @@ mod tests {
         let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path().join("out");
 
-        let dir = ExtractDir::new(&path, UnpackLimit::new((1 << 20) + (1 << 19))).keep(true);
+        let dir = ExtractDir::new(
+            Arc::new(NativeFs::default()),
+            &path,
+            UnpackLimit::new((1 << 20) + (1 << 19)),
+        )
+        .keep(true);
         let err = extract(chunked(tgz.clone()), dir, PkgFmt::Tgz)
             .await
             .unwrap_err();
@@ -164,7 +172,11 @@ mod tests {
         assert!(written <= (1 << 20) + (1 << 19), "{written}");
 
         fs::remove_dir_all(&path).unwrap();
-        let dir = ExtractDir::new(&path, UnpackLimit::new((2 << 20) + NAMES));
+        let dir = ExtractDir::new(
+            Arc::new(NativeFs::default()),
+            &path,
+            UnpackLimit::new((2 << 20) + NAMES),
+        );
         let extracted = extract(chunked(tgz), dir, PkgFmt::Tgz)
             .await
             .unwrap()
@@ -241,7 +253,11 @@ mod tests {
         let tgz = compress(PkgFmt::Tgz, &builder.into_inner().unwrap());
 
         let tmp = binstalk_types::TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(
+            Arc::new(NativeFs::default()),
+            tmp.path(),
+            UnpackLimit::DEFAULT,
+        );
         dir.max_files = std::num::NonZeroU32::new(2).unwrap();
         let err = extract(chunked(tgz), dir, PkgFmt::Tgz).await.unwrap_err();
         assert!(

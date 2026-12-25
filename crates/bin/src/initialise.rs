@@ -5,6 +5,7 @@ use std::{
 
 use binstalk::errors::{Result, bail, message};
 use binstalk_manifests::cargo_config::Config as CargoConfig;
+use binstalk_types::fs::Fs;
 use home::cargo_home;
 use tracing::debug;
 
@@ -22,10 +23,14 @@ pub(crate) struct Init {
 
 /// Creates nothing but the settings file, and not even that for a dry run or
 /// `--list`.
-pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
+pub(crate) fn initialise(
+    fs: &dyn Fs,
+    args: &mut Args,
+    time_in_prompts: &TimeInPrompts,
+) -> Result<Init> {
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
         (
-            Some(CargoConfig::load_from_path(home.join("config.toml"))?),
+            Some(CargoConfig::load_from_path(fs, home.join("config.toml"))?),
             Some(home),
         )
     } else {
@@ -60,7 +65,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     let (cargo_root, cargo_config) = if let Some(config) = cargo_config {
         (cargo_root, config)
     } else {
-        let config = CargoConfig::load_from_path(cargo_root.join("config.toml"))?;
+        let config = CargoConfig::load_from_path(fs, cargo_root.join("config.toml"))?;
         (
             match config
                 .install
@@ -75,6 +80,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     };
 
     let settings = crate::settings::load(
+        fs,
         args,
         cargo_home.as_ref().unwrap_or(&cargo_root),
         time_in_prompts,

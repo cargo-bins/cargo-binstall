@@ -10,6 +10,7 @@ use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgSigning, SigningAlgorithm, Strategy},
     crate_info::{PkgUrlHint, RenderedWith},
+    fs::Fs,
 };
 use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
@@ -613,6 +614,7 @@ fn download_signature<'a>(
 /// The verifier of the GitHub attestations a signing section requires.
 fn github_attestations(
     resolved: &Resolved,
+    fs: &Arc<dyn Fs>,
     gh_api_client: &GhApiClient,
 ) -> Result<SignatureVerifier> {
     if !cfg!(feature = "github-attestations") {
@@ -624,6 +626,7 @@ fn github_attestations(
     SignatureVerifier::github_attestations(
         &resolved.url,
         resolved.is_repo_private,
+        fs,
         gh_api_client,
         true,
     )
@@ -703,6 +706,7 @@ impl GhCrateMetaFound {
                 let verifier = SignatureVerifier::github_attestations(
                     &self.resolved.url,
                     self.resolved.is_repo_private,
+                    &self.fetcher.data.context.fs,
                     &self.fetcher.gh_api_client,
                     false,
                 );
@@ -720,9 +724,13 @@ impl GhCrateMetaFound {
                 verifier
             }
             // `find` refuses `Unknown`.
-            GithubAttestations::Required | GithubAttestations::Unknown => Some(
-                github_attestations(&self.resolved, &self.fetcher.gh_api_client)?,
-            ),
+            GithubAttestations::Required | GithubAttestations::Unknown => {
+                Some(github_attestations(
+                    &self.resolved,
+                    &self.fetcher.data.context.fs,
+                    &self.fetcher.gh_api_client,
+                )?)
+            }
         };
         let Self { fetcher, resolved } = self;
         trace!(?resolved, "preparing to fetch");
@@ -737,6 +745,7 @@ impl GhCrateMetaFound {
                 match SignatureVerifier::github_attestations(
                     &resolved.url,
                     resolved.is_repo_private,
+                    &fetcher.data.context.fs,
                     &fetcher.gh_api_client,
                     true,
                 ) {
@@ -755,7 +764,7 @@ impl GhCrateMetaFound {
                 SignatureVerifier::Noop
             }
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                github_attestations(resolved, &fetcher.gh_api_client)?
+                github_attestations(resolved, &fetcher.data.context.fs, &fetcher.gh_api_client)?
             }
             #[cfg(not(feature = "sigstore-signing"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
@@ -773,8 +782,14 @@ impl GhCrateMetaFound {
                     leon_macros::template!("{ url }.sigstore.json"),
                 )?
                 .await?;
-                SignatureVerifier::sigstore(&bundle, identity, issuer.to_owned(), &fetcher.client)
-                    .await?
+                SignatureVerifier::sigstore(
+                    &bundle,
+                    identity,
+                    issuer.to_owned(),
+                    &fetcher.data.context.fs,
+                    &fetcher.client,
+                )
+                .await?
             }
             (_, Some(config)) => {
                 let signature = download_signature(
@@ -813,8 +828,12 @@ impl GhCrateMetaFound {
         }
         .and_extract(
             resolved.pkg_fmt,
-            ExtractDir::new(&dst, fetcher.client.unpack_limit())
-                .keep(fetcher.data.context.keep_extracted),
+            ExtractDir::new(
+                fetcher.data.context.fs.clone(),
+                &dst,
+                fetcher.client.unpack_limit(),
+            )
+            .keep(fetcher.data.context.keep_extracted),
         )
         .await?
         .into_extracted_files();

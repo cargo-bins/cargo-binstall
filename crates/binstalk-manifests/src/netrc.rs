@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    env, fs, io, iter,
+    env, io, iter,
     path::{Path, PathBuf},
     str,
 };
@@ -11,6 +11,7 @@ use std::{
 use binstalk_types::{
     SecretString,
     errors::{Result, ResultExt},
+    fs::Fs,
 };
 use compact_str::CompactString;
 use thiserror::Error;
@@ -249,20 +250,23 @@ pub struct NetrcError {
 impl Netrc {
     /// Reads and parses the netrc file where curl looks for it, empty if
     /// there is none.
-    pub fn load() -> Result<Self> {
-        Self::default_path().map_or_else(|| Ok(Self::default()), Self::load_from_path)
+    pub fn load(fs: &dyn Fs) -> Result<Self> {
+        Self::default_path(fs).map_or_else(
+            || Ok(Self::default()),
+            |path| Self::load_from_path(fs, path),
+        )
     }
 
     /// Where curl looks for the netrc file: `$NETRC`, or else `~/.netrc`
     /// (`~/_netrc` on Windows if there is no `~/.netrc`).
-    pub fn default_path() -> Option<PathBuf> {
+    pub fn default_path(fs: &dyn Fs) -> Option<PathBuf> {
         if let Some(path) = env::var_os("NETRC") {
             return Some(path.into());
         }
 
         let home = env::home_dir()?;
         let netrc = home.join(".netrc");
-        if cfg!(windows) && !netrc.exists() {
+        if cfg!(windows) && !fs.exists(&netrc) {
             Some(home.join("_netrc"))
         } else {
             Some(netrc)
@@ -270,15 +274,15 @@ impl Netrc {
     }
 
     /// Reads and parses the netrc file at `path`, empty if there is none.
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load_from_path_inner(path.as_ref())
+    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_from_path_inner(fs, path.as_ref())
     }
 
-    fn load_from_path_inner(path: &Path) -> Result<Self> {
+    fn load_from_path_inner(fs: &dyn Fs, path: &Path) -> Result<Self> {
         // It holds the passwords of other hosts too, so it is read as bytes
         // that are zeroed even if they are not UTF-8. Best effort: one of
         // unknown size, such as a pipe, grows and leaves copies behind.
-        let netrc = match fs::read(path) {
+        let netrc = match fs.read(path) {
             Ok(netrc) => Zeroizing::new(netrc),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => {
@@ -347,6 +351,9 @@ impl Netrc {
 
 #[cfg(test)]
 mod test {
+    use std::fs;
+
+    use binstalk::fs::NativeFs;
     use binstalk_types::errors::FrameExt;
 
     use super::*;
@@ -524,10 +531,15 @@ mod test {
     fn load_from_path() {
         let dir = binstalk_types::TempDir::new().unwrap();
         let path = dir.path().join(".netrc");
-        assert!(Netrc::load_from_path(&path).unwrap().0.is_empty());
+        assert!(
+            Netrc::load_from_path(&NativeFs::default(), &path)
+                .unwrap()
+                .0
+                .is_empty()
+        );
 
         fs::write(&path, "machine a login a password \"secret-p").unwrap();
-        let err = Netrc::load_from_path(&path)
+        let err = Netrc::load_from_path(&NativeFs::default(), &path)
             .unwrap_err()
             .display_chain()
             .to_string();
@@ -541,7 +553,7 @@ mod test {
 
         // Only where it fails, not the bytes.
         fs::write(&path, b"machine a password \xff").unwrap();
-        let err = Netrc::load_from_path(&path)
+        let err = Netrc::load_from_path(&NativeFs::default(), &path)
             .unwrap_err()
             .display_chain()
             .to_string();

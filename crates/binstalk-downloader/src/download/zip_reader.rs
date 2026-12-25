@@ -537,6 +537,9 @@ async fn check_central_directory(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use binstalk::fs::NativeFs;
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -736,7 +739,7 @@ mod tests {
         fn extract_raw(&self, zip: &[u8]) -> Result<ExtractedFiles> {
             let out = self.out();
             fs::create_dir_all(&out).unwrap();
-            let dir = ExtractDir::new(&out, UnpackLimit::DEFAULT);
+            let dir = ExtractDir::new(Arc::new(NativeFs::default()), &out, UnpackLimit::DEFAULT);
             Ok(extract_to(zip, dir)?.into_extracted_files())
         }
 
@@ -1166,7 +1169,11 @@ mod tests {
         let zip = build_zip(&[TestEntry::file("big", &[0; 100_000])]);
 
         let sb = Sandbox::new();
-        let dir = ExtractDir::new(&sb.out(), UnpackLimit::new(50_000));
+        let dir = ExtractDir::new(
+            Arc::new(NativeFs::default()),
+            &sb.out(),
+            UnpackLimit::new(50_000),
+        );
         let err = extract_to(&zip, dir).unwrap_err();
         assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
 

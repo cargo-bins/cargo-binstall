@@ -17,7 +17,7 @@ use std::{
 };
 
 use binstalk_types::errors::Result;
-use binstalk_types::fs::{FileLock, Fs};
+use binstalk_types::fs::{Fs, Lock};
 use compact_str::CompactString;
 use home::cargo_home;
 use semver::Version;
@@ -42,8 +42,8 @@ impl<'v1> CratesToml<'v1> {
         Ok(cargo_home()?.join(".crates.toml"))
     }
 
-    pub fn load() -> Result<Self> {
-        Self::load_from_path(Self::default_path()?)
+    pub fn load(fs: &dyn Fs) -> Result<Self> {
+        Self::load_from_path(fs, Self::default_path()?)
     }
 
     pub fn load_from_reader<R: io::Read>(mut reader: R) -> Result<Self> {
@@ -61,10 +61,9 @@ impl<'v1> CratesToml<'v1> {
         inner(&mut reader)
     }
 
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let file = FileLock::new_shared(File::open(path)?)?.set_file_path(path);
-        Self::load_from_reader(file)
+        Self::load_from_reader(fs.lock(path, Lock::Shared)?)
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -80,8 +79,8 @@ impl<'v1> CratesToml<'v1> {
         });
     }
 
-    pub fn write(&self) -> Result<()> {
-        self.write_to_path(Self::default_path()?)
+    pub fn write(&self, fs: &dyn Fs) -> Result<()> {
+        self.write_to_path(fs, Self::default_path()?)
     }
 
     pub fn write_to_writer<W: io::Write>(&self, mut writer: W) -> Result<()> {
@@ -102,9 +101,9 @@ impl<'v1> CratesToml<'v1> {
         Ok(())
     }
 
-    pub fn write_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
+    pub fn write_to_path(&self, fs: &dyn Fs, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let mut file = FileLock::new_exclusive(File::create(path)?)?.set_file_path(path);
+        let mut file = fs.lock(path, Lock::Exclusive)?;
         self.write_to_file(&mut file)
     }
 
@@ -223,7 +222,7 @@ mod tests {
         )
         .unwrap();
 
-        let crates = CratesToml::load_from_path(&path)
+        let crates = CratesToml::load_from_path(&NativeFs::default(), &path)
             .unwrap()
             .collect_into_crates_versions()
             .unwrap();
@@ -251,7 +250,7 @@ mod tests {
         )
         .unwrap();
 
-        let crates = CratesToml::load_from_path(&path)
+        let crates = CratesToml::load_from_path(&NativeFs::default(), &path)
             .unwrap()
             .collect_into_crates_versions()
             .unwrap();
@@ -271,7 +270,12 @@ mod tests {
 
         File::create(&path).unwrap();
 
-        assert!(CratesToml::load_from_path(&path).unwrap().v1.is_empty());
+        assert!(
+            CratesToml::load_from_path(&NativeFs::default(), &path)
+                .unwrap()
+                .v1
+                .is_empty()
+        );
     }
 
     #[test]

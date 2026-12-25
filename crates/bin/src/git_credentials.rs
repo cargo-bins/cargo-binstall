@@ -1,11 +1,15 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
+use binstalk_types::fs::Fs;
 use zeroize::Zeroizing;
 
-pub fn try_from_home() -> Option<Zeroizing<Box<str>>> {
+pub fn try_from_home(fs: &dyn Fs) -> Option<Zeroizing<Box<str>>> {
     if let Some(mut home) = env::home_dir() {
         home.push(".git-credentials");
-        if let Some(cred) = from_file(home) {
+        if let Some(cred) = from_file(fs, &home) {
             return Some(cred);
         }
     }
@@ -14,7 +18,7 @@ pub fn try_from_home() -> Option<Zeroizing<Box<str>>> {
         let mut home = PathBuf::from(home);
         home.push("git/credentials");
 
-        if let Some(cred) = from_file(home) {
+        if let Some(cred) = from_file(fs, &home) {
             return Some(cred);
         }
     }
@@ -22,8 +26,10 @@ pub fn try_from_home() -> Option<Zeroizing<Box<str>>> {
     None
 }
 
-fn from_file(path: PathBuf) -> Option<Zeroizing<Box<str>>> {
-    Zeroizing::new(fs::read_to_string(path).ok()?)
+fn from_file(fs: &dyn Fs, path: &Path) -> Option<Zeroizing<Box<str>>> {
+    let credentials = Zeroizing::new(fs.read(path).ok()?);
+    str::from_utf8(&credentials)
+        .ok()?
         .lines()
         .find_map(from_line)
         .map(Box::<str>::from)

@@ -19,7 +19,7 @@ use tokio::runtime::Handle;
 /// large one. The runtime waits for its blocking tasks when it shuts down,
 /// so it is still removed before the process exits.
 ///
-/// One made with [`TempDir::with_prefix_in_temp_dir`] holds on to the one it
+/// One in another, see [`TempDir::removed_before`], holds on to the one it
 /// is in, so that one is only removed after it.
 #[derive(Debug)]
 pub struct TempDir(Option<Arc<Inner>>);
@@ -84,26 +84,22 @@ impl TempDir {
         tempfile::TempDir::with_prefix_in(prefix, dir).map(Self::from_inner)
     }
 
-    /// Create a directory in `dir` whose name starts with `prefix`, removed
-    /// before `dir` is: `dir` is only removed once every one made in it this
-    /// way is. Removing both at once would race, which on Windows leaves
-    /// `dir` behind.
+    /// Remove `outer`, which this is in, only once this and every other one
+    /// made in it this way is. Removing both at once would race, which on
+    /// Windows leaves `outer` behind.
     ///
-    /// WARNING: This is a blocking operation.
-    pub fn with_prefix_in_temp_dir(prefix: impl AsRef<OsStr>, dir: &TempDir) -> io::Result<Self> {
-        let inner = tempfile::TempDir::with_prefix_in(prefix, dir.path())?;
-        Ok(Self::with_outer(inner, Some(TempDir(dir.0.clone()))))
+    /// Panics if there is a [`WeakTempDir`] of this already.
+    pub fn removed_before(mut self, outer: &TempDir) -> Self {
+        let inner = Arc::get_mut(self.0.as_mut().unwrap()).expect("not shared yet");
+        inner._outer = Some(TempDir(outer.0.clone()));
+        self
     }
 
     fn from_inner(dir: tempfile::TempDir) -> Self {
-        Self::with_outer(dir, None)
-    }
-
-    fn with_outer(dir: tempfile::TempDir, outer: Option<TempDir>) -> Self {
         Self(Some(Arc::new(Inner {
             dir: Some(dir),
             keep: AtomicBool::new(false),
-            _outer: outer,
+            _outer: None,
         })))
     }
 
@@ -171,7 +167,9 @@ mod tests {
     fn outer_is_removed_after_inner() {
         let outer = TempDir::new().unwrap();
         let outer_path = outer.path().to_owned();
-        let inner = TempDir::with_prefix_in_temp_dir("inner", &outer).unwrap();
+        let inner = TempDir::with_prefix_in("inner", outer.path())
+            .unwrap()
+            .removed_before(&outer);
 
         outer.close().unwrap();
         assert!(inner.path().exists());
@@ -201,8 +199,9 @@ mod tests {
         let outer = TempDir::new().unwrap();
         let path = outer.path().to_owned();
         drop(outer.downgrade().upgrade());
-        TempDir::with_prefix_in_temp_dir("inner", &outer)
+        TempDir::with_prefix_in("inner", outer.path())
             .unwrap()
+            .removed_before(&outer)
             .keep();
 
         outer.close().unwrap();

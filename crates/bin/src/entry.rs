@@ -1,12 +1,12 @@
 use std::{
     borrow::Cow,
-    env, fs,
+    env,
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
     errors::{
@@ -64,7 +64,7 @@ pub fn install_crates(
         cargo_root,
         install_path,
         manifests_root,
-    } = crate::initialise::initialise(&mut args, &time_in_prompts)?;
+    } = crate::initialise::initialise(&*fs, &mut args, &time_in_prompts)?;
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
     let mut cargo_install_fallback = false;
@@ -119,10 +119,13 @@ pub fn install_crates(
         }
     }
     // For downloads etc., cleaned up via RAII.
-    let temp_dir =
-        TempDir::with_prefix_in("cargo-binstall", temp_dir_parent(&cargo_root, args.dry_run))
-            .or_raise_io()
-            .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let temp_dir = fs
+        .create_temp_dir(
+            OsStr::new("cargo-binstall"),
+            &temp_dir_parent(&cargo_root, args.dry_run),
+        )
+        .or_raise_io()
+        .or_raise_simple_msg("Creating a temporary directory failed.")?;
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -147,6 +150,7 @@ pub fn install_crates(
         args.allow_insecure_http,
         args.dns.into(),
         &mut read_root_certs(
+            &*fs,
             args.root_certificates,
             env::var_os("CARGO_HTTP_CAINFO")
                 .filter(|path| !path.is_empty())
@@ -198,6 +202,7 @@ pub fn install_crates(
     let client = Client::from_builder(
         client_builder
             .mirrors(mirror_credentials::fill(
+                &*fs,
                 settings.mirrors,
                 &cargo_config,
                 cargo_home,
@@ -216,7 +221,7 @@ pub fn install_crates(
             if args.no_discover_github_token {
                 None
             } else {
-                git_credentials::try_from_home()
+                git_credentials::try_from_home(&*fs)
             }
         })
         .map(|token| LazyGhApiClient::new(client.clone(), Some(token)))
@@ -275,7 +280,13 @@ pub fn install_crates(
             // `cargo:token-from-stdout` would otherwise run for crates.io too,
             // whose token is never sent.
             let registry_auth = registry_name.as_deref().and_then(|registry_name| {
-                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
+                resolve_registry_auth(
+                    &*fs,
+                    &cargo_config,
+                    cargo_home,
+                    Some(registry_name),
+                    &registry,
+                )
             });
 
             (
@@ -292,6 +303,12 @@ pub fn install_crates(
         Some(min_publish_age) => resolved_registry.with_min_publish_age(min_publish_age),
         None => resolved_registry,
     };
+
+    let fetch_context = Arc::new(
+        FetchContext::new(fs.clone())
+            .keep_extracted(args.no_cleanup)
+            .temp_dir(&temp_dir),
+    );
 
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
@@ -368,11 +385,7 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Arc::new(
-            FetchContext::default()
-                .keep_extracted(args.no_cleanup)
-                .temp_dir(&temp_dir),
-        ),
+        fetch_context,
     });
 
     // Destruct args before any async function to reduce size of the future
@@ -484,7 +497,7 @@ fn parse_cargo_ssl_version(version: &str) -> Result<TLSVersion> {
     }
 }
 
-fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
+fn do_read_root_cert(fs: &dyn Fs, path: &Path) -> Result<Vec<Certificate>> {
     use std::io::{BufRead, BufReader, Read};
 
     const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----";
@@ -495,7 +508,7 @@ fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
     // up to this size.
     const MAX_PREAMBLE: u64 = 64 * 1024;
 
-    let mut file = BufReader::new(fs::File::open(path).or_raise_io()?);
+    let mut file = BufReader::new(fs.open(path).or_raise_io()?);
     let mut buffer = Vec::new();
 
     let is_der = file.fill_buf().or_raise_io()?.starts_with(DER);
@@ -526,13 +539,14 @@ fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
 }
 
 fn read_root_certs(
+    fs: &dyn Fs,
     root_certificate_paths: Vec<PathBuf>,
     config_cainfo: Option<PathBuf>,
 ) -> impl Iterator<Item = Certificate> {
     root_certificate_paths
         .into_iter()
         .chain(config_cainfo)
-        .flat_map(|path| match do_read_root_cert(&path) {
+        .flat_map(|path| match do_read_root_cert(fs, &path) {
             Ok(certs) => certs,
             Err(err) => {
                 warn!(
@@ -691,13 +705,13 @@ fn update_manifest(
 }
 
 pub fn self_install(mut args: Args) -> Result<()> {
+    let fs = &NativeFs::default();
     let Init {
         install_path,
         manifests_root,
         ..
-    } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
+    } = crate::initialise::initialise(fs, &mut args, &TimeInPrompts::default())?;
 
-    let fs = &NativeFs::default();
     fs.create_dir_all(&install_path).or_raise_io()?;
     let manifests = open_manifests(fs, manifests_root.as_deref())?;
 
@@ -711,7 +725,7 @@ pub fn self_install(mut args: Args) -> Result<()> {
     let dest = install_path.join(bin_file_name);
 
     let current_exe = env::current_exe().or_raise_io()?;
-    atomic_install(&current_exe, &dest).or_raise_io()?;
+    fs.move_file(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
         manifests.update(vec![CrateInfo {
@@ -741,9 +755,9 @@ fn print_divider(width: usize) {
 }
 
 /// `None`, after saying so, if installs aren't tracked.
-fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
+fn tracked_manifests_root(fs: &dyn Fs, args: &mut Args) -> Result<Option<PathBuf>> {
     let Init { manifests_root, .. } =
-        crate::initialise::initialise(args, &TimeInPrompts::default())?;
+        crate::initialise::initialise(fs, args, &TimeInPrompts::default())?;
 
     if manifests_root.is_none() {
         if args.json_output {
@@ -757,11 +771,12 @@ fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
 }
 
 pub fn list_crates(mut args: Args) -> Result<()> {
-    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
+    let fs = &NativeFs::default();
+    let Some(manifests_root) = tracked_manifests_root(fs, &mut args)? else {
         return Ok(());
     };
 
-    let crates = InstalledCrates::load(&NativeFs::default(), &manifests_root)?.list_crates();
+    let crates = InstalledCrates::load(fs, &manifests_root)?.list_crates();
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&crates)?;
@@ -848,11 +863,12 @@ pub fn list_crates(mut args: Args) -> Result<()> {
 }
 
 pub fn prune_crates(mut args: Args) -> Result<()> {
-    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
+    let fs = &NativeFs::default();
+    let Some(manifests_root) = tracked_manifests_root(fs, &mut args)? else {
         return Ok(());
     };
 
-    let pruned = Manifests::open_exclusive(&NativeFs::default(), &manifests_root)?.prune_stale()?;
+    let pruned = Manifests::open_exclusive(fs, &manifests_root)?.prune_stale()?;
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({
@@ -879,7 +895,10 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        fs,
+        num::{NonZeroU16, NonZeroU64},
+    };
 
     use super::*;
 
@@ -911,7 +930,7 @@ mod tests {
         let read = |contents: &[u8]| {
             let path = dir.path().join("cert");
             fs::write(&path, contents).unwrap();
-            let certs = do_read_root_cert(&path)?;
+            let certs = do_read_root_cert(&NativeFs::default(), &path)?;
             let count = certs.len();
             // With rustls, certificates are only parsed here.
             Client::new(

@@ -164,6 +164,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reqwest_unstable)'] }
 
 [dev-dependencies]
+binstalk = { path = "../binstalk", default-features = false }
 tokio = { version = "1.52.3", features = [
     "test-util",
     "macros",

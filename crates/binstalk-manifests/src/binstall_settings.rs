@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
@@ -11,12 +11,11 @@ use binstalk_types::{
     SecretString,
     cargo_toml_binstall::Strategy,
     errors::{Exn, Message, OptionExt, Result, ResultExt},
+    fs::{Fs, Lock},
     message,
 };
 use compact_str::CompactString;
-use fs_lock::FileLock;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use tracing::debug;
 use zeroize::Zeroizing;
 
@@ -190,39 +189,41 @@ where
 
     /// Loads the settings at `path`, creating the file with the default
     /// settings if there is none.
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load(path.as_ref())
+    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
+        Self::load(fs, path.as_ref())
     }
 
     /// Saves the telemetry settings to the file at `path`, keeping the rest
     /// of the file's settings as they are.
-    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
-        self.save(path.as_ref())
+    pub fn save_to_path(&self, fs: &dyn Fs, path: impl AsRef<Path>) -> Result<()> {
+        self.save(fs, path.as_ref())
     }
 
-    fn load(path: &Path) -> Result<Self> {
+    fn load(fs: &dyn Fs, path: &Path) -> Result<Self> {
         let parent = path.parent().ok_or_raise_msg(format_args!(
             "settings file {} has no parent directory",
             path.display()
         ))?;
-        fs::create_dir_all(parent).or_raise_else(|| io_error(path))?;
+        fs.create_dir_all(parent).or_raise_else(|| io_error(path))?;
 
         debug!(?path, "checking if settings file exists");
-        if !path.exists() {
+        if !fs.exists(path) {
             debug!(?path, "trying to create new settings file");
 
-            let mut tempfile = NamedTempFile::new_in(parent).or_raise_else(|| io_error(path))?;
+            let mut tempfile = fs
+                .create_temp_file(parent)
+                .or_raise_else(|| io_error(path))?;
             let settings = Self::default();
-            settings.write(tempfile.as_file_mut(), path)?;
+            settings.write(&mut tempfile.file, path)?;
 
-            if tempfile.persist_noclobber(path).is_ok() {
+            if tempfile.path.persist_noclobber(path).is_ok() {
                 return Ok(settings);
             }
         }
 
         debug!(?path, "loading binstall settings");
-        let mut file = File::open(path)
-            .and_then(FileLock::new_shared)
+        let mut file = fs
+            .lock(path, Lock::Shared)
             .or_raise_else(|| io_error(path))?;
         let settings = Self::read_from_file(&mut file, path)?;
 
@@ -230,13 +231,9 @@ where
         Ok(settings)
     }
 
-    fn save(&self, path: &Path) -> Result<()> {
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .append(false)
-            .open(path)
-            .and_then(FileLock::new_exclusive)
+    fn save(&self, fs: &dyn Fs, path: &Path) -> Result<()> {
+        let mut file = fs
+            .lock(path, Lock::Exclusive)
             .or_raise_else(|| io_error(path))?;
         let mut settings = Self::read_from_file(&mut file, path)?;
         settings.telemetry = self.telemetry.clone();
@@ -283,7 +280,10 @@ where
 
 #[cfg(test)]
 mod test {
+    use std::fs;
+
     use super::*;
+    use binstalk::fs::NativeFs;
 
     #[test]
     fn mirrors_round_trip() {
@@ -311,7 +311,8 @@ mod test {
         let path = dir.path().join("binstall.toml");
 
         // Created with the defaults.
-        let mut settings = Settings::<RawMirror>::load_from_path(&path).unwrap();
+        let mut settings =
+            Settings::<RawMirror>::load_from_path(&NativeFs::default(), &path).unwrap();
         assert!(settings.confirm);
         assert!(!settings.telemetry.consent_asked);
 
@@ -321,9 +322,9 @@ mod test {
         fs::write(&path, contents).unwrap();
         settings.confirm = false;
         settings.telemetry_consent(true);
-        settings.save_to_path(&path).unwrap();
+        settings.save_to_path(&NativeFs::default(), &path).unwrap();
 
-        let settings = Settings::<RawMirror>::load_from_path(&path).unwrap();
+        let settings = Settings::<RawMirror>::load_from_path(&NativeFs::default(), &path).unwrap();
         assert!(settings.confirm);
         assert!(settings.telemetry.enabled && settings.telemetry.consent_asked);
         assert_eq!(
@@ -333,7 +334,7 @@ mod test {
 
         // The error has the line, not the text there.
         fs::write(&path, "confirm = true\n[mirrors]\n\"a\" = 1\n").unwrap();
-        let err = Settings::<RawMirror>::load_from_path(&path)
+        let err = Settings::<RawMirror>::load_from_path(&NativeFs::default(), &path)
             .unwrap_err()
             .to_string();
         assert!(err.contains("on line 3"), "{err}");
@@ -341,7 +342,7 @@ mod test {
 
         // Nor a `TO` written as a string, like `BINSTALL_MIRRORS`.
         fs::write(&path, "mirrors = \"https://u:secret-p@m.example.com/\"\n").unwrap();
-        let err = Settings::<RawMirror>::load_from_path(&path)
+        let err = Settings::<RawMirror>::load_from_path(&NativeFs::default(), &path)
             .unwrap_err()
             .to_string();
         assert!(err.contains("on line 1"), "{err}");

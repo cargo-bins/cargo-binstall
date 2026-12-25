@@ -14,6 +14,8 @@
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
 
+use std::sync::Arc;
+
 use aws_lc_rs::digest;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhRelease};
 use serde_json::value::RawValue;
@@ -29,7 +31,10 @@ use super::{
     hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
-use binstalk_types::errors::{FrameExt, Result};
+use binstalk_types::{
+    errors::{FrameExt, Result},
+    fs::Fs,
+};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
 const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -42,6 +47,7 @@ const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/"
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
     is_repo_private: bool,
+    fs: Arc<dyn Fs>,
     gh_api_client: GhApiClient,
     /// Whether the package must have an attestation. If not, it is only
     /// checked if it has any.
@@ -58,12 +64,14 @@ impl GithubAttestationsVerifier {
     pub fn new(
         release: GhRelease,
         is_repo_private: bool,
+        fs: &Arc<dyn Fs>,
         gh_api_client: &GhApiClient,
         required: bool,
     ) -> Self {
         Self {
             release,
             is_repo_private,
+            fs: fs.clone(),
             gh_api_client: gh_api_client.clone(),
             required,
         }
@@ -122,7 +130,7 @@ impl GithubAttestationsVerifier {
         for bundle in bundles {
             let attested_by = async {
                 let bundle = parse_bundle(&bundle)?;
-                let root = trusted_root(&bundle, client).await?;
+                let root = trusted_root(&bundle, &self.fs, client).await?;
                 self.attested_by(&bundle, digest, root)
             };
             match attested_by.await {
@@ -250,6 +258,7 @@ impl GithubAttestationsDataVerifier<'_> {
 
 #[cfg(test)]
 mod tests {
+    use binstalk::fs::NativeFs;
     use std::{
         collections::HashMap,
         num::{NonZeroU16, NonZeroU64},
@@ -302,6 +311,7 @@ mod tests {
                 tag: tag.into(),
             },
             false,
+            &(Arc::new(NativeFs::default()) as _),
             &GhApiClient::new(client, None),
             true,
         )

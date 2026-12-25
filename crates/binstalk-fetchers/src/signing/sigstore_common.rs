@@ -6,10 +6,10 @@
 use std::{
     env,
     error::Error,
-    fs,
     io::Read,
     iter::successors,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -17,6 +17,7 @@ use aws_lc_rs::digest;
 use binstalk_downloader::remote::{self, StatusCode, Url};
 use binstalk_types::{
     errors::{Exn, FrameExt, bail},
+    fs::Fs,
     message,
 };
 use directories::ProjectDirs;
@@ -42,6 +43,7 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// with the client of its first caller.
 pub(super) fn trusted_root(
     bundle: &Bundle,
+    fs: &Arc<dyn Fs>,
     client: &remote::Client,
 ) -> impl Future<Output = Result<&'static TrustedRoot, String>> {
     static PUBLIC_GOOD: OnceCell<TrustedRoot> = OnceCell::const_new();
@@ -52,7 +54,7 @@ pub(super) fn trusted_root(
         SigstoreInstance::GitHub => &GITHUB,
         _ => &PUBLIC_GOOD,
     };
-    cell.get_or_try_init(move || load(instance, client))
+    cell.get_or_try_init(move || load(instance, fs, client))
         .map_err(move |err| format!("{instance:?} instance: {err}"))
 }
 
@@ -71,17 +73,21 @@ pub(super) fn trusted_root(
 /// [TUF]: https://theupdateframework.io/
 async fn load(
     instance: SigstoreInstance,
+    fs: &Arc<dyn Fs>,
     client: &remote::Client,
 ) -> Result<TrustedRoot, sigstore_verify::trust_root::Error> {
-    let dir = cache_dir(instance);
+    let dir = cache_dir(&**fs, instance);
     if let Some(dir) = &dir {
         let cached = Box::new(StoreRepository::new(FileStore::new(dir)));
         match update(instance, cached, Some(dir)).await {
             Ok(root) => return Ok(root),
             Err(err) => debug!("No up-to-date cached {instance:?} trusted root: {err}"),
         }
-        for cache in sigstore_go_caches(instance) {
-            let repository = Box::new(SigstoreGoCache(cache.clone()));
+        for cache in sigstore_go_caches(&**fs, instance) {
+            let repository = Box::new(SigstoreGoCache {
+                fs: fs.clone(),
+                dir: cache.clone(),
+            });
             match update(instance, repository, Some(dir)).await {
                 Ok(root) => {
                     debug!(
@@ -115,7 +121,7 @@ async fn load(
 
 /// The cache of the instance's TUF metadata, if it can be created: without
 /// one, the trusted root is updated on every run.
-fn cache_dir(instance: SigstoreInstance) -> Option<PathBuf> {
+fn cache_dir(fs: &dyn Fs, instance: SigstoreInstance) -> Option<PathBuf> {
     let name = match instance {
         SigstoreInstance::GitHub => "github",
         _ => "public-good",
@@ -124,7 +130,7 @@ fn cache_dir(instance: SigstoreInstance) -> Option<PathBuf> {
         .cache_dir()
         .join("sigstore-tuf")
         .join(name);
-    std::fs::create_dir_all(&dir)
+    fs.create_dir_all(&dir)
         .inspect_err(|err| debug!("Cannot create {}: {err}", dir.display()))
         .ok()?;
     Some(dir)
@@ -132,7 +138,7 @@ fn cache_dir(instance: SigstoreInstance) -> Option<PathBuf> {
 
 /// The TUF caches of the instance that cosign and `gh attestation` keep,
 /// with sigstore-go: cosign only uses the public-good instance.
-fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
+fn sigstore_go_caches(fs: &dyn Fs, instance: SigstoreInstance) -> Vec<PathBuf> {
     let mirror = match instance {
         SigstoreInstance::GitHub => "tuf-repo.github.com",
         SigstoreInstance::PublicGood => "tuf-repo-cdn.sigstore.dev",
@@ -162,7 +168,7 @@ fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .map(|dir| dir.join(mirror))
-        .filter(|dir| dir.join("timestamp.json").is_file())
+        .filter(|dir| fs.is_file(&dir.join("timestamp.json")))
         .collect()
 }
 
@@ -245,12 +251,16 @@ impl Repository for HttpRepository {
 ///
 /// Delegated roles and target paths with a `/` aren't found, as sigstore-go
 /// escapes them: only `trusted_root.json` is needed here.
-struct SigstoreGoCache(PathBuf);
+struct SigstoreGoCache {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+}
 
 /// The file `name` in `dir`, if it's a regular file of at most `max_length`
 /// bytes and, with `root_version`, a TUF root of that version. It's checked
 /// and read on the blocking thread pool: opening a FIFO would block.
 async fn read(
+    fs: Arc<dyn Fs>,
     dir: PathBuf,
     name: &str,
     max_length: u64,
@@ -261,11 +271,11 @@ async fn read(
     }
     let path = dir.join(name);
     let bytes = spawn_blocking(move || {
-        if !fs::metadata(&path).ok()?.is_file() {
+        if !fs.is_file(&path) {
             return None;
         }
         let mut bytes = Vec::new();
-        fs::File::open(&path)
+        fs.open(&path)
             .ok()?
             .take(max_length + 1)
             .read_to_end(&mut bytes)
@@ -288,7 +298,13 @@ impl Repository for SigstoreGoCache {
             Some((version, role)) if version.parse::<u64>().is_ok() => (role, None),
             _ => (name, None),
         };
-        Box::pin(read(self.0.clone(), name, max_length, root_version))
+        Box::pin(read(
+            self.fs.clone(),
+            self.dir.clone(),
+            name,
+            max_length,
+            root_version,
+        ))
     }
 
     fn fetch_target<'a>(&'a self, path: &'a str, max_length: u64) -> FetchFuture<'a> {
@@ -297,7 +313,13 @@ impl Repository for SigstoreGoCache {
             .split_once('.')
             .filter(|(hash, _)| hash.len() >= 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .map_or(path, |(_, name)| name);
-        Box::pin(read(self.0.join("targets"), name, max_length, None))
+        Box::pin(read(
+            self.fs.clone(),
+            self.dir.join("targets"),
+            name,
+            max_length,
+            None,
+        ))
     }
 }
 
@@ -357,6 +379,9 @@ pub(super) fn sha256(digest: digest::Digest) -> Sha256Hash {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use binstalk::fs::NativeFs;
     use std::num::{NonZeroU16, NonZeroU64};
 
     use binstalk_downloader::test_server::{TestServer, empty_response};
@@ -429,7 +454,10 @@ mod tests {
             ("snapshot.json", b"s"),
             ("targets/trusted_root.json", b"r"),
         ]);
-        let cache = SigstoreGoCache(dir.path().into());
+        let cache = SigstoreGoCache {
+            fs: Arc::new(NativeFs::default()),
+            dir: dir.path().into(),
+        };
 
         assert_eq!(fetch(&cache, "17.root.json").await.unwrap(), root);
         assert_eq!(fetch(&cache, "16.root.json").await, None);
@@ -464,7 +492,13 @@ mod tests {
         assert!(status.success());
         fs::create_dir(dir.path().join("targets.json")).unwrap();
         for name in ["snapshot.json", "targets.json"] {
-            let read = read(dir.path().into(), name, 1024, None);
+            let read = read(
+                Arc::new(NativeFs::default()),
+                dir.path().into(),
+                name,
+                1024,
+                None,
+            );
             assert_eq!(read.await.unwrap(), None);
         }
     }
@@ -485,7 +519,10 @@ mod tests {
         let before = files(from.path());
 
         let instance = SigstoreInstance::PublicGood;
-        let from_cache = Box::new(SigstoreGoCache(from.path().into()));
+        let from_cache = Box::new(SigstoreGoCache {
+            fs: Arc::new(NativeFs::default()),
+            dir: from.path().into(),
+        });
         assert!(update(instance, from_cache, Some(to.path())).await.is_err());
         assert_eq!(files(from.path()), before);
         for name in ["timestamp.json", "snapshot.json", "targets.json", "targets"] {

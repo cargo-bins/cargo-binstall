@@ -29,6 +29,8 @@ pub(super) async fn extract_bin(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::download::{
         UnpackLimit, UnpackLimitExceeded,
@@ -38,6 +40,7 @@ mod tests {
         },
         test_utils::{NAMES, chunked, compress, extract, stored},
     };
+    use binstalk::fs::NativeFs;
 
     use std::{fs, io};
 
@@ -114,7 +117,12 @@ mod tests {
             let tmp = binstalk_types::TempDir::new().unwrap();
             let (failed, ok) = (tmp.path().join("failed"), tmp.path().join("ok"));
 
-            let dir = ExtractDir::new(&failed, UnpackLimit::new(1 << 20)).keep(true);
+            let dir = ExtractDir::new(
+                Arc::new(NativeFs::default()),
+                &failed,
+                UnpackLimit::new(1 << 20),
+            )
+            .keep(true);
             let err = extract(chunked(data.clone()), dir, fmt).await.unwrap_err();
             assert!(
                 matches!(err.find::<UnpackLimitExceeded>(), Some(UnpackLimitExceeded { limit }) if *limit == 1 << 20),
@@ -123,7 +131,11 @@ mod tests {
             let written = stored(&failed);
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
-            let dir = ExtractDir::new(&ok, UnpackLimit::new((4 << 20) + NAMES));
+            let dir = ExtractDir::new(
+                Arc::new(NativeFs::default()),
+                &ok,
+                UnpackLimit::new((4 << 20) + NAMES),
+            );
             let files = extract(chunked(data), dir, fmt)
                 .await
                 .unwrap()
@@ -142,7 +154,11 @@ mod tests {
             Err(Exn::from(io::Error::other("connection reset"))),
         ]);
 
-        let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);
+        let out = ExtractDir::new(
+            Arc::new(NativeFs::default()),
+            dir.path(),
+            UnpackLimit::DEFAULT,
+        );
         extract(chunks, out, PkgFmt::Bin).await.unwrap_err();
 
         // Nothing writes to `bin` any more, so it was dropped, and removed.

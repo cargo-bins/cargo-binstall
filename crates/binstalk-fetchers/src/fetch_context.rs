@@ -28,6 +28,7 @@ use url::Url;
 use binstalk_types::{
     TempDir, WeakTempDir,
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
+    fs::Fs,
 };
 
 use crate::{Extracted, RepoInfo, common::GhReleaseAssets};
@@ -37,8 +38,9 @@ use binstalk_types::errors::FrameExt;
 /// Shared by the fetchers of all crates resolved together, through
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
 /// about a repository isn't asked again for another crate.
-#[derive(Default)]
 pub struct FetchContext {
+    /// The file system packages are extracted to.
+    pub(crate) fs: Arc<dyn Fs>,
     /// By the `repository` of the crates' manifests.
     repo_infos: Cells<String, OnceCell<Option<RepoInfo>>>,
     /// By [`RepoInfo::repo`], so that crates whose `repository` points at
@@ -59,6 +61,13 @@ pub struct FetchContext {
     pub(crate) temp_dir: Option<WeakTempDir>,
 }
 
+#[cfg(test)]
+impl Default for FetchContext {
+    fn default() -> Self {
+        Self::new(Arc::new(binstalk::fs::NativeFs::default()))
+    }
+}
+
 impl fmt::Debug for FetchContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FetchContext").finish_non_exhaustive()
@@ -66,6 +75,20 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
+    pub fn new(fs: Arc<dyn Fs>) -> Self {
+        Self {
+            fs,
+            repo_infos: Default::default(),
+            repo_tags: Default::default(),
+            release_assets_pages: Default::default(),
+            release_artifacts: Default::default(),
+            asset_lists: Default::default(),
+            packages: Default::default(),
+            keep_extracted: false,
+            temp_dir: None,
+        }
+    }
+
     /// Keep failed extractions rather than removing them, for `--no-cleanup`.
     pub fn keep_extracted(mut self, keep: bool) -> Self {
         self.keep_extracted = keep;
@@ -73,7 +96,7 @@ impl FetchContext {
     }
 
     /// The install's temp dir, which packages are extracted in: each is
-    /// removed before it, see [`TempDir::with_prefix_in_temp_dir`]. It is not
+    /// removed before it, see [`TempDir::removed_before`]. It is not
     /// kept from being removed by this.
     pub fn temp_dir(mut self, temp_dir: &TempDir) -> Self {
         self.temp_dir = Some(temp_dir.downgrade());

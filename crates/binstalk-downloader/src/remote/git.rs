@@ -1,8 +1,9 @@
-use std::path::Path;
+use std::{env, ffi::OsStr, path::Path};
 
 use binstalk_types::{
     TempDir,
     errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn},
+    fs::Fs,
 };
 use compact_str::{CompactString, ToCompactString};
 use percent_encoding::percent_decode_str;
@@ -42,16 +43,18 @@ impl GitReference {
 /// The operations of git we use, all of them block. Their requests are sent by
 /// this client.
 impl Client {
-    /// Clone only the commit of `reference` and check it out in a new directory.
+    /// Clone only the commit of `reference` and check it out in a new temporary
+    /// directory made with `fs`, which git itself doesn't use.
     ///
     /// Also returns its hash.
     pub fn git_shallow_clone(
         &self,
+        fs: &dyn Fs,
         url: &Url,
         reference: &GitReference,
         cancellation_token: GitCancellationToken,
     ) -> Result<(TempDir, CompactString)> {
-        let dir = TempDir::new()?;
+        let dir = fs.create_temp_dir(OsStr::new(".tmp"), &env::temp_dir())?;
         let inner = || {
             self.git_builder()
                 .cancellation_token(cancellation_token)

@@ -8,6 +8,8 @@
 //!
 //! [Sigstore]: https://www.sigstore.dev/
 
+use std::sync::Arc;
+
 use aws_lc_rs::digest;
 use binstalk_downloader::remote;
 use sigstore_verify::{
@@ -21,7 +23,7 @@ use super::{
     hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
-use binstalk_types::errors::Result;
+use binstalk_types::{errors::Result, fs::Fs};
 
 pub struct SigstoreVerifier {
     bundle: Bundle,
@@ -36,10 +38,11 @@ impl SigstoreVerifier {
         bundle: &[u8],
         identity: String,
         issuer: String,
+        fs: &Arc<dyn Fs>,
         client: &remote::Client,
     ) -> Result<Self> {
         let bundle = Self::parse(bundle)?;
-        let root = trusted_root(&bundle, client).await.map_err(|err| {
+        let root = trusted_root(&bundle, fs, client).await.map_err(|err| {
             crate::invalid_signature(&format_args!(
                 "No trusted root for the Sigstore bundle: {err}"
             ))

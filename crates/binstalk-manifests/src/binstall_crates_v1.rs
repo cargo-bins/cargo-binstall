@@ -10,7 +10,6 @@ use std::{
     borrow::Borrow,
     cmp,
     collections::{BTreeSet, btree_set},
-    fs,
     io::{self, Seek, Write},
     iter::{IntoIterator, Iterator},
     path::{Path, PathBuf},
@@ -45,7 +44,7 @@ where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
-    append_to_path(fs, default_path()?, iter)
+    append_to_path(fs, default_path(fs)?, iter)
 }
 
 pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
@@ -62,10 +61,10 @@ pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Re
     Ok(())
 }
 
-pub fn default_path() -> Result<PathBuf> {
+pub fn default_path(fs: &dyn Fs) -> Result<PathBuf> {
     let dir = cargo_home()?.join("binstall");
 
-    fs::create_dir_all(&dir)?;
+    fs.create_dir_all(&dir)?;
 
     Ok(dir.join("crates-v1.json"))
 }
@@ -160,7 +159,7 @@ impl Records {
     }
 
     pub fn load(fs: &dyn Fs) -> Result<Self> {
-        Self::load_from_path(fs, default_path()?)
+        Self::load_from_path(fs, default_path(fs)?)
     }
 
     /// **Warning: This will overwrite all existing records!**

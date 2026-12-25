@@ -3,6 +3,7 @@ use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
+    fs::Fs,
 };
 use compact_str::{CompactString, ToCompactString};
 use futures_util::TryFutureExt;
@@ -372,7 +373,7 @@ impl PackageInfo {
                 .await?,
                 CrateSource {
                     source_type: SourceType::Path,
-                    url: MaybeOwned::Owned(path_source_url(manifest_path)?),
+                    url: MaybeOwned::Owned(path_source_url(&*opts.fs, manifest_path)?),
                 },
                 None,
             ),
@@ -383,12 +384,13 @@ impl PackageInfo {
                 let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
 
                 let (ret, commit_hash) = spawn_blocking({
+                    let fs = opts.fs.clone();
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
                     move || {
                         let (dir, commit_hash) = client
-                            .git_shallow_clone(&git_url, &reference, cancellation_token)
+                            .git_shallow_clone(&*fs, &git_url, &reference, cancellation_token)
                             .or_raise_err(Exit::Git)?;
 
                         Ok((
@@ -558,12 +560,12 @@ fn exact_version_req(version_req: &VersionReq) -> Option<Version> {
 /// The source url of a crate installed with `--manifest-path`, like the one
 /// cargo writes to `.crates.toml` for `cargo install --path`: the absolute
 /// path of the directory.
-fn path_source_url(manifest_path: &Path) -> Result<Url> {
+fn path_source_url(fs: &dyn Fs, manifest_path: &Path) -> Result<Url> {
     // Like cargo, without resolving symlinks.
     let mut path = std::path::absolute(manifest_path)
         .or_raise_io()?
         .normalize();
-    if path.is_file() {
+    if fs.is_file(&path) {
         path.pop();
     }
 
@@ -623,6 +625,8 @@ pub fn load_manifest_path<P: AsRef<Path>, N: AsRef<str>>(
 
 #[cfg(test)]
 mod path_source_tests {
+    use crate::fs::NativeFs;
+
     use super::*;
 
     #[test]
@@ -632,16 +636,26 @@ mod path_source_tests {
         std::fs::write(&manifest, "").unwrap();
         let expected = Url::from_file_path(dir.path()).unwrap();
 
-        assert_eq!(path_source_url(dir.path()).unwrap(), expected);
-        assert_eq!(path_source_url(&manifest).unwrap(), expected);
         assert_eq!(
-            path_source_url(&dir.path().join("sub/../foo-Cargo.toml")).unwrap(),
+            path_source_url(&NativeFs::default(), dir.path()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            path_source_url(&NativeFs::default(), &manifest).unwrap(),
+            expected
+        );
+        assert_eq!(
+            path_source_url(
+                &NativeFs::default(),
+                &dir.path().join("sub/../foo-Cargo.toml")
+            )
+            .unwrap(),
             expected
         );
 
         // Tests run in the dir of the crate.
         assert_eq!(
-            path_source_url(Path::new("Cargo.toml")).unwrap(),
+            path_source_url(&NativeFs::default(), Path::new("Cargo.toml")).unwrap(),
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
         );
     }

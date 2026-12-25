@@ -1,9 +1,9 @@
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
 use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
-use binstalk_types::errors::Result;
+use binstalk_types::{errors::Result, fs::Fs};
 use bytes::Bytes;
 #[cfg(feature = "sigstore-signing")]
 use futures_util::TryFutureExt;
@@ -91,6 +91,7 @@ impl SignatureVerifier {
     pub fn github_attestations(
         url: &url::Url,
         is_repo_private: bool,
+        fs: &Arc<dyn Fs>,
         gh_api_client: &GhApiClient,
         required: bool,
     ) -> Option<Self> {
@@ -99,6 +100,7 @@ impl SignatureVerifier {
             GithubAttestationsVerifier::new(
                 artifact.release,
                 is_repo_private,
+                fs,
                 gh_api_client,
                 required,
             ),
@@ -111,6 +113,7 @@ impl SignatureVerifier {
     pub fn github_attestations(
         _url: &url::Url,
         _is_repo_private: bool,
+        _fs: &Arc<dyn Fs>,
         _gh_api_client: &GhApiClient,
         _required: bool,
     ) -> Option<Self> {
@@ -124,9 +127,10 @@ impl SignatureVerifier {
         bundle: &[u8],
         identity: String,
         issuer: String,
+        fs: &Arc<dyn Fs>,
         client: &binstalk_downloader::remote::Client,
     ) -> impl Future<Output = Result<Self>> {
-        SigstoreVerifier::new(bundle, identity, issuer, client)
+        SigstoreVerifier::new(bundle, identity, issuer, fs, client)
             .map_ok(|verifier| Self::Sigstore(Box::new(verifier)))
     }
 

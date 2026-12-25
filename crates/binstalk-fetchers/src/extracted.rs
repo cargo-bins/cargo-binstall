@@ -5,7 +5,7 @@ use std::{
 };
 
 use binstalk_downloader::download::ExtractedFiles;
-use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
+use binstalk_types::cargo_toml_binstall::PkgMeta;
 use compact_str::CompactString;
 
 use crate::FetchContext;
@@ -44,11 +44,14 @@ impl Extracted {
             Some(outer) => match outer.upgrade() {
                 Some(outer) => {
                     debug_assert_eq!(parent, outer.path());
-                    TempDir::with_prefix_in_temp_dir(name, &outer)
+                    context
+                        .fs
+                        .create_temp_dir(name, outer.path())
+                        .map(|dir| dir.removed_before(&outer))
                 }
                 None => Err(io::ErrorKind::NotFound.into()),
             },
-            None => TempDir::with_prefix_in(name, parent),
+            None => context.fs.create_temp_dir(name, parent),
         }?;
         let res = extract(temp_dir.path().join(name)).await;
         if res.is_ok() || context.keep_extracted {
