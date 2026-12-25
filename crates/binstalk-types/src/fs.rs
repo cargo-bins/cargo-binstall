@@ -24,8 +24,8 @@ pub enum Lock {
     Exclusive,
 }
 
-/// The file system. All of its operations block, and fail with [`Cancelled`]
-/// once it is cancelled.
+/// The file system. All of its operations block, and fail with [`Cancelled`] once it
+/// is cancelled.
 ///
 /// Files are read and written through the [`File`] it opens, which is not checked.
 pub trait Fs: fmt::Debug + Send + Sync {
@@ -35,8 +35,8 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// Open and lock the file, waiting for other processes that hold the lock.
     fn lock(&self, path: &Path, lock: Lock) -> io::Result<FileLock>;
 
-    /// The content of the file, in a buffer that didn't grow, so that no copy of a
-    /// secret in it is left.
+    /// The content of the file, in a buffer of its size, so that no copy of a secret in
+    /// it is left. Only best effort: one of unknown size, such as a pipe, makes it grow.
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
 
     fn read_dir(&self, path: &Path) -> io::Result<ReadDir>;
@@ -66,7 +66,8 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// It fails if `to` exists, unless `overwrite`.
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()>;
 
-    /// Like [`Self::install_file`], but `from` is gone if it could be moved.
+    /// Like [`Self::install_file`] with `overwrite`, but `from` is gone if it could be
+    /// moved.
     fn move_file(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     /// Install `link` as a symlink to `target`, or like [`Self::install_file`] if no
@@ -74,26 +75,29 @@ pub trait Fs: fmt::Debug + Send + Sync {
     fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()>;
 
     /// The same file system, but not cancelled with this one, for operations that are
-    /// only right together. It fails if this one is cancelled already.
+    /// only right together. It fails if this one is cancelled already, so one to clean up
+    /// with is made before what it cleans up.
     fn uncancellable(&self) -> io::Result<Box<dyn Fs>>;
 
+    /// `false` also if it fails, such as once cancelled.
     fn exists(&self, path: &Path) -> bool {
         self.metadata(path).is_ok()
     }
 
+    /// `false` also if it fails, such as once cancelled.
     fn is_file(&self, path: &Path) -> bool {
         self.metadata(path).is_ok_and(|metadata| metadata.is_file())
     }
 
-    #[cfg(feature = "exn")]
     /// The file locked for reading and writing, created if there is none.
+    #[cfg(feature = "exn")]
     fn create_if_not_exist(&self, path: &Path) -> Result<FileLock> {
         self.lock(path, Lock::Exclusive)
             .or_raise_msg(format_args!("Failed to open {}", path.display()))
     }
 
-    #[cfg(feature = "exn")]
     /// The file locked for reading, or `None` if there is none.
+    #[cfg(feature = "exn")]
     fn open_if_exists(&self, path: &Path) -> Result<Option<FileLock>> {
         match self.lock(path, Lock::Shared) {
             Ok(file) => Ok(Some(file)),
@@ -130,7 +134,7 @@ pub trait TempPath: fmt::Debug + Send + Sync {
 }
 
 /// In the [`io::Error`] of an operation of a [`Fs`] that is cancelled, see
-/// [`is_cancelled`](crate::errors::is_cancelled).
+/// `errors::is_cancelled`.
 #[derive(Debug)]
 pub struct Cancelled;
 

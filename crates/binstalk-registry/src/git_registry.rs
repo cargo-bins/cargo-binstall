@@ -247,6 +247,9 @@ fn open_cargo_clone(remote: &Remote, cargo_home: &CargoHome) -> Result<Option<Gi
     // Clone next to the old one, so that it is kept if this fails too, e.g.
     // the server can't be reached or the user pressed Ctrl-C.
     fs.create_dir_all(&index_root)?;
+    // Made before the clone, as a Ctrl-C that stops it cancels `fs` too, and then
+    // what was cloned still has to be removed.
+    let fs = &*fs.uncancellable()?;
     let new = index_root.join(format!("{name}-shallow.new"));
     // Left by a process that was killed: the lock is held, so nobody uses it.
     if fs.exists(&new) {
@@ -810,6 +813,28 @@ mod tests {
         drop(native.cancel_on_drop());
         let err = clone().await.unwrap().unwrap_err();
         assert!(is_cancelled(&err), "{err:?}");
+    }
+
+    /// Although Ctrl-C cancels the file system before it stops the clone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_clone_is_removed() {
+        // Only accepts the connection, until it is dropped.
+        let server = TestServer::bind().await;
+        let remote = local_remote(server.url("/git"));
+        let cargo_home = TempDir::new().unwrap();
+        fs::create_dir_all(cargo_home.path().join("registry/index")).unwrap();
+        let native = NativeFs::default();
+        let home = shared_home(native.clone(), cargo_home.path());
+        let clone = spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)));
+
+        while index_entries(cargo_home.path()).is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(native.cancel_on_drop());
+        drop(server);
+
+        clone.await.unwrap().unwrap_err();
+        assert!(index_entries(cargo_home.path()).is_empty());
     }
 
     /// A full clone made the way cargo makes one is used, and kept full.
