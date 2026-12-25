@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 
-use binstalk_types::fs::{FileLock, Fs, Lock};
+use binstalk_types::fs::{Cancelled, FileLock, Fs, Lock};
 use futures_executor::block_on;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -55,7 +55,7 @@ impl NativeFs {
 
 /// Not of the kind [`io::ErrorKind::Interrupted`], for which the std tries again.
 fn cancelled() -> io::Error {
-    io::Error::other("Cancelled")
+    io::Error::other(Cancelled)
 }
 
 impl Fs for NativeFs {
@@ -94,7 +94,7 @@ impl Fs for NativeFs {
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use binstalk_types::TempDir;
+    use binstalk_types::{TempDir, fs::is_cancelled};
 
     use super::*;
 
@@ -116,7 +116,7 @@ mod tests {
         fs.cancel();
         let res = receiver.recv_timeout(Duration::from_secs(10));
         drop(held);
-        assert_eq!(res.unwrap().unwrap_err().to_string(), "Cancelled");
+        assert!(is_cancelled(&res.unwrap().unwrap_err()));
     }
 
     #[test]
@@ -130,7 +130,7 @@ mod tests {
             fs.create_dir_all(&path),
             fs.lock(&path, Lock::Exclusive).map(drop),
         ] {
-            assert_eq!(res.unwrap_err().to_string(), "Cancelled");
+            assert!(is_cancelled(&res.unwrap_err()));
         }
         assert!(!path.exists());
     }
@@ -151,6 +151,6 @@ mod tests {
                 interrupted()
             })
             .unwrap_err();
-        assert_eq!((count, &*err.to_string()), (1, "Cancelled"));
+        assert_eq!((count, is_cancelled(&err)), (1, true));
     }
 }

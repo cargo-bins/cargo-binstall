@@ -540,7 +540,6 @@ dependencies = [
  "binstalk-types",
  "cargo-toml-workspace",
  "compact_str",
- "fs-lock",
  "jiff",
  "leon",
  "normalize-path",

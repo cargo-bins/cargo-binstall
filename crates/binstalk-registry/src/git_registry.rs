@@ -12,17 +12,17 @@ use binstalk_downloader::remote::{Client, GitCancellationToken, GitRepository, p
 use binstalk_types::{
     TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
+    fs::{FileLock, Fs, Lock, is_cancelled},
     redact_url,
 };
 use compact_str::{CompactString, ToCompactString};
-use fs_lock::FileLock;
 use jiff::Timestamp;
 use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
 use tokio::task::spawn_blocking;
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, instrument, warn};
 use url::Url;
 
 use crate::{
@@ -40,8 +40,14 @@ enum IndexDir {
     /// happen in async code.
     Temp(#[allow(dead_code)] TempDir),
     /// A clone in cargo's `$CARGO_HOME/registry/index/`, shared with cargo.
-    /// It must only be used while holding [`lock_package_cache`].
-    Cargo { cargo_home: PathBuf },
+    /// It must only be used while holding [`CargoHome::lock_package_cache`].
+    Cargo(CargoHome),
+}
+
+#[derive(Clone, Debug)]
+struct CargoHome {
+    fs: Arc<dyn Fs>,
+    path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -73,7 +79,7 @@ impl GitIndex {
     /// Read a `file://` index in place, and clone any other one.
     ///
     /// WARNING: This is a blocking operation.
-    fn new(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
+    fn new(remote: &Remote, cargo_home: Option<&CargoHome>) -> Result<Self> {
         if let Some(repo) = open_local(remote) {
             return Self::with_repo(&remote.url, IndexDir::Local, repo);
         }
@@ -82,31 +88,24 @@ impl GitIndex {
     }
 
     /// WARNING: This is a blocking operation.
-    fn cloned(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
-        let shared = cargo_home.and_then(|cargo_home| {
+    fn cloned(remote: &Remote, cargo_home: Option<&CargoHome>) -> Result<Self> {
+        if let Some(cargo_home) = cargo_home {
             match open_cargo_clone(remote, cargo_home) {
-                Ok(repo) => repo.map(|repo| {
-                    let dir = IndexDir::Cargo {
-                        cargo_home: cargo_home.to_owned(),
-                    };
-                    (dir, repo)
-                }),
-                Err(err) => {
-                    warn!(
-                        "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
-                        redact_url(&remote.url),
-                        cargo_home.display(),
-                        err.display_chain()
-                    );
-                    None
+                Ok(Some(repo)) => {
+                    return Self::with_repo(&remote.url, IndexDir::Cargo(cargo_home.clone()), repo);
                 }
+                Ok(None) => (),
+                Err(err) if err.any(is_cancelled) => return Err(err),
+                Err(err) => warn!(
+                    "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
+                    redact_url(&remote.url),
+                    cargo_home.path.display(),
+                    err.display_chain()
+                ),
             }
-        });
-        let (dir, repo) = match shared {
-            Some(shared) => shared,
-            None => clone_to_tempdir(remote)?,
-        };
+        }
 
+        let (dir, repo) = clone_to_tempdir(remote)?;
         Self::with_repo(&remote.url, dir, repo)
     }
 
@@ -136,7 +135,7 @@ impl IndexDir {
     fn lock(&self) -> io::Result<Option<PackageCacheLock>> {
         match self {
             Self::Local | Self::Temp(_) => Ok(None),
-            Self::Cargo { cargo_home } => lock_package_cache(cargo_home).map(Some),
+            Self::Cargo(cargo_home) => cargo_home.lock_package_cache().map(Some),
         }
     }
 
@@ -144,7 +143,7 @@ impl IndexDir {
     fn reference(&self) -> &'static str {
         match self {
             Self::Local => "HEAD",
-            Self::Temp(_) | Self::Cargo { .. } => GitRepository::FETCHED_HEAD,
+            Self::Temp(_) | Self::Cargo(_) => GitRepository::FETCHED_HEAD,
         }
     }
 }
@@ -193,15 +192,15 @@ fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
 /// Returns `Ok(None)` if `url` cannot be mapped to cargo's directory name.
 ///
 /// WARNING: This is a blocking operation.
-fn open_cargo_clone(remote: &Remote, cargo_home: &Path) -> Result<Option<GitRepository>> {
+fn open_cargo_clone(remote: &Remote, cargo_home: &CargoHome) -> Result<Option<GitRepository>> {
     let url = redact_url(&remote.url);
     let Some(name) = cargo_index_dir_name(remote.url.clone()) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
         return Ok(None);
     };
-    let index_root = cargo_home.join("registry").join("index");
+    let index_root = cargo_home.path.join("registry").join("index");
 
-    let _lock = lock_package_cache(cargo_home)?;
+    let _lock = cargo_home.lock_package_cache()?;
 
     let full = index_root.join(&*name);
     if full.exists() {
@@ -237,7 +236,7 @@ fn open_cargo_clone(remote: &Remote, cargo_home: &Path) -> Result<Option<GitRepo
 
     // Clone next to the old one, so that it is kept if this fails too, e.g.
     // the server can't be reached or the user pressed Ctrl-C.
-    fs::create_dir_all(&index_root)?;
+    cargo_home.fs.create_dir_all(&index_root)?;
     let new = index_root.join(format!("{name}-shallow.new"));
     // Left by a process that was killed: the lock is held, so nobody uses it.
     if new.exists() {
@@ -377,59 +376,44 @@ fn canonicalize_url(mut url: Url) -> Option<Url> {
     Some(url)
 }
 
-/// Cargo's package cache lock, see [`lock_package_cache`].
+/// Cargo's package cache lock, see [`CargoHome::lock_package_cache`].
 struct PackageCacheLock {
     _file: FileLock,
     _guard: MutexGuard<'static, ()>,
 }
 
-/// Take cargo's package cache lock (`CacheLockMode::DownloadExclusive`),
-/// which cargo holds while resolving and downloading, including when
-/// updating and reading its registry index clones.
-///
-/// It also keeps cargo's cache garbage collection away, which takes this
-/// lock as well before deleting anything.
-///
-/// WARNING: This is a blocking operation.
-fn lock_package_cache(cargo_home: &Path) -> io::Result<PackageCacheLock> {
-    // The file lock is per open file, so serialise this process's users
-    // first: they would block each other on it anyway, and the message
-    // below is only meant for waiting on other processes.
-    static IN_PROCESS: Mutex<()> = Mutex::new(());
-    let guard = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+impl CargoHome {
+    /// Take cargo's package cache lock (`CacheLockMode::DownloadExclusive`),
+    /// which cargo holds while resolving and downloading, including when
+    /// updating and reading its registry index clones.
+    ///
+    /// It also keeps cargo's cache garbage collection away, which takes this
+    /// lock as well before deleting anything.
+    ///
+    /// WARNING: This is a blocking operation.
+    fn lock_package_cache(&self) -> io::Result<PackageCacheLock> {
+        // The file lock is per open file, so serialise this process's users
+        // first: they would block each other on it anyway, and the message of
+        // `Fs::lock` is only meant for waiting on other processes.
+        static IN_PROCESS: Mutex<()> = Mutex::new(());
+        let guard = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
 
-    fs::create_dir_all(cargo_home)?;
+        self.fs.create_dir_all(&self.path)?;
+        let file = self
+            .fs
+            .lock(&self.path.join(".package-cache"), Lock::Exclusive)?;
 
-    let lock_path = cargo_home.join(".package-cache");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-
-    let lock = match FileLock::new_try_exclusive(file) {
-        Ok(lock) => lock,
-        Err((file, None)) => {
-            info!(
-                "Waiting for cargo's package cache lock {}",
-                lock_path.display()
-            );
-            FileLock::new_exclusive(file)?
-        }
-        Err((_, Some(err))) => return Err(err),
-    };
-
-    Ok(PackageCacheLock {
-        _file: lock.set_file_path(lock_path),
-        _guard: guard,
-    })
+        Ok(PackageCacheLock {
+            _file: file,
+            _guard: guard,
+        })
+    }
 }
 
 #[derive(Debug)]
 struct GitRegistryInner {
     url: Url,
-    cargo_home: Option<PathBuf>,
+    cargo_home: Option<CargoHome>,
     git_index: OnceCell<GitIndex>,
 }
 
@@ -451,11 +435,12 @@ impl GitRegistry {
     /// so it waits for, and blocks, cargo resolving or downloading meanwhile.
     ///
     /// A `file://` index is not cloned at all, it is read in place.
-    pub fn with_cargo_home(self, cargo_home: impl Into<PathBuf>) -> Self {
-        Self::new_inner(self.0.url.clone(), Some(cargo_home.into()))
+    pub fn with_cargo_home(self, fs: Arc<dyn Fs>, cargo_home: impl Into<PathBuf>) -> Self {
+        let path = cargo_home.into();
+        Self::new_inner(self.0.url.clone(), Some(CargoHome { fs, path }))
     }
 
-    fn new_inner(url: Url, cargo_home: Option<PathBuf>) -> Self {
+    fn new_inner(url: Url, cargo_home: Option<CargoHome>) -> Self {
         Self(Arc::new(GitRegistryInner {
             url,
             cargo_home,
@@ -529,7 +514,7 @@ impl GitRegistry {
                         client: git_client,
                         cancellation_token,
                     },
-                    this.0.cargo_home.as_deref(),
+                    this.0.cargo_home.as_ref(),
                 )
             })?;
             let _lock = dir.lock()?;
@@ -586,7 +571,33 @@ mod tests {
         test_server::{TestServer, empty_response},
     };
 
+    use binstalk_types::fs::Cancelled;
+
     use super::*;
+
+    /// Locks without waiting, or fails with the error `Self` has.
+    #[derive(Debug, Default)]
+    struct TestFs(Option<fn() -> io::Error>);
+
+    impl Fs for TestFs {
+        fn lock(&self, path: &Path, _: Lock) -> io::Result<FileLock> {
+            match self.0 {
+                Some(err) => Err(err()),
+                None => FileLock::new_exclusive(fs::File::create(path)?),
+            }
+        }
+
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            fs::create_dir_all(path)
+        }
+    }
+
+    fn cargo_home(fs: TestFs, path: &Path) -> CargoHome {
+        CargoHome {
+            fs: Arc::new(fs),
+            path: path.to_owned(),
+        }
+    }
 
     fn local_remote(url: Url) -> Remote {
         Remote {
@@ -693,10 +704,10 @@ mod tests {
     /// for a remote index although `upstream` is a local one.
     async fn read_foo(upstream: &Upstream, cargo_home: &Path) -> Option<Vec<u8>> {
         let remote = local_remote(upstream.url.clone());
-        let cargo_home = cargo_home.to_owned();
+        let cargo_home = self::cargo_home(TestFs::default(), cargo_home);
         spawn_blocking(move || {
             let index = GitIndex::cloned(&remote, Some(&cargo_home)).unwrap();
-            assert!(matches!(index.dir, IndexDir::Cargo { .. }));
+            assert!(matches!(index.dir, IndexDir::Cargo(_)));
             assert_eq!(index.config.dl, "https://example.com");
             let _lock = index.dir.lock().unwrap();
             index
@@ -766,7 +777,7 @@ mod tests {
         let hidden = upstream.dir.path().join("hidden");
         fs::rename(&git_dir, &hidden).unwrap();
         let remote = local_remote(upstream.url.clone());
-        let home = cargo_home.to_owned();
+        let home = self::cargo_home(TestFs::default(), cargo_home);
         spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)).unwrap_err())
             .await
             .unwrap();
@@ -780,6 +791,26 @@ mod tests {
         assert_eq!(read_foo(&upstream, cargo_home).await.unwrap(), b"v2");
         assert!(!lock.exists());
         assert_eq!(index_entries(cargo_home), [&**name]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_lock_is_not_worked_around() {
+        let upstream = upstream();
+        let dir = TempDir::new().unwrap();
+        for (err, cancelled) in [
+            ((|| io::Error::other(Cancelled)) as fn() -> io::Error, true),
+            (|| io::ErrorKind::PermissionDenied.into(), false),
+        ] {
+            let remote = local_remote(upstream.url.clone());
+            let home = cargo_home(TestFs(Some(err)), dir.path());
+            let res = spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)))
+                .await
+                .unwrap();
+            match res {
+                Ok(index) => assert!(!cancelled && matches!(index.dir, IndexDir::Temp(_))),
+                Err(err) => assert!(cancelled && err.any(is_cancelled), "{err:?}"),
+            }
+        }
     }
 
     /// A full clone made the way cargo makes one is used, and kept full.
@@ -816,8 +847,8 @@ mod tests {
         let upstream = upstream();
         let cargo_home = TempDir::new().unwrap();
         let read_foo = || {
-            let registry =
-                GitRegistry::new(upstream.url.clone()).with_cargo_home(cargo_home.path());
+            let registry = GitRegistry::new(upstream.url.clone())
+                .with_cargo_home(Arc::new(TestFs::default()), cargo_home.path());
             spawn_blocking(move || {
                 let index = registry
                     .0
@@ -825,7 +856,7 @@ mod tests {
                     .get_or_try_init(|| {
                         GitIndex::new(
                             &local_remote(registry.0.url.clone()),
-                            registry.0.cargo_home.as_deref(),
+                            registry.0.cargo_home.as_ref(),
                         )
                     })
                     .unwrap();
