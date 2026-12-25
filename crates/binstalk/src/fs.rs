@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File, Metadata, ReadDir},
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     thread,
 };
@@ -16,7 +16,7 @@ use atomic_file_install::{
 };
 use binstalk_types::{
     TempDir,
-    fs::{FileLock, Fs, Lock, NamedTempFile, TempBins, TempPath},
+    fs::{FileLock, Fs, Lock, NamedTempFile, TempBins, TempPath, WriteDir},
 };
 use futures_executor::block_on;
 use tokio::sync::oneshot;
@@ -33,6 +33,14 @@ impl NativeFs {
     #[must_use = "it is cancelled at once if the guard is dropped"]
     pub fn cancel_on_drop(&self) -> DropGuard {
         self.0.clone().drop_guard()
+    }
+
+    /// What can write to `dir`, until this is cancelled.
+    pub fn write_dir(&self, dir: impl Into<PathBuf>) -> NativeWriteDir {
+        NativeWriteDir {
+            fs: self.clone(),
+            dir: dir.into(),
+        }
     }
 
     /// Every operation is done by this: it is not started once cancelled, and one
@@ -162,10 +170,6 @@ impl Fs for NativeFs {
         self.run(|| fs::remove_dir_all(path))
     }
 
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.run(|| fs::remove_file(path))
-    }
-
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.run(|| fs::rename(from, to))
     }
@@ -178,17 +182,50 @@ impl Fs for NativeFs {
         self.create_temp_file_in(dir, None)
     }
 
+    fn uncancellable(&self) -> io::Result<Box<dyn Fs>> {
+        self.run(|| Ok(Box::new(Self::default()) as _))
+    }
+}
+
+/// See [`NativeFs::write_dir`].
+#[derive(Debug)]
+pub struct NativeWriteDir {
+    fs: NativeFs,
+    dir: PathBuf,
+}
+
+impl NativeWriteDir {
+    /// [`NativeFs::run`] an `op` that writes to `path`, if that is in the directory.
+    fn run<T>(&self, path: &Path, op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let in_dir = path.strip_prefix(&self.dir).is_ok_and(|path| {
+            (path.components()).all(|component| matches!(component, Component::Normal(_)))
+        });
+        if !in_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not in {}", path.display(), self.dir.display()),
+            ));
+        }
+        self.fs.run(op)
+    }
+}
+
+impl WriteDir for NativeWriteDir {
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.run(path, || fs::remove_file(path))
+    }
+
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
         let install = if overwrite {
             atomic_hard_link_file
         } else {
             atomic_hard_link_file_noclobber
         };
-        self.run(|| install(from, to))
+        self.run(to, || install(from, to))
     }
 
     fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.run(|| atomic_install(from, to))
+        self.run(to, || atomic_install(from, to))
     }
 
     fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()> {
@@ -197,11 +234,12 @@ impl Fs for NativeFs {
         } else {
             atomic_symlink_file_noclobber
         };
-        self.run(|| install(target, link))
+        self.run(link, || install(target, link))
     }
 
-    fn uncancellable(&self) -> io::Result<Box<dyn Fs>> {
-        self.run(|| Ok(Box::new(Self::default()) as _))
+    fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>> {
+        self.fs
+            .run(|| Ok(Box::new(NativeFs::default().write_dir(&self.dir)) as _))
     }
 }
 
@@ -421,6 +459,43 @@ mod tests {
                 fs::remove_dir_all(&path).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn only_writes_in_the_dir() {
+        let root = TempDir::new().unwrap();
+        let from = root.path().join("from");
+        fs::write(&from, "new").unwrap();
+        let path = root.path().join("dir");
+        fs::create_dir(&path).unwrap();
+        let dir = NativeFs::default().write_dir(&path);
+
+        for outside in [
+            from.clone(),
+            root.path().join("dir2"),
+            path.join("../from"),
+            path.join("a/../../from"),
+            PathBuf::from("from"),
+        ] {
+            for res in [
+                dir.remove_file(&outside),
+                dir.install_file(&from, &outside, true),
+                dir.move_file(&from, &outside),
+                dir.install_symlink(&from, &outside, true),
+            ] {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{outside:?}");
+            }
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+
+        let to = path.join("to");
+        dir.install_file(&from, &to, false).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        dir.install_file(&from, &to, false).unwrap_err();
+        dir.remove_file(&to).unwrap();
+        dir.move_file(&from, &to).unwrap();
+        assert!(!from.exists());
     }
 
     #[test]

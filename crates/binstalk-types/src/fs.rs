@@ -53,8 +53,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
 
     fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
 
-    fn remove_file(&self, path: &Path) -> io::Result<()>;
-
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     /// Create a directory in `dir` whose name starts with `prefix`.
@@ -62,18 +60,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
 
     /// Create a file in `dir`, which only the user can read and write.
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
-
-    /// Install the file `from` as `to`, both the same file if possible, or else a copy.
-    /// It fails if `to` exists, unless `overwrite`.
-    fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()>;
-
-    /// Like [`Self::install_file`] with `overwrite`, but `from` is gone if it could be
-    /// moved.
-    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()>;
-
-    /// Install `link` as a symlink to `target`, or like [`Self::install_file`] if no
-    /// symlink can be made.
-    fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()>;
 
     /// The same file system, but not cancelled with this one, for operations that are
     /// only right together. It fails if this one is cancelled already, so one to clean up
@@ -127,6 +113,28 @@ fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+/// What can write to one directory. Its path has to be the start of each path written to,
+/// as it is, and no `..` may follow: anything else is an error. Symlinks in the directory
+/// are followed, so what is written to may still be elsewhere.
+pub trait WriteDir: fmt::Debug + Send + Sync {
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    /// Install the file `from`, which can be anywhere, as `to`, both the same file if
+    /// possible, or else a copy. It fails if `to` exists, unless `overwrite`.
+    fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()>;
+
+    /// Like [`Self::install_file`] with `overwrite`, but `from` is gone if it could be
+    /// moved.
+    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Install `link` as a symlink to `target`, or like [`Self::install_file`] if no
+    /// symlink can be made.
+    fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()>;
+
+    /// See [`Fs::uncancellable`].
+    fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>>;
 }
 
 /// Where packages are extracted to. All it can do is create files to write to.
