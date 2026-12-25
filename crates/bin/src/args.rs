@@ -141,7 +141,7 @@ pub struct Args {
         conflicts_with("manifest_path"),
         value_name = "URL"
     )]
-    pub(crate) git: Option<binstalk::registry::GitUrl>,
+    pub(crate) git: Option<binstalk::helpers::remote::Url>,
 
     #[cfg(feature = "git")]
     /// Branch to use when installing from git.

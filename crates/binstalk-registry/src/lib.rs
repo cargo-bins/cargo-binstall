@@ -7,7 +7,6 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
     errors::{Message, Result},
-    maybe_owned::MaybeOwned,
     message, redact_url,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
@@ -18,9 +17,6 @@ use url::{ParseError as UrlParseError, Url};
 
 mod auth;
 pub use auth::{RegistryAuth, ResolvedRegistry};
-
-#[cfg(feature = "git")]
-pub use binstalk_downloader::remote::{GitUrl, GitUrlParseError};
 
 mod vfs;
 
@@ -94,11 +90,7 @@ pub struct InvalidRegistryError {
 
 #[derive(Debug, ThisError)]
 enum InvalidRegistryErrorInner {
-    #[cfg(feature = "git")]
-    #[error("failed to parse git url {0}")]
-    GitUrlParseErr(#[from] Box<GitUrlParseError>),
-
-    #[error("failed to parse sparse registry url: {0}")]
+    #[error("failed to parse registry url: {0}")]
     UrlParseErr(#[from] UrlParseError),
 
     #[error("expected protocol http(s), actual url `{0}`")]
@@ -148,8 +140,7 @@ impl Registry {
             }
             #[cfg(feature = "git")]
             {
-                let url = GitUrl::from_str(s).map_err(Box::new)?;
-                Ok(Self::Git(GitRegistry::from_index_str(url, s)))
+                Ok(Self::Git(GitRegistry::new(Url::parse(s)?)))
             }
         }
     }
@@ -219,19 +210,17 @@ impl Registry {
     }
 
     /// Get url of the registry
-    pub fn url(&self) -> Result<MaybeOwned<'_, Url>, UrlParseError> {
+    pub fn url(&self) -> &Url {
         match self {
             #[cfg(feature = "git")]
-            Registry::Git(registry) => {
-                Url::parse(&registry.url().unredacted().to_string()).map(MaybeOwned::Owned)
-            }
-            Registry::Sparse(registry) => Ok(MaybeOwned::Borrowed(registry.url())),
+            Registry::Git(registry) => registry.url(),
+            Registry::Sparse(registry) => registry.url(),
         }
     }
 
     /// Get crate source of this registry
-    pub fn crate_source(&self) -> Result<CrateSource, UrlParseError> {
-        let registry = self.url()?;
+    pub fn crate_source(&self) -> CrateSource {
+        let registry = self.url();
         let source_type = match self {
             #[cfg(feature = "git")]
             // A git index is a registry, recorded by cargo as `registry+<url>`.
@@ -240,19 +229,19 @@ impl Registry {
             Registry::Sparse(_) => SourceType::Sparse,
         };
 
-        Ok(match (registry.as_str(), source_type) {
+        match (registry.as_str(), source_type) {
             ("https://index.crates.io/", SourceType::Sparse)
             | ("https://github.com/rust-lang/crates.io-index", SourceType::Registry) => {
                 CrateSource::cratesio_registry()
             }
-            _ => CrateSource::new(source_type, registry.into_owned()),
-        })
+            _ => CrateSource::new(source_type, registry.clone()),
+        }
     }
 
     pub fn cargo_install_index_arg(&self) -> String {
         match self {
             #[cfg(feature = "git")]
-            Registry::Git(registry) => registry.url().unredacted().to_string(),
+            Registry::Git(registry) => registry.url().to_string(),
             Registry::Sparse(registry) => format!("sparse+{}", registry.url()),
         }
     }
@@ -260,11 +249,7 @@ impl Registry {
 
 impl fmt::Display for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            #[cfg(feature = "git")]
-            Registry::Git(registry) => fmt::Display::fmt(&registry.url(), f),
-            Registry::Sparse(registry) => fmt::Display::fmt(&registry.url(), f),
-        }
+        fmt::Display::fmt(&redact_url(self.url()), f)
     }
 }
 
@@ -480,6 +465,7 @@ mod test {
         ] {
             let registry: Registry = index.parse().unwrap();
             assert_eq!(registry.cargo_install_index_arg(), index);
+            assert_eq!(registry.to_string(), redact_url(index).to_string());
         }
     }
 
@@ -487,7 +473,7 @@ mod test {
     #[test]
     fn test_git_registry_crate_source() {
         let registry: Registry = "file:///tmp/index".parse().unwrap();
-        let source = registry.crate_source().unwrap();
+        let source = registry.crate_source();
         assert!(
             matches!(source.source_type, SourceType::Registry),
             "{source:?}"
@@ -497,7 +483,7 @@ mod test {
         let registry: Registry = "https://github.com/rust-lang/crates.io-index"
             .parse()
             .unwrap();
-        let source = registry.crate_source().unwrap();
+        let source = registry.crate_source();
         assert!(
             matches!(source.source_type, SourceType::Registry),
             "{source:?}"
@@ -510,7 +496,7 @@ mod test {
         let registry: Registry = "https://ghp_token:secret@example.com/index.git"
             .parse()
             .unwrap();
-        let source = registry.crate_source().unwrap();
+        let source = registry.crate_source();
         assert_eq!(source.url.as_str(), "https://example.com/index.git");
     }
 
@@ -519,7 +505,7 @@ mod test {
         let registry: Registry = "sparse+https://user:secret@example.com/index/"
             .parse()
             .unwrap();
-        let source = registry.crate_source().unwrap();
+        let source = registry.crate_source();
         assert!(
             matches!(source.source_type, SourceType::Sparse),
             "{source:?}"

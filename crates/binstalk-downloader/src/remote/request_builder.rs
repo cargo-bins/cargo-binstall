@@ -47,7 +47,6 @@ pub(super) fn sensitive_header(
 pub struct RequestBuilder {
     pub(super) client: Client,
     pub(super) inner: reqwest::RequestBuilder,
-    pub(super) use_mirrors: bool,
 }
 
 impl RequestBuilder {
@@ -55,7 +54,6 @@ impl RequestBuilder {
         Self {
             client: self.client,
             inner: self.inner.bearer_auth(token),
-            use_mirrors: self.use_mirrors,
         }
     }
 
@@ -63,7 +61,6 @@ impl RequestBuilder {
         Self {
             client: self.client,
             inner: self.inner.basic_auth(username, Some(password)),
-            use_mirrors: self.use_mirrors,
         }
     }
 
@@ -71,7 +68,6 @@ impl RequestBuilder {
         Self {
             client: self.client,
             inner: self.inner.header(key.as_ref(), value),
-            use_mirrors: self.use_mirrors,
         }
     }
 
@@ -87,7 +83,6 @@ impl RequestBuilder {
         Self {
             client: self.client,
             inner: self.inner.header(key.as_ref(), value),
-            use_mirrors: self.use_mirrors,
         }
     }
 
@@ -95,16 +90,11 @@ impl RequestBuilder {
         Self {
             client: self.client,
             inner: self.inner.body(body.into()),
-            use_mirrors: self.use_mirrors,
         }
     }
 
     pub fn send(self, error_for_status: bool) -> impl Future<Output = Result<Response>> {
-        let Self {
-            client,
-            inner,
-            use_mirrors,
-        } = self;
+        let Self { client, inner } = self;
         // Built here, so that the future holds the request and nothing of
         // the builder it was built from.
         let request = inner.build();
@@ -113,11 +103,7 @@ impl RequestBuilder {
             match request {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
-                Ok(ref request) => {
-                    client
-                        .send_request(request, use_mirrors, error_for_status)
-                        .await
-                }
+                Ok(ref request) => client.0.send_request(request, true, error_for_status).await,
                 Err(err) => Err(Exn::from(err)),
             }
         }
