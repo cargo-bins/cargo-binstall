@@ -811,6 +811,7 @@ dependencies = [
  "log",
  "miette",
  "mimalloc",
+ "percent-encoding",
  "ref-cast",
  "rlimit",
  "semver",

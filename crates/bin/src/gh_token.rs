@@ -16,7 +16,9 @@ pub(super) fn get() -> impl Future<Output = io::Result<Zeroizing<Box<str>>>> {
 
 async fn get_from(gh: &OsStr, git: &OsStr) -> io::Result<Zeroizing<Box<str>>> {
     match Command::new(gh)
-        .args(["auth", "token"])
+        // Without it, `gh` prints the token of `$GH_HOST` or of the only host
+        // it is logged in to, such as a GitHub Enterprise Server.
+        .args(["auth", "token", "--hostname", "github.com"])
         .stdout_with_optional_input(None)
         .await
     {
@@ -164,7 +166,11 @@ echo password=git-token"#,
             assert_eq!(&**get_with(&gh, &git).unwrap(), "git-token");
         }
 
-        let gh = script(dir.path(), "gh", "echo gh-token");
+        let gh = script(
+            dir.path(),
+            "gh",
+            r#"[ "$*" = "auth token --hostname github.com" ] && echo gh-token"#,
+        );
         assert_eq!(&**get_with(&gh, &git).unwrap(), "gh-token");
     }
 
