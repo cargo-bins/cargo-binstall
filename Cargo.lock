@@ -4129,7 +4129,8 @@ dependencies = [
 [[package]]
 name = "jobslot"
 version = "0.4.0"
-source = "git+https://github.com/cargo-bins/jobslot?rev=b90f3b4bb6f1ad6c599444e4b5dd829051a00f4e#b90f3b4bb6f1ad6c599444e4b5dd829051a00f4e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4302b0eab4b7efbf2d132435c84387df07440ce833f3ac6ab5dbb236f8368518"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
