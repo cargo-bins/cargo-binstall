@@ -81,6 +81,7 @@ ssh-key = { version = "0.7.0", default-features = false, features = [
     "mldsa44-ed25519",
 ] }
 tempfile = "3.5.0"
+tracing-subscriber = { version = "0.3.23", features = ["fmt"], default-features = false }
 
 [features]
 default = ["github-attestations", "openpgp-signing", "sigstore-signing", "ssh-signing"]

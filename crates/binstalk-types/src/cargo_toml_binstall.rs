@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use cargo_platform::{Cfg, CfgExpr, Platform};
 use compact_str::CompactString;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use semver::{Comparator, Op, Version};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -266,6 +266,59 @@ impl PkgOverrides {
         });
         name.into_iter().chain(cfgs)
     }
+
+    /// The glibc versions that `cfg(binstall_host_glibc_has = "VERSION")`
+    /// overrides ask about, each once, in declaration order. Those the
+    /// host has for a target go into the `cfgs` passed to
+    /// [`Self::get_matching`] for it, as [`host_glibc_has`].
+    ///
+    /// Errs with the version if one is inside `not(...)`, which Binstall
+    /// before 1.32 matches whatever the host's glibc.
+    pub fn collect_host_glibc_versions(&self) -> Result<Vec<&str>, &str> {
+        fn collect<'a>(
+            expr: &'a CfgExpr,
+            negated: bool,
+            versions: &mut IndexSet<&'a str>,
+        ) -> Result<(), &'a str> {
+            match expr {
+                CfgExpr::Not(e) => collect(e, true, versions),
+                CfgExpr::All(e) | CfgExpr::Any(e) => {
+                    e.iter().try_for_each(|e| collect(e, negated, versions))
+                }
+                CfgExpr::Value(Cfg::KeyPair(key, version)) if key.name == HOST_GLIBC_HAS => {
+                    if negated {
+                        return Err(version);
+                    }
+                    versions.insert(version);
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        let mut versions = IndexSet::new();
+        for platform in self.0.keys() {
+            if let Platform::Cfg(expr) = platform {
+                collect(expr, false, &mut versions)?;
+            }
+        }
+        Ok(versions.into_iter().collect())
+    }
+}
+
+const HOST_GLIBC_HAS: &str = "binstall_host_glibc_has";
+
+/// `cfg(binstall_host_glibc_has = "VERSION")`: binaries for the target that
+/// need `GLIBC_VERSION` from `libc.so.6`, e.g. `2.36` or `ABI_DT_RELR`, run
+/// on this host. See [`PkgOverrides::collect_host_glibc_versions`].
+pub fn host_glibc_has(version: &str) -> Cfg {
+    Cfg::KeyPair(
+        cargo_platform::Ident {
+            name: HOST_GLIBC_HAS.to_owned(),
+            raw: false,
+        },
+        version.to_owned(),
+    )
 }
 
 /// [`CfgExpr::matches`], plus `binstall_version_at_least = "X.Y[.Z]"`
@@ -583,6 +636,42 @@ mod tests {
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].pkg_fmt, Some(PkgFmt::Tgz)); // Unix.
         assert_eq!(matches[1].pkg_fmt, Some(PkgFmt::Tar)); // Linux.
+    }
+
+    #[test]
+    fn test_pkg_overrides_binstall_host_glibc_has() {
+        let overrides: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(all(target_env = "gnu", binstall_host_glibc_has = "ABI_DT_RELR"))"#: { "pkg-fmt": "zip" },
+            r#"cfg(any(binstall_host_glibc_has = "2.39", binstall_host_glibc_has = "ABI_DT_RELR"))"#: { "pkg-fmt": "tar" },
+            "x86_64-unknown-linux-gnu": { "pkg-fmt": "tgz" },
+        }))
+        .unwrap();
+        assert_eq!(
+            overrides.collect_host_glibc_versions().unwrap(),
+            ["ABI_DT_RELR", "2.39"]
+        );
+
+        let target = "x86_64-unknown-linux-gnu";
+        let fmts = |host: &[&str]| {
+            let mut cfgs = TargetTriple::from_str(target).unwrap().cfgs();
+            cfgs.extend(host.iter().map(|version| host_glibc_has(version)));
+            overrides
+                .get_matching(target, &cfgs, &V1)
+                .map(|o| o.pkg_fmt.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fmts(&[]), [PkgFmt::Tgz]);
+        assert_eq!(fmts(&["2.39"]), [PkgFmt::Tgz, PkgFmt::Tar]);
+        assert_eq!(
+            fmts(&["ABI_DT_RELR"]),
+            [PkgFmt::Tgz, PkgFmt::Zip, PkgFmt::Tar]
+        );
+
+        let negated: PkgOverrides = serde_json::from_value(json!({
+            r#"cfg(all(target_env = "gnu", not(any(unix, binstall_host_glibc_has = "2.36"))))"#: {},
+        }))
+        .unwrap();
+        assert_eq!(negated.collect_host_glibc_versions(), Err("2.36"));
     }
 
     #[test]

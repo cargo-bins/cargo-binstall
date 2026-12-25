@@ -32,6 +32,9 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// Open the file to read it.
     fn open(&self, path: &Path) -> io::Result<File>;
 
+    /// Open the file to read and write it. It is created if it doesn't exist.
+    fn open_or_create(&self, path: &Path) -> io::Result<File>;
+
     /// Open and lock the file, waiting for other processes that hold the lock.
     fn lock(&self, path: &Path, lock: Lock) -> io::Result<FileLock>;
 
@@ -89,22 +92,42 @@ pub trait Fs: fmt::Debug + Send + Sync {
         self.metadata(path).is_ok_and(|metadata| metadata.is_file())
     }
 
+    /// [`Self::open_or_create`], with the path in the error.
+    #[cfg(feature = "exn")]
+    fn create_if_not_exist(&self, path: &Path) -> Result<File> {
+        opened(path, self.open_or_create(path))
+    }
+
+    /// The file to read it, or `None` if there is none.
+    #[cfg(feature = "exn")]
+    fn open_if_exists(&self, path: &Path) -> Result<Option<File>> {
+        opened(path, if_exists(self.open(path)))
+    }
+
     /// The file locked for reading and writing, created if there is none.
     #[cfg(feature = "exn")]
-    fn create_if_not_exist(&self, path: &Path) -> Result<FileLock> {
-        self.lock(path, Lock::Exclusive)
-            .or_raise_msg(format_args!("Failed to open {}", path.display()))
+    fn lock_if_not_exist(&self, path: &Path) -> Result<FileLock> {
+        opened(path, self.lock(path, Lock::Exclusive))
     }
 
     /// The file locked for reading, or `None` if there is none.
     #[cfg(feature = "exn")]
-    fn open_if_exists(&self, path: &Path) -> Result<Option<FileLock>> {
-        match self.lock(path, Lock::Shared) {
-            Ok(file) => Ok(Some(file)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
-        .or_raise_msg(format_args!("Failed to open {}", path.display()))
+    fn lock_if_exists(&self, path: &Path) -> Result<Option<FileLock>> {
+        opened(path, if_exists(self.lock(path, Lock::Shared)))
+    }
+}
+
+#[cfg(feature = "exn")]
+fn opened<T>(path: &Path, res: io::Result<T>) -> Result<T> {
+    res.or_raise_msg(format_args!("Failed to open {}", path.display()))
+}
+
+#[cfg(feature = "exn")]
+fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
+    match res {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -129,7 +152,10 @@ pub trait TempPath: fmt::Debug + Send + Sync {
     /// Leave the file there when dropped.
     fn keep(&mut self);
 
-    /// Move the file to `to`, failing if that exists.
+    /// Move the file to `to`, replacing that if it exists.
+    fn persist(self: Box<Self>, to: &Path) -> io::Result<()>;
+
+    /// Like [`Self::persist`], but fails if `to` exists.
     fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()>;
 }
 

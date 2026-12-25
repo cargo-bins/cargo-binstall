@@ -12,7 +12,10 @@ use std::{
 };
 
 use binstalk_downloader::remote;
-use binstalk_types::errors::{OptionExt, Result};
+use binstalk_types::{
+    errors::{OptionExt, Result},
+    redact_url,
+};
 use compact_str::CompactString;
 use gix_packetline::{
     PacketLineRef,
@@ -187,7 +190,7 @@ pub async fn list_tags(
 ) -> Result<RepoTags> {
     let url = upload_pack_url(repo);
 
-    debug!("Listing tags at: '{url}'");
+    debug!("Listing tags at: '{}'", redact_url(url.as_str()));
 
     let mut request = client.post(url, ls_refs_request(tags.iter().map(|tag| tag.as_str()))?);
     if let Some((username, password)) = credentials {
