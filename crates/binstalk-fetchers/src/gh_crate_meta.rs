@@ -1115,9 +1115,11 @@ fn parse_template(template: &str) -> Result<Template<'_>> {
     }
     // The error quotes the template, so give the one of its redacted version,
     // unless what is wrong with it is in what was redacted.
-    Template::parse(&redact_url(template).to_string())
-        .or_raise_simple_msg("Failed to parse template")?;
-    bail!(message!("Failed to parse template"));
+    let redacted = redact_url(template).to_string();
+    Template::parse(&redacted).or_raise_simple_msg("Failed to parse template")?;
+    bail!(message!(
+        "Failed to parse template `{redacted}`: the mistake is in a redacted part"
+    ));
 }
 
 impl leon::Values for Context<'_> {
@@ -1826,11 +1828,12 @@ mod test {
                 .unwrap(),
             // An invalid template, and one without a known `pkg-fmt`.
             find("{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
+            find("a.tgz?{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
             find("{ name }", None).await.err().unwrap(),
         ];
 
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        // The downloader has a test like this one for its own.
+        // Not those of the downloader, which are its own to check.
         let logs: Vec<_> = logs
             .lines()
             .filter(|line| line.contains("binstalk_fetchers"))
@@ -1844,6 +1847,7 @@ mod test {
         }
         let errors = errors.map(|err| err.display_chain().to_string());
         assert!(errors[1].contains("not opening or closing"), "{errors:#?}");
+        assert!(errors[2].contains("in a redacted part"), "{errors:#?}");
         for shown in logs.into_iter().chain(errors.iter().map(String::as_str)) {
             assert!(!shown.contains("CANARY"), "{shown}");
         }
