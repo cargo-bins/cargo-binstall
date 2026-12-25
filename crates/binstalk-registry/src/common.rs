@@ -45,6 +45,7 @@ fn parse_manifest(
     MatchedVersion { version, cksum, .. }: MatchedVersion,
     auth: Option<&RegistryAuth>,
 ) -> impl Future<Output = Result<Manifest<Meta>>> + use<> {
+    // Not `#[instrument]`: it keeps the arguments twice in the future.
     let span = info_span!("parse_manifest", crate_name, ?version, ?cksum, ?auth, %crate_url);
     span.in_scope(|| debug!("Fetching crate from: {crate_url} and extracting Cargo.toml from it"));
 
