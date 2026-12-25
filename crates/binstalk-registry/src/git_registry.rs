@@ -40,14 +40,8 @@ enum IndexDir {
     /// happen in async code.
     Temp(#[allow(dead_code)] TempDir),
     /// A clone in cargo's `$CARGO_HOME/registry/index/`, shared with cargo.
-    /// It must only be used while holding [`CargoHome::lock_package_cache`].
-    Cargo(CargoHome),
-}
-
-#[derive(Debug)]
-struct CargoHome {
-    fs: Arc<dyn Fs>,
-    path: PathBuf,
+    /// It must only be used while holding [`lock_package_cache`].
+    Cargo { cargo_home: PathBuf },
 }
 
 #[derive(Debug)]
@@ -82,7 +76,7 @@ impl GitIndex {
     /// WARNING: This is a blocking operation.
     fn new(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
         if let Some(repo) = open_local(remote) {
-            return Self::with_repo(&remote.url, IndexDir::Local, repo);
+            return Self::with_repo(remote, IndexDir::Local, repo);
         }
 
         Self::cloned(remote, cargo_home)
@@ -90,40 +84,39 @@ impl GitIndex {
 
     /// WARNING: This is a blocking operation.
     fn cloned(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
-        if let Some(path) = cargo_home {
-            let cargo_home = CargoHome {
-                fs: remote.fs.clone(),
-                path: path.to_owned(),
-            };
-            match open_cargo_clone(remote, &cargo_home) {
+        if let Some(cargo_home) = cargo_home {
+            match open_cargo_clone(remote, cargo_home) {
                 Ok(Some(repo)) => {
-                    return Self::with_repo(&remote.url, IndexDir::Cargo(cargo_home), repo);
+                    let dir = IndexDir::Cargo {
+                        cargo_home: cargo_home.to_owned(),
+                    };
+                    return Self::with_repo(remote, dir, repo);
                 }
                 Ok(None) => (),
                 Err(err) if is_cancelled(&err) => return Err(err),
                 Err(err) => warn!(
                     "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
                     redact_url(&remote.url),
-                    path.display(),
+                    cargo_home.display(),
                     err.display_chain()
                 ),
             }
         }
 
         let (dir, repo) = clone_to_tempdir(remote)?;
-        Self::with_repo(&remote.url, dir, repo)
+        Self::with_repo(remote, dir, repo)
     }
 
     /// WARNING: This is a blocking operation.
-    fn with_repo(url: &Url, dir: IndexDir, repo: GitRepository) -> Result<Self> {
+    fn with_repo(remote: &Remote, dir: IndexDir, repo: GitRepository) -> Result<Self> {
         let config: RegistryConfig = {
-            let _lock = dir.lock()?;
+            let _lock = dir.lock(&*remote.fs)?;
             let config = repo
                 .read(dir.reference(), "config.json")
                 .or_raise_simple_msg("Failed to read git index")?
                 .ok_or_raise_msg(format_args!(
                     "config.json not found in repository `{}`",
-                    redact_url(url)
+                    redact_url(&remote.url)
                 ))?;
 
             json_from_slice(&config)?
@@ -137,10 +130,10 @@ impl IndexDir {
     /// Lock what needs locking before reading the clone.
     ///
     /// WARNING: This is a blocking operation.
-    fn lock(&self) -> io::Result<Option<PackageCacheLock>> {
+    fn lock(&self, fs: &dyn Fs) -> io::Result<Option<PackageCacheLock>> {
         match self {
             Self::Local | Self::Temp(_) => Ok(None),
-            Self::Cargo(cargo_home) => cargo_home.lock_package_cache().map(Some),
+            Self::Cargo { cargo_home } => lock_package_cache(fs, cargo_home).map(Some),
         }
     }
 
@@ -148,7 +141,7 @@ impl IndexDir {
     fn reference(&self) -> &'static str {
         match self {
             Self::Local => "HEAD",
-            Self::Temp(_) | Self::Cargo(_) => GitRepository::FETCHED_HEAD,
+            Self::Temp(_) | Self::Cargo { .. } => GitRepository::FETCHED_HEAD,
         }
     }
 }
@@ -197,15 +190,15 @@ fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
 /// Returns `Ok(None)` if `url` cannot be mapped to cargo's directory name.
 ///
 /// WARNING: This is a blocking operation.
-fn open_cargo_clone(remote: &Remote, cargo_home: &CargoHome) -> Result<Option<GitRepository>> {
+fn open_cargo_clone(remote: &Remote, cargo_home: &Path) -> Result<Option<GitRepository>> {
     let url = redact_url(&remote.url);
     let Some(name) = cargo_index_dir_name(remote.url.clone()) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
         return Ok(None);
     };
-    let index_root = cargo_home.path.join("registry").join("index");
+    let index_root = cargo_home.join("registry").join("index");
 
-    let _lock = cargo_home.lock_package_cache()?;
+    let _lock = lock_package_cache(&*remote.fs, cargo_home)?;
 
     let full = index_root.join(&*name);
     if full.exists() {
@@ -241,7 +234,7 @@ fn open_cargo_clone(remote: &Remote, cargo_home: &CargoHome) -> Result<Option<Gi
 
     // Clone next to the old one, so that it is kept if this fails too, e.g.
     // the server can't be reached or the user pressed Ctrl-C.
-    cargo_home.fs.create_dir_all(&index_root)?;
+    remote.fs.create_dir_all(&index_root)?;
     let new = index_root.join(format!("{name}-shallow.new"));
     // Left by a process that was killed: the lock is held, so nobody uses it.
     if new.exists() {
@@ -381,38 +374,34 @@ fn canonicalize_url(mut url: Url) -> Option<Url> {
     Some(url)
 }
 
-/// Cargo's package cache lock, see [`CargoHome::lock_package_cache`].
+/// Cargo's package cache lock, see [`lock_package_cache`].
 struct PackageCacheLock {
     _file: FileLock,
     _guard: MutexGuard<'static, ()>,
 }
 
-impl CargoHome {
-    /// Take cargo's package cache lock (`CacheLockMode::DownloadExclusive`),
-    /// which cargo holds while resolving and downloading, including when
-    /// updating and reading its registry index clones.
-    ///
-    /// It also keeps cargo's cache garbage collection away, which takes this
-    /// lock as well before deleting anything.
-    ///
-    /// WARNING: This is a blocking operation.
-    fn lock_package_cache(&self) -> io::Result<PackageCacheLock> {
-        // The file lock is per open file, so serialise this process's users
-        // first: they would block each other on it anyway, and the message of
-        // `Fs::lock` is only meant for waiting on other processes.
-        static IN_PROCESS: Mutex<()> = Mutex::new(());
-        let guard = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+/// Take cargo's package cache lock (`CacheLockMode::DownloadExclusive`),
+/// which cargo holds while resolving and downloading, including when
+/// updating and reading its registry index clones.
+///
+/// It also keeps cargo's cache garbage collection away, which takes this
+/// lock as well before deleting anything.
+///
+/// WARNING: This is a blocking operation.
+fn lock_package_cache(fs: &dyn Fs, cargo_home: &Path) -> io::Result<PackageCacheLock> {
+    // The file lock is per open file, so serialise this process's users
+    // first: they would block each other on it anyway, and the message of
+    // `Fs::lock` is only meant for waiting on other processes.
+    static IN_PROCESS: Mutex<()> = Mutex::new(());
+    let guard = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
 
-        self.fs.create_dir_all(&self.path)?;
-        let file = self
-            .fs
-            .lock(&self.path.join(".package-cache"), Lock::Exclusive)?;
+    fs.create_dir_all(cargo_home)?;
+    let file = fs.lock(&cargo_home.join(".package-cache"), Lock::Exclusive)?;
 
-        Ok(PackageCacheLock {
-            _file: file,
-            _guard: guard,
-        })
-    }
+    Ok(PackageCacheLock {
+        _file: file,
+        _guard: guard,
+    })
 }
 
 #[derive(Debug)]
@@ -438,7 +427,7 @@ impl GitRegistry {
     ///
     /// Takes cargo's package cache lock while updating or reading the clone,
     /// so it waits for, and blocks, cargo resolving or downloading meanwhile.
-    /// It stops waiting once the file system is cancelled.
+    /// It stops waiting once the `Fs` of the lookup is cancelled.
     ///
     /// A `file://` index is not cloned at all, it is read in place.
     pub fn with_cargo_home(self, cargo_home: impl Into<PathBuf>) -> Self {
@@ -513,18 +502,17 @@ impl GitRegistry {
         let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
 
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
-            let GitIndex { dir, repo, config } = this.0.git_index.get_or_try_init(|| {
-                GitIndex::new(
-                    &Remote {
-                        url: this.0.url.clone(),
-                        client: git_client,
-                        cancellation_token,
-                        fs,
-                    },
-                    this.0.cargo_home.as_deref(),
-                )
-            })?;
-            let _lock = dir.lock()?;
+            let remote = Remote {
+                url: this.0.url.clone(),
+                client: git_client,
+                cancellation_token,
+                fs,
+            };
+            let GitIndex { dir, repo, config } = this
+                .0
+                .git_index
+                .get_or_try_init(|| GitIndex::new(&remote, this.0.cargo_home.as_deref()))?;
+            let _lock = dir.lock(&*remote.fs)?;
 
             let matched_version = Self::find_crate_matched_ver(
                 repo,
@@ -698,9 +686,9 @@ mod tests {
         let cargo_home = cargo_home.to_owned();
         spawn_blocking(move || {
             let index = GitIndex::cloned(&remote, Some(&cargo_home)).unwrap();
-            assert!(matches!(index.dir, IndexDir::Cargo(_)));
+            assert!(matches!(index.dir, IndexDir::Cargo { .. }));
             assert_eq!(index.config.dl, "https://example.com");
-            let _lock = index.dir.lock().unwrap();
+            let _lock = index.dir.lock(&*remote.fs).unwrap();
             index
                 .repo
                 .read(GitRepository::FETCHED_HEAD, "fo/o/foo")
