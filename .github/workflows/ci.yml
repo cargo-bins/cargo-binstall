@@ -229,7 +229,7 @@ jobs:
       # PR body (with the release-pr comment) in its message.
       - id: meta
         if: github.event_name == 'merge_group'
-        uses: cargo-bins/release-meta@6005ca1aead0badf18d15fe8ef4beb8d7253f0fc # main, after v1.0.1
+        uses: cargo-bins/release-meta@34d881f418cd2cc722e9b8a428ce5cfd2727a21c # main, after v1.0.1
         with:
           event-data: ${{ format('{{"pull_request":{{"body":{0}}}}}', toJSON(github.event.merge_group.head_commit.message)) }}
           extract-notes-under: "### Release notes"
