@@ -541,7 +541,6 @@ dependencies = [
  "jiff",
  "leon",
  "normalize-path",
- "once_cell",
  "rustc-stable-hash",
  "semver",
  "serde",

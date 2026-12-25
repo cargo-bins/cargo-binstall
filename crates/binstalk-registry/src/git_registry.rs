@@ -4,7 +4,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::Arc,
     time::Duration,
 };
 
@@ -13,15 +13,18 @@ use binstalk_types::{
     TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
     redact_url,
+    tasks::wait_on_thread,
 };
 use compact_str::{CompactString, ToCompactString};
 use fs_lock::FileLock;
 use jiff::Timestamp;
-use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
-use tokio::task::spawn_blocking;
+use tokio::{
+    sync::{Mutex, MutexGuard, OnceCell},
+    task::spawn_blocking,
+};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
@@ -71,59 +74,77 @@ impl Remote {
 
 impl GitIndex {
     /// Read a `file://` index in place, and clone any other one.
-    ///
-    /// WARNING: This is a blocking operation.
-    fn new(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
-        if let Some(repo) = open_local(remote) {
-            return Self::with_repo(&remote.url, IndexDir::Local, repo);
-        }
-
-        Self::cloned(remote, cargo_home)
-    }
-
-    /// WARNING: This is a blocking operation.
-    fn cloned(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
-        let shared = cargo_home.and_then(|cargo_home| {
-            match open_cargo_clone(remote, cargo_home) {
-                Ok(repo) => repo.map(|repo| {
-                    let dir = IndexDir::Cargo {
-                        cargo_home: cargo_home.to_owned(),
-                    };
-                    (dir, repo)
-                }),
-                Err(err) => {
+    async fn new(url: Url, client: Client, cargo_home: Option<&Path>) -> Result<Self> {
+        let lock = match cargo_home {
+            Some(cargo_home) if url.scheme() != "file" => lock_package_cache(cargo_home)
+                .await
+                .inspect_err(|err| {
                     warn!(
-                        "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
-                        redact_url(&remote.url),
+                        "Failed to lock cargo's package cache in {}: {err}, cloning git index {} to a temporary directory instead",
                         cargo_home.display(),
-                        err.display_chain()
-                    );
-                    None
-                }
-            }
-        });
-        let (dir, repo) = match shared {
-            Some(shared) => shared,
-            None => clone_to_tempdir(remote)?,
+                        redact_url(&url),
+                    )
+                })
+                .ok(),
+            _ => None,
         };
 
+        let cancellation_token = GitCancellationToken::default();
+        // Cancel git operation if the future is cancelled (dropped).
+        let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+        let remote = Remote {
+            url,
+            client,
+            cancellation_token,
+        };
+
+        let index = spawn_blocking(move || match open_local(&remote) {
+            Some(repo) => Self::with_repo(&remote.url, IndexDir::Local, repo),
+            None => Self::cloned(&remote, lock),
+        })
+        .await??;
+
+        // Git operation done, disarm it
+        cancel_on_drop.disarm();
+        Ok(index)
+    }
+
+    /// Use cargo's clone if its `lock` is given.
+    ///
+    /// WARNING: This is a blocking operation.
+    fn cloned(remote: &Remote, lock: Option<PackageCacheLock>) -> Result<Self> {
+        if let Some(lock) = lock {
+            match open_cargo_clone(remote, &lock) {
+                Ok(Some(repo)) => {
+                    let dir = IndexDir::Cargo {
+                        cargo_home: lock.cargo_home.clone(),
+                    };
+                    return Self::with_repo(&remote.url, dir, repo);
+                }
+                Ok(None) => (),
+                Err(err) => warn!(
+                    "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
+                    redact_url(&remote.url),
+                    lock.cargo_home.display(),
+                    err.display_chain()
+                ),
+            }
+        }
+
+        let (dir, repo) = clone_to_tempdir(remote)?;
         Self::with_repo(&remote.url, dir, repo)
     }
 
     /// WARNING: This is a blocking operation.
     fn with_repo(url: &Url, dir: IndexDir, repo: GitRepository) -> Result<Self> {
-        let config: RegistryConfig = {
-            let _lock = dir.lock()?;
-            let config = repo
-                .read(dir.reference(), "config.json")
-                .or_raise_simple_msg("Failed to read git index")?
-                .ok_or_raise_msg(format_args!(
-                    "config.json not found in repository `{}`",
-                    redact_url(url)
-                ))?;
-
-            json_from_slice(&config)?
-        };
+        let config = repo
+            .read(dir.reference(), "config.json")
+            .or_raise_simple_msg("Failed to read git index")?
+            .ok_or_raise_msg(format_args!(
+                "config.json not found in repository `{}`",
+                redact_url(url)
+            ))?;
+        let config = json_from_slice(&config)?;
 
         Ok(Self { dir, repo, config })
     }
@@ -131,12 +152,10 @@ impl GitIndex {
 
 impl IndexDir {
     /// Lock what needs locking before reading the clone.
-    ///
-    /// WARNING: This is a blocking operation.
-    fn lock(&self) -> io::Result<Option<PackageCacheLock>> {
+    async fn lock(&self) -> io::Result<Option<PackageCacheLock>> {
         match self {
             Self::Local | Self::Temp(_) => Ok(None),
-            Self::Cargo { cargo_home } => lock_package_cache(cargo_home).map(Some),
+            Self::Cargo { cargo_home } => lock_package_cache(cargo_home).await.map(Some),
         }
     }
 
@@ -193,15 +212,13 @@ fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
 /// Returns `Ok(None)` if `url` cannot be mapped to cargo's directory name.
 ///
 /// WARNING: This is a blocking operation.
-fn open_cargo_clone(remote: &Remote, cargo_home: &Path) -> Result<Option<GitRepository>> {
+fn open_cargo_clone(remote: &Remote, lock: &PackageCacheLock) -> Result<Option<GitRepository>> {
     let url = redact_url(&remote.url);
     let Some(name) = cargo_index_dir_name(remote.url.clone()) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
         return Ok(None);
     };
-    let index_root = cargo_home.join("registry").join("index");
-
-    let _lock = lock_package_cache(cargo_home)?;
+    let index_root = lock.cargo_home.join("registry").join("index");
 
     let full = index_root.join(&*name);
     if full.exists() {
@@ -377,8 +394,9 @@ fn canonicalize_url(mut url: Url) -> Option<Url> {
     Some(url)
 }
 
-/// Cargo's package cache lock, see [`lock_package_cache`].
+/// Cargo's package cache lock in `cargo_home`, see [`lock_package_cache`].
 struct PackageCacheLock {
+    cargo_home: PathBuf,
     _file: FileLock,
     _guard: MutexGuard<'static, ()>,
 }
@@ -389,48 +407,51 @@ struct PackageCacheLock {
 ///
 /// It also keeps cargo's cache garbage collection away, which takes this
 /// lock as well before deleting anything.
-///
-/// WARNING: This is a blocking operation.
-fn lock_package_cache(cargo_home: &Path) -> io::Result<PackageCacheLock> {
+async fn lock_package_cache(cargo_home: &Path) -> io::Result<PackageCacheLock> {
     // The file lock is per open file, so serialise this process's users
     // first: they would block each other on it anyway, and the message
     // below is only meant for waiting on other processes.
-    static IN_PROCESS: Mutex<()> = Mutex::new(());
-    let guard = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+    static IN_PROCESS: Mutex<()> = Mutex::const_new(());
+    let guard = IN_PROCESS.lock().await;
 
-    fs::create_dir_all(cargo_home)?;
+    let cargo_home = cargo_home.to_owned();
+    wait_on_thread(move || {
+        fs::create_dir_all(&cargo_home)?;
 
-    let lock_path = cargo_home.join(".package-cache");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+        let lock_path = cargo_home.join(".package-cache");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
 
-    let lock = match FileLock::new_try_exclusive(file) {
-        Ok(lock) => lock,
-        Err((file, None)) => {
-            info!(
-                "Waiting for cargo's package cache lock {}",
-                lock_path.display()
-            );
-            FileLock::new_exclusive(file)?
-        }
-        Err((_, Some(err))) => return Err(err),
-    };
+        let lock = match FileLock::new_try_exclusive(file) {
+            Ok(lock) => lock,
+            Err((file, None)) => {
+                info!(
+                    "Waiting for cargo's package cache lock {}",
+                    lock_path.display()
+                );
+                FileLock::new_exclusive(file)?
+            }
+            Err((_, Some(err))) => return Err(err),
+        };
 
-    Ok(PackageCacheLock {
-        _file: lock.set_file_path(lock_path),
-        _guard: guard,
+        Ok(PackageCacheLock {
+            cargo_home,
+            _file: lock.set_file_path(lock_path),
+            _guard: guard,
+        })
     })
+    .await
 }
 
 #[derive(Debug)]
 struct GitRegistryInner {
     url: Url,
     cargo_home: Option<PathBuf>,
-    git_index: OnceCell<GitIndex>,
+    git_index: OnceCell<Arc<GitIndex>>,
 }
 
 #[derive(Clone, Debug)]
@@ -465,6 +486,18 @@ impl GitRegistry {
 
     pub fn url(&self) -> &Url {
         &self.0.url
+    }
+
+    async fn index(&self, client: &Client) -> Result<Arc<GitIndex>> {
+        let this = &self.0;
+        this.git_index
+            .get_or_try_init(|| async {
+                GitIndex::new(this.url.clone(), client.clone(), this.cargo_home.as_deref())
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .cloned()
     }
 
     /// WARNING: This is a blocking operation.
@@ -514,25 +547,13 @@ impl GitRegistry {
         let crate_prefix = crate_prefix_components(name)?;
         let crate_name = name.to_compact_string();
         let version_req = version_req.clone();
-        let this = self.clone();
-        let git_client = client.clone();
 
-        let cancellation_token = GitCancellationToken::default();
-        // Cancel git operation if the future is cancelled (dropped).
-        let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+        let index = self.index(&client).await?;
+        let lock = index.dir.lock().await?;
 
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
-            let GitIndex { dir, repo, config } = this.0.git_index.get_or_try_init(|| {
-                GitIndex::new(
-                    &Remote {
-                        url: this.0.url.clone(),
-                        client: git_client,
-                        cancellation_token,
-                    },
-                    this.0.cargo_home.as_deref(),
-                )
-            })?;
-            let _lock = dir.lock()?;
+            let _lock = lock;
+            let GitIndex { dir, repo, config } = &*index;
 
             let matched_version = Self::find_crate_matched_ver(
                 repo,
@@ -553,9 +574,6 @@ impl GitRegistry {
             Ok::<_, Exn>((matched_version, url, config.auth_required))
         })
         .await??;
-
-        // Git operation done, disarm it
-        cancel_on_drop.disarm();
 
         let auth = if auth_required {
             let Some(auth) = auth else {
@@ -579,12 +597,18 @@ impl GitRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        num::{NonZeroU16, NonZeroU64},
+        sync::mpsc,
+        thread,
+    };
 
     use binstalk_downloader::{
         remote::{ClientBuilder, HttpErrorExt, StatusCode},
         test_server::{TestServer, empty_response},
     };
+
+    use tokio::{runtime::Runtime, time::timeout};
 
     use super::*;
 
@@ -693,19 +717,17 @@ mod tests {
     /// for a remote index although `upstream` is a local one.
     async fn read_foo(upstream: &Upstream, cargo_home: &Path) -> Option<Vec<u8>> {
         let remote = local_remote(upstream.url.clone());
-        let cargo_home = cargo_home.to_owned();
-        spawn_blocking(move || {
-            let index = GitIndex::cloned(&remote, Some(&cargo_home)).unwrap();
-            assert!(matches!(index.dir, IndexDir::Cargo { .. }));
-            assert_eq!(index.config.dl, "https://example.com");
-            let _lock = index.dir.lock().unwrap();
-            index
-                .repo
-                .read(GitRepository::FETCHED_HEAD, "fo/o/foo")
-                .unwrap()
-        })
-        .await
-        .unwrap()
+        let lock = lock_package_cache(cargo_home).await.unwrap();
+        let index = spawn_blocking(move || GitIndex::cloned(&remote, Some(lock)).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(index.dir, IndexDir::Cargo { .. }));
+        assert_eq!(index.config.dl, "https://example.com");
+        let _lock = index.dir.lock().await.unwrap();
+        index
+            .repo
+            .read(GitRepository::FETCHED_HEAD, "fo/o/foo")
+            .unwrap()
     }
 
     fn index_entries(cargo_home: &Path) -> Vec<String> {
@@ -766,8 +788,8 @@ mod tests {
         let hidden = upstream.dir.path().join("hidden");
         fs::rename(&git_dir, &hidden).unwrap();
         let remote = local_remote(upstream.url.clone());
-        let home = cargo_home.to_owned();
-        spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)).unwrap_err())
+        let cargo_lock = lock_package_cache(cargo_home).await.unwrap();
+        spawn_blocking(move || GitIndex::cloned(&remote, Some(cargo_lock)).unwrap_err())
             .await
             .unwrap();
         assert!(lock.exists());
@@ -809,35 +831,54 @@ mod tests {
         assert!(!full.join(".git/shallow").exists());
     }
 
+    /// Ctrl-C works while cargo holds its lock.
+    #[test]
+    fn exit_does_not_wait_for_cargo() {
+        let cargo_home = TempDir::new().unwrap();
+        let file = fs::File::create(cargo_home.path().join(".package-cache")).unwrap();
+        let held_by_cargo = FileLock::new_exclusive(file).unwrap();
+        let registry = GitRegistry::new("https://example.com".parse().unwrap())
+            .with_cargo_home(cargo_home.path());
+
+        let (done, is_done) = mpsc::channel();
+        thread::spawn(move || {
+            let runtime = Runtime::new().unwrap();
+            runtime
+                .block_on(async {
+                    timeout(
+                        Duration::from_millis(100),
+                        registry.index(&client(|builder| builder)),
+                    )
+                    .await
+                })
+                .unwrap_err();
+            drop(runtime);
+            done.send(()).unwrap();
+        });
+
+        let res = is_done.recv_timeout(Duration::from_secs(10));
+        drop(held_by_cargo);
+        res.unwrap();
+    }
+
     /// A `file://` index is read in place, so cargo's directory is untouched
     /// and new commits are seen without fetching.
     #[tokio::test(flavor = "multi_thread")]
     async fn local_index_is_read_in_place() {
         let upstream = upstream();
         let cargo_home = TempDir::new().unwrap();
-        let read_foo = || {
+        let read_foo = async || {
             let registry =
                 GitRegistry::new(upstream.url.clone()).with_cargo_home(cargo_home.path());
-            spawn_blocking(move || {
-                let index = registry
-                    .0
-                    .git_index
-                    .get_or_try_init(|| {
-                        GitIndex::new(
-                            &local_remote(registry.0.url.clone()),
-                            registry.0.cargo_home.as_deref(),
-                        )
-                    })
-                    .unwrap();
-                assert!(matches!(index.dir, IndexDir::Local));
-                assert_eq!(index.config.dl, "https://example.com");
-                index.repo.read(index.dir.reference(), "fo/o/foo").unwrap()
-            })
+            let index = registry.index(&client(|builder| builder)).await.unwrap();
+            assert!(matches!(index.dir, IndexDir::Local));
+            assert_eq!(index.config.dl, "https://example.com");
+            index.repo.read(index.dir.reference(), "fo/o/foo").unwrap()
         };
 
-        assert_eq!(read_foo().await.unwrap().unwrap(), b"v1");
+        assert_eq!(read_foo().await.unwrap(), b"v1");
         commit(upstream.dir.path(), Some("v2"));
-        assert_eq!(read_foo().await.unwrap().unwrap(), b"v2");
+        assert_eq!(read_foo().await.unwrap(), b"v2");
         assert!(!cargo_home.path().join("registry").exists());
         assert!(!cargo_home.path().join(".package-cache").exists());
     }
