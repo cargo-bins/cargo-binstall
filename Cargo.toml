@@ -18,6 +18,10 @@ members = [
     "crates/binstalk-git-repo-api",
 ]
 
+# Until the next simple-git is released.
+[patch.crates-io]
+simple-git = { git = "https://github.com/cargo-bins/simple-git", rev = "b94594c4cb4a1cdb83f68c01f57e3f9b51e908c9" }
+
 [profile.release]
 # cargo-binstall is network-bound, so optimise for size: this makes the
 # release binary ~36% smaller than opt-level 3 with no measurable slowdown.

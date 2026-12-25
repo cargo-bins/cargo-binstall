@@ -1,10 +1,10 @@
 use std::{
     fs,
     hash::{Hash, Hasher},
-    io,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread::sleep,
     time::Duration,
 };
 
@@ -14,6 +14,7 @@ use binstalk_downloader::remote::{
 use binstalk_types::{
     TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
+    message,
 };
 use compact_str::{CompactString, ToCompactString};
 use fs_lock::FileLock;
@@ -81,7 +82,7 @@ impl GitIndex {
     /// WARNING: This is a blocking operation.
     fn new(remote: &Remote, cargo_url: Option<&Url>, cargo_home: Option<&Path>) -> Result<Self> {
         if let Some(repo) = cargo_url.and_then(open_local) {
-            return Self::with_repo(&remote.url, IndexDir::Local, repo);
+            return Self::with_repo(remote, IndexDir::Local, repo);
         }
 
         Self::cloned(remote, cargo_url, cargo_home)
@@ -113,16 +114,19 @@ impl GitIndex {
             None => clone_to_tempdir(remote)?,
         };
 
-        Self::with_repo(&remote.url, dir, repo)
+        Self::with_repo(remote, dir, repo)
     }
 
     /// WARNING: This is a blocking operation.
-    fn with_repo(url: &GitUrl, dir: IndexDir, repo: Repository) -> Result<Self> {
+    fn with_repo(remote: &Remote, dir: IndexDir, repo: Repository) -> Result<Self> {
         let config: RegistryConfig = {
-            let _lock = dir.lock()?;
+            let _lock = dir.lock(&remote.cancellation_token)?;
             let config = git_read(&repo, dir.reference(), "config.json".as_ref())
                 .or_raise_simple_msg("Failed to read git index")?
-                .ok_or_raise_msg(format_args!("config.json not found in repository `{url}`"))?;
+                .ok_or_raise_msg(format_args!(
+                    "config.json not found in repository `{}`",
+                    remote.url
+                ))?;
 
             json_from_slice(&config)?
         };
@@ -135,10 +139,12 @@ impl IndexDir {
     /// Lock what needs locking before reading the clone.
     ///
     /// WARNING: This is a blocking operation.
-    fn lock(&self) -> io::Result<Option<PackageCacheLock>> {
+    fn lock(&self, cancellation_token: &GitCancellationToken) -> Result<Option<PackageCacheLock>> {
         match self {
             Self::Local | Self::Temp(_) => Ok(None),
-            Self::Cargo { cargo_home } => lock_package_cache(cargo_home).map(Some),
+            Self::Cargo { cargo_home } => {
+                lock_package_cache(cargo_home, cancellation_token).map(Some)
+            }
         }
     }
 
@@ -204,7 +210,7 @@ fn open_cargo_clone(
     };
     let index_root = cargo_home.join("registry").join("index");
 
-    let _lock = lock_package_cache(cargo_home)?;
+    let _lock = lock_package_cache(cargo_home, &remote.cancellation_token)?;
 
     let full = index_root.join(&*name);
     if full.exists() {
@@ -393,8 +399,15 @@ struct PackageCacheLock {
 /// It also keeps cargo's cache garbage collection away, which takes this
 /// lock as well before deleting anything.
 ///
+/// Waiting for it stops with an error once `cancellation_token` is cancelled:
+/// tokio only shuts down after its blocking tasks have finished, so Ctrl-C
+/// would otherwise do nothing until cargo is done.
+///
 /// WARNING: This is a blocking operation.
-fn lock_package_cache(cargo_home: &Path) -> io::Result<PackageCacheLock> {
+fn lock_package_cache(
+    cargo_home: &Path,
+    cancellation_token: &GitCancellationToken,
+) -> Result<PackageCacheLock> {
     // The file lock is per open file, so serialise this process's users
     // first: they would block each other on it anyway, and the message
     // below is only meant for waiting on other processes.
@@ -411,16 +424,27 @@ fn lock_package_cache(cargo_home: &Path) -> io::Result<PackageCacheLock> {
         .write(true)
         .open(&lock_path)?;
 
-    let lock = match FileLock::new_try_exclusive(file) {
-        Ok(lock) => lock,
-        Err((file, None)) => {
-            info!(
-                "Waiting for cargo's package cache lock {}",
-                lock_path.display()
-            );
-            FileLock::new_exclusive(file)?
+    let mut lock = FileLock::new_try_exclusive(file);
+    if let Err((_, None)) = lock {
+        info!(
+            "Waiting for cargo's package cache lock {}",
+            lock_path.display()
+        );
+    }
+    let lock = loop {
+        match lock {
+            Ok(lock) => break lock,
+            Err((_, Some(err))) => return Err(err.into()),
+            Err(_) if cancellation_token.is_cancelled() => {
+                bail!(message!(
+                    "Cancelled while waiting for cargo's package cache lock"
+                ))
+            }
+            Err((file, None)) => {
+                sleep(Duration::from_millis(100));
+                lock = FileLock::new_try_exclusive(file);
+            }
         }
-        Err((_, Some(err))) => return Err(err),
     };
 
     Ok(PackageCacheLock {
@@ -539,18 +563,19 @@ impl GitRegistry {
         let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
 
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
+            let remote = Remote {
+                url: this.0.url.clone(),
+                client: git_client,
+                cancellation_token,
+            };
             let GitIndex { dir, repo, config } = this.0.git_index.get_or_try_init(|| {
                 GitIndex::new(
-                    &Remote {
-                        url: this.0.url.clone(),
-                        client: git_client,
-                        cancellation_token,
-                    },
+                    &remote,
                     this.0.cargo_url.as_ref(),
                     this.0.cargo_home.as_deref(),
                 )
             })?;
-            let _lock = dir.lock()?;
+            let _lock = dir.lock(&remote.cancellation_token)?;
 
             let matched_version = Self::find_crate_matched_ver(
                 repo,
@@ -739,7 +764,7 @@ mod tests {
                 GitIndex::cloned(&local_remote(url), Some(&cargo_url), Some(&cargo_home)).unwrap();
             assert!(matches!(index.dir, IndexDir::Cargo { .. }));
             assert_eq!(index.config.dl, "https://example.com");
-            let _lock = index.dir.lock().unwrap();
+            let _lock = index.dir.lock(&GitCancellationToken::default()).unwrap();
             index
                 .repo
                 .get_entry_data_by_ref_and_path(Repository::FETCHED_HEAD, "fo/o/foo")
@@ -853,6 +878,23 @@ mod tests {
         assert_eq!(read_foo(&upstream, cargo_home).await.unwrap(), b"v2");
         assert_eq!(index_entries(cargo_home), [&*name]);
         assert!(!Repository::open(&full).unwrap().is_shallow().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_for_cargo_can_be_cancelled() {
+        let cargo_home = TempDir::new().unwrap();
+        let file = fs::File::create(cargo_home.path().join(".package-cache")).unwrap();
+        let _held_by_cargo = FileLock::new_exclusive(file).unwrap();
+
+        let token = GitCancellationToken::default();
+        let waiting = {
+            let (home, token) = (cargo_home.path().to_owned(), token.clone());
+            spawn_blocking(move || lock_package_cache(&home, &token).map(drop))
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished());
+        token.cancel();
+        waiting.await.unwrap().unwrap_err();
     }
 
     /// A `file://` index is read in place, so cargo's directory is untouched
