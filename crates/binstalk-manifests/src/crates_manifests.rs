@@ -133,7 +133,7 @@ impl Manifests {
     pub fn open_exclusive(cargo_root: &dyn WriteDir) -> Result<Self> {
         // Read cargo_binstall_metadata
         let binstall = BinstallCratesV1Records::load(cargo_root)
-            .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
+            .or_raise_simple_msg("failed to load binstall crates-v1 manifest")?;
 
         // Read cargo_install_v1_metadata
         let mut cargo_crates_v1 =

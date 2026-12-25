@@ -12,14 +12,11 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Seek},
-    path::{Path, PathBuf},
     str::FromStr,
 };
 
 use binstalk_types::errors::Result;
-use binstalk_types::fs::{Fs, Lock, WriteDir};
 use compact_str::CompactString;
-use home::cargo_home;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -41,14 +38,6 @@ pub struct CratesToml<'a> {
 }
 
 impl<'v1> CratesToml<'v1> {
-    pub fn default_path() -> Result<PathBuf> {
-        Ok(cargo_home()?.join(CARGO_CRATES_V1))
-    }
-
-    pub fn load(fs: &dyn Fs) -> Result<Self> {
-        Self::load_from_path(fs, Self::default_path()?)
-    }
-
     pub fn load_from_reader<R: io::Read>(mut reader: R) -> Result<Self> {
         fn inner(reader: &mut dyn io::Read) -> Result<CratesToml<'static>> {
             let mut vec = Vec::new();
@@ -64,10 +53,6 @@ impl<'v1> CratesToml<'v1> {
         inner(&mut reader)
     }
 
-    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
-        Self::load_from_reader(fs.lock(path.as_ref(), Lock::Shared)?)
-    }
-
     pub fn remove(&mut self, name: &str) {
         self.remove_all(&[name]);
     }
@@ -79,10 +64,6 @@ impl<'v1> CratesToml<'v1> {
                 .map(|(crate_name, _rest)| sorted_names.binary_search(&crate_name).is_err())
                 .unwrap_or_default()
         });
-    }
-
-    pub fn write(&self, cargo_root: &dyn WriteDir) -> Result<()> {
-        self.write_to_path(cargo_root, cargo_root.path().join(CARGO_CRATES_V1))
     }
 
     pub fn write_to_writer<W: io::Write>(&self, mut writer: W) -> Result<()> {
@@ -101,10 +82,6 @@ impl<'v1> CratesToml<'v1> {
         file.set_len(pos)?;
 
         Ok(())
-    }
-
-    pub fn write_to_path(&self, dir: &dyn WriteDir, path: impl AsRef<Path>) -> Result<()> {
-        self.write_to_file(&mut *dir.lock_if_not_exist(path.as_ref())?)
     }
 
     pub fn add_crate(&mut self, metadata: &'v1 CrateInfo) {
@@ -151,19 +128,6 @@ impl<'v1> CratesToml<'v1> {
         self.v1.iter().map(|(id, bins)| (&**id, &**bins))
     }
 
-    pub fn append_to_path(
-        dir: &dyn WriteDir,
-        path: impl AsRef<Path>,
-        crates: &[CrateInfo],
-    ) -> Result<()> {
-        let mut file = dir.lock_if_not_exist(path.as_ref())?;
-        Self::append_to_file(&mut file, crates)
-    }
-
-    pub fn append(cargo_root: &dyn WriteDir, crates: &[CrateInfo]) -> Result<()> {
-        Self::append_to_path(cargo_root, cargo_root.path().join(CARGO_CRATES_V1), crates)
-    }
-
     /// Return both crate name -> version and crate name -> (version, source, bins).
     pub fn collect_into_crates_details(self) -> Result<(CratesVersionsMap, CratesDetailsMap)> {
         let mut versions = BTreeMap::new();
@@ -201,19 +165,15 @@ mod tests {
     use super::*;
     use crate::crate_info::CrateSource;
 
-    use binstalk::fs::NativeFs;
-    use binstalk_types::TempDir;
     use detect_targets::TARGET;
     use semver::Version;
 
     #[test]
     fn test_empty() {
-        let tempdir = TempDir::new().unwrap();
-        let path = tempdir.path().join("crates-v1.toml");
+        let mut file = tempfile::tempfile().unwrap();
 
-        CratesToml::append_to_path(
-            &NativeFs::default().write_dir(tempdir.path()),
-            &path,
+        CratesToml::append_to_file(
+            &mut file,
             &[CrateInfo {
                 name: "cargo-binstall".into(),
                 version_req: "*".into(),
@@ -226,7 +186,8 @@ mod tests {
         )
         .unwrap();
 
-        let crates = CratesToml::load_from_path(&NativeFs::default(), &path)
+        file.rewind().unwrap();
+        let crates = CratesToml::load_from_reader(&file)
             .unwrap()
             .collect_into_crates_versions()
             .unwrap();
@@ -239,9 +200,9 @@ mod tests {
         );
 
         // Update
-        CratesToml::append_to_path(
-            &NativeFs::default().write_dir(tempdir.path()),
-            &path,
+        file.rewind().unwrap();
+        CratesToml::append_to_file(
+            &mut file,
             &[CrateInfo {
                 name: "cargo-binstall".into(),
                 version_req: "*".into(),
@@ -254,7 +215,8 @@ mod tests {
         )
         .unwrap();
 
-        let crates = CratesToml::load_from_path(&NativeFs::default(), &path)
+        file.rewind().unwrap();
+        let crates = CratesToml::load_from_reader(&file)
             .unwrap()
             .collect_into_crates_versions()
             .unwrap();
@@ -269,17 +231,7 @@ mod tests {
 
     #[test]
     fn test_empty_file() {
-        let tempdir = TempDir::new().unwrap();
-        let path = tempdir.path().join("crates-v1.toml");
-
-        File::create(&path).unwrap();
-
-        assert!(
-            CratesToml::load_from_path(&NativeFs::default(), &path)
-                .unwrap()
-                .v1
-                .is_empty()
-        );
+        assert!(CratesToml::load_from_reader(&[][..]).unwrap().v1.is_empty());
     }
 
     #[test]

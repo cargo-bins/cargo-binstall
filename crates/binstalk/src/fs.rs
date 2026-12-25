@@ -165,11 +165,12 @@ pub struct NativeWriteDir {
 }
 
 impl NativeWriteDir {
-    /// Fails unless `path` is in the directory.
+    /// Fails unless `path` is in the directory, which it isn't itself.
     fn check(&self, path: &Path) -> io::Result<()> {
-        let in_dir = path.strip_prefix(&self.dir).is_ok_and(|path| {
-            (path.components()).all(|component| matches!(component, Component::Normal(_)))
-        });
+        let in_dir = path != self.dir
+            && path.strip_prefix(&self.dir).is_ok_and(|path| {
+                (path.components()).all(|component| matches!(component, Component::Normal(_)))
+            });
         if in_dir {
             Ok(())
         } else {
@@ -184,6 +185,12 @@ impl NativeWriteDir {
     fn run<T>(&self, path: &Path, op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         self.check(path)?;
         self.fs.run(op)
+    }
+
+    /// Like [`WriteDir::install_file`] with `overwrite`, but `from` is gone if it could be
+    /// moved. Not in the trait: `from` can be anywhere, so this can remove any file.
+    pub fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.run(to, || atomic_install(from, to))
     }
 
     /// `temp_dir`, if this is one, is only removed after the file.
@@ -216,7 +223,10 @@ impl WriteDir for NativeWriteDir {
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        self.run(path, || fs::create_dir_all(path))
+        if path != self.dir {
+            self.check(path)?;
+        }
+        self.fs.run(|| fs::create_dir_all(path))
     }
 
     fn lock(&self, path: &Path) -> io::Result<FileLock> {
@@ -239,10 +249,6 @@ impl WriteDir for NativeWriteDir {
             atomic_hard_link_file_noclobber
         };
         self.run(to, || install(from, to))
-    }
-
-    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.run(to, || atomic_install(from, to))
     }
 
     fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()> {
@@ -515,6 +521,16 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{outside:?}");
             }
         }
+        for itself in [path.clone(), path.join(""), path.join(".")] {
+            for res in [
+                dir.remove_file(&itself),
+                dir.install_file(&from, &itself, true),
+                dir.install_symlink(&from, &itself, true),
+            ] {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{itself:?}");
+            }
+        }
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 
         let to = path.join("to");
@@ -531,11 +547,19 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let fs = NativeFs::default();
 
+        let write_dir = fs.write_dir(dir.path());
+        let path = dir.path().join("file");
+        fs::write(&path, "").unwrap();
+
         let uncancellable = fs.uncancellable().unwrap();
+        let uncancellable_dir = write_dir.uncancellable().unwrap();
         drop(fs.cancel_on_drop());
 
         uncancellable.metadata(dir.path()).unwrap();
         fs.metadata(dir.path()).unwrap_err();
         fs.uncancellable().unwrap_err();
+        write_dir.remove_file(&path).unwrap_err();
+        write_dir.uncancellable().unwrap_err();
+        uncancellable_dir.remove_file(&path).unwrap();
     }
 }

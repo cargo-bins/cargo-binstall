@@ -108,7 +108,8 @@ fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
 
 /// What can write to one directory. Its path has to be the start of each path written to,
 /// as it is, and no `..` may follow: anything else is an error. Symlinks in the directory
-/// are followed, so what is written to may still be elsewhere.
+/// are followed, so what is written to may still be elsewhere, and on Windows a running
+/// program that is replaced is moved to the temporary directory.
 pub trait WriteDir: fmt::Debug + Send + Sync {
     /// The directory. It may not exist yet.
     fn path(&self) -> &Path;
@@ -128,10 +129,6 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
     /// Install the file `from`, which can be anywhere, as `to`, both the same file if
     /// possible, or else a copy. It fails if `to` exists, unless `overwrite`.
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()>;
-
-    /// Like [`Self::install_file`] with `overwrite`, but `from` is gone if it could be
-    /// moved.
-    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     /// Install `link` as a symlink to `target`, or like [`Self::install_file`] if no
     /// symlink can be made.

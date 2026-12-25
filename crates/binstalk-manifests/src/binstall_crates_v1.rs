@@ -12,7 +12,6 @@ use std::{
     collections::{BTreeSet, btree_set},
     io::{self, Seek, Write},
     iter::{IntoIterator, Iterator},
-    path::{Path, PathBuf},
 };
 
 use binstalk_types::errors::Result;
@@ -28,25 +27,17 @@ const BUFFER_SIZE: usize = 4096 * 5;
 /// In the cargo root.
 pub(crate) const BINSTALL_CRATES_V1: &str = "binstall/crates-v1.json";
 
-pub fn append_to_path<Iter, T>(dir: &dyn WriteDir, path: impl AsRef<Path>, iter: Iter) -> Result<()>
-where
-    Iter: IntoIterator<Item = T>,
-    Data: From<T>,
-{
-    let path = path.as_ref();
-    let mut file = dir.lock_if_not_exist(path)?;
-    // Move the cursor to EOF
-    file.seek(io::SeekFrom::End(0))?;
-
-    write_to(&mut file, &mut iter.into_iter().map(Data::from))
-}
-
+/// Append to the manifest in the cargo root.
 pub fn append<Iter, T>(cargo_root: &dyn WriteDir, iter: Iter) -> Result<()>
 where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
-    append_to_path(cargo_root, default_path(cargo_root)?, iter)
+    let mut file = open(cargo_root)?;
+    // Move the cursor to EOF
+    file.seek(io::SeekFrom::End(0))?;
+
+    write_to(&mut file, &mut iter.into_iter().map(Data::from))
 }
 
 pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
@@ -63,13 +54,13 @@ pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Re
     Ok(())
 }
 
-/// Creates the directory of the manifest.
-pub fn default_path(cargo_root: &dyn WriteDir) -> Result<PathBuf> {
+/// The manifest, locked and created with its directory if there is none.
+fn open(cargo_root: &dyn WriteDir) -> Result<FileLock> {
     let path = cargo_root.path().join(BINSTALL_CRATES_V1);
 
     cargo_root.create_dir_all(path.parent().unwrap())?;
 
-    Ok(path)
+    cargo_root.lock_if_not_exist(&path)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -155,14 +146,10 @@ pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
 }
 
 impl Records {
-    pub fn load_from_path(dir: &dyn WriteDir, path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = dir.lock_if_not_exist(path.as_ref())?;
+    pub fn load(cargo_root: &dyn WriteDir) -> Result<Self> {
+        let mut file = open(cargo_root)?;
         let data = read_records(&mut file)?;
         Ok(Self { file, data })
-    }
-
-    pub fn load(cargo_root: &dyn WriteDir) -> Result<Self> {
-        Self::load_from_path(cargo_root, default_path(cargo_root)?)
     }
 
     /// **Warning: This will overwrite all existing records!**

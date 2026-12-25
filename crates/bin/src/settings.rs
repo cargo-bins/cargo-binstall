@@ -1,6 +1,6 @@
 use std::{borrow::Cow, path::Path};
 
-use binstalk::errors::{FrameExt, Result, ResultExt};
+use binstalk::errors::{FrameExt, OptionExt, Result, ResultExt};
 use binstalk::fs::NativeFs;
 use binstalk::helpers::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
@@ -41,16 +41,17 @@ pub(crate) fn load(
     let write_dir = fs.write_dir(path.parent().unwrap_or(&path));
 
     let load = || Settings::load_from_path(fs, &path);
-    let settings = load()
-        .and_then(|settings| {
-            if settings.is_none() && !args.dry_run && !args.list {
-                Settings::create(&write_dir, &path)?;
-                load()
-            } else {
-                Ok(settings)
-            }
-        })
-        .map(Option::unwrap_or_default);
+    let settings = load().and_then(|settings| match settings {
+        None if !args.dry_run && !args.list => {
+            Settings::create(&write_dir, &path)?;
+            // Such as if it is a symlink to nowhere.
+            load()?.ok_or_raise_msg(format_args!(
+                "cannot create settings file {}",
+                path.display()
+            ))
+        }
+        settings => Ok(settings.unwrap_or_default()),
+    });
     let mut settings = if args.settings.is_some() {
         settings?
     } else {
