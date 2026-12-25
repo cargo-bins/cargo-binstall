@@ -368,11 +368,6 @@ impl Client {
     pub fn is_mirrored(&self, url: &Url) -> bool {
         self.0.mirrors.is_mirrored(url)
     }
-
-    /// Return inner reqwest client.
-    pub fn get_inner(&self) -> &reqwest::Client {
-        &self.0.client
-    }
 }
 
 impl Inner {
