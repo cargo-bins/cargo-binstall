@@ -62,6 +62,10 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// Create a directory in `dir` whose name starts with `prefix`.
     fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir>;
 
+    /// Create a directory to clone a git repository to, removed when dropped. Where is up to
+    /// the file system.
+    fn create_temp_git_dir(&self) -> io::Result<TempDir>;
+
     /// Create a file in `dir`, which only the user can read and write.
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
 

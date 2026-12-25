@@ -44,7 +44,7 @@ enum IndexDir {
     Cargo(CargoHome),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CargoHome {
     fs: Arc<dyn Fs>,
     path: PathBuf,
@@ -62,6 +62,7 @@ struct Remote {
     url: Url,
     client: Client,
     cancellation_token: GitCancellationToken,
+    fs: Arc<dyn Fs>,
 }
 
 impl Remote {
@@ -79,7 +80,7 @@ impl GitIndex {
     /// Read a `file://` index in place, and clone any other one.
     ///
     /// WARNING: This is a blocking operation.
-    fn new(remote: &Remote, cargo_home: Option<&CargoHome>) -> Result<Self> {
+    fn new(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
         if let Some(repo) = open_local(remote) {
             return Self::with_repo(&remote.url, IndexDir::Local, repo);
         }
@@ -88,18 +89,22 @@ impl GitIndex {
     }
 
     /// WARNING: This is a blocking operation.
-    fn cloned(remote: &Remote, cargo_home: Option<&CargoHome>) -> Result<Self> {
-        if let Some(cargo_home) = cargo_home {
-            match open_cargo_clone(remote, cargo_home) {
+    fn cloned(remote: &Remote, cargo_home: Option<&Path>) -> Result<Self> {
+        if let Some(path) = cargo_home {
+            let cargo_home = CargoHome {
+                fs: remote.fs.clone(),
+                path: path.to_owned(),
+            };
+            match open_cargo_clone(remote, &cargo_home) {
                 Ok(Some(repo)) => {
-                    return Self::with_repo(&remote.url, IndexDir::Cargo(cargo_home.clone()), repo);
+                    return Self::with_repo(&remote.url, IndexDir::Cargo(cargo_home), repo);
                 }
                 Ok(None) => (),
                 Err(err) if is_cancelled(&err) => return Err(err),
                 Err(err) => warn!(
                     "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
                     redact_url(&remote.url),
-                    cargo_home.path.display(),
+                    path.display(),
                     err.display_chain()
                 ),
             }
@@ -174,7 +179,7 @@ fn open_local(remote: &Remote) -> Option<GitRepository> {
 
 /// WARNING: This is a blocking operation.
 fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
-    let tempdir = TempDir::new()?;
+    let tempdir = remote.fs.create_temp_git_dir()?;
     let (repo, _) = remote.fetch_head(tempdir.path(), true)?;
 
     Ok((IndexDir::Temp(tempdir), repo))
@@ -413,7 +418,7 @@ impl CargoHome {
 #[derive(Debug)]
 struct GitRegistryInner {
     url: Url,
-    cargo_home: Option<CargoHome>,
+    cargo_home: Option<PathBuf>,
     git_index: OnceCell<GitIndex>,
 }
 
@@ -433,15 +438,14 @@ impl GitRegistry {
     ///
     /// Takes cargo's package cache lock while updating or reading the clone,
     /// so it waits for, and blocks, cargo resolving or downloading meanwhile.
-    /// It stops waiting once `fs` is cancelled.
+    /// It stops waiting once the file system is cancelled.
     ///
     /// A `file://` index is not cloned at all, it is read in place.
-    pub fn with_cargo_home(self, fs: Arc<dyn Fs>, cargo_home: impl Into<PathBuf>) -> Self {
-        let path = cargo_home.into();
-        Self::new_inner(self.0.url.clone(), Some(CargoHome { fs, path }))
+    pub fn with_cargo_home(self, cargo_home: impl Into<PathBuf>) -> Self {
+        Self::new_inner(self.0.url.clone(), Some(cargo_home.into()))
     }
 
-    fn new_inner(url: Url, cargo_home: Option<CargoHome>) -> Self {
+    fn new_inner(url: Url, cargo_home: Option<PathBuf>) -> Self {
         Self(Arc::new(GitRegistryInner {
             url,
             cargo_home,
@@ -483,13 +487,14 @@ impl GitRegistry {
     }
 
     #[instrument(
-        skip(self, client, version_req),
+        skip(self, fs, client, version_req),
         fields(
             version_req = format_args!("{version_req}"),
         ),
     )]
     pub async fn find_crate_matched(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         auth: Option<&RegistryAuth>,
         name: &str,
@@ -514,8 +519,9 @@ impl GitRegistry {
                         url: this.0.url.clone(),
                         client: git_client,
                         cancellation_token,
+                        fs,
                     },
-                    this.0.cargo_home.as_ref(),
+                    this.0.cargo_home.as_deref(),
                 )
             })?;
             let _lock = dir.lock()?;
@@ -576,18 +582,12 @@ mod tests {
 
     use super::*;
 
-    fn shared_home(fs: NativeFs, path: &Path) -> CargoHome {
-        CargoHome {
-            fs: Arc::new(fs),
-            path: path.to_owned(),
-        }
-    }
-
     fn local_remote(url: Url) -> Remote {
         Remote {
             url,
             client: client(|builder| builder),
             cancellation_token: GitCancellationToken::default(),
+            fs: Arc::new(NativeFs::default()),
         }
     }
 
@@ -606,7 +606,14 @@ mod tests {
     /// client `configure` makes.
     async fn fail_to_fetch(url: &str, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) {
         let err = GitRegistry::new(url.parse().unwrap())
-            .find_crate_matched(client(configure), None, "foo", &VersionReq::STAR, None)
+            .find_crate_matched(
+                Arc::new(NativeFs::default()),
+                client(configure),
+                None,
+                "foo",
+                &VersionReq::STAR,
+                None,
+            )
             .await
             .unwrap_err();
         // The error of the client comes back through gix as it was.
@@ -688,7 +695,7 @@ mod tests {
     /// for a remote index although `upstream` is a local one.
     async fn read_foo(upstream: &Upstream, cargo_home: &Path) -> Option<Vec<u8>> {
         let remote = local_remote(upstream.url.clone());
-        let cargo_home = shared_home(NativeFs::default(), cargo_home);
+        let cargo_home = cargo_home.to_owned();
         spawn_blocking(move || {
             let index = GitIndex::cloned(&remote, Some(&cargo_home)).unwrap();
             assert!(matches!(index.dir, IndexDir::Cargo(_)));
@@ -761,7 +768,7 @@ mod tests {
         let hidden = upstream.dir.path().join("hidden");
         fs::rename(&git_dir, &hidden).unwrap();
         let remote = local_remote(upstream.url.clone());
-        let home = shared_home(NativeFs::default(), cargo_home);
+        let home = cargo_home.to_owned();
         spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)).unwrap_err())
             .await
             .unwrap();
@@ -786,8 +793,11 @@ mod tests {
         fs::write(&home, "").unwrap();
         let native = NativeFs::default();
         let clone = || {
-            let remote = local_remote(upstream.url.clone());
-            let home = shared_home(native.clone(), &home);
+            let remote = Remote {
+                fs: Arc::new(native.clone()),
+                ..local_remote(upstream.url.clone())
+            };
+            let home = home.clone();
             spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)))
         };
 
@@ -833,8 +843,8 @@ mod tests {
         let upstream = upstream();
         let cargo_home = TempDir::new().unwrap();
         let read_foo = || {
-            let registry = GitRegistry::new(upstream.url.clone())
-                .with_cargo_home(Arc::new(NativeFs::default()), cargo_home.path());
+            let registry =
+                GitRegistry::new(upstream.url.clone()).with_cargo_home(cargo_home.path());
             spawn_blocking(move || {
                 let index = registry
                     .0
@@ -842,7 +852,7 @@ mod tests {
                     .get_or_try_init(|| {
                         GitIndex::new(
                             &local_remote(registry.0.url.clone()),
-                            registry.0.cargo_home.as_ref(),
+                            registry.0.cargo_home.as_deref(),
                         )
                     })
                     .unwrap();

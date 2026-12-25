@@ -241,10 +241,8 @@ pub fn install_crates(
 
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
         if let Some(index) = args.index.clone() {
-            let resolved_registry = binstalk::registry::ResolvedRegistry::new(
-                index.with_cargo_home(fs.clone(), cargo_home),
-                None,
-            );
+            let resolved_registry =
+                binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(cargo_home), None);
             let cargo_install_index = resolved_registry.cargo_install_index_arg().into();
 
             (resolved_registry, None, Some(cargo_install_index))
@@ -280,7 +278,7 @@ pub fn install_crates(
 
             (
                 binstalk::registry::ResolvedRegistry::new(
-                    registry.with_cargo_home(fs.clone(), cargo_home),
+                    registry.with_cargo_home(cargo_home),
                     registry_auth,
                 ),
                 registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),

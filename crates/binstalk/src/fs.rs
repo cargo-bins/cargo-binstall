@@ -146,6 +146,10 @@ impl Fs for NativeFs {
         self.run(|| TempDir::with_prefix_in(prefix, dir))
     }
 
+    fn create_temp_git_dir(&self) -> io::Result<TempDir> {
+        self.run(TempDir::new)
+    }
+
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile> {
         // `tempfile` would mark it temporary on Windows, which an installed bin that is
         // a hard link to it would be too.
