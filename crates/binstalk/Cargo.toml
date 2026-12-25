@@ -27,7 +27,7 @@ detect-targets = { version = "0.1.101", path = "../detect-targets", features = [
 either = "1.11.0"
 futures-util = "0.3.30"
 itertools = "0.15.0"
-jobslot = { version = "0.3.0", features = ["tokio"] }
+jobslot = { version = "0.4.0", features = ["tokio"] }
 leon = "3.0.0"
 maybe-owned = "0.3.4"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
@@ -38,6 +38,7 @@ strum_macros = "0.28.0"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
     "rt",
+    "macros",
     "process",
     "sync",
     "time",
