@@ -69,7 +69,7 @@ pub fn install_crates(
         cargo_root,
         install_path,
         manifests_root,
-    } = crate::initialise::initialise(&mut args, &time_in_prompts)?;
+    } = crate::initialise::initialise(&fs, &mut args, &time_in_prompts)?;
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
     let mut cargo_install_fallback = false;
@@ -681,13 +681,13 @@ fn open_manifests(manifests_dir: Option<&NativeWriteDir>) -> Result<Option<Manif
 }
 
 pub fn self_install(mut args: Args) -> Result<()> {
+    let fs = &NativeFs::default();
     let Init {
         install_path,
         manifests_root,
         ..
-    } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
+    } = crate::initialise::initialise(fs, &mut args, &TimeInPrompts::default())?;
 
-    let fs = &NativeFs::default();
     let install_dir = fs.write_dir(&install_path);
     install_dir.create_dir_all(&install_path).or_raise_io()?;
     let manifests = open_manifests(manifests_root.map(|root| fs.write_dir(root)).as_ref())?;
@@ -734,7 +734,7 @@ fn print_divider(width: usize) {
 /// `None`, after saying so, if installs aren't tracked.
 fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
     let Init { manifests_root, .. } =
-        crate::initialise::initialise(args, &TimeInPrompts::default())?;
+        crate::initialise::initialise(&NativeFs::default(), args, &TimeInPrompts::default())?;
 
     if manifests_root.is_none() {
         if args.json_output {

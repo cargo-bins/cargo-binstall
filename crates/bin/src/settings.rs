@@ -1,8 +1,7 @@
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
-
 use std::{borrow::Cow, path::Path};
 
 use binstalk::errors::{FrameExt, Result, ResultExt};
+use binstalk::fs::NativeFs;
 use binstalk::helpers::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
 use tracing::{info, warn};
@@ -22,6 +21,7 @@ pub(crate) type Settings = binstall_settings::Settings<Mirror>;
 /// parsed before that, so an invalid one fails without asking first. A dry
 /// run neither asks nor creates the file, and nor does `--list`.
 pub(crate) fn load(
+    fs: &NativeFs,
     args: &mut Args,
     dir: &Path,
     time_in_prompts: &TimeInPrompts,
@@ -38,11 +38,19 @@ pub(crate) fn load(
         .as_deref()
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(dir.join("binstall.toml")));
-    let settings = if (args.dry_run || args.list) && !path.exists() {
-        Ok(Settings::default())
-    } else {
-        Settings::load_from_path(&path)
-    };
+    let write_dir = fs.write_dir(path.parent().unwrap_or(&path));
+
+    let load = || Settings::load_from_path(fs, &path);
+    let settings = load()
+        .and_then(|settings| {
+            if settings.is_none() && !args.dry_run && !args.list {
+                Settings::create(&write_dir, &path)?;
+                load()
+            } else {
+                Ok(settings)
+            }
+        })
+        .map(Option::unwrap_or_default);
     let mut settings = if args.settings.is_some() {
         settings?
     } else {
@@ -74,7 +82,7 @@ pub(crate) fn load(
             time_in_prompts,
         ));
         settings
-            .save_to_path(&path)
+            .save_to_path(&write_dir, &path)
             .or_raise_simple_msg("Saving the settings failed.")?;
         info!(path=?path, "Settings saved");
     }
@@ -134,7 +142,12 @@ mod test {
                     .chain(&["ripgrep"]),
             )
             .unwrap();
-            let settings = super::load(&mut args, dir.path(), &TimeInPrompts::default());
+            let settings = super::load(
+                &NativeFs::default(),
+                &mut args,
+                dir.path(),
+                &TimeInPrompts::default(),
+            );
             assert!(args.mirrors.is_empty());
             settings
         };
@@ -169,7 +182,7 @@ mod test {
              \"https://github.com/\" = \"https://user:p%40ss@m.example.com/?q\"\n",
         )
         .unwrap();
-        let err = Settings::load_from_path(&path)
+        let err = Settings::load_from_path(&NativeFs::default(), &path)
             .unwrap_err()
             .display_chain()
             .to_string();

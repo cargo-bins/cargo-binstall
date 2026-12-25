@@ -58,9 +58,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// Create a directory in `dir` whose name starts with `prefix`.
     fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir>;
 
-    /// Create a file in `dir`, which only the user can read and write.
-    fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
-
     /// The same file system, but not cancelled with this one, for operations that are
     /// only right together. It fails if this one is cancelled already, so one to clean up
     /// with is made before what it cleans up.
@@ -122,6 +119,10 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
     /// Like [`Fs::lock`] with [`Lock::Exclusive`].
     fn lock(&self, path: &Path) -> io::Result<FileLock>;
 
+    /// Create a file right in the directory, which only the user can read and write. It
+    /// can only be persisted in the directory too.
+    fn create_temp_file(&self) -> io::Result<NamedTempFile>;
+
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 
     /// Install the file `from`, which can be anywhere, as `to`, both the same file if
@@ -148,12 +149,12 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
 
 /// Where packages are extracted to. All it can do is create files to write to.
 pub trait TempBins: fmt::Debug + Send + Sync {
-    /// Create a file, as [`Fs::create_temp_file`] does, for one of a package until it is
+    /// Create a file, as [`WriteDir::create_temp_file`] does, for one of a package until it is
     /// installed. Where, and whether it is kept when dropped, is up to the implementation.
     fn create_temp_bin(&self) -> io::Result<NamedTempFile>;
 }
 
-/// A file made by [`Fs::create_temp_file`] or [`TempBins`], removed when dropped.
+/// A file made by [`WriteDir::create_temp_file`] or [`TempBins`], removed when dropped.
 #[derive(Debug)]
 pub struct NamedTempFile {
     // Dropped first: Windows can't remove an open file.

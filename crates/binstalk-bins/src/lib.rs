@@ -585,7 +585,7 @@ impl fmt::Display for OptionalLazyFormat<'_> {
 mod tests {
     use super::*;
     use binstalk::fs::NativeFs;
-    use binstalk_types::fs::{Fs, TempPath};
+    use binstalk_types::fs::TempPath;
 
     use binstalk_types::errors::FrameExt;
 
@@ -608,7 +608,8 @@ mod tests {
 
     fn temp_file() -> NamedTempFile {
         NativeFs::default()
-            .create_temp_file(&std::env::temp_dir())
+            .write_dir(std::env::temp_dir())
+            .create_temp_file()
             .unwrap()
     }
 
