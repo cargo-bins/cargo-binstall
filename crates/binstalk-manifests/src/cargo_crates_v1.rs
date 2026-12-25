@@ -16,7 +16,7 @@ use std::{
     str::FromStr,
 };
 
-use binstalk_types::errors::Result;
+use binstalk_types::{Blocking, errors::Result};
 use compact_str::CompactString;
 use fs_lock::FileLock;
 use home::cargo_home;
@@ -155,7 +155,7 @@ impl<'v1> CratesToml<'v1> {
     }
 
     pub fn append_to_path(path: impl AsRef<Path>, crates: &[CrateInfo]) -> Result<()> {
-        let mut file = create_if_not_exist(path.as_ref())?;
+        let mut file = create_if_not_exist(&Blocking::default(), path.as_ref())?;
         Self::append_to_file(&mut file, crates)
     }
 

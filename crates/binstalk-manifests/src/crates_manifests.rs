@@ -5,7 +5,10 @@ use std::{
     path::Path,
 };
 
-use binstalk_types::errors::{Exn, Result, ResultExt};
+use binstalk_types::{
+    Blocking,
+    errors::{Exn, Result, ResultExt},
+};
 use fs_lock::FileLock;
 use tracing::warn;
 
@@ -58,7 +61,8 @@ impl InstalledCrates {
         // Locked first, and until `.crates.toml` is read, as
         // `Manifests::open_exclusive` does, so that both are from before or
         // after an install, except the first one, which creates them.
-        let mut binstall_file = open_if_exists(&cargo_root.join(BINSTALL_CRATES_V1))?;
+        let mut binstall_file =
+            open_if_exists(&Blocking::default(), &cargo_root.join(BINSTALL_CRATES_V1))?;
         let binstall = binstall_file
             .as_mut()
             .map(read_records)
@@ -66,7 +70,7 @@ impl InstalledCrates {
             .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?
             .unwrap_or_default();
 
-        let (_, details) = open_if_exists(&cargo_root.join(CARGO_CRATES_V1))?
+        let (_, details) = open_if_exists(&Blocking::default(), &cargo_root.join(CARGO_CRATES_V1))?
             .map_or_else(|| Ok(CratesToml::default()), CratesToml::load_from_reader)
             .and_then(CratesToml::collect_into_crates_details)
             .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
@@ -131,16 +135,17 @@ pub struct Manifests {
 }
 
 impl Manifests {
-    pub fn open_exclusive(cargo_roots: &Path) -> Result<Self> {
+    pub fn open_exclusive(blocking: &Blocking, cargo_roots: &Path) -> Result<Self> {
         // Read cargo_binstall_metadata
         let metadata_path = cargo_roots.join(BINSTALL_CRATES_V1);
         fs::create_dir_all(metadata_path.parent().unwrap())?;
 
-        let binstall = BinstallCratesV1Records::load_from_path(&metadata_path)
+        let binstall = BinstallCratesV1Records::load_from_path(blocking, &metadata_path)
             .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
 
         // Read cargo_install_v1_metadata
-        let mut cargo_crates_v1 = create_if_not_exist(&cargo_roots.join(CARGO_CRATES_V1))?;
+        let mut cargo_crates_v1 =
+            create_if_not_exist(blocking, &cargo_roots.join(CARGO_CRATES_V1))?;
 
         let installed_crates = CratesToml::load_from_reader(&mut cargo_crates_v1)
             .and_then(CratesToml::collect_into_crates_versions)
@@ -152,7 +157,7 @@ impl Manifests {
         // locks in the same order so neither can deadlock the other.
         let manifest_path = cargo_roots.join(".crates2.json");
 
-        let mut file = create_if_not_exist(&manifest_path)?;
+        let mut file = create_if_not_exist(blocking, &manifest_path)?;
 
         let cargo_crates_v2 = match CratesV2::load_from_reader(&mut file) {
             Ok(v2) => Some((file, v2)),
@@ -337,7 +342,7 @@ mod tests {
         assert_eq!(git.method, InstalledMethod::Git);
 
         // Test prune_stale
-        let pruned = Manifests::open_exclusive(cargo_roots)
+        let pruned = Manifests::open_exclusive(&Blocking::default(), cargo_roots)
             .unwrap()
             .prune_stale()
             .unwrap();
@@ -356,7 +361,7 @@ mod tests {
         assert_eq!(watch_after.method, InstalledMethod::Binstall);
 
         // Second prune should prune 0 crates
-        let pruned_again = Manifests::open_exclusive(cargo_roots)
+        let pruned_again = Manifests::open_exclusive(&Blocking::default(), cargo_roots)
             .unwrap()
             .prune_stale()
             .unwrap();
@@ -408,7 +413,7 @@ mod tests {
         }];
         append_to_path(&binstall_json_path, binstall_data).unwrap();
 
-        let manifests = Manifests::open_exclusive(cargo_roots).unwrap();
+        let manifests = Manifests::open_exclusive(&Blocking::default(), cargo_roots).unwrap();
         let new_crate = CrateInfo {
             name: "new-tool".into(),
             version_req: "1.0.0".into(),
@@ -420,8 +425,11 @@ mod tests {
         };
         manifests.update(vec![new_crate]).unwrap();
 
-        let records =
-            crate::binstall_crates_v1::Records::load_from_path(&binstall_json_path).unwrap();
+        let records = crate::binstall_crates_v1::Records::load_from_path(
+            &Blocking::default(),
+            &binstall_json_path,
+        )
+        .unwrap();
         assert_eq!(records.len(), 1);
         assert!(records.get("new-tool").is_some());
         assert!(records.get("sccache").is_none());

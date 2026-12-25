@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use binstalk_types::errors::Result;
+use binstalk_types::{Blocking, errors::Result};
 use compact_str::CompactString;
 use fs_lock::FileLock;
 use home::cargo_home;
@@ -33,7 +33,7 @@ where
     Data: From<T>,
 {
     let path = path.as_ref();
-    let mut file = create_if_not_exist(path)?;
+    let mut file = create_if_not_exist(&Blocking::default(), path)?;
     // Move the cursor to EOF
     file.seek(io::SeekFrom::End(0))?;
 
@@ -153,14 +153,14 @@ pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
 }
 
 impl Records {
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = create_if_not_exist(path.as_ref())?;
+    pub fn load_from_path(blocking: &Blocking, path: impl AsRef<Path>) -> Result<Self> {
+        let mut file = create_if_not_exist(blocking, path.as_ref())?;
         let data = read_records(&mut file)?;
         Ok(Self { file, data })
     }
 
     pub fn load() -> Result<Self> {
-        Self::load_from_path(default_path()?)
+        Self::load_from_path(&Blocking::default(), default_path()?)
     }
 
     /// **Warning: This will overwrite all existing records!**
@@ -290,7 +290,7 @@ mod test {
 
         let mut metadata_set: BTreeSet<_> = iter.collect();
 
-        let mut records = Records::load_from_path(path).unwrap();
+        let mut records = Records::load_from_path(&Blocking::default(), path).unwrap();
         assert_records_eq!(&records, &metadata_set);
 
         assert!(records.remove("b"));
@@ -298,7 +298,7 @@ mod test {
         assert_eq!(records.len(), metadata_set.len());
         records.overwrite().unwrap();
 
-        let records = Records::load_from_path(path).unwrap();
+        let records = Records::load_from_path(&Blocking::default(), path).unwrap();
         assert_records_eq!(&records, &metadata_set);
         // Drop the exclusive file lock
         drop(records);
@@ -315,7 +315,7 @@ mod test {
         append_to_path(path, [new_metadata.clone()]).unwrap();
         metadata_set.insert(new_metadata);
 
-        let records = Records::load_from_path(path).unwrap();
+        let records = Records::load_from_path(&Blocking::default(), path).unwrap();
         assert_records_eq!(&records, &metadata_set);
     }
 }

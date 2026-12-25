@@ -31,13 +31,12 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::TempDir;
+use binstalk_types::{Blocking, TempDir};
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
 use semver::{Version, VersionReq};
 use terminal_size::{Width, terminal_size};
-use tokio::task::block_in_place;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -424,15 +423,17 @@ pub fn install_crates(
 
         match do_install_fetches(
             resolution_fetches,
-            manifests_root.as_deref(),
-            &binstall_opts,
+            manifests_root,
+            binstall_opts.clone(),
             temp_dir,
             no_cleanup,
             continue_on_failure,
-            &mut errors,
-        ) {
+        )
+        .await
+        {
+            Ok(install_errors) => errors.extend(install_errors),
             Err(err) if continue_on_failure => errors.push(err),
-            res => res?,
+            Err(err) => return Err(err),
         }
 
         let tasks: Vec<_> = resolution_sources
@@ -592,31 +593,39 @@ fn pkg_url_hint(installed: Option<&InstalledCrates>, name: &str) -> Option<PkgUr
     Some((record.target.clone(), record.pkg_url_hint.clone()?))
 }
 
+/// Install `fetches` and record them, returning the errors of those that failed
+/// if `continue_on_failure`.
+///
+/// If the returned future is dropped, for example on Ctrl-C, it stops before
+/// the next crate, with those already installed recorded.
 #[allow(clippy::vec_box)]
-fn do_install_fetches(
-    resolution_fetches: Vec<Box<ResolutionFetch>>,
-    manifests_root: Option<&Path>,
-    binstall_opts: &Options,
+async fn do_install_fetches(
+    fetches: Vec<Box<ResolutionFetch>>,
+    manifests_root: Option<PathBuf>,
+    binstall_opts: Arc<Options>,
     temp_dir: TempDir,
     no_cleanup: bool,
     continue_on_failure: bool,
-    errors: &mut Vec<Exn>,
-) -> Result<()> {
-    if resolution_fetches.is_empty() {
-        return Ok(());
+) -> Result<Vec<Exn>> {
+    if fetches.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let Some(install_root) = InstallRoot::new(binstall_opts) else {
-        info!("Dry-run: Not proceeding to install fetched binaries");
-        return Ok(());
-    };
+    Blocking::run(move |blocking| {
+        let mut errors = Vec::new();
+        let Some(install_root) = InstallRoot::new(&binstall_opts) else {
+            info!("Dry-run: Not proceeding to install fetched binaries");
+            return Ok(errors);
+        };
 
-    block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
-        let manifests = open_manifests(manifests_root)?;
+        let manifests = open_manifests(blocking, manifests_root.as_deref())?;
 
-        let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
-        for fetch in resolution_fetches {
+        let mut metadata_vec = Vec::with_capacity(fetches.len());
+        for fetch in fetches {
+            if blocking.check().is_err() {
+                break;
+            }
             match fetch.install(install_root) {
                 Ok(crate_info) => metadata_vec.push(crate_info),
                 Err(err) if continue_on_failure => errors.push(err),
@@ -624,8 +633,12 @@ fn do_install_fetches(
             }
         }
 
-        update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
+        update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)?;
+        Ok(errors)
     })
+    .await
+    .or_raise_join()
+    .flatten()
 }
 
 /// Where the temporary directory for downloads is created.
@@ -641,8 +654,10 @@ fn temp_dir_parent(cargo_root: &Path, dry_run: bool) -> Cow<'_, Path> {
     }
 }
 
-fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
-    manifests_root.map(Manifests::open_exclusive).transpose()
+fn open_manifests(blocking: &Blocking, manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
+    manifests_root
+        .map(|root| Manifests::open_exclusive(blocking, root))
+        .transpose()
 }
 
 fn update_manifest(
@@ -675,7 +690,7 @@ pub fn self_install(mut args: Args) -> Result<()> {
     } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
 
     fs::create_dir_all(&install_path).or_raise_io()?;
-    let manifests = open_manifests(manifests_root.as_deref())?;
+    let manifests = open_manifests(&Blocking::default(), manifests_root.as_deref())?;
 
     // `cargo uninstall` fails with "corrupt metadata" if a recorded binary does not
     // exist, so record the file name as written: with `.exe` on Windows.
@@ -828,7 +843,7 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
         return Ok(());
     };
 
-    let pruned = Manifests::open_exclusive(&manifests_root)?.prune_stale()?;
+    let pruned = Manifests::open_exclusive(&Blocking::default(), &manifests_root)?.prune_stale()?;
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({

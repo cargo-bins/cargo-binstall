@@ -28,4 +28,5 @@ winnow = "1.0.5"
 zeroize = "1.9.1"
 
 [dev-dependencies]
+tokio = { version = "1.52.3", features = ["macros", "rt", "sync", "time"], default-features = false }
 detect-targets = { version = "0.1.101", path = "../detect-targets" }
