@@ -637,6 +637,9 @@ fn do_install_fetches(
     };
 
     block_in_place(|| {
+        // Not kept while other crates are built from source.
+        binstall_opts.fetch_context.clear_packages();
+
         // Hold the manifest locks while replacing binaries and recording them.
         let manifests = open_manifests(manifests_dir)?;
 

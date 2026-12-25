@@ -155,11 +155,17 @@ pub trait TempBins: fmt::Debug + Send + Sync {
 }
 
 /// A file made by [`WriteDir::create_temp_file`] or [`TempBins`], removed when dropped.
-#[derive(Debug)]
 pub struct NamedTempFile {
     // Dropped first: Windows can't remove an open file.
     pub file: File,
     pub path: Box<dyn TempPath>,
+}
+
+/// Only the path: packages are logged with all of their files.
+impl fmt::Debug for NamedTempFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NamedTempFile").field(&self.path()).finish()
+    }
 }
 
 impl NamedTempFile {
