@@ -36,7 +36,7 @@ pub type Resolver = fn(
 pub enum CargoTomlFetchOverride {
     /// Clone the repository at the url and check out the reference.
     #[cfg(feature = "git")]
-    Git(crate::helpers::git::GitUrl, GitReference),
+    Git(crate::helpers::remote::GitUrl, GitReference),
     Path(PathBuf),
 }
 

@@ -575,7 +575,7 @@ fn path_source_url(manifest_path: &Path) -> Result<Url> {
 /// nothing for the default branch).
 #[cfg(feature = "git")]
 fn git_source_url(
-    git_url: &crate::helpers::git::GitUrl,
+    git_url: &crate::helpers::remote::GitUrl,
     reference: &GitReference,
     commit_hash: impl std::fmt::Display,
 ) -> Result<Url> {
@@ -647,7 +647,7 @@ mod path_source_tests {
 #[cfg(all(test, feature = "git"))]
 mod tests {
     use super::*;
-    use crate::helpers::git::GitUrl;
+    use crate::helpers::remote::GitUrl;
 
     #[test]
     fn git_source_url_matches_cargo() {

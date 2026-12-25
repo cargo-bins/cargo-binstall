@@ -30,7 +30,7 @@ use crate::{
 };
 #[cfg(feature = "git")]
 use crate::{
-    helpers::git::GitUrl,
+    helpers::remote::GitUrl,
     ops::{CargoTomlFetchOverride, GitReference},
 };
 
