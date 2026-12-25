@@ -141,7 +141,7 @@ pub struct Args {
         conflicts_with("manifest_path"),
         value_name = "URL"
     )]
-    pub(crate) git: Option<binstalk::registry::GitUrl>,
+    pub(crate) git: Option<binstalk::helpers::remote::Url>,
 
     #[cfg(feature = "git")]
     /// Branch to use when installing from git.
@@ -307,8 +307,9 @@ pub struct Args {
     pub(crate) disable_strategies: Vec<StrategyWrapped>,
 
     /// If `--github-token` or environment variable `GITHUB_TOKEN`/`GH_TOKEN`
-    /// is not specified, then cargo-binstall will try to extract github token from
-    /// `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml` by default.
+    /// is not specified, then cargo-binstall will try to get a github token from
+    /// `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`, `gh auth token`
+    /// or `git credential fill` by default.
     ///
     /// This option can be used to disable that behavior.
     #[clap(
@@ -550,8 +551,8 @@ pub struct Args {
     /// Allow plaintext HTTP requests to remote endpoints.
     ///
     /// The default is to only allow HTTPS, rejecting any plaintext HTTP url. This option relaxes
-    /// that so registries and download urls served over plain HTTP can be used, which is handy for
-    /// talking to a local registry during testing.
+    /// that so registries, git repositories and download urls served over plain HTTP can be used,
+    /// which is handy for talking to a local registry during testing.
     ///
     /// Note that this is insecure and not recommended outside of testing.
     #[clap(help_heading = "Options", long)]
@@ -646,9 +647,10 @@ pub struct Args {
     /// try environment variable `GH_TOKEN`, which is also used by `gh` cli, if
     /// that is not specified or is empty.
     ///
-    /// If none of them are present, then binstall will try to extract github
-    /// token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml`
-    /// unless `--no-discover-github-token` is specified.
+    /// If none of them are present, then binstall will try to get a github
+    /// token from `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`,
+    /// `gh auth token` or `git credential fill`, unless
+    /// `--no-discover-github-token` is specified.
     #[clap(
         help_heading = "Options",
         long,

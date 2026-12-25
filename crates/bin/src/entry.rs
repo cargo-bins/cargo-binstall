@@ -27,7 +27,7 @@ use binstalk::{
     },
 };
 use binstalk_manifests::{
-    cargo_toml_binstall::{PkgOverride, Strategy},
+    cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
@@ -100,6 +100,14 @@ pub fn install_crates(
     if crate_names.is_empty() {
         debug!("Nothing to do");
         return Ok(None);
+    }
+
+    // Before any request, so that a typo is reported right away.
+    for target in settings.targets.iter().flatten() {
+        target.parse::<TargetTriple>().map_err(|err| {
+            Exit::TargetTripleParse
+                .with(message!("Failed to parse target triple `{target}`: {err}"))
+        })?;
     }
 
     if !args.dry_run {
@@ -422,7 +430,7 @@ pub fn install_crates(
             return Err(crate_errors(errors).expect("errors is not empty"));
         }
 
-        match do_install_fetches(
+        if let Err(err) = do_install_fetches(
             resolution_fetches,
             manifests_root.as_deref(),
             &binstall_opts,
@@ -431,8 +439,10 @@ pub fn install_crates(
             continue_on_failure,
             &mut errors,
         ) {
-            Err(err) if continue_on_failure => errors.push(err),
-            res => res?,
+            errors.push(err);
+        }
+        if !errors.is_empty() && !continue_on_failure {
+            return Err(crate_errors(errors).expect("errors is not empty"));
         }
 
         let tasks: Vec<_> = resolution_sources
@@ -619,11 +629,16 @@ fn do_install_fetches(
         for fetch in resolution_fetches {
             match fetch.install(install_root) {
                 Ok(crate_info) => metadata_vec.push(crate_info),
-                Err(err) if continue_on_failure => errors.push(err),
-                Err(err) => return Err(err),
+                Err(err) => {
+                    errors.push(err);
+                    if !continue_on_failure {
+                        break;
+                    }
+                }
             }
         }
 
+        // Also after a failure: the crates before it are installed.
         update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
     })
 }

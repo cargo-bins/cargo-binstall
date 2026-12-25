@@ -15,14 +15,13 @@
 //! [`actions/attest`]: https://github.com/actions/attest
 
 use aws_lc_rs::digest;
-use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiErrorExt, GhRelease};
+use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhRelease};
 use serde_json::value::RawValue;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
     trust_root::{SigstoreInstance, TrustedRoot},
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
-use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
 use super::{
@@ -30,7 +29,6 @@ use super::{
     hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
-use crate::gh_api_rate_limit_wait;
 use binstalk_types::errors::{FrameExt, Result};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
@@ -83,18 +81,9 @@ impl GithubAttestationsVerifier {
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
-        let bundles = loop {
-            match gh_api_client
-                .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
-                .await
-            {
-                Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
-                    Some(wait) => sleep(wait).await,
-                    None => break Err(err),
-                },
-                res => break res,
-            }
-        };
+        let bundles = gh_api_client
+            .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
+            .await;
         let bundles = match bundles {
             Ok(bundles) => bundles,
             Err(err) if !self.required => {

@@ -3,6 +3,7 @@ match or that has none is refused, whatever the flags, unless signatures
 are skipped.
 """
 
+import hashlib
 import os
 import shutil
 import tempfile
@@ -140,3 +141,38 @@ with HttpsServer(dual_dir) as server:
     expect_dual_failure("classic-only.tar.minisig2: HTTP status client error (404", "classic-only.tar")
     expect_dual_failure("Failed to verify signature", "tampered.tar")
     expect_dual_failure("Signature does not match the package's public key", "wrong-key.tar")
+
+# While the GitHub API is known to be rate limited, the attestations of the next
+# target's package are looked up after waiting. It has none, so it is refused.
+release_dir = tempfile.mkdtemp(prefix="signing-attestations")
+shutil.copy("signing/signing-test.tar", release_dir)
+shutil.copy("signing/signing-test.tar.sig", release_dir)
+attested_manifest = os.path.join(release_dir, "Cargo.toml")
+with open("manifests/signing-Cargo.toml") as src, open(attested_manifest, "w") as dst:
+    # The signing section is the last one.
+    dst.write(f'{src.read().rstrip()}\ngithub-attestations = true\n')
+repo = "cargo-bins/signing-e2e-test"
+release_url = f"https://github.com/{repo}/releases/download/v0.1.0/"
+attestations = f"/repos/{repo}/attestations/sha256:{hashlib.sha256(package).hexdigest()}"
+rate_limited = {"status": 403, "headers": {"Retry-After": "6"}}
+
+with HttpsServer(release_dir, {attestations: [rate_limited]}) as server:
+    # On another host than the packages, whose downloads would wait too.
+    api_url = server.url.replace("localhost", "127.0.0.1")
+    result = binstall(
+        "--force", "--manifest-path", attested_manifest, "--no-confirm",
+        "--targets", "x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl",
+        "--strategies", "crate-meta-data",
+        "--mirror", f"{release_url}={server.url}/", "--mirror", f"https://api.github.com/={api_url}/",
+        "--pkg-url", f"{release_url}signing-test.tar", "signing-test",
+        # Without retries, the first target's lookup fails at once. Anything
+        # but the mirror, which is in NO_PROXY, goes to a closed port. A fake
+        # token keeps CI's real one from being sent.
+        env={
+            "CARGO_NET_RETRY": "0", "HTTPS_PROXY": "http://127.0.0.1:9",
+            "GITHUB_TOKEN": "ghp_e2eSigningTestTokenNotSent",
+        },
+        check=False,
+    )
+    assert result.returncode == 94, f"Expected exit code 94, got {result.returncode}"
+    assert len(server.requests(attestations)) == 2
