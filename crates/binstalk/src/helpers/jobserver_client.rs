@@ -1,12 +1,11 @@
 use std::{
     num::{NonZeroI32, NonZeroUsize},
-    sync::Mutex,
     thread::available_parallelism,
 };
 
 use jobslot::{Acquired, AsyncAcquireClient, Client};
 use once_cell::sync::OnceCell;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::errors::{IoResultExt, Result};
 
@@ -18,27 +17,17 @@ pub struct LazyJobserverClient {
     /// isn't there yet in `new`.
     inherited: Option<Client>,
     client: OnceCell<AsyncAcquireClient>,
-    /// The token every process of a jobserver has without acquiring it, here
-    /// binstall itself, which gives it to one of its children.
+    /// The job that binstall may run without acquiring a token, if the
+    /// jobserver is inherited, given to one of its children.
     implicit_token: Semaphore,
-    /// The tokens of the other children.
-    acquired_tokens: Mutex<Vec<Acquired>>,
     jobs: Option<NonZeroI32>,
 }
 
 /// The right to run one child, given back on drop.
 #[derive(Debug)]
-pub struct JobToken<'a>(&'a LazyJobserverClient);
-
-impl Drop for JobToken<'_> {
-    fn drop(&mut self) {
-        // The implicit token goes last, whichever child exits: only binstall
-        // can use it, the others are also for the children still running.
-        let acquired = self.0.acquired_tokens.lock().unwrap().pop();
-        if acquired.is_none() {
-            self.0.implicit_token.add_permits(1);
-        }
-    }
+pub enum JobToken<'a> {
+    Implicit(SemaphorePermit<'a>),
+    Acquired(Acquired),
 }
 
 impl LazyJobserverClient {
@@ -56,10 +45,9 @@ impl LazyJobserverClient {
 
     fn with_inherited(inherited: Option<Client>) -> Self {
         Self {
+            implicit_token: Semaphore::new(inherited.is_some().into()),
             inherited,
             client: OnceCell::new(),
-            implicit_token: Semaphore::const_new(1),
-            acquired_tokens: Mutex::default(),
             jobs: None,
         }
     }
@@ -78,8 +66,7 @@ impl LazyJobserverClient {
         self.client.get_or_try_init(|| {
             let client = match &self.inherited {
                 Some(client) => client.clone(),
-                // Without the implicit token.
-                None => Client::new(limit(self.jobs) - 1).or_raise_io()?,
+                None => Client::new(limit(self.jobs)).or_raise_io()?,
             };
 
             AsyncAcquireClient::new(client).or_raise_io()
@@ -97,19 +84,16 @@ impl LazyJobserverClient {
     pub async fn acquire(&self) -> Result<(&Client, JobToken<'_>)> {
         let client = self.get()?;
 
-        tokio::select! {
+        let token = tokio::select! {
             // Never leave the implicit token idle if both are free.
             biased;
 
             permit = self.implicit_token.acquire() => {
-                permit.expect("the semaphore is never closed").forget();
+                JobToken::Implicit(permit.expect("the semaphore is never closed"))
             }
-            token = client.acquire() => {
-                let token = token.or_raise_io()?;
-                self.acquired_tokens.lock().unwrap().push(token);
-            }
-        }
-        Ok((client, JobToken(self)))
+            token = client.acquire() => JobToken::Acquired(token.or_raise_io()?),
+        };
+        Ok((client, token))
     }
 }
 
@@ -185,24 +169,16 @@ mod tests {
     /// The tokens of children that exited are for the ones still running.
     #[test]
     fn exited_children_leave_their_tokens_to_the_others() {
-        let client = Client::new(2).unwrap();
-        let jobserver = jobserver(Some(client.clone()), 0);
+        let jobserver = jobserver(None, 2);
         block_on(async {
-            let first = jobserver.acquire().await.unwrap();
-            let second = jobserver.acquire().await.unwrap();
-            let third = jobserver.acquire().await.unwrap();
+            let (client, first) = jobserver.acquire().await.unwrap();
+            let (_, second) = jobserver.acquire().await.unwrap();
+            assert_eq!(client.available().unwrap(), 0);
 
             drop(first);
             assert_eq!(client.available().unwrap(), 1);
-            let from_first = client.acquire().unwrap();
             drop(second);
-            assert_eq!(client.available().unwrap(), 1);
-            let from_second = client.acquire().unwrap();
-
-            // Only the implicit token is left.
-            drop(third);
-            check_limit(jobserver, 1).await;
-            drop((from_first, from_second));
+            assert_eq!(client.available().unwrap(), 2);
         });
     }
 
@@ -239,8 +215,8 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
                 drop(first);
 
-                let _next = next.await.unwrap();
-                assert!(jobserver.acquired_tokens.lock().unwrap().is_empty());
+                let (_, token) = next.await.unwrap();
+                assert!(matches!(token, JobToken::Implicit(_)));
             });
         }
     }
