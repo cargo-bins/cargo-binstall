@@ -100,3 +100,48 @@ with HttpsServer(serve_dir) as server:
         assert result.returncode != 0, "a dynamically linked musl binary was installed"
         assert "dynamically linked against musl libc" in result.stdout
         assert not os.path.exists(os.path.join(root, "bin", "signing-test"))
+
+    # `cfg(binstall_host_glibc_has = "VERSION")` overrides pick the package
+    # by the host's glibc, the default one if none matches.
+    have = re.search(rb"GLIBC_(2\.[0-9.]+)\0", true_data)[1].decode()
+    with open("manifests/signing-Cargo.toml") as f:
+        manifest = f.read().split("[package.metadata.binstall.signing]")[0]
+    manifest += f"""pkg-url = "{server.url}/default-{{ target }}.tar"
+
+[package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "9.99")']
+pkg-url = "{server.url}/future-{{ target }}.tar"
+"""
+    for name, data in ("default", b"default"), ("future", b"future"), ("have", b"have"):
+        write_tar(os.path.join(serve_dir, f"{name}-{gnu}.tar"), {"signing-test": data})
+
+    def install_by_glibc(manifest, check=True):
+        manifest_path = os.path.join(tempfile.mkdtemp(), "Cargo.toml")
+        with open(manifest_path, "w") as f:
+            f.write(manifest)
+        root = tempfile.mkdtemp()
+        result = binstall(
+            "--force", "--manifest-path", manifest_path, "--no-confirm",
+            "--strategies", "crate-meta-data", "--skip-signatures", "--targets", gnu,
+            "--bin-dir", "{ bin }", "--root", root, "signing-test",
+            check=check, capture=not check,
+        )
+        return installed_data(root) if check else result
+
+    assert install_by_glibc(manifest) == b"default"
+    manifest += f"""
+[package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "{have}")']
+pkg-url = "{server.url}/have-{{ target }}.tar"
+"""
+    assert install_by_glibc(manifest) == b"have", f"the package for glibc {have} wasn't picked"
+
+    # A crate asking about more than 255 versions is refused.
+    manifest += "".join(
+        f"""
+[package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "2.{minor}")']
+pkg-url = "{server.url}/have-{{ target }}.tar"
+"""
+        for minor in range(100, 354)
+    )
+    result = install_by_glibc(manifest, check=False)
+    assert result.returncode != 0, "a crate asking about 256 glibc versions was installed"
+    assert "asks about 256 glibc versions" in result.stdout

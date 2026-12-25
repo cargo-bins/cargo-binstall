@@ -13,7 +13,7 @@ use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
     errors::{Exn, FrameExt, Result},
-    message,
+    message, redact_url,
 };
 use futures_util::{TryFutureExt, future::BoxFuture};
 use thiserror::Error as ThisError;
@@ -65,7 +65,10 @@ fn gh_api_rate_limit_wait(retry_after: Option<Duration>) -> Option<Duration> {
 }
 
 #[derive(Debug, ThisError)]
-#[error("Invalid pkg-url {pkg_url} for {crate_name}@{version} on {target}: {reason}")]
+#[error(
+    "Invalid pkg-url {} for {crate_name}@{version} on {target}: {reason}",
+    redact_url(pkg_url)
+)]
 pub struct InvalidPkgFmtError {
     pub crate_name: CompactString,
     pub version: CompactString,
@@ -525,7 +528,14 @@ impl RepoInfo {
 
                 let repo_info = get_repo_info_inner(repo, client).await?;
 
-                debug!("Resolved repo_info = {repo_info:#?}");
+                debug!(
+                    repo = %redact_url(repo_info.repo.as_str()),
+                    repository_host = ?repo_info.repository_host,
+                    subcrate = ?repo_info.subcrate,
+                    is_private = repo_info.is_private,
+                    is_hidden = repo_info.is_hidden,
+                    "Resolved repo_info",
+                );
 
                 Ok(Some(repo_info))
             })

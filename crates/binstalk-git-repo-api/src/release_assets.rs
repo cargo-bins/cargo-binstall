@@ -12,7 +12,7 @@
 use std::{collections::HashSet, fmt};
 
 use binstalk_downloader::remote;
-use binstalk_types::errors::FrameExt;
+use binstalk_types::{errors::FrameExt, redact_url};
 use compact_str::CompactString;
 use serde::{Deserialize, de::IgnoredAny};
 use tracing::debug;
@@ -223,7 +223,8 @@ impl AssetList {
     /// Get the assets listed at `listing`, with one request.
     pub async fn fetch(client: &remote::Client, listing: &AssetListing) -> Self {
         let AssetListing { kind, url } = listing;
-        debug!("Getting release assets from: '{url}'");
+        let redacted_url = redact_url(url.as_str());
+        debug!("Getting release assets from: '{redacted_url}'");
 
         let response = client
             .get(url.clone())
@@ -243,7 +244,7 @@ impl AssetList {
             }
             Err(err) => {
                 debug!(
-                    "Failed to get release assets from {url}: {}",
+                    "Failed to get release assets from {redacted_url}: {}",
                     err.display_chain()
                 );
                 return Self(List::Unknown);
@@ -253,14 +254,14 @@ impl AssetList {
             Ok(body) => parse(kind, &body),
             Err(err) => {
                 debug!(
-                    "Failed to get release assets from {url}: {}",
+                    "Failed to get release assets from {redacted_url}: {}",
                     err.display_chain()
                 );
                 return Self(List::Unknown);
             }
         };
         Self(list.unwrap_or_else(|| {
-            debug!("{url} does not look like a list of release assets");
+            debug!("{redacted_url} does not look like a list of release assets");
             List::Unknown
         }))
     }
