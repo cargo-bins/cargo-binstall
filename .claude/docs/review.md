@@ -16,6 +16,9 @@ Review (and write) changes for, in order:
 5. Performance: HTTP request count, memory, binary size, async future size.
    Measure when a claim matters and give the numbers (bytes of the release
    binary, requests per install). Don't add complexity for micro-savings.
+   Count requests per host before and after, and check what a 403/429 does
+   with and without rate-limit headers, with and without a token. New tests
+   must not depend on unauthenticated GitHub API quota.
 6. Security: no token/credential in logs, errors, `--help` or install records;
    no executing downloaded binaries; symlinks and paths handled safely.
    Archives, manifests and server responses are untrusted: bound the time and
