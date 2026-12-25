@@ -22,7 +22,7 @@ use compact_str::CompactString;
 use home::cargo_home;
 use serde::{Deserialize, Serialize};
 
-use crate::{crate_info::CrateInfo, helpers::create_if_not_exist};
+use crate::crate_info::CrateInfo;
 
 /// Buffer size for loading and writing binstall_crates_v1 manifest.
 const BUFFER_SIZE: usize = 4096 * 5;
@@ -33,7 +33,7 @@ where
     Data: From<T>,
 {
     let path = path.as_ref();
-    let mut file = create_if_not_exist(fs, path)?;
+    let mut file = fs.create_if_not_exist(path)?;
     // Move the cursor to EOF
     file.seek(io::SeekFrom::End(0))?;
 
@@ -154,7 +154,7 @@ pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
 
 impl Records {
     pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = create_if_not_exist(fs, path.as_ref())?;
+        let mut file = fs.create_if_not_exist(path.as_ref())?;
         let data = read_records(&mut file)?;
         Ok(Self { file, data })
     }
