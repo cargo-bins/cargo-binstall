@@ -173,12 +173,13 @@ pub(super) fn render_dl_template(
     (c1, c2): &(CompactString, Option<CompactString>),
     MatchedVersion { version, cksum, .. }: &MatchedVersion,
 ) -> Result<String> {
-    // The parse error isn't kept, since it quotes the template, which may hold
-    // credentials.
     let Ok(template) = Template::parse(dl_template) else {
+        // The error quotes the template, so give the one of its redacted version,
+        // unless what is wrong with it is in what was redacted.
+        let redacted = redact_url(dl_template).to_string();
+        Template::parse(&redacted).or_raise_simple_msg("Failed to parse dl config")?;
         bail!(message!(
-            "Failed to parse dl config `{}`: invalid template",
-            redact_url(dl_template)
+            "Failed to parse dl config `{redacted}`: the mistake is in a redacted part"
         ));
     };
     if template.keys().next().is_some() {
@@ -329,23 +330,29 @@ mod test {
 
     #[test]
     fn invalid_dl_template_error_hides_credentials() {
-        let err = render_dl_template(
-            "https://user:fake-secret@example.com/dl/{crate?token=fake-secret",
-            "foo",
-            &crate_prefix_components("foo").unwrap(),
-            &MatchedVersion {
-                version: "0.1.0".into(),
-                cksum: "00".into(),
-                pubtime: None,
-            },
-        )
-        .unwrap_err();
-        let err = format!("{err} {err:?}");
-        assert!(
-            err.contains("https://<redacted>@example.com/dl/{crate"),
-            "{err}"
-        );
-        assert!(!err.contains("fake-secret"), "{err}");
+        for dl in [
+            "https://user:fake-secret@example.com/dl/{crate",
+            // The mistake is in the query, which is redacted
+            "https://user:fake-secret@example.com/dl/{crate}?token=fake-secret{",
+        ] {
+            let err = render_dl_template(
+                dl,
+                "foo",
+                &crate_prefix_components("foo").unwrap(),
+                &MatchedVersion {
+                    version: "0.1.0".into(),
+                    cksum: "00".into(),
+                    pubtime: None,
+                },
+            )
+            .unwrap_err();
+            let err = format!("{err} {err:?}");
+            assert!(
+                err.contains("https://<redacted>@example.com/dl/{crate"),
+                "{err}"
+            );
+            assert!(!err.contains("fake-secret"), "{err}");
+        }
     }
 
     #[test]
