@@ -14,13 +14,17 @@ use std::{
 };
 
 use aws_lc_rs::digest;
-use binstalk_downloader::remote;
+use binstalk_downloader::remote::{self, StatusCode, Url};
+use binstalk_types::{
+    errors::{Exn, FrameExt, bail},
+    message,
+};
 use directories::ProjectDirs;
 use futures_util::TryFutureExt;
-use sigstore_tuf::{FileStore, Repository, Updater, transport::FetchFuture};
+use sigstore_tuf::{FileStore, Repository, StoreRepository, Updater, transport::FetchFuture};
 use sigstore_verify::{
     VerificationPolicy, VerificationResult,
-    trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET, TrustedRoot, TufConfig},
+    trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET, TrustedRoot},
     types::{Bundle, Sha256Hash},
 };
 use tokio::{sync::OnceCell, task::spawn_blocking, time::timeout};
@@ -30,8 +34,8 @@ use tracing::{debug, warn};
 /// default: an SBOM, say, is about a file but doesn't vouch for it.
 pub(super) const SLSA_PROVENANCE: &str = "https://slsa.dev/provenance/v1";
 
-/// How long updating a trusted root may take: the client has no overall
-/// timeout, and a slow mirror must not hang the install.
+/// How long updating a trusted root may take, retries included: the client has
+/// no overall timeout, and a slow mirror must not hang the install.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The trusted root `bundle` is verified against, loaded once per process
@@ -69,39 +73,38 @@ async fn load(
     instance: SigstoreInstance,
     client: &remote::Client,
 ) -> Result<TrustedRoot, sigstore_verify::trust_root::Error> {
-    let tuf = TufConfig::for_instance(instance);
-    let tuf = match cache_dir(instance) {
-        Some(dir) => {
-            match TrustedRoot::from_tuf(tuf.clone().with_cache_dir(dir.clone()).offline()).await {
-                Ok(root) => return Ok(root),
+    let dir = cache_dir(instance);
+    if let Some(dir) = &dir {
+        let cached = Box::new(StoreRepository::new(FileStore::new(dir)));
+        match update(instance, cached, Some(dir)).await {
+            Ok(root) => return Ok(root),
+            Err(err) => debug!("No up-to-date cached {instance:?} trusted root: {err}"),
+        }
+        for cache in sigstore_go_caches(instance) {
+            let repository = Box::new(SigstoreGoCache(cache.clone()));
+            match update(instance, repository, Some(dir)).await {
+                Ok(root) => {
+                    debug!(
+                        "Using the trusted root in the TUF cache in {}",
+                        cache.display()
+                    );
+                    return Ok(root);
+                }
                 Err(err) => debug!(
-                    "No up-to-date cached {instance:?} trusted root: {}",
-                    error_chain(&err)
+                    "No up-to-date trusted root in the TUF cache in {}: {err}",
+                    cache.display()
                 ),
             }
-            for cache in sigstore_go_caches(instance) {
-                match import(instance, &cache, &dir).await {
-                    Ok(root) => {
-                        debug!(
-                            "Using the trusted root in the TUF cache in {}",
-                            cache.display()
-                        );
-                        return Ok(root);
-                    }
-                    Err(err) => debug!(
-                        "No up-to-date trusted root in the TUF cache in {}: {err}",
-                        cache.display()
-                    ),
-                }
-            }
-            tuf.with_cache_dir(dir)
         }
-        None => tuf.without_cache(),
-    };
-    let update = TrustedRoot::from_tuf(tuf.with_http_client(client.get_inner().clone()));
+    }
+    let repository = Box::new(HttpRepository {
+        client: client.clone(),
+        url: Url::parse(instance.tuf_url()).expect("a valid url"),
+    });
+    let update = update(instance, repository, dir.as_deref());
     let err = match timeout(UPDATE_TIMEOUT, update).await {
         Ok(Ok(root)) => return Ok(root),
-        Ok(Err(err)) => error_chain(&err),
+        Ok(Err(err)) => err,
         Err(_) => format!("timed out after {} s", UPDATE_TIMEOUT.as_secs()),
     };
     warn!(
@@ -163,16 +166,20 @@ fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The trusted root in `from`, a sigstore-go TUF cache, if it's up to date.
+/// The trusted root in the TUF repository `from`, if it's up to date.
 ///
-/// `from` is read as the TUF repository it was updated from, with `to`,
-/// Binstall's cache, as the store: it's verified, and only then kept, as
-/// an update from the network would be, and can't roll `to` back.
-async fn import(instance: SigstoreInstance, from: &Path, to: &Path) -> Result<TrustedRoot, String> {
+/// It's verified, and only then kept in `cache`, Binstall's, which it can't
+/// roll back.
+async fn update(
+    instance: SigstoreInstance,
+    from: Box<dyn Repository>,
+    cache: Option<&Path>,
+) -> Result<TrustedRoot, String> {
     let now = jiff::Timestamp::now();
-    let mut updater = Updater::new(SigstoreGoCache(from.into()), instance.tuf_root())
-        .map_err(|err| error_chain(&err))?
-        .with_store(FileStore::new(to));
+    let mut updater = Updater::new(from, instance.tuf_root()).map_err(|err| error_chain(&err))?;
+    if let Some(cache) = cache {
+        updater = updater.with_store(FileStore::new(cache));
+    }
     updater
         .refresh(now)
         .await
@@ -183,6 +190,53 @@ async fn import(instance: SigstoreInstance, from: &Path, to: &Path) -> Result<Tr
         .map_err(|err| error_chain(&err))?;
     let json = String::from_utf8(json).map_err(|err| err.to_string())?;
     TrustedRoot::from_json(&json).map_err(|err| error_chain(&err))
+}
+
+/// The TUF repository at `url`, asked through `client`, so with its mirrors,
+/// rate limit and retries.
+struct HttpRepository {
+    client: remote::Client,
+    url: Url,
+}
+
+impl HttpRepository {
+    /// The file at `path`, if there is one, of at most `max_length` bytes.
+    async fn get(&self, path: &str, max_length: u64) -> Result<Option<Vec<u8>>, Exn> {
+        let url = self.url.join(path)?;
+        let response = self.client.get(url).send(false).await?;
+        // Object stores, which Sigstore repositories are commonly hosted on,
+        // answer 403 for a missing file.
+        if [StatusCode::NOT_FOUND, StatusCode::FORBIDDEN].contains(&response.status()) {
+            return Ok(None);
+        }
+        let mut response = response.error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if (bytes.len() + chunk.len()) as u64 > max_length {
+                bail!(message!("{path} is longer than {max_length} bytes"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn fetch<'a>(&'a self, path: String, max_length: u64) -> FetchFuture<'a> {
+        Box::pin(async move {
+            self.get(&path, max_length)
+                .await
+                .map_err(|err| sigstore_tuf::Error::transport(err.display_chain().to_string()))
+        })
+    }
+}
+
+impl Repository for HttpRepository {
+    fn fetch_metadata<'a>(&'a self, name: &'a str, max_length: u64) -> FetchFuture<'a> {
+        self.fetch(name.into(), max_length)
+    }
+
+    fn fetch_target<'a>(&'a self, path: &'a str, max_length: u64) -> FetchFuture<'a> {
+        self.fetch(format!("targets/{path}"), max_length)
+    }
 }
 
 /// A TUF cache of sigstore-go, read as the TUF repository it was updated
@@ -303,6 +357,10 @@ pub(super) fn sha256(digest: digest::Digest) -> Sha256Hash {
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU16, NonZeroU64};
+
+    use binstalk_downloader::test_server::{TestServer, empty_response};
+
     use super::*;
 
     fn cache(files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -317,6 +375,47 @@ mod tests {
 
     async fn fetch(cache: &SigstoreGoCache, name: &str) -> Option<Vec<u8>> {
         cache.fetch_metadata(name, 1024).await.unwrap()
+    }
+
+    /// Only a missing file, for which object stores answer 403, is `None`.
+    #[tokio::test]
+    async fn http_repository() {
+        let server = TestServer::bind().await;
+        let repository = HttpRepository {
+            client: remote::Client::new(
+                "test",
+                None,
+                true,
+                Default::default(),
+                NonZeroU16::MIN,
+                NonZeroU64::MAX,
+                [],
+            )
+            .unwrap(),
+            url: server.url("/"),
+        };
+        let found = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
+        let served = server.serve([
+            found.clone(),
+            found.clone(),
+            found,
+            empty_response("404 Not Found"),
+            empty_response("403 Forbidden"),
+            empty_response("410 Gone"),
+        ]);
+
+        let metadata = |max_length| repository.fetch_metadata("2.root.json", max_length);
+        assert_eq!(metadata(2).await.unwrap().unwrap(), b"{}");
+        assert!(metadata(1).await.is_err());
+        let target = repository.fetch_target("trusted_root.json", 2).await;
+        assert_eq!(target.unwrap().unwrap(), b"{}");
+        assert_eq!(metadata(2).await.unwrap(), None);
+        assert_eq!(metadata(2).await.unwrap(), None);
+        assert!(metadata(2).await.is_err());
+
+        let requests = served.requests().await;
+        assert!(requests[0].starts_with("GET /2.root.json "));
+        assert!(requests[2].starts_with("GET /targets/trusted_root.json "));
     }
 
     /// sigstore-tuf asks for the names in a TUF repository, which a
@@ -386,7 +485,8 @@ mod tests {
         let before = files(from.path());
 
         let instance = SigstoreInstance::PublicGood;
-        assert!(import(instance, from.path(), to.path()).await.is_err());
+        let from_cache = Box::new(SigstoreGoCache(from.path().into()));
+        assert!(update(instance, from_cache, Some(to.path())).await.is_err());
         assert_eq!(files(from.path()), before);
         for name in ["timestamp.json", "snapshot.json", "targets.json", "targets"] {
             assert!(!to.path().join(name).exists());

@@ -19,7 +19,7 @@ create a GitHub release with the release notes below
 Upon merging, this will create the tag `<%= crate.name %>-v<%= version.actual %>`
 <% } %>, and CI will publish to crates.io on merge of this PR.
 
-**To trigger builds initially, close and then immediately re-open this PR once.**
+**To start CI, press "Approve workflows to run" on this PR.**
 <% if (crate.name == "cargo-binstall") { %>
 **Before merging, run `ci.yml` manually on this branch: the merge queue skips the e2e tests on macOS.**
 <% } %>

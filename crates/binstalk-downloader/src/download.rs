@@ -12,7 +12,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, TryFutureExt, future::Either, stream::FusedStream};
 use thiserror::Error as ThisError;
 use tokio::io::AsyncRead;
-use tracing::{Instrument, error, info_span, instrument};
+use tracing::{Instrument, error, info_span};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
 
@@ -386,20 +386,27 @@ impl Download<'_> {
     ///
     /// Of GNU sparse files, only the pax 1.0 format, which bsdtar writes, is
     /// supported.
-    #[instrument(skip(self, visitor))]
-    pub async fn and_visit(self, fmt: PkgFmt, visitor: &mut dyn ArchiveVisitor) -> Result<()> {
-        if fmt.is_single_file() {
-            bail!(message!("{fmt} is a single file, not an archive"));
-        }
-        let has_data_verifier = self.data_verifier.is_some();
-        let mut stream = self.get_stream().await?;
+    pub fn and_visit(
+        self,
+        fmt: PkgFmt,
+        visitor: &mut dyn ArchiveVisitor,
+    ) -> impl Future<Output = Result<()>> {
+        // Not `#[instrument]`: it keeps the arguments twice in the future.
+        async move {
+            if fmt.is_single_file() {
+                bail!(message!("{fmt} is a single file, not an archive"));
+            }
+            let has_data_verifier = self.data_verifier.is_some();
+            let mut stream = self.get_stream().await?;
 
-        let res = visit(&mut stream, fmt, visitor).await;
+            let res = visit(&mut stream, fmt, visitor).await;
 
-        if has_data_verifier {
-            consume_stream(&mut stream).await;
+            if has_data_verifier {
+                consume_stream(&mut stream).await;
+            }
+            res
         }
-        res
+        .instrument(info_span!("and_visit", ?fmt))
     }
 
     /// Download a file from the provided URL and extract it to `fs`, such
@@ -413,18 +420,25 @@ impl Download<'_> {
     /// # Panics
     ///
     /// With an [`ExtractDir`], if the tokio runtime is a current-thread one.
-    #[instrument(skip(self, fs))]
-    pub async fn and_extract<F: ExtractFs>(self, fmt: PkgFmt, mut fs: F) -> Result<F> {
-        let has_data_verifier = self.data_verifier.is_some();
-        let mut stream = self.get_stream().await?;
+    pub fn and_extract<F: ExtractFs>(
+        self,
+        fmt: PkgFmt,
+        mut fs: F,
+    ) -> impl Future<Output = Result<F>> {
+        // Not `#[instrument]`: it keeps the arguments twice in the future.
+        async move {
+            let has_data_verifier = self.data_verifier.is_some();
+            let mut stream = self.get_stream().await?;
 
-        let res = extract(&mut stream, &mut fs, fmt).await;
+            let res = extract(&mut stream, &mut fs, fmt).await;
 
-        if has_data_verifier {
-            consume_stream(&mut stream).await;
+            if has_data_verifier {
+                consume_stream(&mut stream).await;
+            }
+            res?;
+            Ok(fs)
         }
-        res?;
-        Ok(fs)
+        .instrument(info_span!("and_extract", ?fmt))
     }
 
     pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
