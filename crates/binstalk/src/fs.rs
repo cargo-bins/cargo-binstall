@@ -28,6 +28,7 @@ pub struct NativeFs(CancellationToken);
 impl NativeFs {
     /// Once the guard is dropped, every operation of this and its clones fails, also
     /// one that is waiting for another process.
+    #[must_use = "it is cancelled at once if the guard is dropped"]
     pub fn cancel_on_drop(&self) -> DropGuard {
         self.0.clone().drop_guard()
     }
@@ -203,8 +204,15 @@ impl TempPath for NativeTempPath {
     }
 
     fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()> {
-        self.fs.run(|| Ok(()))?;
-        Ok(self.path.persist_noclobber(to)?)
+        let Self { fs, path } = *self;
+        let mut path = Some(path);
+        fs.run(|| {
+            let to_persist = path.take().expect("put back if it fails");
+            to_persist.persist_noclobber(to).map_err(|err| {
+                path = Some(err.path);
+                err.error
+            })
+        })
     }
 }
 
@@ -277,6 +285,12 @@ mod tests {
         let [removed, mut kept, persisted, failed] =
             [(); 4].map(|()| fs.create_temp_file(dir.path()).unwrap());
         let kept_path = kept.path().to_owned();
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&kept.file.metadata().unwrap().permissions())
+                & 0o777,
+            0o600
+        );
         let to = dir.path().join("persisted");
 
         kept.path.keep();
