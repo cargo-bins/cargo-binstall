@@ -178,7 +178,7 @@ pub fn install_crates(
         client_builder = client_builder.max_retries(retry);
     }
 
-    // As in Cargo. A value it doesn't accept is left to Cargo to report.
+    // As in Cargo, which reports an invalid value of the variable itself.
     let jobs = non_empty_env("CARGO_BUILD_JOBS")
         .map(|jobs| jobs.parse().unwrap_or(0))
         .or(cargo_config.build.as_ref().and_then(|build| build.jobs))

@@ -96,12 +96,17 @@ impl LazyJobserverClient {
         // Not `spawn_blocking`: the runtime would wait for it on shutdown, e.g.
         // on Ctrl-C. Once `rx` is gone sending fails, which drops the token and
         // so gives it back.
-        thread::spawn({
-            let client = client.clone();
-            move || drop(tx.send(client.acquire()))
-        });
+        thread::Builder::new()
+            .spawn({
+                let client = client.clone();
+                move || drop(tx.send(client.acquire()))
+            })
+            .or_raise_io()?;
 
         tokio::select! {
+            // Never leave the implicit token idle if both are free.
+            biased;
+
             permit = self.implicit_token.acquire() => {
                 permit.expect("the semaphore is never closed").forget();
             }
@@ -187,8 +192,10 @@ mod tests {
             let third = jobserver.acquire().await.unwrap();
 
             drop(first);
+            assert_eq!(client.available().unwrap(), 1);
             let from_first = client.acquire().unwrap();
             drop(second);
+            assert_eq!(client.available().unwrap(), 1);
             let from_second = client.acquire().unwrap();
 
             // Only the implicit token is left.
@@ -209,5 +216,30 @@ mod tests {
             drop(tokens);
             check_limit(jobserver, 2).await;
         });
+    }
+
+    /// Not an acquired token instead, or the implicit one would be left idle.
+    #[test]
+    fn free_implicit_token_is_preferred() {
+        for _ in 0..20 {
+            let client = Client::new(1).unwrap();
+            let jobserver = jobserver(Some(client.clone()), 0);
+            block_on(async {
+                let first = jobserver.acquire().await.unwrap();
+                let used_by_first = client.acquire().unwrap();
+                let mut next = pin!(jobserver.acquire());
+                timeout(Duration::from_millis(5), &mut next)
+                    .await
+                    .unwrap_err();
+
+                // Both tokens are free before `next` is polled again.
+                drop(used_by_first);
+                thread::sleep(Duration::from_millis(5));
+                drop(first);
+
+                let _next = next.await.unwrap();
+                assert!(jobserver.acquired_tokens.lock().unwrap().is_empty());
+            });
+        }
     }
 }
