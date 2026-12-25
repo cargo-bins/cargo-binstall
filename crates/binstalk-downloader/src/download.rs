@@ -42,6 +42,9 @@ mod test_utils;
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
 
+#[cfg(test)]
+mod extract_spec;
+
 mod resumable;
 use resumable::resumable_stream;
 
