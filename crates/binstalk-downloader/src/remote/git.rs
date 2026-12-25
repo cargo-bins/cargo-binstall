@@ -5,8 +5,9 @@ use binstalk_types::{
     errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn},
 };
 use compact_str::{CompactString, ToCompactString};
+use percent_encoding::percent_decode_str;
 use simple_git::{
-    GitCancellationToken, GitError, GitReference as Borrowed, HttpClient, HttpResponse,
+    GitCancellationToken, GitError, GitReference as Borrowed, GitUrl, HttpClient, HttpResponse,
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
 
@@ -54,11 +55,7 @@ impl Client {
         let inner = || {
             self.git_builder()
                 .cancellation_token(cancellation_token)
-                .shallow_clone_reference(
-                    url.as_str().parse()?,
-                    dir.path(),
-                    reference.as_borrowed(),
-                )?
+                .shallow_clone_reference(git_url(url)?, dir.path(), reference.as_borrowed())?
                 .get_head_commit_hash()
                 .map(|hash| hash.to_compact_string())
         };
@@ -85,8 +82,7 @@ impl Client {
                 builder.open(path)?
             };
             let shallow = init || repo.is_shallow()?;
-            let fetched =
-                repo.fetch_head(url.as_str().parse()?, shallow, Some(cancellation_token))?;
+            let fetched = repo.fetch_head(git_url(url)?, shallow, Some(cancellation_token))?;
             Ok((GitRepository(repo), fetched))
         };
         inner().map_err(from_git)
@@ -102,6 +98,17 @@ impl Client {
 
     fn git_builder(&self) -> RepositoryBuilder {
         Repository::builder().http_client(self.0.clone())
+    }
+}
+
+/// Git takes the path of a `file://` url as it is, while [`Url`] percent-encodes
+/// it, e.g. a space.
+fn git_url(url: &Url) -> Result<GitUrl, GitError> {
+    let url = url.as_str();
+    if url.starts_with("file:") {
+        percent_decode_str(url).decode_utf8_lossy().parse()
+    } else {
+        url.parse()
     }
 }
 
@@ -188,6 +195,14 @@ mod tests {
     use binstalk_types::errors::FrameExt;
 
     use super::*;
+
+    #[test]
+    fn decodes_the_path_of_a_file_url() {
+        for path in ["/my repo", "/\u{fc}", "/a#b", "/100%x"] {
+            let url = Url::parse(&format!("file://{path}")).unwrap();
+            assert_eq!(git_url(&url).unwrap().to_string(), format!("file://{path}"));
+        }
+    }
 
     #[test]
     fn keeps_the_errors_of_git() {
