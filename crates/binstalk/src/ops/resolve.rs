@@ -28,6 +28,8 @@ use crate::{
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
 };
+#[cfg(feature = "git")]
+use crate::{helpers::remote::GitCancellationToken, ops::GitReference};
 
 mod crate_name;
 #[doc(inline)]
@@ -376,25 +378,17 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                use crate::helpers::git::GitCancellationToken;
-
                 let cancellation_token = GitCancellationToken::default();
                 // Cancel git operation if the future is cancelled (dropped).
-                let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+                let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
 
                 let (ret, commit_hash) = spawn_blocking({
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
                     move || {
-                        let dir = binstalk_types::TempDir::new().or_raise_io()?;
-                        let commit_hash = client
-                            .git_shallow_clone(
-                                &git_url,
-                                dir.as_ref(),
-                                reference.as_borrowed(),
-                                cancellation_token,
-                            )
+                        let (dir, commit_hash) = client
+                            .git_shallow_clone(&git_url, &reference, cancellation_token)
                             .or_raise_err(Exit::Git)?;
 
                         Ok((
@@ -406,14 +400,11 @@ impl PackageInfo {
                 })
                 .await?;
 
-                // Git operation done, disarm it
-                cancel_on_drop.disarm();
-
                 (
                     ret,
                     CrateSource::new(
                         SourceType::Git,
-                        git_source_url(git_url.clone(), reference.as_borrowed(), commit_hash),
+                        git_source_url(git_url.clone(), reference, commit_hash),
                     ),
                     None,
                 )
@@ -590,16 +581,14 @@ fn path_source_url(manifest_path: &Path) -> Result<Url> {
 #[cfg(feature = "git")]
 fn git_source_url(
     mut url: Url,
-    reference: crate::helpers::git::GitReference<'_>,
+    reference: &GitReference,
     commit_hash: impl std::fmt::Display,
 ) -> Url {
-    use crate::helpers::git::GitReference::*;
-
     let query = match reference {
-        Branch(branch) => Some(("branch", branch)),
-        Tag(tag) => Some(("tag", tag)),
-        Rev(rev) => Some(("rev", rev)),
-        _ => None,
+        GitReference::DefaultBranch => None,
+        GitReference::Branch(branch) => Some(("branch", branch)),
+        GitReference::Tag(tag) => Some(("tag", tag)),
+        GitReference::Rev(rev) => Some(("rev", rev)),
     };
     if let Some((key, value)) = query {
         url.query_pairs_mut().append_pair(key, value);
@@ -661,7 +650,6 @@ mod path_source_tests {
 #[cfg(all(test, feature = "git"))]
 mod tests {
     use super::*;
-    use crate::helpers::git::GitReference;
 
     #[test]
     fn git_source_url_matches_cargo() {
@@ -672,13 +660,16 @@ mod tests {
 
         for (reference, expected) in [
             (GitReference::DefaultBranch, ""),
-            (GitReference::Branch("main"), "?branch=main"),
-            (GitReference::Tag("v1.0.0"), "?tag=v1.0.0"),
-            (GitReference::Rev("abc123"), "?rev=abc123"),
-            (GitReference::Branch("a b/c&d"), "?branch=a+b%2Fc%26d"),
+            (GitReference::Branch("main".into()), "?branch=main"),
+            (GitReference::Tag("v1.0.0".into()), "?tag=v1.0.0"),
+            (GitReference::Rev("abc123".into()), "?rev=abc123"),
+            (
+                GitReference::Branch("a b/c&d".into()),
+                "?branch=a+b%2Fc%26d",
+            ),
         ] {
             assert_eq!(
-                git_source_url(url.clone(), reference, commit).as_str(),
+                git_source_url(url.clone(), &reference, commit).as_str(),
                 format!("https://github.com/cargo-bins/cargo-binstall{expected}#{commit}"),
                 "{reference:?}"
             );

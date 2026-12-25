@@ -1,37 +1,66 @@
 use std::path::Path;
 
-use binstalk_types::errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn};
+use binstalk_types::{
+    TempDir,
+    errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn},
+};
 use compact_str::{CompactString, ToCompactString};
 use percent_encoding::percent_decode_str;
 use simple_git::{
-    GitCancellationToken, GitError, GitReference, GitUrl, HttpClient, HttpResponse,
+    GitCancellationToken, GitError, GitReference as Borrowed, GitUrl, HttpClient, HttpResponse,
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
 
 use super::{Client, Inner, StatusCode, Url, header::HeaderMap, parse_url};
 use crate::utils::stream_reader;
 
+/// Which commit to check out: the owned version of [`simple_git::GitReference`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GitReference {
+    /// The commit the remote `HEAD` points to.
+    #[default]
+    DefaultBranch,
+    /// `--branch`
+    Branch(CompactString),
+    /// `--tag`
+    Tag(CompactString),
+    /// `--rev`
+    Rev(CompactString),
+}
+
+impl GitReference {
+    fn as_borrowed(&self) -> Borrowed<'_> {
+        match self {
+            Self::DefaultBranch => Borrowed::DefaultBranch,
+            Self::Branch(branch) => Borrowed::Branch(branch),
+            Self::Tag(tag) => Borrowed::Tag(tag),
+            Self::Rev(rev) => Borrowed::Rev(rev),
+        }
+    }
+}
+
 /// The operations of git we use, all of them block. Their requests are sent by
 /// this client.
 impl Client {
-    /// Clone only the commit of `reference` and check it out in `path`.
+    /// Clone only the commit of `reference` and check it out in a new directory.
     ///
-    /// Returns its hash.
+    /// Also returns its hash.
     pub fn git_shallow_clone(
         &self,
         url: &Url,
-        path: &Path,
-        reference: GitReference<'_>,
+        reference: &GitReference,
         cancellation_token: GitCancellationToken,
-    ) -> Result<CompactString> {
+    ) -> Result<(TempDir, CompactString)> {
+        let dir = TempDir::new()?;
         let inner = || {
             self.git_builder()
                 .cancellation_token(cancellation_token)
-                .shallow_clone_reference(git_url(url)?, path, reference)?
+                .shallow_clone_reference(git_url(url)?, dir.path(), reference.as_borrowed())?
                 .get_head_commit_hash()
                 .map(|hash| hash.to_compact_string())
         };
-        inner().map_err(from_git)
+        let hash = inner().map_err(from_git)?;
+        Ok((dir, hash))
     }
 
     /// Fetch the `HEAD` of `url` as [`GitRepository::FETCHED_HEAD`] into the clone
@@ -163,7 +192,7 @@ mod tests {
         num::{NonZeroU16, NonZeroU64},
     };
 
-    use binstalk_types::{TempDir, errors::FrameExt};
+    use binstalk_types::errors::FrameExt;
 
     use super::*;
 

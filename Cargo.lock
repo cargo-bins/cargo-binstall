@@ -375,7 +375,6 @@ dependencies = [
  "normalize-path",
  "once_cell",
  "semver",
- "simple-git",
  "strum",
  "strum_macros",
  "thiserror 2.0.21",
