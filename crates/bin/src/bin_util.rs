@@ -73,11 +73,11 @@ pub fn run_tokio_main(
     let _guard = rt.enter();
 
     let fs = NativeFs::default();
-    let res = match f(Arc::new(fs.clone())) {
-        Ok(Some(handle)) => rt.block_on(cancel_on_user_sig_term(handle)).flatten(),
-        res => res.map(drop),
-    };
-    // The runtime waits for its blocking tasks.
-    fs.cancel();
-    res
+    // Dropped before the runtime, which waits for its blocking tasks.
+    let _cancel = fs.cancel_on_drop();
+
+    match f(Arc::new(fs))? {
+        Some(handle) => rt.block_on(cancel_on_user_sig_term(handle)).flatten(),
+        None => Ok(()),
+    }
 }
