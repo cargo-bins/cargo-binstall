@@ -11,8 +11,8 @@ use std::{
 use binstalk_downloader::remote::{Client, GitCancellationToken, GitRepository, parse_url};
 use binstalk_types::{
     TempDir,
-    errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
-    fs::{FileLock, Fs, Lock, is_cancelled},
+    errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
+    fs::{FileLock, Fs, Lock},
     redact_url,
 };
 use compact_str::{CompactString, ToCompactString};

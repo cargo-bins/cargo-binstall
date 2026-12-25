@@ -94,7 +94,7 @@ impl Fs for NativeFs {
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use binstalk_types::{TempDir, fs::is_cancelled};
+    use binstalk_types::{TempDir, errors::is_cancelled};
 
     use super::*;
 
