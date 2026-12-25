@@ -10,7 +10,7 @@ impl HttpClient for Client {
     fn send(
         &self,
         url: String,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         body: Option<Vec<u8>>,
     ) -> HttpResponseFuture<'_> {
         Box::pin(async move {
@@ -20,9 +20,11 @@ impl HttpClient for Client {
                 None => self.get(url),
             };
             builder.use_mirrors = false;
-            for (name, value) in &headers {
-                builder = builder.sensitive_header(name, value.clone());
-            }
+            // A header may have a token, e.g. of git's `http.extraHeader`.
+            headers
+                .values_mut()
+                .for_each(|value| value.set_sensitive(true));
+            builder.inner = builder.inner.headers(headers);
             let response = builder.send(false).await.map_err(IntoIo::into_io)?;
 
             let url = response.url().to_string();
