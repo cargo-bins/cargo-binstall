@@ -28,7 +28,8 @@ const BUFFER_SIZE: usize = 4096 * 5;
 pub(crate) const BINSTALL_CRATES_V1: &str = "binstall/crates-v1.json";
 
 /// Append to the manifest in the cargo root.
-pub fn append<Iter, T>(cargo_root: &dyn WriteDir, iter: Iter) -> Result<()>
+#[cfg(test)]
+pub(crate) fn append<Iter, T>(cargo_root: &dyn WriteDir, iter: Iter) -> Result<()>
 where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
