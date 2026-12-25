@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // Standalone, so it has no `Fs`.
+
 use std::{
     ffi::OsStr,
     fs, io,

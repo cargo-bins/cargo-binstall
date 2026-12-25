@@ -68,6 +68,7 @@
 //! );
 //! # }
 //! ```
+#![allow(clippy::disallowed_methods)] // Standalone, so it has no `Fs`.
 
 mod detect;
 pub use detect::detect_targets;

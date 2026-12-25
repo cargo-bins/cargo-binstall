@@ -1,4 +1,5 @@
 //! The implementation of [`Fs`].
+#![expect(clippy::disallowed_methods, reason = "implements `Fs`")]
 
 use std::{
     ffi::OsStr,

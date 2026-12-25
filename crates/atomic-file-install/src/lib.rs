@@ -2,6 +2,7 @@
 //! can be either noclobber (fail if destination already exists) or
 //! replacing it atomically if it exists, except for a running destination
 //! on Windows, as [`atomic_install`] says.
+#![allow(clippy::disallowed_methods)] // Standalone, so it has no `Fs`.
 
 use std::{fs, io, path::Path};
 

@@ -174,6 +174,10 @@ fn open_local(remote: &Remote) -> Option<GitRepository> {
 }
 
 /// WARNING: This is a blocking operation.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "has no `Fs` without a cargo home"
+)]
 fn clone_to_tempdir(
     remote: &Remote,
     cargo_home: Option<&CargoHome>,
