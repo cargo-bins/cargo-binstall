@@ -390,13 +390,11 @@ impl PackageInfo {
                     let name = name.clone();
                     move || {
                         let dir = binstalk_types::TempDir::new().or_raise_io()?;
-                        let repo = GitRepository::shallow_clone_reference(
-                            git_url,
-                            dir.as_ref(),
-                            reference.as_borrowed(),
-                            Some(cancellation_token),
-                        )
-                        .or_raise_err(Exit::Git)?;
+                        let repo = GitRepository::builder()
+                            .http_client(Arc::new(client))
+                            .cancellation_token(cancellation_token)
+                            .shallow_clone_reference(git_url, dir.as_ref(), reference.as_borrowed())
+                            .or_raise_err(Exit::Git)?;
 
                         Ok((
                             load_manifest_from_workspace(dir.as_ref(), &name)

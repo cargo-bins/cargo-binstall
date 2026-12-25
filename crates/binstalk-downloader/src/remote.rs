@@ -37,6 +37,9 @@ pub use dns_resolver::{DnsResolver, HickoryDnsError, is_hickory_dns_error};
 mod client_builder;
 pub use client_builder::ClientBuilder;
 
+#[cfg(feature = "git")]
+mod git_client;
+
 mod mirror;
 use mirror::Mirrors;
 pub use mirror::{Mirror, MirrorError};
@@ -481,16 +484,18 @@ impl Client {
     }
 
     /// * `request` - `Request::try_clone` must always return `Some`.
+    /// * `use_mirrors` - `false` for what a [`Mirror`] can't be expected to answer.
     fn send_request<'a>(
         &'a self,
         request: &'a Request,
+        use_mirrors: bool,
         error_for_status: bool,
     ) -> impl Future<Output = Result<Response>> + 'a {
         debug!("Downloading from: '{}'", request.url());
 
         self.0
             .mirrors
-            .send(request, |to_send| {
+            .send(request, use_mirrors, |to_send| {
                 self.send_request_inner(to_send)
                     .map_err(|err| err.raise_http(request.method(), request.url()))
             })
@@ -513,7 +518,7 @@ impl Client {
         get_after_404: bool,
     ) -> Result<Response> {
         let mut request = Request::new(Method::HEAD, url);
-        let res = self.send_request(&request, error_for_status).await;
+        let res = self.send_request(&request, true, error_for_status).await;
 
         let is_retryable = |status| match status {
             StatusCode::NOT_FOUND => get_after_404,
@@ -535,7 +540,7 @@ impl Client {
 
         info!("HEAD on {} is not allowed, fallback to GET", request.url());
         *request.method_mut() = Method::GET;
-        self.send_request(&request, error_for_status).await
+        self.send_request(&request, true, error_for_status).await
     }
 
     /// Check if remote exists using `Method::GET`.
@@ -590,6 +595,7 @@ impl Client {
         RequestBuilder {
             client: self.clone(),
             inner: self.0.client.request(method, url),
+            use_mirrors: true,
         }
     }
 
