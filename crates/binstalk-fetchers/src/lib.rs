@@ -13,7 +13,7 @@ use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
     errors::{Exn, FrameExt, Result},
-    message, redact_url,
+    message,
 };
 use futures_util::{TryFutureExt, future::BoxFuture};
 use thiserror::Error as ThisError;
@@ -355,10 +355,7 @@ impl Data {
                     }))
             })
             .map_ok(Option::as_ref)
-            .instrument(info_span!(
-                "get_repo_info",
-                repo = self.repo.as_deref().map(|repo| display(redact_url(repo)))
-            ))
+            .instrument(info_span!("get_repo_info", name = %self.name))
     }
 }
 
