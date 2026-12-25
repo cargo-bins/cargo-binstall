@@ -18,6 +18,7 @@ use binstalk_types::{
     fs::{FileLock, Fs, Lock, NamedTempFile, TempPath},
 };
 use futures_executor::block_on;
+use tempfile::PathPersistError;
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::info;
@@ -73,6 +74,12 @@ fn cancelled() -> io::Error {
 impl Fs for NativeFs {
     fn open(&self, path: &Path) -> io::Result<File> {
         self.run(|| File::open(path))
+    }
+
+    fn open_or_create(&self, path: &Path) -> io::Result<File> {
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        self.run(|| options.open(path))
     }
 
     fn lock(&self, path: &Path, lock: Lock) -> io::Result<FileLock> {
@@ -204,12 +211,23 @@ impl TempPath for NativeTempPath {
         self.path.disable_cleanup(true);
     }
 
+    fn persist(self: Box<Self>, to: &Path) -> io::Result<()> {
+        self.persist_with(|path| path.persist(to))
+    }
+
     fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()> {
-        let Self { fs, path } = *self;
-        let mut path = Some(path);
-        fs.run(|| {
-            let to_persist = path.take().expect("put back if it fails");
-            to_persist.persist_noclobber(to).map_err(|err| {
+        self.persist_with(|path| path.persist_noclobber(to))
+    }
+}
+
+impl NativeTempPath {
+    fn persist_with(
+        self,
+        persist: impl Fn(tempfile::TempPath) -> Result<(), PathPersistError>,
+    ) -> io::Result<()> {
+        let mut path = Some(self.path);
+        self.fs.run(|| {
+            persist(path.take().expect("put back if it fails")).map_err(|err| {
                 path = Some(err.path);
                 err.error
             })
@@ -219,7 +237,7 @@ impl TempPath for NativeTempPath {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::{io::Write, sync::mpsc, time::Duration};
 
     use super::*;
 
@@ -283,8 +301,8 @@ mod tests {
     fn temp_file_is_removed_unless_kept_or_persisted() {
         let dir = TempDir::new().unwrap();
         let fs = NativeFs::default();
-        let [removed, mut kept, persisted, failed] =
-            [(); 4].map(|()| fs.create_temp_file(dir.path()).unwrap());
+        let [removed, mut kept, persisted, failed, mut replacing] =
+            [(); 5].map(|()| fs.create_temp_file(dir.path()).unwrap());
         let kept_path = kept.path().to_owned();
         #[cfg(unix)]
         assert_eq!(
@@ -298,6 +316,9 @@ mod tests {
         drop(kept);
         persisted.path.persist_noclobber(&to).unwrap();
         failed.path.persist_noclobber(&to).unwrap_err();
+        replacing.file.write_all(b"new").unwrap();
+        replacing.path.persist(&to).unwrap();
+        assert_eq!(fs.read(&to).unwrap(), b"new");
         fs.0.cancel();
         drop(removed);
 
@@ -309,6 +330,27 @@ mod tests {
         let mut expected = [kept_path, to];
         expected.sort();
         assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn opens_only_if_exists_or_creates() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("file");
+        let fs = NativeFs::default();
+
+        assert!(fs.open_if_exists(&path).unwrap().is_none());
+        assert!(fs.lock_if_exists(&path).unwrap().is_none());
+        fs.create_if_not_exist(&path)
+            .unwrap()
+            .write_all(b"content")
+            .unwrap();
+        // Neither empties it.
+        fs.create_if_not_exist(&path).unwrap();
+        fs.lock_if_not_exist(&path).unwrap();
+        assert_eq!(fs.read(&path).unwrap(), b"content");
+
+        let _locked = fs.lock_if_exists(&path).unwrap().unwrap();
+        fs.open_if_exists(&path).unwrap().unwrap();
     }
 
     #[test]

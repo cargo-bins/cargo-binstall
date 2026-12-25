@@ -31,13 +31,10 @@ pkg-fmt = "zip"
 [package.metadata.binstall.overrides.universal2-apple-darwin]
 pkg-fmt = "zip"
 
-# The smaller RELR build needs glibc 2.36 (GLIBC_ABI_DT_RELR). Binstall 1.31
-# and newer refuse a binary the host's glibc can't run and fall back to the
-# musl package, so only they take it; older versions never match this and
-# keep the glibc 2.17 build. Keep the version at the first release that
-# checks for GLIBC_ABI_DT_RELR. Binstall gives armv7-unknown-linux-gnueabihf
-# target_env "gnueabihf", not "gnu" like rustc.
-[package.metadata.binstall.overrides.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "gnueabihf"), binstall_version_at_least = "1.31"))']
+# The smaller RELR build needs glibc 2.36 (GLIBC_ABI_DT_RELR). Binstall 1.32
+# and newer ask the host's glibc before picking a package, so hosts with an
+# older glibc, and Binstall before 1.32, get the glibc 2.17 build.
+[package.metadata.binstall.overrides.'cfg(binstall_host_glibc_has = "ABI_DT_RELR")']
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36.{ archive-format }"
 
 [dependencies]
@@ -56,6 +53,7 @@ leon = "3.0.0"
 log = { version = "0.4.22", features = ["std"] }
 miette = "7.0.0"
 mimalloc = { version = "0.1.39", default-features = false, optional = true, features = ["v3", "override"] }
+percent-encoding = "2.3.2"
 ref-cast = "1.0.0"
 semver = "1.0.28"
 serde_json = "1.0.149"

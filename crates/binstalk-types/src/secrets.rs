@@ -126,6 +126,13 @@ impl<S: AsRef<str>> fmt::Display for RedactUrl<S> {
     }
 }
 
+/// Quoted like a string.
+impl<S: AsRef<str>> fmt::Debug for RedactUrl<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
 /// Where the user name and password are in `url`.
 ///
 /// After a valid `scheme://`, they end at the last `@` before the authority
@@ -206,6 +213,7 @@ mod test {
             ),
         ] {
             assert_eq!(redact_url(url).to_string(), expected);
+            assert_eq!(format!("{:?}", redact_url(url)), format!("{expected:?}"));
         }
 
         // Nothing to redact.

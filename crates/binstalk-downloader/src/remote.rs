@@ -18,6 +18,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue, RETRY_AFTER},
 };
 use thiserror::Error as ThisError;
+use tokio::time::sleep;
 use tracing::{debug, info, instrument};
 
 pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
@@ -74,6 +75,9 @@ pub use request_builder::JsonError;
 pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long a request waits before its third and further retries. Not longer:
+/// binstall gives up on a package after 15s by default, retries included.
+const BACKOFF: Duration = Duration::from_secs(1);
 #[allow(dead_code)]
 const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
 
@@ -491,6 +495,15 @@ impl Inner {
                 }
                 _ => (),
             }
+
+            // The delay of the host is enough for the first two retries, the
+            // default. When asked for more, back off: the server needs longer
+            // to recover. Only this request does, since others to the host
+            // may well succeed.
+            if count > 2 {
+                info!("Failed {count} times, will wait for {BACKOFF:#?} and retry");
+                sleep(BACKOFF).await;
+            }
         }
     }
 
@@ -724,6 +737,8 @@ fn parse_header_ratelimit_reset_with_current_time(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::time::Instant;
 
     use binstalk_types::SecretString;
 
@@ -1093,8 +1108,10 @@ mod tests {
             )
             .unwrap();
 
+            let start = Instant::now();
             let err = client.get(url).send(true).await.unwrap_err();
             assert_eq!(err.http_status(), Some(StatusCode::BAD_GATEWAY));
+            assert!(start.elapsed() >= BACKOFF * max_retries.saturating_sub(2));
             assert_eq!(server.requests().await.len(), requests);
         }
     }

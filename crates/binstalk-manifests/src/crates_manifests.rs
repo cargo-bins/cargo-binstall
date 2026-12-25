@@ -58,7 +58,7 @@ impl InstalledCrates {
         // Locked first, and until `.crates.toml` is read, as
         // `Manifests::open_exclusive` does, so that both are from before or
         // after an install, except the first one, which creates them.
-        let mut binstall_file = fs.open_if_exists(&cargo_root.join(BINSTALL_CRATES_V1))?;
+        let mut binstall_file = fs.lock_if_exists(&cargo_root.join(BINSTALL_CRATES_V1))?;
         let binstall = binstall_file
             .as_mut()
             .map(read_records)
@@ -67,7 +67,7 @@ impl InstalledCrates {
             .unwrap_or_default();
 
         let (_, details) = fs
-            .open_if_exists(&cargo_root.join(CARGO_CRATES_V1))?
+            .lock_if_exists(&cargo_root.join(CARGO_CRATES_V1))?
             .map_or_else(|| Ok(CratesToml::default()), CratesToml::load_from_reader)
             .and_then(CratesToml::collect_into_crates_details)
             .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
@@ -141,7 +141,7 @@ impl Manifests {
             .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
 
         // Read cargo_install_v1_metadata
-        let mut cargo_crates_v1 = fs.create_if_not_exist(&cargo_roots.join(CARGO_CRATES_V1))?;
+        let mut cargo_crates_v1 = fs.lock_if_not_exist(&cargo_roots.join(CARGO_CRATES_V1))?;
 
         let installed_crates = CratesToml::load_from_reader(&mut cargo_crates_v1)
             .and_then(CratesToml::collect_into_crates_versions)
@@ -153,7 +153,7 @@ impl Manifests {
         // locks in the same order so neither can deadlock the other.
         let manifest_path = cargo_roots.join(".crates2.json");
 
-        let mut file = fs.create_if_not_exist(&manifest_path)?;
+        let mut file = fs.lock_if_not_exist(&manifest_path)?;
 
         let cargo_crates_v2 = match CratesV2::load_from_reader(&mut file) {
             Ok(v2) => Some((file, v2)),
