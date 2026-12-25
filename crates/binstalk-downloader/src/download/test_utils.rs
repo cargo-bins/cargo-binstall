@@ -7,8 +7,8 @@ use std::{
     sync::Arc,
 };
 
-use binstalk::fs::NativeFs;
-use binstalk_types::{TempDir, errors::Result, fs::Fs};
+use binstalk::fs::{NativeFs, NativeTempBins};
+use binstalk_types::{TempDir, errors::Result, fs::TempBins};
 use bytes::Bytes;
 use futures_util::{Stream, stream};
 
@@ -58,12 +58,16 @@ pub(super) fn chunked(data: Vec<u8>) -> impl Stream<Item = Result<Bytes>> + Send
     stream::iter(chunks)
 }
 
-/// A file system that extracts to `dir`, and the path of `dir`, which is there as long as
-/// the file system is, or if `keep`.
-pub(super) fn fs_in(dir: TempDir, keep: bool) -> (Arc<dyn Fs>, PathBuf) {
+/// Extracts to `dir`, and the path of `dir`, which is there as long as the [`TempBins`]
+/// is, or if `keep`.
+pub(super) fn temp_bins_in(dir: TempDir, keep: bool) -> (Arc<dyn TempBins>, PathBuf) {
     let path = dir.path().to_owned();
-    let fs = NativeFs::default().with_temp_bins_in(dir, keep);
-    (Arc::new(fs), path)
+    let temp_bins = NativeTempBins::new(NativeFs::default(), dir, keep);
+    (Arc::new(temp_bins), path)
+}
+
+pub(super) fn new_temp_bins() -> Arc<dyn TempBins> {
+    temp_bins_in(TempDir::new().unwrap(), false).0
 }
 
 /// Room in the budget for the tree of what is extracted.

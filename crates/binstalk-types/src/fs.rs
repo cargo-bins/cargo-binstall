@@ -63,10 +63,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// Create a file in `dir`, which only the user can read and write.
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
 
-    /// Create a file, as [`Self::create_temp_file`] does, for one of a package until it is
-    /// installed. Where, and whether it is kept when dropped, is up to the file system.
-    fn create_temp_bin(&self) -> io::Result<NamedTempFile>;
-
     /// Install the file `from` as `to`, both the same file if possible, or else a copy.
     /// It fails if `to` exists, unless `overwrite`.
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()>;
@@ -133,7 +129,14 @@ fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// A file made by [`Fs::create_temp_file`], removed when dropped.
+/// Where packages are extracted to. All it can do is create files to write to.
+pub trait TempBins: fmt::Debug + Send + Sync {
+    /// Create a file, as [`Fs::create_temp_file`] does, for one of a package until it is
+    /// installed. Where, and whether it is kept when dropped, is up to the implementation.
+    fn create_temp_bin(&self) -> io::Result<NamedTempFile>;
+}
+
+/// A file made by [`Fs::create_temp_file`] or [`TempBins`], removed when dropped.
 #[derive(Debug)]
 pub struct NamedTempFile {
     // Dropped first: Windows can't remove an open file.
@@ -150,6 +153,9 @@ impl NamedTempFile {
 /// The path of a [`NamedTempFile`], which is removed when this is dropped.
 pub trait TempPath: fmt::Debug + Send + Sync {
     fn path(&self) -> &Path;
+
+    /// Open the file again, only to read it.
+    fn open(&self) -> io::Result<File>;
 
     /// Leave the file there when dropped.
     fn keep(&mut self);

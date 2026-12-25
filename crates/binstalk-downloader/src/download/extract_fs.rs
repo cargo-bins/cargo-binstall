@@ -12,7 +12,7 @@ use std::{
 
 use binstalk_types::{
     errors::IntoIo,
-    fs::{Fs, NamedTempFile},
+    fs::{NamedTempFile, TempBins},
 };
 use bytes::BufMut;
 use normalize_path::NormalizePath;
@@ -82,7 +82,7 @@ pub trait ExtractFs: Send {
 /// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
 #[derive(Debug)]
 pub struct ExtractDir {
-    fs: Arc<dyn Fs>,
+    temp_bins: Arc<dyn TempBins>,
     files_written: u32,
     pub(super) max_files: NonZeroU32,
     budget: UnpackBudget,
@@ -98,12 +98,11 @@ impl ExtractDir {
     /// How many files are written at most, far more than packages have.
     pub const MAX_FILES: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
-    /// Extract to files made by [`Fs::create_temp_bin`] of `fs`, up to `limit`,
-    /// such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
+    /// Extract to files made by `temp_bins`, up to `limit`, such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
     /// of the client downloading.
-    pub fn new(fs: Arc<dyn Fs>, limit: UnpackLimit) -> Self {
+    pub fn new(temp_bins: Arc<dyn TempBins>, limit: UnpackLimit) -> Self {
         Self {
-            fs,
+            temp_bins,
             files_written: 0,
             max_files: Self::MAX_FILES,
             budget: UnpackBudget::new(limit),
@@ -221,7 +220,7 @@ impl ExtractFs for ExtractDir {
             .into_io());
         }
         let Self {
-            fs,
+            temp_bins,
             files_written,
             budget,
             buf,
@@ -253,7 +252,7 @@ impl ExtractFs for ExtractDir {
             }
             let done = block_in_place(|| {
                 if file.is_none() {
-                    let created = fs.create_temp_bin()?;
+                    let created = temp_bins.create_temp_bin()?;
                     // To tell which is which with `--no-cleanup`.
                     debug!(
                         "Extracting {} to {}",
@@ -272,7 +271,7 @@ impl ExtractFs for ExtractDir {
                 // link to it can't be run while it is (ETXTBSY).
                 let NamedTempFile { file, path } = file.take().expect("made above");
                 drop(file);
-                let file = fs.open(path.path())?;
+                let file = path.open()?;
                 io::Result::Ok(Some(NamedTempFile { file, path }))
             })?;
             filled = 0;
@@ -368,7 +367,6 @@ pub(super) mod mem {
 mod tests {
     use std::fs;
 
-    use binstalk::fs::NativeFs;
     use binstalk_types::{
         LinkKind, PackageFiles, TempDir,
         errors::{FrameExt, IntoExn},
@@ -376,21 +374,24 @@ mod tests {
 
     use super::*;
 
-    use crate::download::{UnpackLimit, test_utils::fs_in};
+    use crate::download::{
+        UnpackLimit,
+        test_utils::{new_temp_bins, temp_bins_in},
+    };
 
     fn name(path: &str) -> EntryName {
         EntryName::new(Path::new(path)).unwrap()
     }
 
     fn extract_dir() -> ExtractDir {
-        ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT)
+        ExtractDir::new(new_temp_bins(), UnpackLimit::DEFAULT)
     }
 
-    /// One that extracts to the returned path, which is there as long as the file system.
-    fn extract_dir_in_tmp() -> (ExtractDir, Arc<dyn Fs>, PathBuf) {
-        let (fs, path) = fs_in(TempDir::new().unwrap(), false);
-        let dir = ExtractDir::new(fs.clone(), UnpackLimit::DEFAULT);
-        (dir, fs, path)
+    /// One that extracts to the returned path, which is there as long as the [`TempBins`].
+    fn extract_dir_in_tmp() -> (ExtractDir, Arc<dyn TempBins>, PathBuf) {
+        let (temp_bins, path) = temp_bins_in(TempDir::new().unwrap(), false);
+        let dir = ExtractDir::new(temp_bins.clone(), UnpackLimit::DEFAULT);
+        (dir, temp_bins, path)
     }
 
     async fn write(dir: &mut ExtractDir, path: &str, data: &[u8]) -> io::Result<()> {
@@ -403,7 +404,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn only_plain_files_are_written() {
-        let (mut dir, _fs, path) = extract_dir_in_tmp();
+        let (mut dir, _temp_bins, path) = extract_dir_in_tmp();
         write(&mut dir, "a/./../b", b"x").await.unwrap();
         dir.create_dir(&name("d")).unwrap();
         dir.symlink(&name("l"), &name("b")).unwrap();
@@ -444,7 +445,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn replaced_files_are_removed() {
-        let (mut dir, _fs, path) = extract_dir_in_tmp();
+        let (mut dir, _temp_bins, path) = extract_dir_in_tmp();
 
         write(&mut dir, "f", b"1").await.unwrap();
         write(&mut dir, "f", b"2").await.unwrap();
@@ -535,7 +536,7 @@ mod tests {
             }
         }
 
-        let (mut dir, _fs, path) = extract_dir_in_tmp();
+        let (mut dir, _temp_bins, path) = extract_dir_in_tmp();
         dir.max_files = NonZeroU32::new(1).unwrap();
 
         dir.write_file(&name("x"), &mut FailingRead)
@@ -580,7 +581,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn hard_links_share_a_file_until_it_has_no_name() {
-        let (mut dir, _fs, path) = extract_dir_in_tmp();
+        let (mut dir, _temp_bins, path) = extract_dir_in_tmp();
         let stored = || fs::read_dir(&path).unwrap().count();
 
         write(&mut dir, "f", b"1").await.unwrap();
@@ -607,7 +608,7 @@ mod tests {
 
     #[test]
     fn the_tree_draws_from_the_budget() {
-        let mut dir = ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::new(600));
+        let mut dir = ExtractDir::new(new_temp_bins(), UnpackLimit::new(600));
 
         // About 256 bytes for each entry, plus its name and symlink target.
         dir.create_dir(&name("dddd")).unwrap();

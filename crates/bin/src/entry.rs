@@ -18,7 +18,7 @@ use binstalk::{
         message,
     },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
-    fs::NativeFs,
+    fs::{NativeFs, NativeTempBins},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
@@ -130,7 +130,7 @@ pub fn install_crates(
         )
         .or_raise_io()
         .or_raise_simple_msg("Creating a temporary directory failed.")?;
-    let fs: Arc<dyn Fs> = Arc::new(fs.with_temp_bins_in(temp_dir, args.no_cleanup));
+    let temp_bins = NativeTempBins::new(fs.clone(), temp_dir, args.no_cleanup);
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -299,11 +299,9 @@ pub fn install_crates(
         None => resolved_registry,
     };
 
-    let fetch_context = Arc::new(FetchContext::new(fs.clone()));
-
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
-        fs,
+        fs: Arc::new(fs),
 
         no_symlinks: args.no_symlinks,
         dry_run: args.dry_run,
@@ -375,7 +373,7 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context,
+        fetch_context: Arc::new(FetchContext::new(Arc::new(temp_bins))),
     });
 
     // Destruct args before any async function to reduce size of the future

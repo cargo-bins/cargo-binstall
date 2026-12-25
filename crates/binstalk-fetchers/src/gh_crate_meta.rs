@@ -806,7 +806,7 @@ impl GhCrateMetaFound {
         .and_extract(
             resolved.pkg_fmt,
             ExtractDir::new(
-                fetcher.data.context.fs.clone(),
+                fetcher.data.context.temp_bins.clone(),
                 fetcher.client.unpack_limit(),
             ),
         )

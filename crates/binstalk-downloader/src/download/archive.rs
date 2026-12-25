@@ -120,8 +120,6 @@ pub(super) fn path_from_bytes(bytes: &[u8]) -> Option<&Path> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::download::{
         TooManyFiles, UnpackLimit, UnpackLimitExceeded,
@@ -129,9 +127,8 @@ mod tests {
             ExtractDir,
             mem::{MemFs, Node},
         },
-        test_utils::{NAMES, chunked, compress, extract, fs_in, stored},
+        test_utils::{NAMES, chunked, compress, extract, new_temp_bins, stored, temp_bins_in},
     };
-    use binstalk::fs::NativeFs;
 
     use std::io;
 
@@ -155,8 +152,8 @@ mod tests {
         let tgz = compress(PkgFmt::Tgz, &builder.into_inner().unwrap());
 
         let root = TempDir::new().unwrap();
-        let (fs, path) = fs_in(TempDir::new_in(&root).unwrap(), true);
-        let dir = ExtractDir::new(fs, UnpackLimit::new((1 << 20) + (1 << 19)));
+        let (temp_bins, path) = temp_bins_in(TempDir::new_in(&root).unwrap(), true);
+        let dir = ExtractDir::new(temp_bins, UnpackLimit::new((1 << 20) + (1 << 19)));
         let err = extract(chunked(tgz.clone()), dir, PkgFmt::Tgz)
             .await
             .unwrap_err();
@@ -165,10 +162,7 @@ mod tests {
         let written = stored(&path);
         assert!(written <= (1 << 20) + (1 << 19), "{written}");
 
-        let dir = ExtractDir::new(
-            Arc::new(NativeFs::default()),
-            UnpackLimit::new((2 << 20) + NAMES),
-        );
+        let dir = ExtractDir::new(new_temp_bins(), UnpackLimit::new((2 << 20) + NAMES));
         let extracted = extract(chunked(tgz), dir, PkgFmt::Tgz)
             .await
             .unwrap()
@@ -244,7 +238,7 @@ mod tests {
         }
         let tgz = compress(PkgFmt::Tgz, &builder.into_inner().unwrap());
 
-        let mut dir = ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(new_temp_bins(), UnpackLimit::DEFAULT);
         dir.max_files = std::num::NonZeroU32::new(2).unwrap();
         let err = extract(chunked(tgz), dir, PkgFmt::Tgz).await.unwrap_err();
         assert!(

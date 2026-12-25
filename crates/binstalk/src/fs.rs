@@ -2,7 +2,6 @@
 #![expect(clippy::disallowed_methods, reason = "implements `Fs`")]
 
 use std::{
-    env,
     ffi::OsStr,
     fs::{self, File, Metadata, ReadDir},
     io,
@@ -17,7 +16,7 @@ use atomic_file_install::{
 };
 use binstalk_types::{
     TempDir,
-    fs::{FileLock, Fs, Lock, NamedTempFile, TempPath},
+    fs::{FileLock, Fs, Lock, NamedTempFile, TempBins, TempPath},
 };
 use futures_executor::block_on;
 use tokio::sync::oneshot;
@@ -26,42 +25,20 @@ use tracing::info;
 
 /// The file system of the OS, until it is [cancelled](Self::cancel_on_drop).
 #[derive(Clone, Debug, Default)]
-pub struct NativeFs {
-    cancelled: CancellationToken,
-    /// Where [`Fs::create_temp_bin`] creates files, or in that of the system if `None`.
-    ///
-    /// Each of the files holds on to it, so it is removed after them: Windows can't remove
-    /// a directory with open files in it.
-    temp_bins: Option<Arc<TempBins>>,
-}
-
-#[derive(Debug)]
-struct TempBins {
-    dir: TempDir,
-    keep: bool,
-}
+pub struct NativeFs(CancellationToken);
 
 impl NativeFs {
-    /// Create the files of [`Fs::create_temp_bin`] in `dir`. All are left there if `keep`.
-    pub fn with_temp_bins_in(mut self, mut dir: TempDir, keep: bool) -> Self {
-        if keep {
-            dir.keep();
-        }
-        self.temp_bins = Some(Arc::new(TempBins { dir, keep }));
-        self
-    }
-
     /// Once the guard is dropped, every operation of this and its clones fails, also
     /// one that is waiting for another process.
     #[must_use = "it is cancelled at once if the guard is dropped"]
     pub fn cancel_on_drop(&self) -> DropGuard {
-        self.cancelled.clone().drop_guard()
+        self.0.clone().drop_guard()
     }
 
     /// Every operation is done by this: it is not started once cancelled, and one
     /// that a signal interrupts is only done again if that didn't cancel it.
     fn run<T>(&self, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        while !self.cancelled.is_cancelled() {
+        while !self.0.is_cancelled() {
             match op() {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 res => return res,
@@ -78,18 +55,40 @@ impl NativeFs {
         op: impl FnMut() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let (sender, done) = oneshot::channel();
-        // Without `temp_bins`, which this thread would keep from being removed on exit.
-        let fs = Self {
-            cancelled: self.cancelled.clone(),
-            temp_bins: None,
-        };
+        let fs = self.clone();
         thread::Builder::new().spawn(move || {
             let _ = sender.send(fs.run(op));
         })?;
-        match block_on(self.cancelled.run_until_cancelled(done)) {
+        match block_on(self.0.run_until_cancelled(done)) {
             Some(res) => res.expect("only dropped by a panic"),
             None => Err(cancelled()),
         }
+    }
+
+    /// `temp_dir`, if it is in one, is only removed after the file.
+    fn create_temp_file_in(
+        &self,
+        dir: &Path,
+        temp_dir: Option<Arc<TempDir>>,
+    ) -> io::Result<NamedTempFile> {
+        // `tempfile` would mark it temporary on Windows, which an installed bin that is
+        // a hard link to it would be too.
+        let mut options = File::options();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+        let (file, path) = self
+            .run(|| tempfile::Builder::new().make_in(dir, |path| options.open(path)))?
+            .into_parts();
+        Ok(NamedTempFile {
+            file,
+            path: Box::new(NativeTempPath {
+                path,
+                _temp_dir: temp_dir,
+                fs: self.clone(),
+            }),
+        })
     }
 }
 
@@ -176,34 +175,7 @@ impl Fs for NativeFs {
     }
 
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile> {
-        // `tempfile` would mark it temporary on Windows, which an installed bin that is
-        // a hard link to it would be too.
-        let mut options = File::options();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-
-        let (file, path) = self
-            .run(|| tempfile::Builder::new().make_in(dir, |path| options.open(path)))?
-            .into_parts();
-        Ok(NamedTempFile {
-            file,
-            path: Box::new(NativeTempPath {
-                path,
-                fs: self.clone(),
-            }),
-        })
-    }
-
-    fn create_temp_bin(&self) -> io::Result<NamedTempFile> {
-        let Some(TempBins { dir, keep }) = self.temp_bins.as_deref() else {
-            return self.create_temp_file(&env::temp_dir());
-        };
-        let mut file = self.create_temp_file(dir.path())?;
-        if *keep {
-            file.path.keep();
-        }
-        Ok(file)
+        self.create_temp_file_in(dir, None)
     }
 
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
@@ -229,26 +201,56 @@ impl Fs for NativeFs {
     }
 
     fn uncancellable(&self) -> io::Result<Box<dyn Fs>> {
-        self.run(|| {
-            Ok(Box::new(Self {
-                cancelled: CancellationToken::new(),
-                temp_bins: self.temp_bins.clone(),
-            }) as _)
-        })
+        self.run(|| Ok(Box::new(Self::default()) as _))
+    }
+}
+
+/// Creates files in a directory which is removed once this and all of them are dropped,
+/// or left there with all files that were in it.
+#[derive(Debug)]
+pub struct NativeTempBins {
+    fs: NativeFs,
+    dir: Arc<TempDir>,
+    keep: bool,
+}
+
+impl NativeTempBins {
+    /// Create the files in `dir`, and leave everything there if `keep`.
+    pub fn new(fs: NativeFs, mut dir: TempDir, keep: bool) -> Self {
+        if keep {
+            dir.keep();
+        }
+        let dir = Arc::new(dir);
+        Self { fs, dir, keep }
+    }
+}
+
+impl TempBins for NativeTempBins {
+    fn create_temp_bin(&self) -> io::Result<NamedTempFile> {
+        let mut file = (self.fs).create_temp_file_in(self.dir.path(), Some(self.dir.clone()))?;
+        if self.keep {
+            file.path.keep();
+        }
+        Ok(file)
     }
 }
 
 /// Removed when dropped also if `fs` is cancelled.
 #[derive(Debug)]
 struct NativeTempPath {
-    // Dropped first: `fs` may hold the directory it is in.
+    // Dropped before `_temp_dir`, which it is in.
     path: tempfile::TempPath,
+    _temp_dir: Option<Arc<TempDir>>,
     fs: NativeFs,
 }
 
 impl TempPath for NativeTempPath {
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn open(&self) -> io::Result<File> {
+        self.fs.open(&self.path)
     }
 
     fn keep(&mut self) {
@@ -263,7 +265,11 @@ impl TempPath for NativeTempPath {
     }
 
     fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()> {
-        let Self { fs, path } = *self;
+        let Self {
+            fs,
+            path,
+            _temp_dir,
+        } = *self;
         let mut path = Some(path);
         fs.run(|| {
             let to_persist = path.take().expect("put back if it fails");
@@ -296,7 +302,7 @@ mod tests {
         receiver
             .recv_timeout(Duration::from_millis(100))
             .unwrap_err();
-        fs.cancelled.cancel();
+        fs.0.cancel();
         let res = receiver.recv_timeout(Duration::from_secs(10));
         drop(held);
         assert_eq!(res.unwrap().unwrap_err().to_string(), "Cancelled");
@@ -307,7 +313,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("new");
         let fs = NativeFs::default();
-        fs.cancelled.cancel();
+        fs.0.cancel();
 
         for res in [
             fs.create_dir_all(&path),
@@ -330,7 +336,7 @@ mod tests {
         let err = fs
             .run(|| {
                 count += 1;
-                fs.cancelled.cancel();
+                fs.0.cancel();
                 interrupted()
             })
             .unwrap_err();
@@ -359,7 +365,7 @@ mod tests {
         replacing.file.write_all(b"new").unwrap();
         replacing.path.persist(&to).unwrap();
         assert_eq!(fs.read(&to).unwrap(), b"new");
-        fs.cancelled.cancel();
+        fs.0.cancel();
         drop(removed);
 
         let mut left: Vec<_> = fs::read_dir(dir.path())
@@ -398,13 +404,13 @@ mod tests {
         for keep in [false, true] {
             let dir = TempDir::new().unwrap();
             let path = dir.path().to_owned();
-            let fs = NativeFs::default().with_temp_bins_in(dir, keep);
-            let bins = [(); 2].map(|()| fs.create_temp_bin().unwrap());
+            let temp_bins = NativeTempBins::new(NativeFs::default(), dir, keep);
+            let bins = [(); 2].map(|()| temp_bins.create_temp_bin().unwrap());
             for bin in &bins {
                 assert_eq!(bin.path().parent(), Some(&*path));
             }
 
-            drop(fs);
+            drop(temp_bins);
             for bin in &bins {
                 assert!(bin.path().exists());
             }

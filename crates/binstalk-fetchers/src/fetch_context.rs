@@ -28,7 +28,7 @@ use url::Url;
 
 use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
-    fs::Fs,
+    fs::TempBins,
 };
 
 use crate::{RepoInfo, common::GhReleaseAssets};
@@ -37,8 +37,8 @@ use crate::{RepoInfo, common::GhReleaseAssets};
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
 /// about a repository isn't asked again for another crate.
 pub struct FetchContext {
-    /// The file system packages are extracted to.
-    pub(crate) fs: Arc<dyn Fs>,
+    /// What packages are extracted to.
+    pub(crate) temp_bins: Arc<dyn TempBins>,
     /// By the `repository` of the crates' manifests.
     repo_infos: Cells<String, OnceCell<Option<RepoInfo>>>,
     /// By [`RepoInfo::repo`], so that crates whose `repository` points at
@@ -56,9 +56,18 @@ pub struct FetchContext {
 }
 
 #[cfg(test)]
+pub(crate) fn temp_bins() -> Arc<dyn TempBins> {
+    use binstalk::fs::{NativeFs, NativeTempBins};
+    use binstalk_types::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    Arc::new(NativeTempBins::new(NativeFs::default(), dir, false))
+}
+
+#[cfg(test)]
 impl Default for FetchContext {
     fn default() -> Self {
-        Self::new(Arc::new(binstalk::fs::NativeFs::default()))
+        Self::new(temp_bins())
     }
 }
 
@@ -69,9 +78,9 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
-    pub fn new(fs: Arc<dyn Fs>) -> Self {
+    pub fn new(temp_bins: Arc<dyn TempBins>) -> Self {
         Self {
-            fs,
+            temp_bins,
             repo_infos: Default::default(),
             repo_tags: Default::default(),
             release_assets_pages: Default::default(),

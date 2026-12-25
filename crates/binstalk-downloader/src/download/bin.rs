@@ -29,8 +29,6 @@ pub(super) async fn extract_bin(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::download::{
         UnpackLimit, UnpackLimitExceeded,
@@ -38,9 +36,8 @@ mod tests {
             ExtractDir,
             mem::{MemFs, Node},
         },
-        test_utils::{NAMES, chunked, compress, extract, fs_in, stored},
+        test_utils::{NAMES, chunked, compress, extract, new_temp_bins, stored, temp_bins_in},
     };
-    use binstalk::fs::NativeFs;
 
     use std::{fs, io};
 
@@ -118,8 +115,8 @@ mod tests {
         for fmt in FMTS {
             let data = compress(fmt, &zeros);
             let root = TempDir::new().unwrap();
-            let (fs, path) = fs_in(TempDir::new_in(&root).unwrap(), true);
-            let dir = ExtractDir::new(fs, UnpackLimit::new(1 << 20));
+            let (temp_bins, path) = temp_bins_in(TempDir::new_in(&root).unwrap(), true);
+            let dir = ExtractDir::new(temp_bins, UnpackLimit::new(1 << 20));
             let err = extract(chunked(data.clone()), dir, fmt).await.unwrap_err();
             assert!(
                 matches!(err.find::<UnpackLimitExceeded>(), Some(UnpackLimitExceeded { limit }) if *limit == 1 << 20),
@@ -128,10 +125,7 @@ mod tests {
             let written = stored(&path);
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
-            let dir = ExtractDir::new(
-                Arc::new(NativeFs::default()),
-                UnpackLimit::new((4 << 20) + NAMES),
-            );
+            let dir = ExtractDir::new(new_temp_bins(), UnpackLimit::new((4 << 20) + NAMES));
             let files = extract(chunked(data), dir, fmt)
                 .await
                 .unwrap()
@@ -143,14 +137,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn stream_error_waits_for_the_writer() {
-        let (fs, path) = fs_in(TempDir::new().unwrap(), false);
+        let (temp_bins, path) = temp_bins_in(TempDir::new().unwrap(), false);
         let chunks = stream::iter([
             Ok(Bytes::from(vec![1; 1 << 20])),
             Ok(Bytes::from(vec![2; 1 << 20])),
             Err(Exn::from(io::Error::other("connection reset"))),
         ]);
 
-        let out = ExtractDir::new(fs.clone(), UnpackLimit::DEFAULT);
+        let out = ExtractDir::new(temp_bins.clone(), UnpackLimit::DEFAULT);
         extract(chunks, out, PkgFmt::Bin).await.unwrap_err();
 
         // Nothing writes to `bin` any more, so it was dropped, and removed.

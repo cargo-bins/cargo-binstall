@@ -653,6 +653,10 @@ mod tests {
             &self.0
         }
 
+        fn open(&self) -> std::io::Result<std::fs::File> {
+            unimplemented!()
+        }
+
         fn keep(&mut self) {}
 
         fn persist(self: Box<Self>, _: &Path) -> std::io::Result<()> {

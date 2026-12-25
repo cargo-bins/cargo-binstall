@@ -460,10 +460,7 @@ impl Download<'_> {
 
 #[cfg(test)]
 mod test {
-    use std::sync::Arc;
-
-    use super::*;
-    use binstalk::fs::NativeFs;
+    use super::{test_utils::new_temp_bins, *};
 
     use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
 
@@ -520,7 +517,7 @@ mod test {
                     download
                         .and_extract(
                             PkgFmt::Bin,
-                            ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
+                            ExtractDir::new(new_temp_bins(), UnpackLimit::DEFAULT),
                         )
                         .await
                         .unwrap();
@@ -593,7 +590,7 @@ mod test {
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
                 .and_extract(
                     PkgFmt::Tgz,
-                    ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
+                    ExtractDir::new(new_temp_bins(), UnpackLimit::DEFAULT),
                 )
                 .await
                 .unwrap()
@@ -613,7 +610,7 @@ mod test {
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
             .and_extract(
                 PkgFmt::Txz,
-                ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
+                ExtractDir::new(new_temp_bins(), UnpackLimit::DEFAULT),
             )
             .await
             .unwrap()
@@ -670,10 +667,7 @@ mod test {
 
         for (sccache_url, fmt) in sccache_config {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract(
-                    fmt,
-                    ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
-                )
+                .and_extract(fmt, ExtractDir::new(new_temp_bins(), UnpackLimit::DEFAULT))
                 .await
                 .unwrap()
                 .into_extracted_files();

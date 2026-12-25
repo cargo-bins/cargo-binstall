@@ -299,7 +299,7 @@ impl QuickInstallFound {
             .and_extract(
                 PkgFmt::Tgz,
                 ExtractDir::new(
-                    fetcher.data.context.fs.clone(),
+                    fetcher.data.context.temp_bins.clone(),
                     fetcher.client.unpack_limit(),
                 ),
             )
