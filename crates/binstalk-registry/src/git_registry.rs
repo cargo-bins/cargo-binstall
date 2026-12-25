@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::{Client, git_open, git_read, parse_url};
+use binstalk_downloader::remote::{
+    Client, GitCancellationToken, GitUrl, Repository, git_open, git_read, parse_url,
+};
 use binstalk_types::{
     TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
@@ -20,7 +22,6 @@ use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
 use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
-use simple_git::{GitCancellationToken, GitUrl, Repository};
 use tokio::task::spawn_blocking;
 use tracing::{debug, info, instrument, warn};
 use url::Url;

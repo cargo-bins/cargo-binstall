@@ -126,7 +126,7 @@ impl HttpClient for GitClient {
     fn send(
         &self,
         url: String,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         body: Option<Vec<u8>>,
     ) -> HttpResponseFuture<'_> {
         Box::pin(async move {
@@ -136,9 +136,11 @@ impl HttpClient for GitClient {
                 None => self.0.get(url),
             };
             builder.use_mirrors = false;
-            for (name, value) in &headers {
-                builder = builder.sensitive_header(name, value.clone());
-            }
+            // A header may have a token, e.g. of git's `http.extraHeader`.
+            headers
+                .values_mut()
+                .for_each(|value| value.set_sensitive(true));
+            builder.inner = builder.inner.headers(headers);
             let response = builder.send(false).await.map_err(IntoIo::into_io)?;
             let response = match response.status() {
                 // gix asks for credentials.

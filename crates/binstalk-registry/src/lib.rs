@@ -20,7 +20,7 @@ mod auth;
 pub use auth::{RegistryAuth, ResolvedRegistry};
 
 #[cfg(feature = "git")]
-pub use simple_git::{GitError, GitUrl, GitUrlParseError};
+pub use binstalk_downloader::remote::{GitUrl, GitUrlParseError};
 
 mod vfs;
 
