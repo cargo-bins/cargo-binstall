@@ -20,18 +20,17 @@ use jobslot::{CommandExt as _, JobserverConfig};
 use semver::Version;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
+#[cfg(feature = "git")]
+use url::Url;
 
+#[cfg(feature = "git")]
+use crate::ops::{CargoTomlFetchOverride, GitReference};
 use crate::{
     bins,
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     fetchers::Found,
     manifests::crate_info::{CrateInfo, CrateSource},
     ops::{InstallRoot, Options},
-};
-#[cfg(feature = "git")]
-use crate::{
-    helpers::git::GitUrl,
-    ops::{CargoTomlFetchOverride, GitReference},
 };
 
 pub struct ResolutionFetch {
@@ -475,8 +474,8 @@ fn apply_registry_selection(
 /// The url is passed on with its password, if it has one: `format_cmd` hides
 /// it when the command is printed.
 #[cfg(feature = "git")]
-fn apply_git_selection(cmd: &mut Command, git_url: &GitUrl, reference: &GitReference) {
-    cmd.arg("--git").arg(git_url.unredacted().to_string());
+fn apply_git_selection(cmd: &mut Command, git_url: &Url, reference: &GitReference) {
+    cmd.arg("--git").arg(git_url.as_str());
 
     let (flag, value) = match reference {
         GitReference::DefaultBranch => return,
