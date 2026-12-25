@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     env, fs,
+    num::NonZeroI32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -27,6 +28,7 @@ use binstalk::{
     },
 };
 use binstalk_manifests::{
+    cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
@@ -178,11 +180,13 @@ pub fn install_crates(
         client_builder = client_builder.max_retries(retry);
     }
 
-    // As in Cargo, which reports an invalid value of the variable itself.
+    // `None` is the number of CPUs, as with Cargo's `default`.
     let jobs = non_empty_env("CARGO_BUILD_JOBS")
-        .map(|jobs| jobs.parse().unwrap_or(0))
-        .or(cargo_config.build.as_ref().and_then(|build| build.jobs))
-        .unwrap_or(0);
+        .and_then(|jobs| jobs.parse().ok())
+        .or_else(|| match cargo_config.build.as_ref()?.jobs {
+            Some(Jobs::Number(jobs)) => NonZeroI32::new(jobs),
+            _ => None,
+        });
 
     let registry_name = args.registry.clone().or_else(|| {
         cargo_config

@@ -127,12 +127,10 @@ impl Merge for Net {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Build {
-    /// number of parallel jobs, added to the number of CPUs if not positive;
-    /// `default` is 0
+    /// number of parallel jobs
     ///
     /// env: CARGO_BUILD_JOBS
-    #[serde(default, deserialize_with = "jobs")]
-    pub jobs: Option<i32>,
+    pub jobs: Option<Jobs>,
 }
 
 impl Merge for Build {
@@ -142,19 +140,13 @@ impl Merge for Build {
     }
 }
 
-/// `jobs` is either a number or `default`, the only string Cargo accepts.
-fn jobs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Jobs {
-        Number(i32),
-        Default(#[expect(dead_code)] CompactString),
-    }
-
-    Jobs::deserialize(deserializer).map(|jobs| match jobs {
-        Jobs::Number(jobs) => Some(jobs),
-        Jobs::Default(_) => Some(0),
-    })
+#[derive(Clone, Eq, PartialEq, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Jobs {
+    /// A negative number is added to the number of CPUs.
+    Number(i32),
+    /// Cargo only accepts `default`, the number of CPUs.
+    String(CompactString),
 }
 
 #[derive(Eq, PartialEq, Debug, Deserialize)]
@@ -608,7 +600,7 @@ custom = ["cargo-credential-example", "--account", "test"]
         assert_eq!(http.cainfo.unwrap(), Path::new("root").join("cert.pem"));
         assert_eq!(http.min_ssl_version.as_deref(), Some("tlsv1.3"));
         assert_eq!(config.net.unwrap().retry, Some(5));
-        assert_eq!(config.build.unwrap().jobs, Some(-1));
+        assert_eq!(config.build.unwrap().jobs, Some(Jobs::Number(-1)));
 
         let env = config.env;
         assert_eq!(env.len(), 3);
@@ -830,7 +822,9 @@ custom = ["cargo-credential-example", "--account", "test"]
                 min_ssl_version: Some(CompactString::new("tlsv1.3")),
             }),
             net: Some(Net { retry: Some(3) }),
-            build: Some(Build { jobs: Some(2) }),
+            build: Some(Build {
+                jobs: Some(Jobs::Number(2)),
+            }),
             include: vec![IncludedConfig::Path(PathBuf::from("right.toml"))],
             ..Default::default()
         });
@@ -841,7 +835,7 @@ custom = ["cargo-credential-example", "--account", "test"]
             Some(Path::new("/right"))
         );
         assert_eq!(config.net.unwrap().retry, Some(3));
-        assert_eq!(config.build.unwrap().jobs, Some(2));
+        assert_eq!(config.build.unwrap().jobs, Some(Jobs::Number(2)));
 
         // `Some` on both sides merges field by field, left winning.
         let http = config.http.unwrap();
@@ -864,7 +858,10 @@ custom = ["cargo-credential-example", "--account", "test"]
     #[test]
     fn test_default_jobs() {
         let config = Config::load_from_reader(&b"build.jobs = 'default'"[..], Path::new(""));
-        assert_eq!(config.unwrap().build.unwrap().jobs, Some(0));
+        assert_eq!(
+            config.unwrap().build.unwrap().jobs,
+            Some(Jobs::String(CompactString::const_new("default")))
+        );
     }
 
     /// As in Cargo, `ssl-version` tables are merged: one with only a `max`

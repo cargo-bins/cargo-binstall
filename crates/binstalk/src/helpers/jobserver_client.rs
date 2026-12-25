@@ -1,12 +1,13 @@
 use std::{
-    num::NonZeroUsize,
+    future::pending,
+    num::{NonZeroI32, NonZeroUsize},
     sync::Mutex,
-    thread::{self, available_parallelism},
+    thread::available_parallelism,
 };
 
-use jobslot::{Acquired, Client};
+use jobslot::{Acquired, AsyncAcquireClient, Client};
 use once_cell::sync::OnceCell;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::Semaphore;
 
 use crate::errors::{IoResultExt, Result};
 
@@ -14,13 +15,14 @@ use crate::errors::{IoResultExt, Result};
 /// inherited, e.g. from `make`, or one of our own.
 #[derive(Debug)]
 pub struct LazyJobserverClient {
-    client: OnceCell<Client>,
+    inherited: Option<Client>,
+    client: OnceCell<(Client, Option<AsyncAcquireClient>)>,
     /// The token every process of a jobserver has without acquiring it, here
     /// binstall itself, which gives it to one of its children.
     implicit_token: Semaphore,
     /// The tokens of the other children.
     acquired_tokens: Mutex<Vec<Acquired>>,
-    jobs: i32,
+    jobs: Option<NonZeroI32>,
 }
 
 /// The right to run one child, given back on drop.
@@ -48,35 +50,49 @@ impl LazyJobserverClient {
         // Client::from_env is unsafe because from_raw_fd is unsafe.
         // It doesn't do anything that is actually unsafe, like
         // dereferencing pointer.
-        let opt = unsafe { Client::from_env() };
+        Self::with_inherited(unsafe { Client::from_env() })
+    }
+
+    fn with_inherited(inherited: Option<Client>) -> Self {
         Self {
-            client: opt.map_or_else(OnceCell::new, OnceCell::with_value),
+            inherited,
+            client: OnceCell::new(),
             implicit_token: Semaphore::const_new(1),
             acquired_tokens: Mutex::default(),
-            jobs: 0,
+            jobs: None,
         }
     }
 
-    /// The number of jobs of our own jobserver, as in Cargo's `build.jobs`: if
-    /// not positive, it is added to the number of CPUs. As in Cargo, an
-    /// inherited jobserver is used as is.
-    pub fn with_jobs(self, jobs: i32) -> Self {
+    /// The limit of our own jobserver, as in Cargo's `build.jobs`: a negative
+    /// one is added to the number of CPUs, which is also the default.
+    ///
+    /// As in Cargo, an inherited jobserver keeps its own limit.
+    pub fn with_jobs(self, jobs: Option<NonZeroI32>) -> Self {
         Self { jobs, ..self }
     }
 
     /// Creating the client only makes a pipe (a semaphore on Windows), so it
     /// doesn't block.
-    fn get(&self) -> Result<&Client> {
+    fn get(&self) -> Result<&(Client, Option<AsyncAcquireClient>)> {
         self.client.get_or_try_init(|| {
-            let jobs = match self.jobs {
-                jobs @ 1.. => jobs as usize,
-                jobs => available_parallelism()
-                    .map_or(1, NonZeroUsize::get)
-                    .saturating_sub(jobs.unsigned_abs() as usize)
-                    .max(1),
+            let client = match &self.inherited {
+                Some(client) => client.clone(),
+                // Without the implicit token.
+                None => Client::new(limit(self.jobs) - 1).or_raise_io()?,
             };
-            // Without the implicit token.
-            Client::new(jobs - 1).or_raise_io()
+
+            // Refused for a pipe on other unixes than Linux, as it would break
+            // `make`: there only the implicit token is used, so the children
+            // run one by one.
+            let async_client = client
+                .clone()
+                .into_try_acquire_client()
+                .ok()
+                .map(AsyncAcquireClient::new)
+                .transpose()
+                .or_raise_io()?;
+
+            Ok((client, async_client))
         })
     }
 
@@ -85,23 +101,7 @@ impl LazyJobserverClient {
     /// The child must be given the client and the token kept until it exits:
     /// it runs one job without acquiring a token for it.
     pub async fn acquire(&self) -> Result<(&Client, JobToken<'_>)> {
-        let client = self.get()?;
-
-        if let Ok(permit) = self.implicit_token.try_acquire() {
-            permit.forget();
-            return Ok((client, JobToken(self)));
-        }
-
-        let (tx, rx) = oneshot::channel();
-        // Not `spawn_blocking`: the runtime would wait for it on shutdown, e.g.
-        // on Ctrl-C. Once `rx` is gone sending fails, which drops the token and
-        // so gives it back.
-        thread::Builder::new()
-            .spawn({
-                let client = client.clone();
-                move || drop(tx.send(client.acquire()))
-            })
-            .or_raise_io()?;
+        let (client, async_client) = self.get()?;
 
         tokio::select! {
             // Never leave the implicit token idle if both are free.
@@ -110,8 +110,13 @@ impl LazyJobserverClient {
             permit = self.implicit_token.acquire() => {
                 permit.expect("the semaphore is never closed").forget();
             }
-            token = rx => {
-                let token = token.expect("the thread always sends").or_raise_io()?;
+            token = async {
+                match async_client {
+                    Some(client) => client.acquire().await,
+                    None => pending().await,
+                }
+            } => {
+                let token = token.or_raise_io()?;
                 self.acquired_tokens.lock().unwrap().push(token);
             }
         }
@@ -119,26 +124,33 @@ impl LazyJobserverClient {
     }
 }
 
-#[cfg(test)]
+fn limit(jobs: Option<NonZeroI32>) -> usize {
+    let cpus = available_parallelism().map_or(1, NonZeroUsize::get);
+
+    match jobs.map(NonZeroI32::get) {
+        None => cpus,
+        Some(jobs @ 1..) => jobs as usize,
+        // E.g. `-1` leaves one CPU free.
+        Some(jobs) => cpus.saturating_sub(jobs.unsigned_abs() as usize).max(1),
+    }
+}
+
+// Elsewhere only the implicit token is used.
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
-    use std::{future::Future, pin::pin, time::Duration};
+    use std::{future::Future, pin::pin, thread, time::Duration};
 
     use tokio::{runtime, time::timeout};
 
     use super::*;
 
     fn jobserver(inherited: Option<Client>, jobs: i32) -> LazyJobserverClient {
-        LazyJobserverClient {
-            client: inherited.map_or_else(OnceCell::new, OnceCell::with_value),
-            implicit_token: Semaphore::const_new(1),
-            acquired_tokens: Mutex::default(),
-            jobs,
-        }
+        LazyJobserverClient::with_inherited(inherited).with_jobs(NonZeroI32::new(jobs))
     }
 
     fn block_on<T>(fut: impl Future<Output = T>) -> T {
         runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()
             .unwrap()
             .block_on(fut)
@@ -179,6 +191,13 @@ mod tests {
     #[test]
     fn inherited_jobserver_is_used_as_is() {
         block_on(check_limit(jobserver(Some(Client::new(2).unwrap()), 1), 3));
+    }
+
+    #[test]
+    fn only_the_implicit_token_without_async_client() {
+        let mut jobserver = jobserver(None, 3);
+        jobserver.client = OnceCell::with_value((Client::new(2).unwrap(), None));
+        block_on(check_limit(jobserver, 1));
     }
 
     /// The tokens of children that exited are for the ones still running.
@@ -226,6 +245,7 @@ mod tests {
             let jobserver = jobserver(Some(client.clone()), 0);
             block_on(async {
                 let first = jobserver.acquire().await.unwrap();
+                assert_eq!(client.available().unwrap(), 1);
                 let used_by_first = client.acquire().unwrap();
                 let mut next = pin!(jobserver.acquire());
                 timeout(Duration::from_millis(5), &mut next)
