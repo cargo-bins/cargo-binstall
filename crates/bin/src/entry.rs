@@ -434,7 +434,7 @@ pub fn install_crates(
             errors.push(err);
         }
         if !errors.is_empty() && !continue_on_failure {
-            return crate_errors(errors).map_or(Ok(()), Err);
+            return Err(crate_errors(errors).expect("errors is not empty"));
         }
 
         let tasks: Vec<_> = resolution_sources

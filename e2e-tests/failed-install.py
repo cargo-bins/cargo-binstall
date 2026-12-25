@@ -17,8 +17,9 @@ write_tar(
     {f"{bin}{EXE}": f"#!/bin/sh\necho {bin}\n".encode() for bin in BINS},
 )
 
-# A directory can't be replaced by a binary, so cargo-watch fails.
-os.mkdir(os.path.join(CARGO_HOME, "bin", f"cargo-watch{EXE}"))
+# A directory with something in it can't be replaced by a binary, so
+# cargo-watch fails.
+os.makedirs(os.path.join(CARGO_HOME, "bin", f"cargo-watch{EXE}", "dir"))
 
 with HttpsServer(serve_dir) as server:
     result = binstall(
