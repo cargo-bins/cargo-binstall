@@ -322,7 +322,8 @@ impl Probe {
     ///    see [`Probe::check_listed`].
     /// 4. With a token, get the assets of the GitHub releases github.com
     ///    could not tell about in one GraphQL query.
-    /// 5. Check the rest at once, stopping at a mirror's 401.
+    /// 5. Check the rest at once, stopping at a mirror's 401 or at github.com
+    ///    refusing a release asset.
     pub(super) async fn resolve(mut self) -> Result<Option<Resolved>> {
         if let Some(resolved) = self.check_only_candidate().await? {
             return Ok(resolved);
@@ -1262,6 +1263,42 @@ pub(super) mod test {
         }
 
         assert_eq!(served.requests().await.len(), 2);
+    }
+
+    /// Once the API can't tell, github.com refusing an asset is an error,
+    /// which stops the other checks. A missing one isn't.
+    #[tokio::test]
+    async fn test_refused_asset_is_error() {
+        for (status, is_error) in [("403 Forbidden", true), ("404 Not Found", false)] {
+            let server = TestServer::bind().await;
+            let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+            let mut candidate = new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE);
+            // Not mirrored, unlike the API.
+            candidate.url = server.url("/a.tgz");
+            // The API, then the asset.
+            let served = server.serve(vec![
+                empty_response("403 Forbidden"),
+                empty_response(status),
+            ]);
+            let shared = Shared {
+                data: Arc::new(Data::new(
+                    Default::default(),
+                    "test".into(),
+                    "0.0.0".into(),
+                    None,
+                )),
+                gh_api_client: GhApiClient::new(client.clone(), None),
+                client,
+                repo: None,
+                subcrate: None,
+            };
+
+            match shared.check(candidate).await {
+                Ok(found) => assert!(!is_error && found.is_none()),
+                Err(err) => assert!(is_error && is_refused(&err)),
+            }
+            assert_eq!(served.requests().await.len(), 2);
+        }
     }
 
     /// A public repository needs no API even with a token.
