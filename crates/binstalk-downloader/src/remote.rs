@@ -403,7 +403,12 @@ impl Inner {
             Err(err) if err.is_timeout() || err.is_connect() => {
                 let duration = RETRY_DURATION_FOR_TIMEOUT;
 
-                info!("Received timeout error from reqwest. Delay future request by {duration:#?}");
+                let what = if err.is_connect() {
+                    "Failed to connect"
+                } else {
+                    "Timed out"
+                };
+                info!("{what}, delaying further requests to this host by {duration:#?}");
 
                 self.service.add_urls_to_delay(&[url], duration);
 

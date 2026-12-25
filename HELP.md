@@ -139,7 +139,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
   Possible values: `crate-meta-data`, `quick-install`, `compile`
 
-* `--no-discover-github-token` — If `--github-token` or environment variable `GITHUB_TOKEN`/`GH_TOKEN` is not specified, then cargo-binstall will try to extract github token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml` by default.
+* `--no-discover-github-token` — If `--github-token` or environment variable `GITHUB_TOKEN`/`GH_TOKEN` is not specified, then cargo-binstall will try to get a github token from `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`, `gh auth token` or `git credential fill` by default.
 
    This option can be used to disable that behavior.
 * `--maximum-resolution-timeout <TIMEOUT>` — Maximum time each resolution (one for each possible target and each strategy), in seconds
@@ -266,7 +266,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
    Fallback to environment variable `GITHUB_TOKEN` if this option is not specified (which is also shown by clap's auto generated doc below), or try environment variable `GH_TOKEN`, which is also used by `gh` cli, if that is not specified or is empty.
 
-   If none of them are present, then binstall will try to extract github token from `$HOME/.git-credentials` or `$HOME/.config/gh/hosts.yml` unless `--no-discover-github-token` is specified.
+   If none of them are present, then binstall will try to get a github token from `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`, `gh auth token` or `git credential fill`, unless `--no-discover-github-token` is specified.
 * `--only-signed` — Only install packages that are signed
 
    The default is to verify signatures if they are available, but to allow unsigned packages as well.
