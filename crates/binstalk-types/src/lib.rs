@@ -2,6 +2,7 @@ pub mod cargo_toml_binstall;
 pub mod crate_info;
 #[cfg(feature = "exn")]
 pub mod errors;
+#[cfg(feature = "exn")]
 pub mod fs;
 pub mod package_files;
 pub mod secrets;

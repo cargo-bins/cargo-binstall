@@ -794,7 +794,7 @@ mod tests {
         let index = clone().await.unwrap().unwrap();
         assert!(matches!(index.dir, IndexDir::Temp(_)));
 
-        native.cancel();
+        drop(native.cancel_on_drop());
         let err = clone().await.unwrap().unwrap_err();
         assert!(is_cancelled(&err), "{err:?}");
     }

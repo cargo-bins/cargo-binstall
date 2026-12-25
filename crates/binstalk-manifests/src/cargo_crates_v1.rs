@@ -23,8 +23,6 @@ use home::cargo_home;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::helpers::create_if_not_exist;
-
 use super::crate_info::CrateInfo;
 
 pub mod crate_version_source;
@@ -155,7 +153,7 @@ impl<'v1> CratesToml<'v1> {
     }
 
     pub fn append_to_path(fs: &dyn Fs, path: impl AsRef<Path>, crates: &[CrateInfo]) -> Result<()> {
-        let mut file = create_if_not_exist(fs, path.as_ref())?;
+        let mut file = fs.create_if_not_exist(path.as_ref())?;
         Self::append_to_file(&mut file, crates)
     }
 

@@ -1,27 +1,35 @@
 //! The implementation of [`Fs`].
 
 use std::{
-    fs::{self, File},
+    ffi::OsStr,
+    fs::{self, File, Metadata, ReadDir},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
 };
 
-use binstalk_types::fs::{Cancelled, FileLock, Fs, Lock};
+use atomic_file_install::{
+    atomic_hard_link_file, atomic_hard_link_file_noclobber, atomic_install, atomic_symlink_file,
+    atomic_symlink_file_noclobber,
+};
+use binstalk_types::{
+    TempDir,
+    fs::{Cancelled, FileLock, Fs, Lock, NamedTempFile, TempPath},
+};
 use futures_executor::block_on;
 use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::info;
 
-/// The file system of the OS, until it is [cancelled](Self::cancel).
+/// The file system of the OS, until it is [cancelled](Self::cancel_on_drop).
 #[derive(Clone, Debug, Default)]
 pub struct NativeFs(CancellationToken);
 
 impl NativeFs {
-    /// Every operation of this and its clones fails from now on, also one that is
-    /// waiting for another process.
-    pub fn cancel(&self) {
-        self.0.cancel();
+    /// Once the guard is dropped, every operation of this and its clones fails, also
+    /// one that is waiting for another process.
+    pub fn cancel_on_drop(&self) -> DropGuard {
+        self.0.clone().drop_guard()
     }
 
     /// Every operation is done by this: it is not started once cancelled, and one
@@ -36,15 +44,17 @@ impl NativeFs {
         Err(cancelled())
     }
 
-    /// Run `wait` on a thread of its own: a blocked thread can't be cancelled, and
-    /// tokio waits for its blocking tasks on exit, but not for this one.
-    fn wait<T: Send + 'static>(
+    /// [`Self::run`] an `op` that waits for another process, on a thread of its own: a
+    /// blocked thread can't be cancelled, and tokio waits for its blocking tasks on
+    /// exit, but not for this one.
+    fn run_and_wait<T: Send + 'static>(
         &self,
-        wait: impl FnOnce() -> io::Result<T> + Send + 'static,
+        op: impl FnMut() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let (sender, done) = oneshot::channel();
+        let fs = self.clone();
         thread::Builder::new().spawn(move || {
-            let _ = sender.send(wait());
+            let _ = sender.send(fs.run(op));
         })?;
         match block_on(self.0.run_until_cancelled(done)) {
             Some(res) => res.expect("only dropped by a panic"),
@@ -59,6 +69,10 @@ fn cancelled() -> io::Error {
 }
 
 impl Fs for NativeFs {
+    fn open(&self, path: &Path) -> io::Result<File> {
+        self.run(|| File::open(path))
+    }
+
     fn lock(&self, path: &Path, lock: Lock) -> io::Result<FileLock> {
         let mut options = File::options();
         options.read(true);
@@ -78,15 +92,119 @@ impl Fs for NativeFs {
             Some(file) => file,
             None => {
                 info!("Blocking waiting for file lock on {}", path.display());
-                let (fs, path) = (self.clone(), path.to_owned());
-                self.wait(move || fs.run(|| wait(options.open(&path)?)))?
+                let path = path.to_owned();
+                self.run_and_wait(move || wait(options.open(&path)?))?
             }
         };
         Ok(file.set_file_path(path))
     }
 
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.run(|| fs::read(path))
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
+        self.run(|| fs::read_dir(path))
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.run(|| fs::metadata(path))
+    }
+
+    fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.run(|| fs::symlink_metadata(path))
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        self.run(|| fs::canonicalize(path))
+    }
+
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         self.run(|| fs::create_dir_all(path))
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.run(|| fs::remove_dir_all(path))
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.run(|| fs::remove_file(path))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.run(|| fs::rename(from, to))
+    }
+
+    fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir> {
+        self.run(|| TempDir::with_prefix_in(prefix, dir))
+    }
+
+    fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile> {
+        // `tempfile` would mark it temporary on Windows, which an installed bin that is
+        // a hard link to it would be too.
+        let mut options = File::options();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+        let (file, path) = self
+            .run(|| tempfile::Builder::new().make_in(dir, |path| options.open(path)))?
+            .into_parts();
+        Ok(NamedTempFile {
+            file,
+            path: Box::new(NativeTempPath {
+                fs: self.clone(),
+                path,
+            }),
+        })
+    }
+
+    fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
+        let install = if overwrite {
+            atomic_hard_link_file
+        } else {
+            atomic_hard_link_file_noclobber
+        };
+        self.run(|| install(from, to))
+    }
+
+    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.run(|| atomic_install(from, to))
+    }
+
+    fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()> {
+        let install = if overwrite {
+            atomic_symlink_file
+        } else {
+            atomic_symlink_file_noclobber
+        };
+        self.run(|| install(target, link))
+    }
+
+    fn uncancellable(&self) -> io::Result<Box<dyn Fs>> {
+        self.run(|| Ok(Box::new(Self::default()) as _))
+    }
+}
+
+/// Removed when dropped also if `fs` is cancelled.
+#[derive(Debug)]
+struct NativeTempPath {
+    fs: NativeFs,
+    path: tempfile::TempPath,
+}
+
+impl TempPath for NativeTempPath {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn keep(&mut self) {
+        self.path.disable_cleanup(true);
+    }
+
+    fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()> {
+        self.fs.run(|| Ok(()))?;
+        Ok(self.path.persist_noclobber(to)?)
     }
 }
 
@@ -94,7 +212,7 @@ impl Fs for NativeFs {
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use binstalk_types::{TempDir, errors::is_cancelled};
+    use binstalk_types::errors::is_cancelled;
 
     use super::*;
 
@@ -113,7 +231,7 @@ mod tests {
         receiver
             .recv_timeout(Duration::from_millis(100))
             .unwrap_err();
-        fs.cancel();
+        fs.0.cancel();
         let res = receiver.recv_timeout(Duration::from_secs(10));
         drop(held);
         assert!(is_cancelled(&res.unwrap().unwrap_err().into()));
@@ -124,7 +242,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("new");
         let fs = NativeFs::default();
-        fs.cancel();
+        fs.0.cancel();
 
         for res in [
             fs.create_dir_all(&path),
@@ -147,7 +265,7 @@ mod tests {
         let err = fs
             .run(|| {
                 count += 1;
-                fs.cancel();
+                fs.0.cancel();
                 interrupted()
             })
             .unwrap_err();
