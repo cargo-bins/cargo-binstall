@@ -424,10 +424,9 @@ pub struct Args {
 
     /// The URL of the registry index to use.
     ///
-    /// If the registry requires authentication, the token comes from the
-    /// credential provider of the registry configured with this index, or
-    /// else from `registry.global-credential-providers`, like in Cargo: only
-    /// use an index you trust with that token.
+    /// If the registry requires authentication, the token comes from
+    /// `registry.global-credential-providers`: only use an index you trust
+    /// with that token.
     ///
     /// Cannot be used with `--registry`.
     #[clap(help_heading = "Options", long)]
