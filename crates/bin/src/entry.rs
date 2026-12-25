@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     env, fs,
+    num::NonZeroI32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -28,6 +29,7 @@ use binstalk::{
     },
 };
 use binstalk_manifests::{
+    cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
@@ -187,6 +189,14 @@ pub fn install_crates(
     {
         client_builder = client_builder.max_retries(retry);
     }
+
+    // `None` is the number of CPUs, as with Cargo's `default`.
+    let jobs = non_empty_env("CARGO_BUILD_JOBS")
+        .and_then(|jobs| jobs.parse().ok())
+        .or_else(|| match cargo_config.build.as_ref()?.jobs {
+            Some(Jobs::Number(jobs)) => NonZeroI32::new(jobs),
+            _ => None,
+        });
 
     let registry_name = args.registry.clone().or_else(|| {
         cargo_config
@@ -350,7 +360,7 @@ pub fn install_crates(
 
         client,
         gh_api_client,
-        jobserver_client,
+        jobserver_client: jobserver_client.with_jobs(jobs),
         registry: resolved_registry,
 
         signature_policy: if args.only_signed {
