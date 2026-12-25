@@ -191,9 +191,7 @@ impl GhApiClient {
 }
 
 impl GhApiClient {
-    /// Fails with [`GhApiError::RateLimit`], without sending a request, as
-    /// long as GitHub's answer to an earlier one said to wait.
-    pub fn check_retry_after(&self) -> Result<()> {
+    fn check_retry_after(&self) -> Result<()> {
         let mut guard = self.0.retry_after.lock().unwrap();
 
         if let Some(retry_after) = *guard {

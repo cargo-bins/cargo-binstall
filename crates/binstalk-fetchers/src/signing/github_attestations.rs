@@ -14,6 +14,8 @@
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
 
+use std::time::Duration;
+
 use aws_lc_rs::digest;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiErrorExt, GhRelease};
 use serde_json::value::RawValue;
@@ -23,15 +25,14 @@ use sigstore_verify::{
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
 use tokio::time::sleep;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{
     Verified,
     hashing::Hashing,
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
-use crate::gh_api_rate_limit_wait;
-use binstalk_types::errors::{FrameExt, Result, ResultExt};
+use binstalk_types::errors::{FrameExt, Result};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
 const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -40,6 +41,10 @@ const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const RELEASES_IDENTITY: &str = "https://dotcom.releases.github.com";
 
 const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
+
+/// Longest GitHub API rate limit to wait for. Unlike the lookups made to find
+/// a package, this one isn't bound by `--maximum-resolution-timeout`.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(120);
 
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
@@ -57,29 +62,18 @@ fn parse_bundle(bundle: &RawValue) -> Result<Bundle, String> {
 }
 
 impl GithubAttestationsVerifier {
-    /// Fails if the attestations are `required` but the GitHub API is known
-    /// to be rate limited for too long to look them up, so that the package
-    /// isn't downloaded only to be refused.
     pub fn new(
         release: GhRelease,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
         required: bool,
-    ) -> Result<Self> {
-        if required
-            && let Err(err) = gh_api_client.check_retry_after()
-            && err.rate_limit().and_then(gh_api_rate_limit_wait).is_none()
-        {
-            return Err(err).or_raise_simple_msg(
-                "Not downloading the package, as its GitHub attestations can't be looked up",
-            );
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             release,
             is_repo_private,
             gh_api_client: gh_api_client.clone(),
             required,
-        })
+        }
     }
 
     pub fn data_verifier(&self) -> GithubAttestationsDataVerifier<'_> {
@@ -94,18 +88,19 @@ impl GithubAttestationsVerifier {
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
-        let bundles = loop {
-            match gh_api_client
-                .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
-                .await
-            {
-                Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
-                    Some(wait) => sleep(wait).await,
-                    None => break Err(err),
-                },
-                res => break res,
-            }
+        let digest_hex = digest.to_hex();
+        let look_up = || {
+            gh_api_client.get_attestations::<Box<RawValue>>(repo, &digest_hex, self.is_repo_private)
         };
+        let mut bundles = look_up().await;
+        if let Err(err) = &bundles
+            && let Some(wait) = err.rate_limit().flatten()
+            && wait <= MAX_RATE_LIMIT_WAIT
+        {
+            info!("The GitHub API is rate limited, waiting {wait:.0?} to look up attestations");
+            sleep(wait).await;
+            bundles = look_up().await;
+        }
         let bundles = match bundles {
             Ok(bundles) => bundles,
             Err(err) if !self.required => {
@@ -327,7 +322,6 @@ mod tests {
             &GhApiClient::new(client, None),
             true,
         )
-        .unwrap()
     }
 
     fn digest() -> Sha256Hash {

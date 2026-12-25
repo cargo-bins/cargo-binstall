@@ -245,7 +245,6 @@ Crates without a `[...signing]` section can be verified this way too: with `--on
 Without `--only-signed`, attestations are not looked up for such crates, to save the API request.
 Attestations are found by the package's digest, so they are looked up after the package is downloaded and extracted.
 A crate whose releases have no attestations is therefore downloaded before `--only-signed` rejects it and Binstall moves on to the next source.
-If the GitHub API is already known to be rate limited for over 5 s, a package that must have attestations is refused without downloading it.
 
 A crate signed with another algorithm can require its GitHub attestations too, with `github-attestations = true`:
 
@@ -269,7 +268,7 @@ This does not protect against a forged package: attestations are looked up by th
 It only catches a package swapped for another one whose attestations don't match this release, such as one from another immutable release that has only GitHub's release attestation.
 A package from another release that also has provenance from the repository's workflows still passes, as it would with `true`.
 Use `true` to require them.
-It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 5 s, the attestations are skipped.
+It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 2 minutes, the attestations are skipped.
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
 A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.
 

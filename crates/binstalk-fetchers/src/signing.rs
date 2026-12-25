@@ -86,20 +86,23 @@ impl SignatureVerifier {
     /// A verifier of the GitHub attestations of the package at `url`, if it
     /// is a GitHub release asset of a repository private or not, which looks
     /// them up with `gh_api_client`. Unless `required`, they are only checked
-    /// if it has any. Fails if they are `required` but can't be looked up now,
-    /// see [`GithubAttestationsVerifier::new`].
+    /// if it has any.
     #[cfg(feature = "github-attestations")]
     pub fn github_attestations(
         url: &url::Url,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
         required: bool,
-    ) -> Result<Option<Self>> {
-        let Some(artifact) = GhReleaseArtifact::try_extract_from_url(url) else {
-            return Ok(None);
-        };
-        GithubAttestationsVerifier::new(artifact.release, is_repo_private, gh_api_client, required)
-            .map(|verifier| Some(Self::GithubAttestations(Box::new(verifier))))
+    ) -> Option<Self> {
+        let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
+        Some(Self::GithubAttestations(Box::new(
+            GithubAttestationsVerifier::new(
+                artifact.release,
+                is_repo_private,
+                gh_api_client,
+                required,
+            ),
+        )))
     }
 
     /// GitHub attestations cannot be verified without the
@@ -110,8 +113,8 @@ impl SignatureVerifier {
         _is_repo_private: bool,
         _gh_api_client: &GhApiClient,
         _required: bool,
-    ) -> Result<Option<Self>> {
-        Ok(None)
+    ) -> Option<Self> {
+        None
     }
 
     /// A verifier of the Sigstore `bundle` of a package, made by `identity`
