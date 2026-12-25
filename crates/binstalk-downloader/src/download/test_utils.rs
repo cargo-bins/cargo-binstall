@@ -1,8 +1,14 @@
 //! Helpers the tests of the single binary and archive readers share.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use binstalk_types::errors::Result;
+use binstalk::fs::NativeFs;
+use binstalk_types::{TempDir, errors::Result, fs::Fs};
 use bytes::Bytes;
 use futures_util::{Stream, stream};
 
@@ -50,6 +56,14 @@ pub(super) fn chunked(data: Vec<u8>) -> impl Stream<Item = Result<Bytes>> + Send
         .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
         .collect();
     stream::iter(chunks)
+}
+
+/// A file system that extracts to `dir`, and the path of `dir`, which is there as long as
+/// the file system is, or if `keep`.
+pub(super) fn fs_in(dir: TempDir, keep: bool) -> (Arc<dyn Fs>, PathBuf) {
+    let path = dir.path().to_owned();
+    let fs = NativeFs::default().with_temp_bins_in(dir, keep);
+    (Arc::new(fs), path)
 }
 
 /// Room in the budget for the tree of what is extracted.

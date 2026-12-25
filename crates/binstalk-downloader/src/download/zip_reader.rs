@@ -537,12 +537,15 @@ async fn check_central_directory(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use binstalk::fs::NativeFs;
     use std::{
         fs,
         path::{Path, PathBuf},
     };
 
-    use binstalk_types::TempDir;
+    use binstalk_types::{TempDir, fs::Fs};
 
     use super::*;
     use crate::download::{
@@ -551,7 +554,7 @@ mod tests {
             ExtractFs,
             mem::{MemFs, Node},
         },
-        test_utils::extract,
+        test_utils::{extract, fs_in},
     };
 
     const MODE_FILE: u32 = 0o100_644;
@@ -712,21 +715,19 @@ mod tests {
             })
     }
 
-    /// `<root>/out` is the extraction dir; anything else under `<root>` means
+    /// `out`, in `root`, is the extraction dir; anything else in `root` means
     /// the extraction escaped.
     struct Sandbox {
         root: TempDir,
+        fs: Arc<dyn Fs>,
+        out: PathBuf,
     }
 
     impl Sandbox {
         fn new() -> Self {
-            Self {
-                root: TempDir::new().unwrap(),
-            }
-        }
-
-        fn out(&self) -> PathBuf {
-            self.root.path().join("out")
+            let root = TempDir::new().unwrap();
+            let (fs, out) = fs_in(TempDir::new_in(&root).unwrap(), false);
+            Self { root, fs, out }
         }
 
         fn extract(&self, entries: &[TestEntry]) -> Result<ExtractedFiles> {
@@ -734,31 +735,25 @@ mod tests {
         }
 
         fn extract_raw(&self, zip: &[u8]) -> Result<ExtractedFiles> {
-            let out = self.out();
-            fs::create_dir_all(&out).unwrap();
-            let dir = ExtractDir::new(&out, UnpackLimit::DEFAULT);
+            let dir = ExtractDir::new(self.fs.clone(), UnpackLimit::DEFAULT);
             Ok(extract_to(zip, dir)?.into_extracted_files())
         }
 
         fn assert_out_is_empty(&self) {
             assert!(
-                fs::read_dir(self.out()).unwrap().next().is_none(),
+                fs::read_dir(&self.out).unwrap().next().is_none(),
                 "whatever a rejected archive wrote must be cleaned up"
             );
         }
 
-        fn assert_root_contains_only(&self, expected: &[&str]) {
-            let mut names: Vec<String> = fs::read_dir(self.root.path())
+        fn assert_nothing_outside_out(&self) {
+            let in_root: Vec<_> = fs::read_dir(&self.root)
                 .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .map(|entry| entry.unwrap().path())
                 .collect();
-            names.sort();
-
-            let mut expected = expected.to_vec();
-            expected.sort();
-
             assert_eq!(
-                names, expected,
+                in_root,
+                [&*self.out],
                 "nothing may be created outside the extraction dir"
             );
         }
@@ -796,7 +791,7 @@ mod tests {
             ])
             .unwrap();
 
-        sb.assert_root_contains_only(&["out"]);
+        sb.assert_nothing_outside_out();
         assert_eq!(read(&files, "ok.txt"), b"ok");
         assert!(!files.has_file(Path::new("escape1.txt")));
         assert!(!files.has_file(Path::new("escape2.txt")));
@@ -817,7 +812,7 @@ mod tests {
         let sb = Sandbox::new();
         let files = sb.extract(&[TestEntry::file("a/../b.txt", b"b")]).unwrap();
 
-        sb.assert_root_contains_only(&["out"]);
+        sb.assert_nothing_outside_out();
         assert_eq!(read(&files, "b.txt"), b"b");
     }
 
@@ -883,7 +878,7 @@ mod tests {
 
         let sb = Sandbox::new();
         assert!(sb.extract_raw(&zip).is_err());
-        sb.assert_root_contains_only(&["out"]);
+        sb.assert_nothing_outside_out();
         sb.assert_out_is_empty();
     }
 
@@ -964,7 +959,7 @@ mod tests {
         assert!(files.get_dir(Path::new("pkg/bin")).is_some());
         assert!(!files.has_file(Path::new("dangling")));
         // Only the file is on disk.
-        assert_eq!(fs::read_dir(sb.out()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&sb.out).unwrap().count(), 1);
     }
 
     #[test]
@@ -1165,8 +1160,7 @@ mod tests {
 
         let zip = build_zip(&[TestEntry::file("big", &[0; 100_000])]);
 
-        let sb = Sandbox::new();
-        let dir = ExtractDir::new(&sb.out(), UnpackLimit::new(50_000));
+        let dir = ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::new(50_000));
         let err = extract_to(&zip, dir).unwrap_err();
         assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
 
@@ -1270,7 +1264,7 @@ mod tests {
                         b"small enough to be held until the central directory",
                         "{case}"
                     );
-                    sb.assert_root_contains_only(&["out"]);
+                    sb.assert_nothing_outside_out();
                 }
             }
         }

@@ -53,7 +53,7 @@ fn package_bin_files(
     install_path: &Path,
     no_symlinks: bool,
 ) -> Result<Vec<BinFile>> {
-    let files = package.extracted.files();
+    let files = &*package.files;
 
     // `bin-dir` must use the same `{ target-arch }` as the URL the
     // package was found at.
@@ -147,7 +147,10 @@ But since it requires features {features}, this bin is ignored."
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use binstalk::fs::NativeFs;
     use binstalk_bins as bins;
     use binstalk_downloader::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
     use binstalk_types::cargo_toml_binstall::PkgMeta;
@@ -164,9 +167,8 @@ mod tests {
     /// its links. With `replace_multi`, the multicall binary is replaced by
     /// a later entry, as in a tar appended to.
     fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
-        let tmp = binstalk_types::TempDir::new().unwrap();
         let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
-        let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let write = |dir: &mut ExtractDir, path: &str, content: &[u8]| {
             rt.block_on(dir.write_file(&name(path), &mut &*content))
@@ -197,7 +199,7 @@ mod tests {
             version: "1.0.0",
             repo: None,
             meta: PkgMeta::default(),
-            install_path: &tmp.path().join("bin"),
+            install_path: Path::new("bin"),
             target_related_info: &NoValues,
         };
         let tt = Template::parse(bin_dir).unwrap();

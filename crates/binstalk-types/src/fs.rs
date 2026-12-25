@@ -63,6 +63,10 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// Create a file in `dir`, which only the user can read and write.
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
 
+    /// Create a file, as [`Self::create_temp_file`] does, for one of a package until it is
+    /// installed. Where, and whether it is kept when dropped, is up to the file system.
+    fn create_temp_bin(&self) -> io::Result<NamedTempFile>;
+
     /// Install the file `from` as `to`, both the same file if possible, or else a copy.
     /// It fails if `to` exists, unless `overwrite`.
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()>;

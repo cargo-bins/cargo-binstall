@@ -29,6 +29,8 @@ pub(super) async fn extract_bin(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::download::{
         UnpackLimit, UnpackLimitExceeded,
@@ -36,12 +38,16 @@ mod tests {
             ExtractDir,
             mem::{MemFs, Node},
         },
-        test_utils::{NAMES, chunked, compress, extract, stored},
+        test_utils::{NAMES, chunked, compress, extract, fs_in, stored},
     };
+    use binstalk::fs::NativeFs;
 
     use std::{fs, io};
 
-    use binstalk_types::errors::{Exn, FrameExt};
+    use binstalk_types::{
+        TempDir,
+        errors::{Exn, FrameExt},
+    };
     use bytes::Bytes;
     use futures_util::stream;
 
@@ -111,19 +117,21 @@ mod tests {
 
         for fmt in FMTS {
             let data = compress(fmt, &zeros);
-            let tmp = binstalk_types::TempDir::new().unwrap();
-            let (failed, ok) = (tmp.path().join("failed"), tmp.path().join("ok"));
-
-            let dir = ExtractDir::new(&failed, UnpackLimit::new(1 << 20)).keep(true);
+            let root = TempDir::new().unwrap();
+            let (fs, path) = fs_in(TempDir::new_in(&root).unwrap(), true);
+            let dir = ExtractDir::new(fs, UnpackLimit::new(1 << 20));
             let err = extract(chunked(data.clone()), dir, fmt).await.unwrap_err();
             assert!(
                 matches!(err.find::<UnpackLimitExceeded>(), Some(UnpackLimitExceeded { limit }) if *limit == 1 << 20),
                 "{fmt}: {err:?}"
             );
-            let written = stored(&failed);
+            let written = stored(&path);
             assert!(written <= 1 << 20, "{fmt}: {written}");
 
-            let dir = ExtractDir::new(&ok, UnpackLimit::new((4 << 20) + NAMES));
+            let dir = ExtractDir::new(
+                Arc::new(NativeFs::default()),
+                UnpackLimit::new((4 << 20) + NAMES),
+            );
             let files = extract(chunked(data), dir, fmt)
                 .await
                 .unwrap()
@@ -135,17 +143,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn stream_error_waits_for_the_writer() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let (fs, path) = fs_in(TempDir::new().unwrap(), false);
         let chunks = stream::iter([
             Ok(Bytes::from(vec![1; 1 << 20])),
             Ok(Bytes::from(vec![2; 1 << 20])),
             Err(Exn::from(io::Error::other("connection reset"))),
         ]);
 
-        let out = ExtractDir::new(dir.path(), UnpackLimit::DEFAULT);
+        let out = ExtractDir::new(fs.clone(), UnpackLimit::DEFAULT);
         extract(chunks, out, PkgFmt::Bin).await.unwrap_err();
 
         // Nothing writes to `bin` any more, so it was dropped, and removed.
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(path).unwrap().count(), 0);
     }
 }

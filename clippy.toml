@@ -72,5 +72,4 @@ disallowed-methods = [
     { path = "binstalk_types::TempDir::new", reason = "use `Fs`", allow-invalid = true },
     { path = "binstalk_types::TempDir::new_in", reason = "use `Fs`", allow-invalid = true },
     { path = "binstalk_types::TempDir::with_prefix_in", reason = "use `Fs`", allow-invalid = true },
-    { path = "binstalk_types::TempDir::with_prefix_in_temp_dir", reason = "use `Fs`", allow-invalid = true },
 ]

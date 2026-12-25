@@ -2,7 +2,9 @@
 
 use std::{
     borrow::Cow,
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -34,7 +36,7 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::{TempDir, fs::Fs};
+use binstalk_types::fs::Fs;
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
@@ -53,7 +55,7 @@ use crate::{
 };
 
 pub fn install_crates(
-    fs: Arc<dyn Fs>,
+    fs: NativeFs,
     mut args: Args,
     cli_overrides: PkgOverride,
     jobserver_client: LazyJobserverClient,
@@ -89,7 +91,7 @@ pub fn install_crates(
     // are opened, and locked, again right before installing.
     let installed = manifests_root
         .as_deref()
-        .map(|root| InstalledCrates::load(&*fs, root))
+        .map(|root| InstalledCrates::load(&fs, root))
         .transpose()?;
 
     // Remove installed crates
@@ -121,10 +123,14 @@ pub fn install_crates(
         }
     }
     // For downloads etc., cleaned up via RAII.
-    let temp_dir =
-        TempDir::with_prefix_in("cargo-binstall", temp_dir_parent(&cargo_root, args.dry_run))
-            .or_raise_io()
-            .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let temp_dir = fs
+        .create_temp_dir(
+            OsStr::new("cargo-binstall"),
+            &temp_dir_parent(&cargo_root, args.dry_run),
+        )
+        .or_raise_io()
+        .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let fs: Arc<dyn Fs> = Arc::new(fs.with_temp_bins_in(temp_dir, args.no_cleanup));
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -293,6 +299,8 @@ pub fn install_crates(
         None => resolved_registry,
     };
 
+    let fetch_context = Arc::new(FetchContext::new(fs.clone()));
+
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
         fs,
@@ -339,7 +347,6 @@ pub fn install_crates(
         no_default_features: args.no_default_features,
         all_features: args.all_features,
 
-        temp_dir: temp_dir.path().to_owned(),
         install_path,
         has_overriden_install_path: args.install_path.is_some(),
         cargo_root: Some(cargo_root),
@@ -368,17 +375,12 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Arc::new(
-            FetchContext::default()
-                .keep_extracted(args.no_cleanup)
-                .temp_dir(&temp_dir),
-        ),
+        fetch_context,
     });
 
     // Destruct args before any async function to reduce size of the future
     let dry_run = args.dry_run;
     let no_confirm = !settings.confirm;
-    let no_cleanup = args.no_cleanup;
     let continue_on_failure = settings.continue_on_failure;
 
     // Resolve crates
@@ -440,8 +442,6 @@ pub fn install_crates(
             resolution_fetches,
             manifests_root.as_deref(),
             &binstall_opts,
-            temp_dir,
-            no_cleanup,
             continue_on_failure,
             &mut errors,
         ) {
@@ -613,8 +613,6 @@ fn do_install_fetches(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
-    temp_dir: TempDir,
-    no_cleanup: bool,
     continue_on_failure: bool,
     errors: &mut Vec<Exn>,
 ) -> Result<()> {
@@ -645,7 +643,10 @@ fn do_install_fetches(
         }
 
         // Also after a failure: the crates before it are installed.
-        update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
+        if let Some(manifests) = manifests {
+            manifests.update(metadata_vec)?;
+        }
+        Ok(())
     })
 }
 
@@ -666,28 +667,6 @@ fn open_manifests(fs: &dyn Fs, manifests_root: Option<&Path>) -> Result<Option<M
     manifests_root
         .map(|root| Manifests::open_exclusive(fs, root))
         .transpose()
-}
-
-fn update_manifest(
-    manifests: Option<Manifests>,
-    temp_dir: TempDir,
-    no_cleanup: bool,
-    metadata_vec: Vec<CrateInfo>,
-) -> Result<()> {
-    if let Some(manifests) = manifests {
-        manifests.update(metadata_vec)?;
-    }
-
-    if no_cleanup {
-        // Consume temp_dir without removing it from fs.
-        let _ = temp_dir.keep();
-    } else {
-        temp_dir.close().unwrap_or_else(|err| {
-            warn!("Failed to clean up some resources: {err}");
-        });
-    }
-
-    Ok(())
 }
 
 pub fn self_install(mut args: Args) -> Result<()> {

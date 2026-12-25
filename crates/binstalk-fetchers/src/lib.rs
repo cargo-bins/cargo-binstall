@@ -42,7 +42,7 @@ mod fetch_context;
 pub use fetch_context::FetchContext;
 
 mod extracted;
-use extracted::{Extracted, Fetched};
+use extracted::Fetched;
 
 mod bin_files;
 
@@ -148,9 +148,6 @@ pub trait Fetcher: Send + Sync {
 
     /// A short human-readable name, must contains only characters
     /// and numbers and it also must be unique.
-    ///
-    /// It is used to create a temporary dir where it is used for
-    /// [`Found::fetch_bins`].
     fn fetcher_name(&self) -> &'static str;
 
     /// The strategy used by this fetcher
@@ -163,10 +160,9 @@ pub trait Found: Send + Sync {
     /// it, to be installed to `install_path`. A missing one is an error,
     /// unless it is optional.
     ///
-    /// The package is extracted to a new temporary directory next to `dst`,
-    /// named after it, unless it was extracted for another crate already,
-    /// see [`FetchContext`]. When `pkg-url` contains `{ bin }`, there is one
-    /// package per binary, each next to `dst-BIN`.
+    /// The package is extracted with the `Fs` of the [`FetchContext`], unless
+    /// it was for another crate already. When `pkg-url` contains `{ bin }`,
+    /// there is one package per binary.
     ///
     /// The bins of the same file in the package, such as a multicall binary
     /// under several names, are added to one of them, see
@@ -176,7 +172,6 @@ pub trait Found: Send + Sync {
     /// the package.
     fn fetch_bins<'a>(
         &'a mut self,
-        dst: &'a Path,
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>>;

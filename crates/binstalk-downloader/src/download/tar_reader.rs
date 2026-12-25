@@ -227,7 +227,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for Content<'_, '_, R> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use binstalk::fs::NativeFs;
 
     use std::path::{Path, PathBuf};
 
@@ -596,8 +599,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sparse_bomb_is_stopped() {
         let tar = sparse_tar();
-        let tmp = binstalk_types::TempDir::new().unwrap();
-        let dir = ExtractDir::new(tmp.path(), UnpackLimit::new(1 << 20));
+        let dir = ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::new(1 << 20));
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(10),

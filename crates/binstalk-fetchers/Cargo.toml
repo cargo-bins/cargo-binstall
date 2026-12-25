@@ -65,6 +65,7 @@ tracing = "0.1.43"
 url = "2.5.8"
 
 [dev-dependencies]
+binstalk = { path = "../binstalk", default-features = false }
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", features = [
     "__test-server",
 ] }

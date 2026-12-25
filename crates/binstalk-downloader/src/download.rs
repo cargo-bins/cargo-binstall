@@ -460,9 +460,11 @@ impl Download<'_> {
 
 #[cfg(test)]
 mod test {
-    use super::*;
+    use std::sync::Arc;
 
-    use binstalk_types::TempDir;
+    use super::*;
+    use binstalk::fs::NativeFs;
+
     use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
 
     fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
@@ -497,7 +499,6 @@ mod test {
             [],
         )
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         for (header, expected) in [
             (
                 "Last-Modified: Sat, 21 Nov 2026 15:42:00 GMT\r\n",
@@ -519,7 +520,7 @@ mod test {
                     download
                         .and_extract(
                             PkgFmt::Bin,
-                            ExtractDir::new(dir.path(), UnpackLimit::DEFAULT),
+                            ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
                         )
                         .await
                         .unwrap();
@@ -592,7 +593,7 @@ mod test {
             Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
                 .and_extract(
                     PkgFmt::Tgz,
-                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                    ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
                 )
                 .await
                 .unwrap()
@@ -612,7 +613,7 @@ mod test {
         let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
             .and_extract(
                 PkgFmt::Txz,
-                ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
             )
             .await
             .unwrap()
@@ -671,7 +672,7 @@ mod test {
             let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
                 .and_extract(
                     fmt,
-                    ExtractDir::new(TempDir::new().unwrap().path(), UnpackLimit::DEFAULT),
+                    ExtractDir::new(Arc::new(NativeFs::default()), UnpackLimit::DEFAULT),
                 )
                 .await
                 .unwrap()
