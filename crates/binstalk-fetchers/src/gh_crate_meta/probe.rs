@@ -29,6 +29,7 @@ use binstalk_git_repo_api::{
     release_assets::{self, AssetList, ListedAsset},
 };
 use compact_str::CompactString;
+use futures_util::TryFutureExt;
 use itertools::Itertools;
 use tokio::time::sleep;
 use url::Url;
@@ -668,11 +669,14 @@ impl Shared {
         }
     }
 
-    async fn check_with_get(&self, candidate: Candidate) -> Result<Option<Resolved>> {
+    fn check_with_get(
+        &self,
+        candidate: Candidate,
+    ) -> impl Future<Output = Result<Option<Resolved>>> {
         debug!("Checking for package at: '{}'", candidate.url);
-        Ok(get_if_exists(&self.client, &candidate.url)
-            .await?
-            .map(|response| self.resolved(candidate, None, Some(response))))
+        get_if_exists(&self.client, &candidate.url).map_ok(|response| {
+            response.map(|response| self.resolved(candidate, None, Some(response)))
+        })
     }
 
     /// * `response` - The response to the GET that found `candidate`, to

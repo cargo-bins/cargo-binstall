@@ -7,6 +7,7 @@ use std::{
 use binstalk_downloader::download::ExtractedFiles;
 use binstalk_types::{TempDir, cargo_toml_binstall::PkgMeta};
 use compact_str::CompactString;
+use futures_util::{FutureExt, TryFutureExt, future::ready};
 
 use crate::FetchContext;
 use binstalk_types::errors::Result;
@@ -27,11 +28,11 @@ impl Extracted {
     /// cancelled one. One that extracted is removed with the install's temp
     /// dir, or, file by file, once its [`ExtractedFiles`] is dropped, unless
     /// `extract` keeps them as well.
-    pub(crate) async fn extract_to<F>(
+    pub(crate) fn extract_to<F>(
         context: &FetchContext,
         dst: &Path,
         extract: impl FnOnce(PathBuf) -> F,
-    ) -> Result<Self>
+    ) -> impl Future<Output = Result<Self>>
     where
         F: Future<Output = Result<ExtractedFiles>>,
     {
@@ -49,12 +50,15 @@ impl Extracted {
                 None => Err(io::ErrorKind::NotFound.into()),
             },
             None => TempDir::with_prefix_in(name, parent),
-        }?;
-        let res = extract(temp_dir.path().join(name)).await;
-        if res.is_ok() || context.keep_extracted {
-            temp_dir.keep();
-        }
-        res.map(|files| Self { files })
+        };
+        ready(temp_dir.map_err(Into::into)).and_then(move |temp_dir| {
+            extract(temp_dir.path().join(name)).map(move |res| {
+                if res.is_ok() || context.keep_extracted {
+                    temp_dir.keep();
+                }
+                res.map(|files| Self { files })
+            })
+        })
     }
 
     pub fn files(&self) -> &ExtractedFiles {
