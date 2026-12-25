@@ -14,6 +14,8 @@ use crate::errors::{IoResultExt, Result};
 /// inherited, e.g. from `make`, or one of our own.
 #[derive(Debug)]
 pub struct LazyJobserverClient {
+    /// Goes into `client` on first use: that needs the tokio runtime, which
+    /// isn't there yet in `new`.
     inherited: Option<Client>,
     client: OnceCell<AsyncAcquireClient>,
     /// The token every process of a jobserver has without acquiring it, here
@@ -88,6 +90,10 @@ impl LazyJobserverClient {
     ///
     /// The child must be given the client and the token kept until it exits:
     /// it runs one job without acquiring a token for it.
+    ///
+    /// # Panics
+    ///
+    /// On unix, if the tokio runtime doesn't have io enabled.
     pub async fn acquire(&self) -> Result<(&Client, JobToken<'_>)> {
         let client = self.get()?;
 
@@ -143,7 +149,8 @@ mod tests {
         for exits in 0..n {
             let mut tokens = Vec::new();
             for _ in 0..n {
-                tokens.push(jobserver.acquire().await.unwrap());
+                let token = timeout(Duration::from_secs(5), jobserver.acquire());
+                tokens.push(token.await.expect("the limit is too low").unwrap());
             }
 
             let mut next = pin!(jobserver.acquire());
