@@ -122,7 +122,7 @@ impl ResolvedRegistry {
         self.min_publish_age
     }
 
-    pub fn crate_source(&self) -> Result<binstalk_types::crate_info::CrateSource, url::ParseError> {
+    pub fn crate_source(&self) -> binstalk_types::crate_info::CrateSource {
         self.registry.crate_source()
     }
 

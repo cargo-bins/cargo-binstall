@@ -40,9 +40,9 @@ pub use client_builder::ClientBuilder;
 #[cfg(feature = "git")]
 mod git;
 #[cfg(feature = "git")]
-pub use git::{git_open, git_read};
+pub use git::GitRepository;
 #[cfg(feature = "git")]
-pub use simple_git::{GitCancellationToken, GitUrl, GitUrlParseError, Repository};
+pub use simple_git::GitCancellationToken;
 
 mod mirror;
 use mirror::Mirrors;
@@ -373,7 +373,9 @@ impl Client {
     pub fn get_inner(&self) -> &reqwest::Client {
         &self.0.client
     }
+}
 
+impl Inner {
     /// Return `Err(_)` for fatal error that cannot be retried.
     ///
     /// Return `Ok(ControlFlow::Continue(res))` for retryable error, `res`
@@ -400,13 +402,13 @@ impl Client {
     ) -> Result<ControlFlow<reqwest::Response, Result<reqwest::Response, ReqwestError>>, ReqwestError>
     {
         let url = request.url();
-        let response = match self.0.service.call(request).await {
+        let response = match self.service.call(request).await {
             Err(err) if err.is_timeout() || err.is_connect() => {
                 let duration = RETRY_DURATION_FOR_TIMEOUT;
 
                 info!("Received timeout error from reqwest. Delay future request by {duration:#?}");
 
-                self.0.service.add_urls_to_delay(&[url], duration);
+                self.service.add_urls_to_delay(&[url], duration);
 
                 return Ok(ControlFlow::Continue(Err(err)));
             }
@@ -418,8 +420,7 @@ impl Client {
         let add_delay_and_continue = |response: reqwest::Response, duration| {
             info!("Received status code {status}, will wait for {duration:#?} and retry");
 
-            self.0
-                .service
+            self.service
                 .add_urls_to_delay(&[url, response.url()], duration);
 
             Ok(ControlFlow::Continue(Ok(response)))
@@ -439,8 +440,7 @@ impl Client {
             } else if status.is_success() {
                 // E.g. the last request GitHub allows before the reset: the
                 // response is fine, only further requests have to wait.
-                self.0
-                    .service
+                self.service
                     .add_urls_to_delay(&[url, response.url()], duration);
                 Ok(ControlFlow::Break(response))
             } else {
@@ -484,7 +484,7 @@ impl Client {
 
             match self.do_send_request(&request).await? {
                 ControlFlow::Break(response) => break Ok(response),
-                ControlFlow::Continue(res) if count >= self.0.max_attempts.get() => {
+                ControlFlow::Continue(res) if count >= self.max_attempts.get() => {
                     break res;
                 }
                 _ => (),
@@ -502,8 +502,7 @@ impl Client {
     ) -> impl Future<Output = Result<Response>> + 'a {
         debug!("Downloading from: '{}'", request.url());
 
-        self.0
-            .mirrors
+        self.mirrors
             .send(request, use_mirrors, |to_send| {
                 self.send_request_inner(to_send)
                     .map_err(|err| err.raise_http(request.method(), request.url()))
@@ -517,7 +516,9 @@ impl Client {
                 }
             })
     }
+}
 
+impl Client {
     /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
     ///   `GET`: some servers answer `HEAD` with 404 for a page `GET` finds.
     async fn head_or_fallback_to_get(
@@ -527,7 +528,7 @@ impl Client {
         get_after_404: bool,
     ) -> Result<Response> {
         let mut request = Request::new(Method::HEAD, url);
-        let res = self.send_request(&request, true, error_for_status).await;
+        let res = self.0.send_request(&request, true, error_for_status).await;
 
         let is_retryable = |status| match status {
             StatusCode::NOT_FOUND => get_after_404,
@@ -549,7 +550,7 @@ impl Client {
 
         info!("HEAD on {} is not allowed, fallback to GET", request.url());
         *request.method_mut() = Method::GET;
-        self.send_request(&request, true, error_for_status).await
+        self.0.send_request(&request, true, error_for_status).await
     }
 
     /// Check if remote exists using `Method::GET`.
@@ -604,7 +605,6 @@ impl Client {
         RequestBuilder {
             client: self.clone(),
             inner: self.0.client.request(method, url),
-            use_mirrors: true,
         }
     }
 

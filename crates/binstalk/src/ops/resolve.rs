@@ -392,7 +392,7 @@ impl PackageInfo {
                         let dir = binstalk_types::TempDir::new().or_raise_io()?;
                         let commit_hash = client
                             .git_shallow_clone(
-                                git_url,
+                                &git_url,
                                 dir.as_ref(),
                                 reference.as_borrowed(),
                                 cancellation_token,
@@ -415,7 +415,7 @@ impl PackageInfo {
                     ret,
                     CrateSource::new(
                         SourceType::Git,
-                        git_source_url(git_url, reference.as_borrowed(), commit_hash)?,
+                        git_source_url(git_url.clone(), reference.as_borrowed(), commit_hash),
                     ),
                     None,
                 )
@@ -444,11 +444,7 @@ impl PackageInfo {
                     .await
                     .or_raise_err(Exit::Registry)?;
 
-                (
-                    manifest,
-                    opts.registry.crate_source().or_raise_err(Exit::UrlParse)?,
-                    pubtime,
-                )
+                (manifest, opts.registry.crate_source(), pubtime)
             }
         };
 
@@ -595,14 +591,12 @@ fn path_source_url(manifest_path: &Path) -> Result<Url> {
 /// nothing for the default branch).
 #[cfg(feature = "git")]
 fn git_source_url(
-    git_url: &crate::helpers::git::GitUrl,
+    mut url: Url,
     reference: crate::helpers::git::GitReference<'_>,
     commit_hash: impl std::fmt::Display,
-) -> Result<Url> {
+) -> Url {
     use crate::helpers::git::GitReference::*;
 
-    // `url::ParseError` does not include the url, which may hold credentials.
-    let mut url = Url::parse(&git_url.unredacted().to_string()).or_raise_err(Exit::UrlParse)?;
     let query = match reference {
         Branch(branch) => Some(("branch", branch)),
         Tag(tag) => Some(("tag", tag)),
@@ -613,7 +607,7 @@ fn git_source_url(
         url.query_pairs_mut().append_pair(key, value);
     }
     url.set_fragment(Some(&commit_hash.to_string()));
-    Ok(url)
+    url
 }
 
 /// Load binstall metadata from the crate `Cargo.toml` at the provided path
@@ -669,11 +663,11 @@ mod path_source_tests {
 #[cfg(all(test, feature = "git"))]
 mod tests {
     use super::*;
-    use crate::helpers::git::{GitReference, GitUrl};
+    use crate::helpers::git::GitReference;
 
     #[test]
     fn git_source_url_matches_cargo() {
-        let url: GitUrl = "https://github.com/cargo-bins/cargo-binstall"
+        let url: Url = "https://github.com/cargo-bins/cargo-binstall"
             .parse()
             .unwrap();
         let commit = "0123456789abcdef0123456789abcdef01234567";
@@ -686,7 +680,7 @@ mod tests {
             (GitReference::Branch("a b/c&d"), "?branch=a+b%2Fc%26d"),
         ] {
             assert_eq!(
-                git_source_url(&url, reference, commit).unwrap().as_str(),
+                git_source_url(url.clone(), reference, commit).as_str(),
                 format!("https://github.com/cargo-bins/cargo-binstall{expected}#{commit}"),
                 "{reference:?}"
             );
