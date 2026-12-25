@@ -305,8 +305,11 @@ impl ResolutionSource {
 
         cmd.arg("install").arg(name).kill_on_drop(true);
 
-        // Do not leak tokens to build scripts via environment variables.
-        cmd.env_remove("GITHUB_TOKEN").env_remove("GH_TOKEN");
+        // Do not leak tokens to build scripts via environment variables, nor
+        // the mirrors' passwords, which `cargo` has no use for.
+        cmd.env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env_remove("BINSTALL_MIRRORS");
 
         match &opts.cargo_toml_fetch_override {
             // No `--version`: the reference decides what is built, and the
