@@ -591,12 +591,12 @@ fn sigstore_signer<'a>(
 }
 
 /// Download the signature file of `resolved`: `config.file`, or `default`.
-async fn download_signature<'a>(
+fn download_signature<'a>(
     fetcher: &GhCrateMeta,
     resolved: &Resolved,
     config: &'a PkgSigning,
     default: Template<'a>,
-) -> Result<Bytes> {
+) -> Result<impl Future<Output = Result<Bytes>> + use<>> {
     let template = match config.file.as_deref() {
         Some(file) => parse_template(file)?,
         None => default,
@@ -605,11 +605,9 @@ async fn download_signature<'a>(
     let sign_url = context(fetcher, resolved).render_url_with(&template)?;
 
     debug!(?sign_url, "Downloading signature");
-    let signature = Download::new(fetcher.client.clone(), sign_url)
+    Ok(Download::new(fetcher.client.clone(), sign_url)
         .into_bytes()
-        .await?;
-    trace!(?signature, "got signature contents");
-    Ok(signature)
+        .inspect_ok(|signature| trace!(?signature, "got signature contents")))
 }
 
 /// The verifier of the GitHub attestations a signing section requires.
@@ -773,7 +771,7 @@ impl GhCrateMetaFound {
                     resolved,
                     config,
                     leon_macros::template!("{ url }.sigstore.json"),
-                )
+                )?
                 .await?;
                 SignatureVerifier::sigstore(&bundle, identity, issuer.to_owned(), &fetcher.client)
                     .await?
@@ -784,7 +782,7 @@ impl GhCrateMetaFound {
                     resolved,
                     config,
                     leon_macros::template!("{ url }.sig"),
-                )
+                )?
                 .await?;
                 SignatureVerifier::new(config, &signature)?
                     .with_pubtime(fetcher.data.pubtime.as_deref())

@@ -5,6 +5,7 @@ use binstalk_types::{
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
 use compact_str::{CompactString, ToCompactString};
+use futures_util::TryFutureExt;
 use itertools::Itertools;
 use maybe_owned::MaybeOwned;
 use normalize_path::NormalizePath;
@@ -50,13 +51,10 @@ pub fn resolve(
 ) -> impl Future<Output = Result<Resolution>> {
     // Not `#[instrument]`: it awaits the future at two places, with and
     // without the span, and `resolve_inner` got compiled once for each.
-    async move {
-        let crate_name_name = crate_name.name.clone();
-        resolve_inner(opts, crate_name, curr_version, pkg_url_hint)
-            .await
-            .map_err(|err| crate_context(err, crate_name_name))
-    }
-    .instrument(info_span!("resolve"))
+    let crate_name_name = crate_name.name.clone();
+    resolve_inner(opts, crate_name, curr_version, pkg_url_hint)
+        .map_err(|err| crate_context(err, crate_name_name))
+        .instrument(info_span!("resolve"))
 }
 
 async fn resolve_inner(
