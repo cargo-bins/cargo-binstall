@@ -374,8 +374,10 @@ impl ResolutionSource {
         debug!("Running `{}`", format_cmd(&cmd));
 
         if !opts.dry_run {
+            // Held until the child has exited or been killed.
+            let (jobserver, _token) = opts.jobserver_client.acquire().await?;
             let child = cmd
-                .configure_jobserver(opts.jobserver_client.get()?, &JobserverConfig::new())
+                .configure_jobserver(jobserver, &JobserverConfig::new())
                 .group_spawn()
                 .or_raise_io()?;
 

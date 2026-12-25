@@ -178,6 +178,12 @@ pub fn install_crates(
         client_builder = client_builder.max_retries(retry);
     }
 
+    // As in Cargo. A value it doesn't accept is left to Cargo to report.
+    let jobs = non_empty_env("CARGO_BUILD_JOBS")
+        .map(|jobs| jobs.parse().unwrap_or(0))
+        .or(cargo_config.build.as_ref().and_then(|build| build.jobs))
+        .unwrap_or(0);
+
     let registry_name = args.registry.clone().or_else(|| {
         cargo_config
             .registry
@@ -338,7 +344,7 @@ pub fn install_crates(
 
         client,
         gh_api_client,
-        jobserver_client,
+        jobserver_client: jobserver_client.with_jobs(jobs),
         registry: resolved_registry,
 
         signature_policy: if args.only_signed {
