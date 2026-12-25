@@ -628,7 +628,7 @@ fn github_attestations(
         resolved.is_repo_private,
         gh_api_client,
         true,
-    )
+    )?
     .ok_or_else(|| {
         error!(
             url=%resolved.url,
@@ -707,7 +707,7 @@ impl GhCrateMetaFound {
                     self.resolved.is_repo_private,
                     &self.fetcher.gh_api_client,
                     false,
-                );
+                )?;
                 if verifier.is_none() {
                     debug!(
                         url=%self.resolved.url,
@@ -741,7 +741,7 @@ impl GhCrateMetaFound {
                     resolved.is_repo_private,
                     &fetcher.gh_api_client,
                     true,
-                ) {
+                )? {
                     Some(verifier) => verifier,
                     None => return Err(crate::missing_signature()),
                 }

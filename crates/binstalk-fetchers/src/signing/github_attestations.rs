@@ -31,7 +31,7 @@ use super::{
     sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
 };
 use crate::gh_api_rate_limit_wait;
-use binstalk_types::errors::{FrameExt, Result};
+use binstalk_types::errors::{FrameExt, Result, ResultExt};
 
 /// OIDC issuer of the certificates GitHub Actions workflows sign with.
 const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -57,18 +57,29 @@ fn parse_bundle(bundle: &RawValue) -> Result<Bundle, String> {
 }
 
 impl GithubAttestationsVerifier {
+    /// Fails if the attestations are `required` but the GitHub API is known
+    /// to be rate limited for too long to look them up, so that the package
+    /// isn't downloaded only to be refused.
     pub fn new(
         release: GhRelease,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
         required: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        if required
+            && let Err(err) = gh_api_client.check_retry_after()
+            && err.rate_limit().and_then(gh_api_rate_limit_wait).is_none()
+        {
+            return Err(err).or_raise_simple_msg(
+                "Not downloading the package, as its GitHub attestations can't be looked up",
+            );
+        }
+        Ok(Self {
             release,
             is_repo_private,
             gh_api_client: gh_api_client.clone(),
             required,
-        }
+        })
     }
 
     pub fn data_verifier(&self) -> GithubAttestationsDataVerifier<'_> {
@@ -316,6 +327,7 @@ mod tests {
             &GhApiClient::new(client, None),
             true,
         )
+        .unwrap()
     }
 
     fn digest() -> Sha256Hash {
