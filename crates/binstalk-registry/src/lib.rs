@@ -286,8 +286,18 @@ mod test {
     /// what logs print.
     #[tokio::test]
     async fn apply_auth_hides_token() {
-        let auth =
-            RegistryAuth::new(None, SecretString::from_string("fake-secret".into())).unwrap();
+        struct FakeSecret;
+
+        impl CredentialProvider for FakeSecret {
+            fn get_token(
+                &self,
+                _: &[String],
+            ) -> Result<Option<SecretString>, CredentialProviderError> {
+                Ok(Some(SecretString::from_string("fake-secret".into())))
+            }
+        }
+
+        let auth = RegistryAuth::new(None, std::sync::Arc::new(FakeSecret));
         let url = Url::parse("https://example.com/").unwrap();
         let request = apply_auth(
             create_client().get(url.clone()),
@@ -298,22 +308,6 @@ mod test {
         .await
         .unwrap();
         assert!(!format!("{request:?}").contains("fake-secret"));
-    }
-
-    #[tokio::test]
-    async fn registry_auth_needs_a_valid_header() {
-        let auth = |token: &str| RegistryAuth::new(None, SecretString::from_string(token.into()));
-        let url = Url::parse("https://example.com/").unwrap();
-        assert_eq!(
-            auth("Bearer t")
-                .unwrap()
-                .header(&url, Vec::new())
-                .await
-                .unwrap(),
-            "Bearer t"
-        );
-        assert!(auth("").is_none());
-        assert!(auth("a\nb").is_none());
     }
 
     #[test]

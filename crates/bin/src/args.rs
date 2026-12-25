@@ -426,7 +426,8 @@ pub struct Args {
     ///
     /// If the registry requires authentication, the token comes from
     /// `registry.global-credential-providers`: only use an index you trust
-    /// with that token.
+    /// with that token. `cargo:token` has none for an index: use `--registry`
+    /// for a token of `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN`.
     ///
     /// Cannot be used with `--registry`.
     #[clap(help_heading = "Options", long)]

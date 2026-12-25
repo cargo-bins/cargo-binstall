@@ -61,32 +61,22 @@ fn header_value(registry_name: Option<&str>, token: SecretString) -> Option<Head
 pub struct RegistryAuth {
     registry_name: Option<CompactString>,
     token: Arc<OnceCell<Token>>,
-    provider: Option<Arc<dyn CredentialProvider>>,
+    provider: Arc<dyn CredentialProvider>,
 }
 
 impl RegistryAuth {
-    /// `None` if `token` is empty, or can't be sent as a header.
-    pub fn new(registry_name: Option<CompactString>, token: SecretString) -> Option<Self> {
-        let header = header_value(registry_name.as_deref(), token)?;
-        Some(Self {
-            registry_name,
-            token: Arc::new(OnceCell::new_with(Some(Token::Found(header)))),
-            provider: None,
-        })
-    }
-
     /// Get the token from `provider` once the registry asks for it.
     ///
     /// The provider runs at most once, and what it gives (a token, none or
     /// an error) is kept for the rest of the session.
-    pub fn with_provider(
+    pub fn new(
         registry_name: Option<CompactString>,
         provider: Arc<dyn CredentialProvider>,
     ) -> Self {
         Self {
             registry_name,
             token: Arc::new(OnceCell::new()),
-            provider: Some(provider),
+            provider,
         }
     }
 
@@ -100,9 +90,7 @@ impl RegistryAuth {
         let token = self
             .token
             .get_or_init(|| async {
-                let Some(provider) = self.provider.clone() else {
-                    return Token::NotFound;
-                };
+                let provider = self.provider.clone();
                 let registry_name = self.registry_name.clone();
 
                 spawn_blocking(move || match provider.get_token(&headers) {
@@ -139,8 +127,7 @@ impl fmt::Debug for RegistryAuth {
         f.debug_struct("RegistryAuth")
             .field("registry_name", &self.registry_name)
             .field("token_resolved", &self.token.initialized())
-            .field("has_provider", &self.provider.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -275,7 +262,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             result,
         });
-        let auth = RegistryAuth::with_provider(Some("private".into()), provider.clone());
+        let auth = RegistryAuth::new(Some("private".into()), provider.clone());
         (auth, provider)
     }
 

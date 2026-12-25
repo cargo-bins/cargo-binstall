@@ -337,10 +337,21 @@ fn parse_credential_response(line: &str) -> io::Result<Option<SecretString>> {
     }
 }
 
-/// Whether `line` was cut short by the limit of `reader`: a line of exactly
-/// the limit, newline included, is whole.
-fn is_cut_short<R>(reader: &io::Take<R>, line: &str) -> bool {
-    reader.limit() == 0 && !line.ends_with('\n')
+/// Read one message, a line of JSON, into `line`. It is capped, so that a
+/// broken provider can't make us buffer without bound.
+fn read_message(stdout: &mut impl BufRead, line: &mut String, what: &str) -> io::Result<()> {
+    line.clear();
+    let len = stdout.take(MAX_MESSAGE_LEN).read_line(line)?;
+    if len == 0 {
+        return Err(protocol_error(format_args!(
+            "exited without sending its {what}"
+        )));
+    }
+    // A line of exactly the limit, newline included, is whole.
+    if len as u64 == MAX_MESSAGE_LEN && !line.ends_with('\n') {
+        return Err(protocol_error(format_args!("its {what} is too long")));
+    }
+    Ok(())
 }
 
 fn talk_to_credential_process(
@@ -349,18 +360,11 @@ fn talk_to_credential_process(
     registry: RegistryInfo<'_>,
     args: &[&str],
 ) -> io::Result<Option<SecretString>> {
-    // A message is one line of JSON: cap it, so that a broken provider can't
-    // make us buffer without bound.
-    let mut stdout = BufReader::new(child.stdout.take().unwrap()).take(MAX_MESSAGE_LEN);
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let mut line = Zeroizing::new(String::new());
 
-    if stdout.read_line(&mut line)? == 0 {
-        return Err(protocol_error("exited without sending its hello"));
-    }
-    if is_cut_short(&stdout, &line) {
-        return Err(protocol_error("its hello is too long"));
-    }
+    read_message(&mut stdout, &mut line, "hello")?;
     let hello: Value = serde_json::from_str(&line)
         .map_err(|err| protocol_error(format_args!("failed to parse its hello: {err}")))?;
     if !hello["v"]
@@ -379,14 +383,7 @@ fn talk_to_credential_process(
     );
     writeln!(stdin, "{}", credential_request(&registry, args))?;
 
-    line.clear();
-    stdout.set_limit(MAX_MESSAGE_LEN);
-    if stdout.read_line(&mut line)? == 0 {
-        return Err(protocol_error("exited without sending a response"));
-    }
-    if is_cut_short(&stdout, &line) {
-        return Err(protocol_error("its response is too long"));
-    }
+    read_message(&mut stdout, &mut line, "response")?;
     let token = parse_credential_response(&line)?;
 
     // Closing stdin tells the provider that we are done.
@@ -443,7 +440,6 @@ fn run_credential_process(
 ///
 /// They run at most once: what they give is kept, so that the registry and
 /// a mirror on its host share it.
-#[derive(Debug)]
 struct CargoCredentialProviders {
     providers: Vec<Provider>,
     /// The name of the registry in cargo's config.
@@ -556,8 +552,8 @@ impl CargoCredentialProviders {
     }
 }
 
-/// Return the auth for the registry, or for `--index` without a
-/// `registry_name`. Its credential providers only run once the registry
+/// Return the auth for the registry, or without a `registry_name` for
+/// crates.io and `--index`. Its credential providers only run once the registry
 /// asks for a token, like in cargo.
 pub(crate) fn resolve_registry_auth(
     cargo_config: &CargoConfig,
@@ -565,7 +561,7 @@ pub(crate) fn resolve_registry_auth(
     registry_name: Option<&str>,
     registry: &Registry,
 ) -> RegistryAuth {
-    RegistryAuth::with_provider(
+    RegistryAuth::new(
         registry_name.map(CompactString::from),
         CargoCredentialProviders::shared(cargo_config, cargo_home, registry_name, registry),
     )
@@ -984,28 +980,6 @@ credential-provider = "cargo:libsecret"
     }
 
     #[test]
-    fn test_resolve_registry_auth_does_not_run_providers() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let tempdir = TempDir::new().unwrap();
-        let registry: Registry = INDEX.parse().unwrap();
-
-        let auth = resolve_registry_auth(
-            &config(
-                r#"
-[registries.private-registry]
-index = "sparse+https://registry.example.com/index/"
-credential-provider = "does-not-exist"
-                "#,
-            ),
-            tempdir.path(),
-            Some("private-registry"),
-            &registry,
-        );
-
-        assert_eq!(auth.registry_name(), Some("private-registry"));
-    }
-
-    #[test]
     fn test_get_token_does_not_print_malformed_credentials() {
         let _guard = ENV_LOCK.lock().unwrap();
         let tempdir = TempDir::new().unwrap();
@@ -1053,15 +1027,35 @@ global-credential-providers = ["cargo:token", "cargo:libsecret"]
 
         use super::*;
 
+        /// Write `script` as an executable provider.
+        fn write_provider(dir: &Path, name: &str, script: &str) -> PathBuf {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        /// Get the token from `provider`, configured for the registry.
+        fn get_token_from(
+            provider: &Path,
+        ) -> Result<Option<SecretString>, CredentialProviderError> {
+            get_token(
+                &format!(
+                    "[registries.private-registry]\ncredential-provider = '{}'",
+                    provider.display()
+                ),
+                provider.parent().unwrap(),
+            )
+        }
+
         /// Write a provider that records the args and the request in
         /// `dir`, and responds with `response`.
         fn fake_provider(dir: &Path, name: &str, response: &str) -> PathBuf {
-            let path = dir.join(name);
-            fs::write(
-                &path,
-                format!(
-                    r#"#!/bin/sh
-printf '%s\n' "$@" > '{dir}/{name}.args'
+            write_provider(
+                dir,
+                name,
+                &format!(
+                    r#"printf '%s\n' "$@" > '{dir}/{name}.args'
 echo '{{"v":[1]}}'
 read -r request
 printf '%s\n' "$request" > '{dir}/{name}.request'
@@ -1073,9 +1067,6 @@ exit 1
                     dir = dir.display(),
                 ),
             )
-            .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            path
         }
 
         fn read_request(dir: &Path, name: &str) -> serde_json::Value {
@@ -1130,16 +1121,14 @@ credential-provider = ["{}", "--account", "test"]
             let _guard = ENV_LOCK.lock().unwrap();
             let tempdir = TempDir::new().unwrap();
             let runs = tempdir.path().join("runs");
-            let provider = tempdir.path().join("provider");
-            fs::write(
-                &provider,
-                format!(
-                    "#!/bin/sh\necho run >> '{}'\necho '{{\"v\":[1]}}'\nread -r _\necho '{TOKEN_RESPONSE}'\n",
+            let provider = write_provider(
+                tempdir.path(),
+                "provider",
+                &format!(
+                    "echo run >> '{}'\necho '{{\"v\":[1]}}'\nread -r _\necho '{TOKEN_RESPONSE}'\n",
                     runs.display()
                 ),
-            )
-            .unwrap();
-            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+            );
 
             let config = config(&format!(
                 "[registries.shared-run]\nindex = '{INDEX}'\ncredential-provider = '{}'",
@@ -1172,25 +1161,13 @@ credential-provider = ["{}", "--account", "test"]
         fn test_get_token_accepts_last_line_without_newline() {
             let _guard = ENV_LOCK.lock().unwrap();
             let tempdir = TempDir::new().unwrap();
-            let provider = tempdir.path().join("provider");
-            fs::write(
-                &provider,
-                format!(
-                    "#!/bin/sh\necho '{{\"v\":[1]}}'\nread -r _\nprintf '%s' '{TOKEN_RESPONSE}'\n"
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
-
-            let token = get_token(
-                &format!(
-                    "[registries.private-registry]\ncredential-provider = '{}'",
-                    provider.display()
-                ),
+            let provider = write_provider(
                 tempdir.path(),
-            )
-            .unwrap()
-            .unwrap();
+                "provider",
+                &format!("echo '{{\"v\":[1]}}'\nread -r _\nprintf '%s' '{TOKEN_RESPONSE}'\n"),
+            );
+
+            let token = get_token_from(&provider).unwrap().unwrap();
 
             assert_eq!(&token[..], "process-token");
         }
@@ -1199,18 +1176,10 @@ credential-provider = ["{}", "--account", "test"]
         fn test_get_token_refuses_endless_line() {
             let _guard = ENV_LOCK.lock().unwrap();
             let tempdir = TempDir::new().unwrap();
-            let provider = tempdir.path().join("provider");
-            fs::write(&provider, "#!/bin/sh\nexec tr '\\0' a < /dev/zero\n").unwrap();
-            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+            let provider =
+                write_provider(tempdir.path(), "provider", "exec tr '\\0' a < /dev/zero\n");
 
-            let err = get_token(
-                &format!(
-                    "[registries.private-registry]\ncredential-provider = '{}'",
-                    provider.display()
-                ),
-                tempdir.path(),
-            )
-            .unwrap_err();
+            let err = get_token_from(&provider).unwrap_err();
 
             assert!(err.to_string().contains("too long"), "{err}");
         }
@@ -1219,27 +1188,17 @@ credential-provider = ["{}", "--account", "test"]
         fn test_get_token_accepts_line_of_max_len() {
             let _guard = ENV_LOCK.lock().unwrap();
             let tempdir = TempDir::new().unwrap();
-            let provider = tempdir.path().join("provider");
             // `{"v":[1]}`, then spaces, then a newline: exactly the limit.
             let padding = MAX_MESSAGE_LEN - 10;
-            fs::write(
-                &provider,
-                format!(
-                    "#!/bin/sh\nprintf '{{\"v\":[1]}}'\nhead -c {padding} /dev/zero | tr '\\0' ' '\necho\nread -r request\necho '{TOKEN_RESPONSE}'\nread -r _ || exit 0\n"
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
-
-            let token = get_token(
-                &format!(
-                    "[registries.private-registry]\ncredential-provider = '{}'",
-                    provider.display()
-                ),
+            let provider = write_provider(
                 tempdir.path(),
-            )
-            .unwrap()
-            .unwrap();
+                "provider",
+                &format!(
+                    "printf '{{\"v\":[1]}}'\nhead -c {padding} /dev/zero | tr '\\0' ' '\necho\nread -r request\necho '{TOKEN_RESPONSE}'\nread -r _ || exit 0\n"
+                ),
+            );
+
+            let token = get_token_from(&provider).unwrap().unwrap();
 
             assert_eq!(&token[..], "process-token");
         }
@@ -1323,14 +1282,7 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
                     &format!(r#"{{"Err":{{"kind":"{kind}"}}}}"#),
                 );
 
-                let token = get_token(
-                    &format!(
-                        "[registries.private-registry]\ncredential-provider = '{}'",
-                        provider.display()
-                    ),
-                    tempdir.path(),
-                )
-                .unwrap();
+                let token = get_token_from(&provider).unwrap();
 
                 assert!(token.is_none(), "{kind}");
             }
@@ -1346,14 +1298,7 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
                 r#"{"Err":{"kind":"other","message":"vault is locked","caused-by":["timed out"]}}"#,
             );
 
-            let err = get_token(
-                &format!(
-                    "[registries.private-registry]\ncredential-provider = '{}'",
-                    provider.display()
-                ),
-                tempdir.path(),
-            )
-            .unwrap_err();
+            let err = get_token_from(&provider).unwrap_err();
 
             let err = err.to_string();
             assert!(err.contains("vault is locked: timed out"), "{err}");
@@ -1364,18 +1309,10 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
         fn test_get_token_rejects_unsupported_protocol_version() {
             let _guard = ENV_LOCK.lock().unwrap();
             let tempdir = TempDir::new().unwrap();
-            let provider = tempdir.path().join("provider");
-            fs::write(&provider, "#!/bin/sh\necho '{\"v\":[2]}'\nsleep 10\n").unwrap();
-            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+            let provider =
+                write_provider(tempdir.path(), "provider", "echo '{\"v\":[2]}'\nsleep 10\n");
 
-            let err = get_token(
-                &format!(
-                    "[registries.private-registry]\ncredential-provider = '{}'",
-                    provider.display()
-                ),
-                tempdir.path(),
-            )
-            .unwrap_err();
+            let err = get_token_from(&provider).unwrap_err();
 
             assert!(err.to_string().contains("protocol versions [2]"), "{err}");
         }
@@ -1384,18 +1321,9 @@ global-credential-providers = ["cargo:token", "{}", "{}"]
         fn test_get_token_fails_when_process_exits_early() {
             let _guard = ENV_LOCK.lock().unwrap();
             let tempdir = TempDir::new().unwrap();
-            let provider = tempdir.path().join("provider");
-            fs::write(&provider, "#!/bin/sh\nexit 3\n").unwrap();
-            fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+            let provider = write_provider(tempdir.path(), "provider", "exit 3\n");
 
-            let err = get_token(
-                &format!(
-                    "[registries.private-registry]\ncredential-provider = '{}'",
-                    provider.display()
-                ),
-                tempdir.path(),
-            )
-            .unwrap_err();
+            let err = get_token_from(&provider).unwrap_err();
 
             assert!(
                 err.to_string().contains("without sending its hello"),
