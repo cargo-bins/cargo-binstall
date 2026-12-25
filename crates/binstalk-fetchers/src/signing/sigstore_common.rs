@@ -2,6 +2,7 @@
 //! artifact attestations have in common.
 //!
 //! [Sigstore]: https://www.sigstore.dev/
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     env,

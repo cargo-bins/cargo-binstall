@@ -2,6 +2,7 @@
 //!
 //! Cargo stores plaintext registry tokens in `$CARGO_HOME/credentials.toml`
 //! or the legacy `$CARGO_HOME/credentials` path.
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{fs::File, io, path::Path};
 

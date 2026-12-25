@@ -302,6 +302,7 @@ fn configs_from_resolv_conf(parsed: resolv_conf::Config) -> Option<(ResolverConf
 /// entry does not discard the whole configuration. Returns `None` when no usable
 /// nameservers remain or the file cannot be read.
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods, reason = "only read once, without an `Fs`")]
 fn read_system_configs() -> Option<(ResolverConfig, ResolverOpts)> {
     let data = std::fs::read("/etc/resolv.conf").ok()?;
     let (parsed, errors) = resolv_conf::Config::parse_with_errors(&data);

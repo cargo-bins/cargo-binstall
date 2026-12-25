@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // Standalone, so it has no `Fs`.
+
 use std::{
     fs::File,
     io::{Result, Write},

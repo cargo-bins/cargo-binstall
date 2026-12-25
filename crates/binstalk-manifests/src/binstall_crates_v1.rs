@@ -5,6 +5,7 @@
 //!
 //! The format is a series of JSON object concatenated together. It is _not_ NLJSON, though writing
 //! NLJSON to the file will be understood fine.
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     borrow::Borrow,

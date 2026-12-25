@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
+
 use std::{env, ffi::OsString, fs, path::PathBuf};
 
 use percent_encoding::percent_decode_str;

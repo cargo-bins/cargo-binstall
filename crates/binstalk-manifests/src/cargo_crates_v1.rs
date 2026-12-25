@@ -6,6 +6,7 @@
 //!
 //! Binstall writes to this manifest when installing a crate, for interoperability with the Cargo
 //! ecosystem.
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     borrow::Cow,
