@@ -126,6 +126,30 @@ impl Merge for Net {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct Build {
+    /// number of parallel jobs
+    ///
+    /// env: CARGO_BUILD_JOBS
+    pub jobs: Option<Jobs>,
+}
+
+impl Merge for Build {
+    fn merge(&mut self, other: Self) {
+        let Self { jobs } = other;
+        overwrite_none(&mut self.jobs, jobs);
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Jobs {
+    /// A negative number is added to the number of CPUs.
+    Number(i32),
+    /// Cargo only accepts `default`, the number of CPUs.
+    String(CompactString),
+}
+
 #[derive(Eq, PartialEq, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Env {
@@ -274,6 +298,7 @@ pub struct Config {
     pub install: Option<Install>,
     pub http: Option<Http>,
     pub net: Option<Net>,
+    pub build: Option<Build>,
     #[serde(default)]
     pub env: BTreeMap<CompactString, Env>,
     #[serde(default)]
@@ -294,6 +319,7 @@ impl Config {
             install,
             http,
             net,
+            build,
             env,
             registries,
             registry,
@@ -303,6 +329,7 @@ impl Config {
         merge_option(&mut self.install, install);
         merge_option(&mut self.http, http);
         merge_option(&mut self.net, net);
+        merge_option(&mut self.build, build);
         merge_btreemap(&mut self.env, env);
         merge_btreemap_recursive(&mut self.registries, registries);
         merge_option(&mut self.registry, registry);
@@ -498,6 +525,9 @@ ssl-version.min = "tlsv1.3" # minimum TLS version
 [net]
 retry = 5                   # network retries
 
+[build]
+jobs = -1                   # number of parallel jobs, defaults to # of CPUs
+
 [install]
 root = "/some/path"         # `cargo install` destination directory
 
@@ -571,6 +601,7 @@ custom = ["cargo-credential-example", "--account", "test"]
         assert_eq!(http.cainfo.unwrap(), Path::new("root").join("cert.pem"));
         assert_eq!(http.min_ssl_version.as_deref(), Some("tlsv1.3"));
         assert_eq!(config.net.unwrap().retry, Some(5));
+        assert_eq!(config.build.unwrap().jobs, Some(Jobs::Number(-1)));
 
         let env = config.env;
         assert_eq!(env.len(), 3);
@@ -646,6 +677,7 @@ custom = ["cargo-credential-example", "--account", "test"]
             install: None,
             http: None,
             net: None,
+            build: None,
             include: Vec::new(),
             // Same strategy as env
             credential_alias: BTreeMap::new(),
@@ -682,6 +714,7 @@ custom = ["cargo-credential-example", "--account", "test"]
             install: None,
             http: None,
             net: None,
+            build: None,
             include: Vec::new(),
             credential_alias: BTreeMap::new(),
 
@@ -790,6 +823,9 @@ custom = ["cargo-credential-example", "--account", "test"]
                 min_ssl_version: Some(CompactString::new("tlsv1.3")),
             }),
             net: Some(Net { retry: Some(3) }),
+            build: Some(Build {
+                jobs: Some(Jobs::Number(2)),
+            }),
             include: vec![IncludedConfig::Path(PathBuf::from("right.toml"))],
             ..Default::default()
         });
@@ -800,6 +836,7 @@ custom = ["cargo-credential-example", "--account", "test"]
             Some(Path::new("/right"))
         );
         assert_eq!(config.net.unwrap().retry, Some(3));
+        assert_eq!(config.build.unwrap().jobs, Some(Jobs::Number(2)));
 
         // `Some` on both sides merges field by field, left winning.
         let http = config.http.unwrap();
@@ -816,6 +853,15 @@ custom = ["cargo-credential-example", "--account", "test"]
                 .map(IncludedConfig::path)
                 .collect::<Vec<_>>(),
             [Path::new("left.toml")]
+        );
+    }
+
+    #[test]
+    fn test_default_jobs() {
+        let config = Config::load_from_reader(&b"build.jobs = 'default'"[..], Path::new(""));
+        assert_eq!(
+            config.unwrap().build.unwrap().jobs,
+            Some(Jobs::String(CompactString::const_new("default")))
         );
     }
 
