@@ -3,7 +3,6 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
     time::Duration,
 };
 
@@ -32,13 +31,13 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::TempDir;
+use binstalk_types::{TempDir, tasks::wait_on_thread};
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
 use semver::{Version, VersionReq};
 use terminal_size::{Width, terminal_size};
-use tokio::{sync::oneshot, task::block_in_place};
+use tokio::task::block_in_place;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -615,15 +614,7 @@ async fn do_install_fetches(
     };
 
     // Hold the manifest locks while replacing binaries and recording them.
-    //
-    // Wait for them on a thread of our own: tokio waits for its blocking pool
-    // on exit, so Ctrl-C would do nothing until they are released.
-    let (sender, manifests) = oneshot::channel();
-    thread::spawn(move || {
-        // Fails if cancelled, which releases the locks.
-        let _ = sender.send(open_manifests(manifests_root.as_deref()));
-    });
-    let manifests = manifests.await.expect("only dropped by a panic")?;
+    let manifests = wait_on_thread(move || open_manifests(manifests_root.as_deref())).await?;
 
     block_in_place(|| {
         let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
