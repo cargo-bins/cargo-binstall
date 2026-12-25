@@ -41,10 +41,8 @@ mod futures_resolver;
 mod fetch_context;
 pub use fetch_context::FetchContext;
 
-mod extracted;
-use extracted::Fetched;
-
 mod bin_files;
+use bin_files::Fetched;
 
 use gh_crate_meta::hosting::RepositoryHost;
 
