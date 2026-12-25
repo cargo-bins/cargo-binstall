@@ -116,7 +116,7 @@ mod tests {
         fs.cancel();
         let res = receiver.recv_timeout(Duration::from_secs(10));
         drop(held);
-        assert!(is_cancelled(&res.unwrap().unwrap_err()));
+        assert!(is_cancelled(&res.unwrap().unwrap_err().into()));
     }
 
     #[test]
@@ -130,7 +130,7 @@ mod tests {
             fs.create_dir_all(&path),
             fs.lock(&path, Lock::Exclusive).map(drop),
         ] {
-            assert!(is_cancelled(&res.unwrap_err()));
+            assert!(is_cancelled(&res.unwrap_err().into()));
         }
         assert!(!path.exists());
     }
@@ -151,6 +151,6 @@ mod tests {
                 interrupted()
             })
             .unwrap_err();
-        assert_eq!((count, is_cancelled(&err)), (1, true));
+        assert_eq!((count, is_cancelled(&err.into())), (1, true));
     }
 }

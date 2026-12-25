@@ -37,6 +37,7 @@ tracing = "0.1.43"
 url = "2.5.8"
 
 [dev-dependencies]
+binstalk = { path = "../binstalk", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml = { version = "1.0.0", default-features = false, features = ["std", "serde", "parse", "display"] }
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [

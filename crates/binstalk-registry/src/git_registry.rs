@@ -95,7 +95,7 @@ impl GitIndex {
                     return Self::with_repo(&remote.url, IndexDir::Cargo(cargo_home.clone()), repo);
                 }
                 Ok(None) => (),
-                Err(err) if err.any(is_cancelled) => return Err(err),
+                Err(err) if is_cancelled(&err) => return Err(err),
                 Err(err) => warn!(
                     "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
                     redact_url(&remote.url),
@@ -433,6 +433,7 @@ impl GitRegistry {
     ///
     /// Takes cargo's package cache lock while updating or reading the clone,
     /// so it waits for, and blocks, cargo resolving or downloading meanwhile.
+    /// It stops waiting once `fs` is cancelled.
     ///
     /// A `file://` index is not cloned at all, it is read in place.
     pub fn with_cargo_home(self, fs: Arc<dyn Fs>, cargo_home: impl Into<PathBuf>) -> Self {
@@ -571,28 +572,11 @@ mod tests {
         test_server::{TestServer, empty_response},
     };
 
-    use binstalk_types::fs::Cancelled;
+    use binstalk::fs::NativeFs;
 
     use super::*;
 
-    /// Locks without waiting, or fails with the error `Self` has.
-    #[derive(Debug, Default)]
-    struct TestFs(Option<fn() -> io::Error>);
-
-    impl Fs for TestFs {
-        fn lock(&self, path: &Path, _: Lock) -> io::Result<FileLock> {
-            match self.0 {
-                Some(err) => Err(err()),
-                None => FileLock::new_exclusive(fs::File::create(path)?),
-            }
-        }
-
-        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-            fs::create_dir_all(path)
-        }
-    }
-
-    fn cargo_home(fs: TestFs, path: &Path) -> CargoHome {
+    fn shared_home(fs: NativeFs, path: &Path) -> CargoHome {
         CargoHome {
             fs: Arc::new(fs),
             path: path.to_owned(),
@@ -704,7 +688,7 @@ mod tests {
     /// for a remote index although `upstream` is a local one.
     async fn read_foo(upstream: &Upstream, cargo_home: &Path) -> Option<Vec<u8>> {
         let remote = local_remote(upstream.url.clone());
-        let cargo_home = self::cargo_home(TestFs::default(), cargo_home);
+        let cargo_home = shared_home(NativeFs::default(), cargo_home);
         spawn_blocking(move || {
             let index = GitIndex::cloned(&remote, Some(&cargo_home)).unwrap();
             assert!(matches!(index.dir, IndexDir::Cargo(_)));
@@ -777,7 +761,7 @@ mod tests {
         let hidden = upstream.dir.path().join("hidden");
         fs::rename(&git_dir, &hidden).unwrap();
         let remote = local_remote(upstream.url.clone());
-        let home = self::cargo_home(TestFs::default(), cargo_home);
+        let home = shared_home(NativeFs::default(), cargo_home);
         spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)).unwrap_err())
             .await
             .unwrap();
@@ -794,23 +778,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn cancelled_lock_is_not_worked_around() {
+    async fn only_clones_elsewhere_if_not_cancelled() {
         let upstream = upstream();
+        // Not a directory, so it can't be shared.
         let dir = TempDir::new().unwrap();
-        for (err, cancelled) in [
-            ((|| io::Error::other(Cancelled)) as fn() -> io::Error, true),
-            (|| io::ErrorKind::PermissionDenied.into(), false),
-        ] {
+        let home = dir.path().join("file");
+        fs::write(&home, "").unwrap();
+        let native = NativeFs::default();
+        let clone = || {
             let remote = local_remote(upstream.url.clone());
-            let home = cargo_home(TestFs(Some(err)), dir.path());
-            let res = spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)))
-                .await
-                .unwrap();
-            match res {
-                Ok(index) => assert!(!cancelled && matches!(index.dir, IndexDir::Temp(_))),
-                Err(err) => assert!(cancelled && err.any(is_cancelled), "{err:?}"),
-            }
-        }
+            let home = shared_home(native.clone(), &home);
+            spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)))
+        };
+
+        let index = clone().await.unwrap().unwrap();
+        assert!(matches!(index.dir, IndexDir::Temp(_)));
+
+        native.cancel();
+        let err = clone().await.unwrap().unwrap_err();
+        assert!(is_cancelled(&err), "{err:?}");
     }
 
     /// A full clone made the way cargo makes one is used, and kept full.
@@ -848,7 +834,7 @@ mod tests {
         let cargo_home = TempDir::new().unwrap();
         let read_foo = || {
             let registry = GitRegistry::new(upstream.url.clone())
-                .with_cargo_home(Arc::new(TestFs::default()), cargo_home.path());
+                .with_cargo_home(Arc::new(NativeFs::default()), cargo_home.path());
             spawn_blocking(move || {
                 let index = registry
                     .0
