@@ -2,7 +2,7 @@
 name = "binstalk-registry"
 version = "0.16.0"
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.95.0"
 
 description = "The binstall toolkit for fetching package from arbitrary registry"
 repository = "https://github.com/cargo-bins/cargo-binstall"

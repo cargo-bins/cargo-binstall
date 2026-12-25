@@ -367,6 +367,7 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "either",
+ "futures-executor",
  "futures-util",
  "itertools",
  "jobslot",
@@ -380,6 +381,7 @@ dependencies = [
  "strum_macros",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
  "zeroize",
@@ -508,6 +510,7 @@ dependencies = [
 name = "binstalk-manifests"
 version = "0.20.0"
 dependencies = [
+ "binstalk",
  "binstalk-types",
  "compact_str",
  "detect-targets",
@@ -563,6 +566,7 @@ dependencies = [
  "castaway",
  "compact_str",
  "exn",
+ "fs-lock",
  "indexmap",
  "maybe-owned",
  "semver",

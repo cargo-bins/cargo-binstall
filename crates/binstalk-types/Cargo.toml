@@ -4,7 +4,7 @@ description = "The binstall toolkit that contains basic types for binstalk crate
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-types"
 version = "0.14.0"
-rust-version = "1.88.0"
+rust-version = "1.95.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
@@ -14,6 +14,7 @@ cargo-platform = "0.3.2"
 castaway = { version = "0.2.4", optional = true }
 compact_str = { version = "0.10.0", features = ["serde"] }
 exn = { version = "0.4.0", optional = true }
+fs-lock = { version = "0.1.17", path = "../fs-lock", features = ["tracing"] }
 indexmap = { version = "2.13.0", features = ["serde"] }
 maybe-owned = { version = "0.3.4", features = ["serde"] }
 semver = { version = "1.0.28", features = ["serde"] }

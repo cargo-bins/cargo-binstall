@@ -25,6 +25,7 @@ detect-targets = { version = "0.1.101", path = "../detect-targets", features = [
     "tracing",
 ] }
 either = "1.11.0"
+futures-executor = { version = "0.3.30", default-features = false, features = ["std"] }
 futures-util = "0.3.30"
 itertools = "0.15.0"
 jobslot = { version = "0.3.0", features = ["tokio"] }
@@ -43,6 +44,7 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
 ], default-features = false }
+tokio-util = { version = "0.7.13", default-features = false }
 tracing = "0.1.43"
 url = { version = "2.5.8", features = ["serde"] }
 zeroize = "1.9.1"

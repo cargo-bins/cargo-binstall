@@ -14,6 +14,7 @@ use binstalk::{
         message,
     },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
+    fs::NativeFs,
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
@@ -31,7 +32,7 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::TempDir;
+use binstalk_types::{TempDir, fs::Fs};
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
@@ -50,6 +51,7 @@ use crate::{
 };
 
 pub fn install_crates(
+    fs: Arc<dyn Fs>,
     mut args: Args,
     cli_overrides: PkgOverride,
     jobserver_client: LazyJobserverClient,
@@ -85,7 +87,7 @@ pub fn install_crates(
     // are opened, and locked, again right before installing.
     let installed = manifests_root
         .as_deref()
-        .map(InstalledCrates::load)
+        .map(|root| InstalledCrates::load(&*fs, root))
         .transpose()?;
 
     // Remove installed crates
@@ -105,7 +107,7 @@ pub fn install_crates(
     if !args.dry_run {
         // Before downloading anything, so that it fails early.
         for dir in [&cargo_root, &install_path] {
-            fs::create_dir_all(dir).or_raise_io()?;
+            fs.create_dir_all(dir).or_raise_io()?;
         }
     }
     // For downloads etc., cleaned up via RAII.
@@ -283,6 +285,8 @@ pub fn install_crates(
 
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
+        fs,
+
         no_symlinks: args.no_symlinks,
         dry_run: args.dry_run,
         force: args.force,
@@ -613,7 +617,7 @@ fn do_install_fetches(
 
     block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
-        let manifests = open_manifests(manifests_root)?;
+        let manifests = open_manifests(&*binstall_opts.fs, manifests_root)?;
 
         let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
         for fetch in resolution_fetches {
@@ -641,8 +645,10 @@ fn temp_dir_parent(cargo_root: &Path, dry_run: bool) -> Cow<'_, Path> {
     }
 }
 
-fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
-    manifests_root.map(Manifests::open_exclusive).transpose()
+fn open_manifests(fs: &dyn Fs, manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
+    manifests_root
+        .map(|root| Manifests::open_exclusive(fs, root))
+        .transpose()
 }
 
 fn update_manifest(
@@ -674,8 +680,9 @@ pub fn self_install(mut args: Args) -> Result<()> {
         ..
     } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
 
-    fs::create_dir_all(&install_path).or_raise_io()?;
-    let manifests = open_manifests(manifests_root.as_deref())?;
+    let fs = &NativeFs::default();
+    fs.create_dir_all(&install_path).or_raise_io()?;
+    let manifests = open_manifests(fs, manifests_root.as_deref())?;
 
     // `cargo uninstall` fails with "corrupt metadata" if a recorded binary does not
     // exist, so record the file name as written: with `.exe` on Windows.
@@ -737,7 +744,7 @@ pub fn list_crates(mut args: Args) -> Result<()> {
         return Ok(());
     };
 
-    let crates = InstalledCrates::load(&manifests_root)?.list_crates();
+    let crates = InstalledCrates::load(&NativeFs::default(), &manifests_root)?.list_crates();
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&crates)?;
@@ -828,7 +835,7 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
         return Ok(());
     };
 
-    let pruned = Manifests::open_exclusive(&manifests_root)?.prune_stale()?;
+    let pruned = Manifests::open_exclusive(&NativeFs::default(), &manifests_root)?.prune_stale()?;
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({
@@ -949,7 +956,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let installed_crates = InstalledCrates::load(root.path()).unwrap();
+        let installed_crates = InstalledCrates::load(&NativeFs::default(), root.path()).unwrap();
 
         let curr_version = |name: &str, force| {
             filter_out_installed_crates(

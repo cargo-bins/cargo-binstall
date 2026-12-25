@@ -2,6 +2,7 @@
 
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
+use binstalk_types::fs::Fs;
 use compact_str::CompactString;
 use semver::Version;
 
@@ -70,6 +71,9 @@ pub enum CargoTomlFetchOverride {
 
 #[derive(Debug)]
 pub struct Options {
+    /// The file system.
+    pub fs: Arc<dyn Fs>,
+
     pub no_symlinks: bool,
     pub dry_run: bool,
     pub force: bool,
