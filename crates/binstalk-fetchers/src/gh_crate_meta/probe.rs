@@ -106,7 +106,11 @@ impl Candidate {
         let mut url = to.clone();
         url.set_path(&format!("{}{rest}", to.path().trim_end_matches('/')));
         url.set_query(self.url.query());
-        debug!("{} redirects to {url}", self.url);
+        debug!(
+            "{} redirects to {}",
+            redact_url(self.url.as_str()),
+            redact_url(url.as_str())
+        );
         self.release_tag = ReleaseTag::of_asset(&url);
         self.gh_artifact = GhReleaseArtifact::try_extract_from_url(&url);
         self.listed = listed_asset(&url);
@@ -443,7 +447,8 @@ impl Probe {
                     listed
                         .inspect_err(|err| {
                             debug!(
-                                "Failed to list the release tags of {repo}: {}",
+                                "Failed to list the release tags of {}: {}",
+                                redact_url(repo.as_str()),
                                 err.display_chain()
                             )
                         })
@@ -652,7 +657,11 @@ impl Shared {
         match RepoInfo::get(&info, Some(repo.as_str()), &self.gh_api_client).await {
             Ok(info) => CandidateRepo::new(repo, info),
             Err(err) => {
-                debug!("Failed to look up {repo}: {}", err.display_chain());
+                debug!(
+                    "Failed to look up {}: {}",
+                    redact_url(repo.as_str()),
+                    err.display_chain()
+                );
                 CandidateRepo::default()
             }
         }
@@ -672,7 +681,10 @@ impl Shared {
             return self.check_with_get(candidate).await;
         };
 
-        debug!("Checking for package with the API: '{}'", candidate.url);
+        debug!(
+            "Checking for package with the API: '{}'",
+            redact_url(candidate.url.as_str())
+        );
         match self.check_gh_artifact(artifact, candidate.is_private).await {
             GhAsset::Found(artifact_url) => {
                 Ok(Some(self.resolved(candidate, Some(artifact_url), None)))
@@ -692,7 +704,10 @@ impl Shared {
         &self,
         candidate: Candidate,
     ) -> impl Future<Output = Result<Option<Resolved>>> {
-        debug!("Checking for package at: '{}'", candidate.url);
+        debug!(
+            "Checking for package at: '{}'",
+            redact_url(candidate.url.as_str())
+        );
         get_if_exists(&self.client, &candidate.url).map_ok(|response| {
             response.map(|response| self.resolved(candidate, None, Some(response)))
         })

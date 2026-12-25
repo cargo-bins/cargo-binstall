@@ -9,7 +9,7 @@ use binstalk_downloader::{
 use binstalk_types::{
     cargo_toml_binstall::{Meta, PkgFmt},
     errors::{Exn, Result, ResultExt, bail},
-    message,
+    message, redact_url,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -41,7 +41,7 @@ impl DataVerifier for Sha256Digest {
 #[instrument(
     skip(client, crate_url),
     fields(
-        crate_url = format_args!("{crate_url}"),
+        crate_url = format_args!("{}", redact_url(crate_url.as_str())),
     ),
 )]
 async fn parse_manifest(
@@ -51,7 +51,10 @@ async fn parse_manifest(
     MatchedVersion { version, cksum, .. }: MatchedVersion,
     auth: Option<&RegistryAuth>,
 ) -> Result<Manifest<Meta>> {
-    debug!("Fetching crate from: {crate_url} and extracting Cargo.toml from it");
+    debug!(
+        "Fetching crate from: {} and extracting Cargo.toml from it",
+        redact_url(crate_url.as_str())
+    );
 
     let mut manifest_visitor = ManifestVisitor::new(format!("{crate_name}-{version}").into());
 
@@ -170,7 +173,15 @@ pub(super) fn render_dl_template(
     (c1, c2): &(CompactString, Option<CompactString>),
     MatchedVersion { version, cksum, .. }: &MatchedVersion,
 ) -> Result<String> {
-    let template = Template::parse(dl_template).or_raise_simple_msg("Failed to parse dl config")?;
+    let Ok(template) = Template::parse(dl_template) else {
+        // The error quotes the template, so give the one of its redacted version,
+        // unless what is wrong with it is in what was redacted.
+        let redacted = redact_url(dl_template).to_string();
+        Template::parse(&redacted).or_raise_simple_msg("Failed to parse dl config")?;
+        bail!(message!(
+            "Failed to parse dl config `{redacted}`: the mistake is in a redacted part"
+        ));
+    };
     if template.keys().next().is_some() {
         let mut crate_prefix = c1.clone();
         if let Some(c2) = c2 {
@@ -316,6 +327,33 @@ mod test {
     use serde_json::Deserializer as JsonDeserializer;
 
     use super::*;
+
+    #[test]
+    fn invalid_dl_template_error_hides_credentials() {
+        for dl in [
+            "https://user:fake-secret@example.com/dl/{crate",
+            // The mistake is in the query, which is redacted
+            "https://user:fake-secret@example.com/dl/{crate}?token=fake-secret{",
+        ] {
+            let err = render_dl_template(
+                dl,
+                "foo",
+                &crate_prefix_components("foo").unwrap(),
+                &MatchedVersion {
+                    version: "0.1.0".into(),
+                    cksum: "00".into(),
+                    pubtime: None,
+                },
+            )
+            .unwrap_err();
+            let err = format!("{err} {err:?}");
+            assert!(
+                err.contains("https://<redacted>@example.com/dl/{crate"),
+                "{err}"
+            );
+            assert!(!err.contains("fake-secret"), "{err}");
+        }
+    }
 
     #[test]
     fn test_matched_version_pubtime() {

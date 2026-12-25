@@ -3,6 +3,7 @@ use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
+    redact_url,
 };
 use compact_str::{CompactString, ToCompactString};
 use futures_util::TryFutureExt;
@@ -102,7 +103,14 @@ async fn resolve_inner(
                 )),
             );
 
-            debug!("Found metadata: {meta:?}");
+            debug!(
+                pkg_url = ?meta.pkg_url.as_deref().map(redact_url),
+                pkg_fmt = ?meta.pkg_fmt,
+                bin_dir = ?meta.bin_dir,
+                signing = ?meta.signing.as_ref().map(|signing| signing.algorithm),
+                disabled_strategies = ?meta.disabled_strategies,
+                "Found metadata",
+            );
 
             Ok(Arc::new(TargetData {
                 target: target.clone(),
