@@ -96,7 +96,8 @@ no-unwind-tables := if target-os == "windows" { "" } else { release-buildstd }
 #   (build-std otherwise embeds the builder's rustup path) and dependencies'
 #   to `/cargo/registry/<hash>/..`, also in compiler diagnostics.
 #   Set here and not in Cargo.toml, because cargo before 1.101 refuses to
-#   build a workspace with this setting.
+#   build a workspace with this setting. Release builds need 1.101 for it,
+#   unless JUST_PREBUILT_STD is set.
 # JUST_PREBUILT_STD turns these off too.
 std-features := if target-os == "windows" { "backtrace,optimize_for_size" } else { "optimize_for_size" }
 cargo-buildstd := if release-buildstd != "" {
