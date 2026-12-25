@@ -19,7 +19,7 @@ use semver::{Version, VersionReq};
 use serde::Deserialize;
 use serde_json::Error as JsonError;
 use sha2::{Digest, Sha256};
-use tracing::{Instrument, debug, info, info_span};
+use tracing::{debug, info, instrument};
 
 use crate::{RegistryAuth, not_found, publish_age::is_too_new, visitor::ManifestVisitor};
 
@@ -38,44 +38,45 @@ impl DataVerifier for Sha256Digest {
     }
 }
 
-fn parse_manifest(
+#[instrument(
+    skip(client, crate_url),
+    fields(
+        crate_url = format_args!("{crate_url}"),
+    ),
+)]
+async fn parse_manifest(
     client: Client,
     crate_name: &str,
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
     auth: Option<&RegistryAuth>,
-) -> impl Future<Output = Result<Manifest<Meta>>> + use<> {
-    // Not `#[instrument]`: it keeps the arguments twice in the future.
-    let span = info_span!("parse_manifest", crate_name, ?version, ?cksum, ?auth, %crate_url);
-    span.in_scope(|| debug!("Fetching crate from: {crate_url} and extracting Cargo.toml from it"));
+) -> Result<Manifest<Meta>> {
+    debug!("Fetching crate from: {crate_url} and extracting Cargo.toml from it");
 
     let mut manifest_visitor = ManifestVisitor::new(format!("{crate_name}-{version}").into());
 
     let checksum = decode_base16(cksum.as_bytes())
-        .or_raise_simple_msg("Failed to parse checksum encoded in hex");
-    let request = apply_auth(client.get(crate_url), auth);
+        .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
+    let mut digest = Sha256Digest(Sha256::new());
 
-    async move {
-        let checksum = checksum?;
-        let mut digest = Sha256Digest(Sha256::new());
+    Download::from_response_with_data_verifier(
+        apply_auth(client.get(crate_url), auth).send(true).await?,
+        &mut digest,
+    )
+    .and_visit(PkgFmt::Tgz, &mut manifest_visitor)
+    .await
+    .or_raise_simple_msg("Failed to download crate")?;
 
-        Download::from_response_with_data_verifier(request.send(true).await?, &mut digest)
-            .and_visit(PkgFmt::Tgz, &mut manifest_visitor)
-            .await
-            .or_raise_simple_msg("Failed to download crate")?;
-
-        let actual = digest.0.finalize();
-        if actual[..] != checksum[..] {
-            bail!(message!(
-                "Expected checksum `{}`, actual checksum `{}`",
-                encode_base16(&checksum),
-                encode_base16(&actual)
-            ))
-        } else {
-            manifest_visitor.load_manifest()
-        }
+    let actual = digest.0.finalize();
+    if actual[..] != checksum[..] {
+        bail!(message!(
+            "Expected checksum `{}`, actual checksum `{}`",
+            encode_base16(&checksum),
+            encode_base16(&actual)
+        ))
+    } else {
+        manifest_visitor.load_manifest()
     }
-    .instrument(span)
 }
 
 /// A crate version found in the registry index.
@@ -121,7 +122,7 @@ impl MatchedCrate {
     }
 
     /// Download the crate and read its manifest, inferring all its bins.
-    pub fn fetch_manifest(self) -> impl Future<Output = Result<Manifest<Meta>>> {
+    pub async fn fetch_manifest(self) -> Result<Manifest<Meta>> {
         parse_manifest(
             self.client,
             &self.name,
@@ -129,6 +130,7 @@ impl MatchedCrate {
             self.matched_version,
             self.auth.as_ref(),
         )
+        .await
     }
 }
 
