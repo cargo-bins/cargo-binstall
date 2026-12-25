@@ -7,7 +7,9 @@ pub(super) use binstalk_downloader::{
     remote::{Client, GetResponse, Url, parse_url},
 };
 pub(super) use binstalk_git_repo_api::gh_api_client::GhApiClient;
-use binstalk_git_repo_api::gh_api_client::{GhApiErrorExt, GhRelease, ReleaseArtifacts};
+use binstalk_git_repo_api::gh_api_client::{
+    GhApiError, GhApiErrorExt, GhRelease, ReleaseArtifacts,
+};
 pub(super) use binstalk_types::{
     AutoAbortJoinHandle,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
@@ -15,7 +17,10 @@ pub(super) use binstalk_types::{
     message,
 };
 pub(super) use compact_str::CompactString;
+use tokio::time::sleep;
 pub(super) use tracing::{debug, instrument, warn};
+
+use crate::gh_api_rate_limit_wait;
 
 static WARN_RATE_LIMIT_ONCE: Once = Once::new();
 static WARN_UNAUTHORIZED_ONCE: Once = Once::new();
@@ -26,38 +31,61 @@ fn warn_once(once: &Once, msg: fmt::Arguments<'_>) {
     once.call_once(|| warn!("{msg}"));
 }
 
-/// Get the assets of `release` with the API, `Ok(None)` if there is no such
-/// release. Warns once when the API can't be used.
-pub(super) async fn get_gh_release_artifacts(
+/// What the API says about the assets of a GitHub release.
+pub(super) enum GhReleaseAssets {
+    /// There is no such release.
+    NotFound,
+    Found(ReleaseArtifacts),
+    /// The API could not tell, so it isn't asked again.
+    Unknown,
+}
+
+/// Get the assets of `release` with the API, warning if it can't be used.
+///
+/// * `is_private` - Only the API knows the assets of a private repository, so
+///   a short rate limit is waited for.
+pub(super) async fn get_gh_release_assets(
     gh_api_client: &GhApiClient,
     release: &GhRelease,
-) -> Result<Option<ReleaseArtifacts>> {
-    debug!("Using GitHub API to get the assets of {release:?}");
+    is_private: bool,
+) -> GhReleaseAssets {
+    loop {
+        debug!("Using GitHub API to get the assets of {release:?}");
 
-    match gh_api_client.get_release_artifacts(release).await {
-        Ok(ret) => Ok(ret),
-        Err(err) if err.is_not_found() => Ok(None),
+        let err = match gh_api_client.get_release_artifacts(release).await {
+            Ok(Some(artifacts)) => return GhReleaseAssets::Found(artifacts),
+            Ok(None) => return GhReleaseAssets::NotFound,
+            Err(err) => err,
+        };
 
-        Err(err) => {
-            if let Some(retry_after) = err.rate_limit() {
-                warn_once(
-                    &WARN_RATE_LIMIT_ONCE,
-                    format_args!(
-                        "Your GitHub API token (if any) has reached its rate limit and cannot be used again until {retry_after:?}, so we will fallback to HEAD/GET on the url.
-If you did not supply a github token, consider doing so: GitHub limits unauthorized users to 60 requests per hour per origin IP address."
-                    ),
-                );
-            } else if err.is_unauthorized() {
-                warn_once(
-                    &WARN_UNAUTHORIZED_ONCE,
-                    format_args!(
-                        "GitHub API somehow requires a token for the API access, so we will fallback to HEAD/GET on the url.
+        match err.gh_api_error() {
+            Some(rate_limit @ GhApiError::RateLimit { .. }) if !is_private => warn_once(
+                &WARN_RATE_LIMIT_ONCE,
+                format_args!("{rate_limit}. Release assets are checked without the API instead."),
+            ),
+            Some(GhApiError::Unauthorized) if !is_private => warn_once(
+                &WARN_UNAUTHORIZED_ONCE,
+                format_args!(
+                    "GitHub API somehow requires a token for the API access, so we will fallback to HEAD/GET on the url.
 Please consider supplying a token to cargo-binstall to speedup resolution."
-                    ),
-                );
-            }
+                ),
+            ),
+            _ => warn!(
+                "Failed to get the assets of {}/{} {}: {}",
+                release.repo.owner,
+                release.repo.repo,
+                release.tag,
+                err.display_chain()
+            ),
+        }
 
-            Err(err)
+        match err
+            .rate_limit()
+            .filter(|_| is_private)
+            .and_then(gh_api_rate_limit_wait)
+        {
+            Some(wait) => sleep(wait).await,
+            None => return GhReleaseAssets::Unknown,
         }
     }
 }
