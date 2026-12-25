@@ -13,8 +13,6 @@ use tokio::time::timeout;
 use tracing::{Instrument, debug, info, info_span, warn};
 use url::Url;
 
-#[cfg(feature = "git")]
-use crate::ops::GitReference;
 use crate::{
     DesiredTargets, bins,
     errors::{
@@ -29,6 +27,8 @@ use crate::{
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
 };
+#[cfg(feature = "git")]
+use crate::{helpers::remote::GitCancellationToken, ops::GitReference};
 
 mod crate_name;
 #[doc(inline)]
@@ -380,14 +380,25 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                let (dir, commit_hash) = client
-                    .git_shallow_clone(git_url, reference.clone())
-                    .await
-                    .or_raise_err(Exit::Git)?;
-                let name = name.clone();
-                let ret = spawn_blocking(move || {
-                    load_manifest_from_workspace(dir.as_ref(), &name)
-                        .or_raise_err(Exit::LoadManifestFromWorkspace)
+                let cancellation_token = GitCancellationToken::default();
+                // Cancel git operation if the future is cancelled (dropped).
+                let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+
+                let (ret, commit_hash) = spawn_blocking({
+                    let git_url = git_url.clone();
+                    let reference = reference.clone();
+                    let name = name.clone();
+                    move || {
+                        let (dir, commit_hash) = client
+                            .git_shallow_clone(&git_url, &reference, cancellation_token)
+                            .or_raise_err(Exit::Git)?;
+
+                        Ok((
+                            load_manifest_from_workspace(dir.as_ref(), &name)
+                                .or_raise_err(Exit::LoadManifestFromWorkspace)?,
+                            commit_hash,
+                        ))
+                    }
                 })
                 .await?;
 

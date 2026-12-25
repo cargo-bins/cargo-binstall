@@ -9,7 +9,6 @@ use simple_git::{
     GitCancellationToken, GitError, GitReference as Borrowed, HttpClient, HttpResponse,
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
-use tokio::task::spawn_blocking;
 
 use super::{Client, Inner, StatusCode, Url, header::HeaderMap, parse_url};
 use crate::utils::stream_reader;
@@ -39,42 +38,38 @@ impl GitReference {
     }
 }
 
-/// The operations of git we use. Their requests are sent by this client.
+/// The operations of git we use, all of them block. Their requests are sent by
+/// this client.
 impl Client {
     /// Clone only the commit of `reference` and check it out in a new directory.
     ///
-    /// Also returns its hash. Git stops if the future is dropped.
-    pub async fn git_shallow_clone(
+    /// Also returns its hash.
+    pub fn git_shallow_clone(
         &self,
         url: &Url,
-        reference: GitReference,
+        reference: &GitReference,
+        cancellation_token: GitCancellationToken,
     ) -> Result<(TempDir, CompactString)> {
-        let cancellation_token = GitCancellationToken::default();
-        let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
-        let builder = self.git_builder().cancellation_token(cancellation_token);
-        let url = url.as_str().parse().map_err(from_git)?;
-
-        spawn_blocking(move || {
-            let dir = TempDir::new()?;
-            let inner = || {
-                builder
-                    .shallow_clone_reference(url, dir.path(), reference.as_borrowed())?
-                    .get_head_commit_hash()
-                    .map(|hash| hash.to_compact_string())
-            };
-            let hash = inner().map_err(from_git)?;
-            Ok((dir, hash))
-        })
-        .await?
+        let dir = TempDir::new()?;
+        let inner = || {
+            self.git_builder()
+                .cancellation_token(cancellation_token)
+                .shallow_clone_reference(
+                    url.as_str().parse()?,
+                    dir.path(),
+                    reference.as_borrowed(),
+                )?
+                .get_head_commit_hash()
+                .map(|hash| hash.to_compact_string())
+        };
+        let hash = inner().map_err(from_git)?;
+        Ok((dir, hash))
     }
 
     /// Fetch the `HEAD` of `url` as [`GitRepository::FETCHED_HEAD`] into the clone
     /// at `path`, which stays shallow or full, or into a new shallow one if `init`.
     ///
-    /// Also returns whether a pack was received.
-    ///
-    /// It blocks, as the caller may have to hold a lock until git has stopped: call
-    /// it in [`spawn_blocking`].
+    /// Also returns what [`Repository::fetch_head`] does.
     pub fn git_fetch_head(
         &self,
         url: &Url,
