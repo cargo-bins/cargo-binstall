@@ -103,7 +103,7 @@ impl RequestBuilder {
             match request {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
-                Ok(ref request) => client.send_request(request, error_for_status).await,
+                Ok(ref request) => client.0.send_request(request, true, error_for_status).await,
                 Err(err) => Err(Exn::from(err)),
             }
         }

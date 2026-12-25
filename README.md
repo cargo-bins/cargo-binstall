@@ -303,7 +303,8 @@ the response, takes longer than the timeout. It is read from `--http-timeout`
 (or `CARGO_HTTP_TIMEOUT`), then Cargo's `http.timeout`, then `HTTP_TIMEOUT`, in
 seconds, and is 30 seconds by default. `0` turns it off. A request that timed
 out is retried twice, or as often as Cargo's `net.retry` (or `CARGO_NET_RETRY`)
-says, and a download is continued from where it stopped.
+says, and a download is continued from where it stopped. This also applies
+to git, for a git index or `--git`, except that a download is not continued.
 
 ### What do the error codes mean?
 

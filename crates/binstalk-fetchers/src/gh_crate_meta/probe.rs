@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
 };
 
+use binstalk_downloader::remote::{HttpErrorExt, StatusCode};
 use binstalk_git_repo_api::{
     gh_api_client::{
         GhApiErrorExt, GhRelease, GhReleaseArtifact, GhReleaseArtifactUrl, GhRepo, ReleaseAssets,
@@ -29,14 +30,14 @@ use binstalk_git_repo_api::{
     release_assets::{self, AssetList, ListedAsset},
 };
 use compact_str::CompactString;
+use futures_util::TryFutureExt;
 use itertools::Itertools;
-use tokio::time::sleep;
 use url::Url;
 
 use binstalk_types::crate_info::PkgUrlHint;
 
 use super::{Resolved, hosting::RepositoryHost};
-use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver, gh_api_rate_limit_wait};
+use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver};
 
 /// A URL the package may be at, rendered from a `pkg-url` template.
 #[derive(Debug)]
@@ -153,6 +154,15 @@ impl CandidateRepo {
             is_hidden: info.is_some_and(|info| info.is_hidden),
         }
     }
+}
+
+/// Whether github.com refused to answer, e.g. a rate limit: it answers 404
+/// for a release asset that doesn't exist.
+fn is_refused(err: &Exn) -> bool {
+    matches!(
+        err.http_status(),
+        Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
+    )
 }
 
 /// What the API says about a GitHub release asset.
@@ -317,7 +327,8 @@ impl Probe {
     ///    see [`Probe::check_listed`].
     /// 4. With a token, get the assets of the GitHub releases github.com
     ///    could not tell about in one GraphQL query.
-    /// 5. Check the rest at once, stopping at a mirror's 401.
+    /// 5. Check the rest at once, stopping at a mirror's 401 or at github.com
+    ///    refusing a release asset.
     pub(super) async fn resolve(mut self) -> Result<Option<Resolved>> {
         if let Some(resolved) = self.check_only_candidate().await? {
             return Ok(resolved);
@@ -355,8 +366,11 @@ impl Probe {
             let shared = Arc::clone(&shared);
             async move { shared.check(candidate).await }
         }));
-        // A mirror that answers 401 refuses the rest too: stop at the first.
-        resolver.resolve(crate::is_mirror_unauthorized).await
+        // A mirror that answers 401, or github.com refusing a release asset,
+        // refuses the rest too: stop at the first.
+        resolver
+            .resolve(|err| crate::is_mirror_unauthorized(err) || is_refused(err))
+            .await
     }
 
     /// Check the only candidate left of a public repository with GET, e.g.
@@ -611,13 +625,16 @@ impl Probe {
                         if let Ok(artifacts) = release {
                             // Fails only if `check` got there first, then that
                             // answer is just as good.
-                            let _ = cell.set(artifacts);
+                            let _ = cell.set(match artifacts {
+                                Some(artifacts) => GhReleaseAssets::Found(artifacts),
+                                None => GhReleaseAssets::NotFound,
+                            });
                         }
                     }
                 }
                 // The repository doesn't exist.
                 Err(err) if err.is_not_found() => cells.iter().for_each(|cell| {
-                    let _ = cell.set(None);
+                    let _ = cell.set(GhReleaseAssets::NotFound);
                 }),
                 Err(err) => {
                     debug!(
@@ -668,26 +685,32 @@ impl Shared {
             "Checking for package with the API: '{}'",
             redact_url(candidate.url.as_str())
         );
-        match self
-            .check_gh_artifact(artifact, candidate.is_private)
-            .await?
-        {
+        match self.check_gh_artifact(artifact, candidate.is_private).await {
             GhAsset::Found(artifact_url) => {
                 Ok(Some(self.resolved(candidate, Some(artifact_url), None)))
             }
             GhAsset::Missing => Ok(None),
-            GhAsset::Unknown => self.check_with_get(candidate).await,
+            // github.com answers 404 for it.
+            GhAsset::Unknown if candidate.is_private => Ok(None),
+            GhAsset::Unknown => match self.client.get_response(candidate.url.clone()).await {
+                Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
+                Err(err) if err.http_status().is_some() && !is_refused(&err) => Ok(None),
+                Err(err) => Err(err),
+            },
         }
     }
 
-    async fn check_with_get(&self, candidate: Candidate) -> Result<Option<Resolved>> {
+    fn check_with_get(
+        &self,
+        candidate: Candidate,
+    ) -> impl Future<Output = Result<Option<Resolved>>> {
         debug!(
             "Checking for package at: '{}'",
             redact_url(candidate.url.as_str())
         );
-        Ok(get_if_exists(&self.client, &candidate.url)
-            .await?
-            .map(|response| self.resolved(candidate, None, Some(response))))
+        get_if_exists(&self.client, &candidate.url).map_ok(|response| {
+            response.map(|response| self.resolved(candidate, None, Some(response)))
+        })
     }
 
     /// * `response` - The response to the GET that found `candidate`, to
@@ -719,42 +742,19 @@ impl Shared {
     ///
     /// * `is_private` - Whether its repository is private, see
     ///   [`Candidate::is_private`].
-    async fn check_gh_artifact(
-        &self,
-        artifact: &GhReleaseArtifact,
-        is_private: bool,
-    ) -> Result<GhAsset> {
+    async fn check_gh_artifact(&self, artifact: &GhReleaseArtifact, is_private: bool) -> GhAsset {
         let cell = self.data.context.release_artifacts(&artifact.release);
-        loop {
-            let artifacts = cell
-                .get_or_try_init(|| {
-                    get_gh_release_artifacts(&self.gh_api_client, &artifact.release)
-                })
-                .await;
-            match artifacts {
-                Ok(artifacts) => {
-                    return Ok(
-                        match artifacts
-                            .as_ref()
-                            .and_then(|artifacts| artifacts.artifact_url(&artifact.artifact_name))
-                        {
-                            Some(artifact_url) => GhAsset::Found(artifact_url),
-                            None => GhAsset::Missing,
-                        },
-                    );
-                }
-
-                // A public release asset can still be checked with GET.
-                Err(err)
-                    if !is_private && (err.rate_limit().is_some() || err.is_unauthorized()) =>
-                {
-                    return Ok(GhAsset::Unknown);
-                }
-                Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
-                    Some(wait) => sleep(wait).await,
-                    None => return Err(err),
-                },
-            }
+        let assets = cell
+            .get_or_init(|| {
+                get_gh_release_assets(&self.gh_api_client, &artifact.release, is_private)
+            })
+            .await;
+        match assets {
+            GhReleaseAssets::Found(artifacts) => artifacts
+                .artifact_url(&artifact.artifact_name)
+                .map_or(GhAsset::Missing, GhAsset::Found),
+            GhReleaseAssets::NotFound => GhAsset::Missing,
+            GhReleaseAssets::Unknown => GhAsset::Unknown,
         }
     }
 }
@@ -766,6 +766,7 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
+    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -1243,6 +1244,80 @@ pub(super) mod test {
                 .is_empty()
         );
         assert_eq!(context.release_assets_pages_len(), 1);
+    }
+
+    /// The API refusing to answer, without saying that it is a rate limit, is
+    /// asked once per release. A public release's assets are then left to
+    /// GET, a private one's can't be checked.
+    #[tokio::test]
+    async fn test_api_error_is_remembered() {
+        let server = TestServer::bind().await;
+        let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+        let served = server.serve(vec![empty_response("403 Forbidden"); 4]);
+        let shared = Shared {
+            data: Arc::new(Data::new(
+                Default::default(),
+                "test".into(),
+                "0.0.0".into(),
+                None,
+            )),
+            gh_api_client: GhApiClient::new(client.clone(), None),
+            client,
+            repo: None,
+            subcrate: None,
+        };
+
+        for asset in ["v1.0.0/a.tgz", "v1.0.0/b.tgz"] {
+            let public = new_candidate(BINSTALL, asset, OTHER_TEMPLATE);
+            assert!(matches!(
+                shared
+                    .check_gh_artifact(public.gh_artifact.as_ref().unwrap(), false)
+                    .await,
+                GhAsset::Unknown
+            ));
+
+            let mut private = new_candidate(PRIVATE, asset, OTHER_TEMPLATE);
+            private.is_private = true;
+            assert!(shared.check(private).await.unwrap().is_none());
+        }
+
+        assert_eq!(served.requests().await.len(), 2);
+    }
+
+    /// Once the API can't tell, github.com refusing an asset is an error,
+    /// which stops the other checks. A missing one isn't.
+    #[tokio::test]
+    async fn test_refused_asset_is_error() {
+        for (status, is_error) in [("403 Forbidden", true), ("404 Not Found", false)] {
+            let server = TestServer::bind().await;
+            let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+            let mut candidate = new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE);
+            // Not mirrored, unlike the API.
+            candidate.url = server.url("/a.tgz");
+            // The API, then the asset.
+            let served = server.serve(vec![
+                empty_response("403 Forbidden"),
+                empty_response(status),
+            ]);
+            let shared = Shared {
+                data: Arc::new(Data::new(
+                    Default::default(),
+                    "test".into(),
+                    "0.0.0".into(),
+                    None,
+                )),
+                gh_api_client: GhApiClient::new(client.clone(), None),
+                client,
+                repo: None,
+                subcrate: None,
+            };
+
+            match shared.check(candidate).await {
+                Ok(found) => assert!(!is_error && found.is_none()),
+                Err(err) => assert!(is_error && is_refused(&err)),
+            }
+            assert_eq!(served.requests().await.len(), 2);
+        }
     }
 
     /// A public repository needs no API even with a token.

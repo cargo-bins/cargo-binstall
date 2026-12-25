@@ -95,10 +95,13 @@ no-unwind-tables := if target-os == "windows" { "" } else { release-buildstd }
 # - trim paths: std's source paths go back to `/rustc/<hash>/library`
 #   (build-std otherwise embeds the builder's rustup path) and dependencies'
 #   to `/cargo/registry/<hash>/..`, also in compiler diagnostics.
+#   Set here and not in Cargo.toml, because cargo before 1.101 refuses to
+#   build a workspace with this setting. Release builds need 1.101 for it,
+#   unless JUST_PREBUILT_STD is set.
 # JUST_PREBUILT_STD turns these off too.
 std-features := if target-os == "windows" { "backtrace,optimize_for_size" } else { "optimize_for_size" }
 cargo-buildstd := if release-buildstd != "" {
-    " -Z build-std=std,panic_abort -Z build-std-features=" + std-features + " -Z trim-paths --config='profile.release.trim-paths=\"all\"'"
+    " -Z build-std=std,panic_abort -Z build-std-features=" + std-features + " --config='profile.release.trim-paths=\"all\"'"
 } else { nightly-buildstd }
 rustc-unwind-tables := if no-unwind-tables != "" { " -C force-unwind-tables=no" } else { "" }
 # Release builds link with rustup's rust-lld (see rust-lld below) instead
@@ -503,6 +506,8 @@ e2e-test-no-track: (e2e-test "no-track")
 e2e-test-git: (e2e-test "git")
 e2e-test-registries: (e2e-test "registries")
 e2e-test-continue-on-failure: (e2e-test "continue-on-failure")
+e2e-test-failed-install: (e2e-test "failed-install")
+e2e-test-failed-crate: (e2e-test "failed-crate")
 e2e-test-private-github-repo: (e2e-test "private-github-repo")
 e2e-test-self-install: (e2e-test "self-install")
 e2e-test-specific-binaries: (e2e-test "specific-binaries")
@@ -552,7 +557,7 @@ e2e-test-host-compat: (e2e-test "host-compat")
 e2e-test-host-compat:
 
 [parallel]
-e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-github-attestations e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-dry-run e2e-test-shared-package e2e-test-multicall-bins e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
+e2e-tests: e2e-test-live e2e-test-manifest-path e2e-test-git e2e-test-other-repos e2e-test-strategies e2e-test-version-syntax e2e-test-upgrade e2e-test-tls e2e-test-self-upgrade-no-symlink e2e-test-uninstall e2e-test-crates2-json e2e-test-subcrate e2e-test-no-track e2e-test-registries e2e-test-signing e2e-test-github-attestations e2e-test-unpack-limit e2e-test-continue-on-failure e2e-test-failed-install e2e-test-failed-crate e2e-test-private-github-repo e2e-test-specific-binaries e2e-test-skipping-required-bin e2e-test-telemetry-confirm e2e-test-self-install e2e-test-features e2e-test-list-and-prune e2e-test-auto-prune e2e-test-aliases e2e-test-shadowed-bin e2e-test-http-faults e2e-test-target-arch e2e-test-compressed-bin e2e-test-pkg-url-hint e2e-test-manifest-lock e2e-test-dry-run e2e-test-shared-package e2e-test-multicall-bins e2e-test-candidate-repos e2e-test-per-bin-pkg-url e2e-test-per-bin-sccache e2e-test-host-compat e2e-test-mirror
 
 unit-tests: print-env
     cargo test --no-run --target {{target}}

@@ -154,10 +154,13 @@ class HttpsServer:
     Otherwise a `Range: bytes=N-` request for a file is answered with a 206
     and the rest of the file from byte N, unless an `If-Range` doesn't match
     the file's `Last-Modified`.
+
+    MAX_TLS, an `ssl.TLSVersion`, is the newest TLS version it accepts.
     """
 
-    def __init__(self, directory, routes=None):
+    def __init__(self, directory, routes=None, max_tls=None):
         self.directory = directory
+        self.max_tls = max_tls
         self.routes = {path: list(responses) for path, responses in (routes or {}).items()}
         self._requests = []
         self._sent = []
@@ -172,6 +175,8 @@ class HttpsServer:
         _make_certs(cert_dir)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(*(os.path.join(cert_dir, f) for f in ["server.pem", "server.key"]))
+        if self.max_tls:
+            tls.maximum_version = self.max_tls
 
         handler = functools.partial(_Handler, directory=self.directory)
         try:

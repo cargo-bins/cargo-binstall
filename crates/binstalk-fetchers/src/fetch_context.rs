@@ -17,7 +17,7 @@ use std::{
 };
 
 use binstalk_git_repo_api::{
-    gh_api_client::{GhRelease, ReleaseArtifacts, ReleaseAssetsPage},
+    gh_api_client::{GhRelease, ReleaseAssetsPage},
     git_refs::RepoTags,
     release_assets::{AssetList, AssetListing},
 };
@@ -30,7 +30,7 @@ use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
 };
 
-use crate::{Extracted, RepoInfo};
+use crate::{Extracted, RepoInfo, common::GhReleaseAssets};
 #[cfg(test)]
 use binstalk_types::errors::FrameExt;
 
@@ -47,7 +47,7 @@ pub struct FetchContext {
     /// Locked while the git server is asked, so a tag is asked once.
     repo_tags: Cells<Url, Mutex<Tags>>,
     release_assets_pages: Cells<GhRelease, OnceCell<ReleaseAssetsPage>>,
-    release_artifacts: Cells<GhRelease, OnceCell<Option<ReleaseArtifacts>>>,
+    release_artifacts: Cells<GhRelease, OnceCell<GhReleaseAssets>>,
     /// The release asset lists of git hosting websites other than GitHub.
     asset_lists: Cells<AssetListing, OnceCell<AssetList>>,
     /// Packages extracted so far, so that crates in the same package
@@ -99,12 +99,8 @@ impl FetchContext {
         self.release_assets_pages.get(release)
     }
 
-    /// Where the API's answer about the assets of `release` is kept, `None`
-    /// if there is no such release.
-    pub(crate) fn release_artifacts(
-        &self,
-        release: &GhRelease,
-    ) -> Arc<OnceCell<Option<ReleaseArtifacts>>> {
+    /// Where the API's answer about the assets of `release` is kept.
+    pub(crate) fn release_artifacts(&self, release: &GhRelease) -> Arc<OnceCell<GhReleaseAssets>> {
         self.release_artifacts.get(release)
     }
 
