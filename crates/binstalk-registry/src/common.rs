@@ -173,7 +173,14 @@ pub(super) fn render_dl_template(
     (c1, c2): &(CompactString, Option<CompactString>),
     MatchedVersion { version, cksum, .. }: &MatchedVersion,
 ) -> Result<String> {
-    let template = Template::parse(dl_template).or_raise_simple_msg("Failed to parse dl config")?;
+    // The parse error isn't kept, since it quotes the template, which may hold
+    // credentials.
+    let Ok(template) = Template::parse(dl_template) else {
+        bail!(message!(
+            "Failed to parse dl config `{}`: invalid template",
+            redact_url(dl_template)
+        ));
+    };
     if template.keys().next().is_some() {
         let mut crate_prefix = c1.clone();
         if let Some(c2) = c2 {
@@ -319,6 +326,27 @@ mod test {
     use serde_json::Deserializer as JsonDeserializer;
 
     use super::*;
+
+    #[test]
+    fn invalid_dl_template_error_hides_credentials() {
+        let err = render_dl_template(
+            "https://user:fake-secret@example.com/dl/{crate?token=fake-secret",
+            "foo",
+            &crate_prefix_components("foo").unwrap(),
+            &MatchedVersion {
+                version: "0.1.0".into(),
+                cksum: "00".into(),
+                pubtime: None,
+            },
+        )
+        .unwrap_err();
+        let err = format!("{err} {err:?}");
+        assert!(
+            err.contains("https://<redacted>@example.com/dl/{crate"),
+            "{err}"
+        );
+        assert!(!err.contains("fake-secret"), "{err}");
+    }
 
     #[test]
     fn test_matched_version_pubtime() {
