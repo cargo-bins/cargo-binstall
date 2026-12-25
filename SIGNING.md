@@ -245,6 +245,7 @@ Crates without a `[...signing]` section can be verified this way too: with `--on
 Without `--only-signed`, attestations are not looked up for such crates, to save the API request.
 Attestations are found by the package's digest, so they are looked up after the package is downloaded and extracted.
 A crate whose releases have no attestations is therefore downloaded before `--only-signed` rejects it and Binstall moves on to the next source.
+If the GitHub API is already known to be rate limited for over 5 s, a package that must have attestations is refused without downloading it.
 
 A crate signed with another algorithm can require its GitHub attestations too, with `github-attestations = true`:
 

@@ -143,50 +143,70 @@ with HttpsServer(dual_dir) as server:
     expect_dual_failure("Failed to verify signature", "tampered.tar")
     expect_dual_failure("Signature does not match the package's public key", "wrong-key.tar")
 
-# A package that must have GitHub attestations, while the GitHub API is rate
-# limited: once the first target ran into the limit, nothing is downloaded
-# for the others.
+# GitHub attestations while the GitHub API is rate limited, with one package
+# per bin.
 release_path = "gh/cargo-bins/signing-e2e-test/releases/download/v0.1.0"
 mirror_dir = tempfile.mkdtemp(prefix="signing-attestations")
 release_dir = os.path.join(mirror_dir, *release_path.split("/"))
 os.makedirs(release_dir)
 targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
 for target in targets:
-    shutil.copy("signing/signing-test.tar", os.path.join(release_dir, f"{target}.tar"))
-    shutil.copy("signing/signing-test.tar.sig", os.path.join(release_dir, f"{target}.tar.sig"))
+    for bin in ["one", "two"]:
+        path = os.path.join(release_dir, f"{target}-{bin}.tar")
+        shutil.copy("signing/signing-test.tar", path)
+        shutil.copy("signing/signing-test.tar.sig", f"{path}.sig")
 attested_manifest = os.path.join(mirror_dir, "Cargo.toml")
-with open("manifests/signing-Cargo.toml") as f, open(attested_manifest, "w") as out:
-    # The signing section is the last one.
-    out.write(f.read().rstrip() + "\ngithub-attestations = true\n")
 attestations_path = (
     f"/api/repos/cargo-bins/signing-e2e-test/attestations/sha256:{hashlib.sha256(package).hexdigest()}"
 )
-rate_limited = {
-    "status": 403,
-    "headers": {
-        "x-ratelimit-remaining": "0",
-        "x-ratelimit-reset": str(int(time.time()) + 3000),
-    },
-}
 
-with HttpsServer(mirror_dir, {attestations_path: [rate_limited] * 6}) as server:
-    result = binstall(
-        "--force", "--manifest-path", attested_manifest, "--no-confirm",
-        "--strategies", "crate-meta-data", "--targets", ",".join(targets),
-        "--mirror", f"https://github.com/={server.url}/gh/",
-        "--mirror", f"https://api.github.com/={server.url}/api/",
-        "--pkg-url",
-        "https://github.com/cargo-bins/signing-e2e-test/releases/download/v0.1.0/{ target }.tar",
-        "signing-test",
-        # Anything but the mirror, which is in NO_PROXY, goes to a closed
-        # port. A fake token keeps CI's real one from being sent anywhere.
-        env={"HTTPS_PROXY": "http://127.0.0.1:9", "GITHUB_TOKEN": "ghp_e2eSigningTestTokenNotSent"},
-        check=False, capture=True,
-    )
-    assert result.returncode == 94, f"Expected exit code 94, got {result.returncode}"
-    assert "its GitHub attestations can't be looked up" in result.stdout
-    assert len(server.requests(attestations_path)) == 1
-    # The GET that finds the second target's package is dropped unread, and
-    # its signature isn't asked for.
-    sig_requests = [r.path for r in server.requests() if r.path.endswith(".sig")]
-    assert sig_requests == [f"/{release_path}/{targets[0]}.tar.sig"], sig_requests
+
+def install_rate_limited(github_attestations):
+    """Install with that `github-attestations` setting, returning the result
+    and the packages whose signature was asked for."""
+    with open("manifests/signing-Cargo.toml") as f:
+        manifest = f.read()
+    bin = '[[bin]]\nname = "{}"\npath = "src/main.rs"\n'
+    manifest = manifest.replace(bin.format("signing-test"), bin.format("one") + bin.format("two"))
+    manifest = manifest.replace('pkg-fmt = "tar"', 'pkg-fmt = "tar"\nbin-dir = "signing-test"')
+    with open(attested_manifest, "w") as f:
+        # The signing section is the last one.
+        f.write(f"{manifest.rstrip()}\ngithub-attestations = {github_attestations}\n")
+    rate_limited = {
+        "status": 403,
+        "headers": {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": str(int(time.time()) + 3000),
+        },
+    }
+    with HttpsServer(mirror_dir, {attestations_path: [rate_limited]}) as server:
+        result = binstall(
+            "--force", "--manifest-path", attested_manifest, "--no-confirm",
+            "--strategies", "crate-meta-data", "--targets", ",".join(targets),
+            "--mirror", f"https://github.com/={server.url}/gh/",
+            "--mirror", f"https://api.github.com/={server.url}/api/",
+            "--pkg-url",
+            "https://github.com/cargo-bins/signing-e2e-test/releases/download/v0.1.0/{ target }-{ bin }.tar",
+            "signing-test",
+            # Anything but the mirror, which is in NO_PROXY, goes to a closed
+            # port. A fake token keeps CI's real one from being sent anywhere.
+            env={"HTTPS_PROXY": "http://127.0.0.1:9", "GITHUB_TOKEN": "ghp_e2eSigningTestTokenNotSent"},
+            check=False, capture=True,
+        )
+        assert len(server.requests(attestations_path)) == 1
+        return result, [
+            os.path.basename(r.path) for r in server.requests() if r.path.endswith(".sig")
+        ]
+
+
+# Required: once the first package ran into the limit, no other is downloaded.
+# The GETs that find them are dropped unread, and no signature is asked for.
+result, signatures = install_rate_limited("true")
+assert result.returncode == 94, f"Expected exit code 94, got {result.returncode}"
+assert "its GitHub attestations can't be looked up" in result.stdout
+assert signatures == [f"{targets[0]}-one.tar.sig"], signatures
+
+# If present: they are skipped, and the packages are installed.
+result, signatures = install_rate_limited('"if-present"')
+assert result.returncode == 0, f"Expected exit code 0, got {result.returncode}"
+assert signatures == [f"{targets[0]}-{bin}.tar.sig" for bin in ["one", "two"]], signatures
