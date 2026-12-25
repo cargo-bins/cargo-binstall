@@ -18,16 +18,29 @@
 
 use std::{error::Error, fmt};
 
+/// The most versions [`available_glibc_versions`] asks the host about:
+/// what one probe holds, next to the version it adds of its own.
+pub const MAX_GLIBC_VERSIONS: usize = 255;
+
 cfg_select! {
     any(target_os = "linux", target_os = "android") => {
         mod linux;
-        pub use linux::check;
+        pub use linux::{available_glibc_versions, check};
     }
     _ => {
         /// Check whether the executable at `path` can run here: always
         /// `Ok` on this OS.
         pub async fn check(_path: &std::path::Path) -> Result<(), Incompatible> {
             Ok(())
+        }
+
+        /// The `versions` of glibc that binaries for `target` can need
+        /// and still run here: none on this OS.
+        pub async fn available_glibc_versions<'a, V: AsRef<str>>(
+            _target: &str,
+            _versions: &'a [V],
+        ) -> Vec<&'a str> {
+            Vec::new()
         }
     }
 }
