@@ -403,7 +403,12 @@ impl Inner {
             Err(err) if err.is_timeout() || err.is_connect() => {
                 let duration = RETRY_DURATION_FOR_TIMEOUT;
 
-                info!("Received timeout error from reqwest. Delay future request by {duration:#?}");
+                let what = if err.is_connect() {
+                    "Failed to connect"
+                } else {
+                    "Timed out"
+                };
+                info!("{what}, delaying further requests to this host by {duration:#?}");
 
                 self.service.add_urls_to_delay(&[url], duration);
 
@@ -570,6 +575,18 @@ impl Client {
                 response,
             })
         })
+    }
+
+    /// Like [`Client::get_if_exists`], but an unsuccessful status is an error,
+    /// see [`HttpErrorExt::http_status`].
+    pub fn get_response(&self, url: Url) -> impl Future<Output = Result<GetResponse>> {
+        self.get(url.clone())
+            .send(true)
+            .map_ok(|response| GetResponse {
+                client: self.clone(),
+                url,
+                response,
+            })
     }
 
     /// Attempt to get final redirected url using `Method::HEAD` or fallback

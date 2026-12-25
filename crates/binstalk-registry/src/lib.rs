@@ -44,9 +44,11 @@ mod sparse_registry;
 pub use sparse_registry::SparseRegistry;
 
 fn not_found(crate_name: &str) -> Message {
+    // The url has its own line, or miette would wrap the line inside the url.
     message!("{crate_name} is not found").with_help(format!(
         "Check that the crate name you provided is correct.
-You can also search for a matching crate at: https://lib.rs/search?q={crate_name}"
+You can also search for a matching crate at:
+https://lib.rs/search?q={crate_name}"
     ))
 }
 

@@ -107,13 +107,17 @@ async fn read_request(stream: &mut TcpStream) -> String {
 /// A client sending the urls under each of `froms` to a local mirror that
 /// 404s everything, as one that doesn't serve the website's pages.
 pub async fn client_with_404_mirror(froms: &[&str]) -> crate::remote::Client {
+    let server = TestServer::bind().await;
+    let client = client_with_mirror(server.addr(), froms);
+    server.serve_forever(empty_response("404 Not Found"));
+    client
+}
+
+/// A client sending the urls under each of `froms` to the server at `addr`.
+pub fn client_with_mirror(addr: SocketAddr, froms: &[&str]) -> crate::remote::Client {
     use std::num::{NonZeroU16, NonZeroU64};
 
     use crate::remote::Client;
-
-    let server = TestServer::bind().await;
-    let addr = server.addr();
-    server.serve_forever(empty_response("404 Not Found"));
 
     let builder = Client::default_builder(
         "cargo-binstall-test",
