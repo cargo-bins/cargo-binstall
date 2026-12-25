@@ -376,7 +376,6 @@ dependencies = [
  "normalize-path",
  "once_cell",
  "semver",
- "simple-git",
  "strum",
  "strum_macros",
  "thiserror 2.0.21",
@@ -432,6 +431,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "simple-git",
  "tar",
  "tar-framing",
  "tempfile",
@@ -550,7 +550,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "simple-git",
  "thiserror 2.0.21",
  "tokio",
  "toml",
@@ -6404,15 +6403,17 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple-git"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4116f57bc6c5010d94c75381e1d07bdbd2f1aaba913bc66d283247ec8f9fc2b7"
+checksum = "c3cbb5363ed5531f048173c8dcdf9fa6ca711d480216fcf6865986768b5921b3"
 dependencies = [
  "compact_str",
  "derive_destructure2",
  "gix",
+ "http",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

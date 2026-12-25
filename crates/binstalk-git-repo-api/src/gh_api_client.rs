@@ -409,7 +409,12 @@ impl GhApiClient {
         sha256: &str,
         is_private: bool,
     ) -> Result<Vec<T>> {
-        self.check_retry_after()?;
+        // The HTTP client waits for a shorter limit itself.
+        if let Err(err) = self.check_retry_after()
+            && err.rate_limit().flatten() > Some(remote::MAX_RETRY_DURATION)
+        {
+            return Err(err);
+        }
 
         let fetch = |auth_token| {
             attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256, auth_token)

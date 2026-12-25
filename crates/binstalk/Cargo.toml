@@ -34,7 +34,6 @@ maybe-owned = "0.3.4"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 once_cell = "1.18.0"
 semver = { version = "1.0.28", features = ["serde"] }
-simple-git = { version = "0.3.3", optional = true, default-features = false }
 strum = "0.28.0"
 strum_macros = "0.28.0"
 thiserror = "2.0.11"
@@ -72,10 +71,8 @@ sigstore-signing = ["binstalk-fetchers/sigstore-signing"]
 # Verify SSH signatures (sshsig) of packages.
 ssh-signing = ["binstalk-fetchers/ssh-signing"]
 
-git = ["binstalk-registry/git", "simple-git"]
-# Inflates git objects with sirocco, about 1.5x faster than zlib-rs, for
-# about 96 KB more binary (`simple-git/git-max-perf-safe` adds nothing yet).
-git-max-perf = ["git", "simple-git/git-max-perf-safe", "simple-git/zlib-sirocco", "zlib-rs"]
+git = ["binstalk-registry/git", "binstalk-downloader/git"]
+git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
 
 static = ["binstalk-downloader/static"]
 pkg-config = ["binstalk-downloader/pkg-config"]

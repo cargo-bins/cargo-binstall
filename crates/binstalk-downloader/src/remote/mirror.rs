@@ -306,9 +306,11 @@ impl Mirrors {
     /// reads as missing: every other request to it would be refused too.
     ///
     /// * `request` - `Request::try_clone` must always return `Some`.
+    /// * `use_mirrors` - `false` to send `request` itself in any case.
     pub(super) fn send<'a, Fut>(
         &'a self,
         request: &'a Request,
+        use_mirrors: bool,
         send: impl FnOnce(ToSend<'a>) -> Fut,
     ) -> impl Future<Output = Result<Response>> + 'a
     where
@@ -316,7 +318,7 @@ impl Mirrors {
     {
         // The mirror, with the url `request` is sent to there.
         let mut mirrored = None;
-        let to_send = match self.find(request.url()) {
+        let to_send = match self.find(request.url()).filter(|_| use_mirrors) {
             Some((mirror, matched)) => {
                 // Boxed as the error takes it, which keeps the future small.
                 let url = Box::new(mirror.mirrored_url(request.url(), matched));
@@ -402,7 +404,7 @@ mod tests {
     fn rewrite(mirrors: &Mirrors, request: &Request) -> Option<Request> {
         let mut sent = None;
         let _ = mirrors
-            .send(request, |to_send| {
+            .send(request, true, |to_send| {
                 if let ToSend::Mirrored(request) = to_send {
                     sent = Some(*request);
                 }

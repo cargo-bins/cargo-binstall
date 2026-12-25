@@ -74,6 +74,6 @@ Please consider supplying a token to cargo-binstall to speedup resolution."
 pub(super) fn get_if_exists<'a>(
     client: &'a Client,
     url: &Url,
-) -> impl Future<Output = Result<Option<GetResponse>>> + 'a {
+) -> impl Future<Output = Result<Option<GetResponse>>> + use<'a> {
     Box::pin(client.get_if_exists(url.clone()))
 }
