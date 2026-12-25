@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     env,
     ffi::OsStr,
-    fmt, fs, iter,
+    fmt, fs, io, iter,
     mem::DropGuard,
     path::{Path, PathBuf},
     sync::Arc,
@@ -92,17 +92,30 @@ impl ResolutionFetch {
             ),
         };
 
+        // No record would have these if a later one fails, so they are removed
+        // then. A bin that replaces a file is kept: the file is likely of an
+        // older version, whose record has it, and may be a link to the bin.
+        let new_files: Vec<_> = (self.bin_files.iter())
+            .filter(|file| installed_paths(file).all(is_not_found))
+            .collect();
+
         info!("Installing binaries...");
         // Bins that are links to another in the package are installed with it.
-        for file in &self.bin_files {
-            install_bin(file).or_raise_err(Exit::BinFile)?;
-        }
-
-        // Generate symlinks: `link` is only set without `--no-symlinks`, but
-        // the aliases are always created.
-        for file in &self.bin_files {
-            install_link(file).or_raise_err(Exit::BinFile)?;
-        }
+        (self.bin_files.iter().try_for_each(install_bin))
+            // Generate symlinks: `link` is only set without `--no-symlinks`,
+            // but the aliases are always created.
+            .and_then(|()| self.bin_files.iter().try_for_each(install_link))
+            .inspect_err(|_| {
+                for path in new_files.into_iter().flat_map(installed_paths) {
+                    match fs::remove_file(path) {
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                            warn!("Failed to remove '{}': {err}", path.display());
+                        }
+                        _ => (),
+                    }
+                }
+            })
+            .or_raise_err(Exit::BinFile)?;
 
         Ok(CrateInfo {
             name: self.name,
@@ -277,6 +290,17 @@ fn is_executable(path: &Path) -> bool {
     let executable = true;
 
     metadata.is_file() && executable
+}
+
+/// Everything that installing `file` creates or replaces.
+fn installed_paths(file: &BinFile) -> impl Iterator<Item = &Path> {
+    file.iter()
+        .flat_map(|bin| iter::once(&bin.dest).chain(&bin.link).chain(&bin.aliases))
+        .map(PathBuf::as_path)
+}
+
+fn is_not_found(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 impl ResolutionSource {
