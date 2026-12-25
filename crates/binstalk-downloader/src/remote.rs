@@ -66,9 +66,9 @@ pub use request_builder::JsonError;
 const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
-/// The most a request waits for before it is retried, unless the server asks
-/// for more, as in Cargo.
-const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// How long a request waits before its third and further retries. Not longer:
+/// binstall gives up on a package after 15s by default, retries included.
+const BACKOFF: Duration = Duration::from_secs(1);
 #[allow(dead_code)]
 const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
 
@@ -487,7 +487,8 @@ impl Client {
             // to recover. Only this request does, since others to the host
             // may well succeed.
             if count > 2 {
-                sleep(backoff(count)).await;
+                info!("Failed {count} times, will wait for {BACKOFF:#?} and retry");
+                sleep(BACKOFF).await;
             }
         }
     }
@@ -614,14 +615,6 @@ impl Client {
     pub fn post(&self, url: Url, body: impl Into<Body>) -> RequestBuilder {
         self.request(Method::POST, url).body(body.into())
     }
-}
-
-/// How long to wait after `attempts` failed ones: 800ms after the third,
-/// doubling with each one up to [`MAX_BACKOFF`].
-fn backoff(attempts: u32) -> Duration {
-    Duration::from_millis(100)
-        .saturating_mul(2u32.saturating_pow(attempts))
-        .min(MAX_BACKOFF)
 }
 
 /// How long `headers` asks to wait before the next request, if they signal a
@@ -1089,17 +1082,9 @@ mod tests {
             let start = Instant::now();
             let err = client.get(url).send(true).await.unwrap_err();
             assert_eq!(err.http_status(), Some(StatusCode::BAD_GATEWAY));
-            assert!(start.elapsed() >= (3..=max_retries).map(backoff).sum::<Duration>());
+            assert!(start.elapsed() >= BACKOFF * max_retries.saturating_sub(2));
             assert_eq!(server.requests().await.len(), requests);
         }
-    }
-
-    #[test]
-    fn backoff_grows_up_to_the_maximum() {
-        assert_eq!(
-            [3, 4, 5, 6, 7, 8, u32::MAX].map(|attempts| backoff(attempts).as_millis()),
-            [800, 1600, 3200, 6400, 10_000, 10_000, 10_000]
-        );
     }
 
     #[tokio::test]
