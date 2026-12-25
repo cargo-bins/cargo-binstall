@@ -1,0 +1,16 @@
+name: Temporary Windows check of binstalk-registry
+on:
+  push:
+    branches: [claude/project-thread-zd4kcb]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --no-fail-fast --features git,rustls git_registry
+        working-directory: crates/binstalk-registry

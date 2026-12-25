@@ -827,6 +827,30 @@ mod tests {
         assert_eq!(index_entries(cargo_home), [&**name]);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shallow_clone_in_use_is_replaced() {
+        let upstream = upstream();
+        let cargo_home = TempDir::new().unwrap();
+        let cargo_home = cargo_home.path();
+        read_foo(&upstream, cargo_home).await.unwrap();
+        let [name] = &*index_entries(cargo_home) else {
+            panic!("expected one clone");
+        };
+        let shallow = cargo_home.join("registry/index").join(name);
+        // Like another binstall, which keeps its index open.
+        let open = Repository::open(&shallow).unwrap();
+        let read = || {
+            open.get_entry_data_by_ref_and_path(Repository::FETCHED_HEAD, "fo/o/foo")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read(), b"v1");
+        fs::write(shallow.join(".git").join("shallow.lock"), "").unwrap();
+        commit(upstream.dir.path(), Some("v2"));
+        assert_eq!(read_foo(&upstream, cargo_home).await.unwrap(), b"v2");
+        assert_eq!(index_entries(cargo_home), [&**name]);
+    }
+
     /// A full clone made the way cargo makes one is used, and kept full.
     #[tokio::test(flavor = "multi_thread")]
     async fn cargo_full_clone_is_reused() {
