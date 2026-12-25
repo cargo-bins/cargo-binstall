@@ -539,11 +539,11 @@ version = "0.16.0"
 dependencies = [
  "async-trait",
  "base16",
+ "binstalk",
  "binstalk-downloader",
  "binstalk-types",
  "cargo-toml-workspace",
  "compact_str",
- "fs-lock",
  "jiff",
  "leon",
  "normalize-path",

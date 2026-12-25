@@ -14,7 +14,7 @@ use atomic_file_install::{
 };
 use binstalk_types::{
     TempDir,
-    fs::{FileLock, Fs, Lock, NamedTempFile, TempPath},
+    fs::{Cancelled, FileLock, Fs, Lock, NamedTempFile, TempPath},
 };
 use futures_executor::block_on;
 use tokio::sync::oneshot;
@@ -66,7 +66,7 @@ impl NativeFs {
 
 /// Not of the kind [`io::ErrorKind::Interrupted`], for which the std tries again.
 fn cancelled() -> io::Error {
-    io::Error::other("Cancelled")
+    io::Error::other(Cancelled)
 }
 
 impl Fs for NativeFs {
@@ -144,6 +144,10 @@ impl Fs for NativeFs {
 
     fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir> {
         self.run(|| TempDir::with_prefix_in(prefix, dir))
+    }
+
+    fn create_temp_git_dir(&self) -> io::Result<TempDir> {
+        self.run(TempDir::new)
     }
 
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile> {
@@ -233,6 +237,8 @@ impl TempPath for NativeTempPath {
 mod tests {
     use std::{io::Write, sync::mpsc, time::Duration};
 
+    use binstalk_types::errors::is_cancelled;
+
     use super::*;
 
     #[test]
@@ -253,7 +259,7 @@ mod tests {
         fs.0.cancel();
         let res = receiver.recv_timeout(Duration::from_secs(10));
         drop(held);
-        assert_eq!(res.unwrap().unwrap_err().to_string(), "Cancelled");
+        assert!(is_cancelled(&res.unwrap().unwrap_err().into()));
     }
 
     #[test]
@@ -267,7 +273,7 @@ mod tests {
             fs.create_dir_all(&path),
             fs.lock(&path, Lock::Exclusive).map(drop),
         ] {
-            assert_eq!(res.unwrap_err().to_string(), "Cancelled");
+            assert!(is_cancelled(&res.unwrap_err().into()));
         }
         assert!(!path.exists());
     }
@@ -288,7 +294,7 @@ mod tests {
                 interrupted()
             })
             .unwrap_err();
-        assert_eq!((count, &*err.to_string()), (1, "Cancelled"));
+        assert_eq!((count, is_cancelled(&err.into())), (1, true));
     }
 
     #[test]
