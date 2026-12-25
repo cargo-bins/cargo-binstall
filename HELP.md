@@ -185,12 +185,16 @@ Some crate installation strategies may collect anonymized usage statistics by de
    NOTE that `--install-path` takes precedence over this option.
 * `--index <INDEX>` — The URL of the registry index to use.
 
+   If the registry requires authentication, the token comes from `registry.global-credential-providers`: only use an index you trust with that token. `cargo:token` has none for an index: use `--registry` for a token of `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN`.
+
    Cannot be used with `--registry`.
 * `--registry <REGISTRY>` — Name of the registry to use. Registry names are defined in Cargo configuration files <https://doc.rust-lang.org/cargo/reference/config.html>.
 
    If not specified on the command line or via an environment variable, the default registry is used. This is controlled by the `registry.default` key in `.cargo/config.toml`. If that key is not set, the default is `crates.io`.
 
    If a registry name is provided, Cargo first checks the environment variable `CARGO_REGISTRIES_{registry_name}_INDEX` for the index URL. If that is not set, it falls back to the `registries.<name>.index` key in `.cargo/config.toml`.
+
+   If the registry requires authentication, the token comes from the credential providers configured for Cargo <https://doc.rust-lang.org/cargo/reference/registry-authentication.html>: `cargo:token`, `cargo:token-from-stdout` and external providers are supported, while `cargo:wincred`, `cargo:macos-keychain` and `cargo:libsecret` are not yet.
 
    Cannot be combined with `--index`.
 * `--min-publish-age <AGE>` — Only install a version of the crate published at least this long ago, as a cooldown against freshly published malicious releases.

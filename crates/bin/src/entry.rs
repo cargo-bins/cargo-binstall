@@ -239,8 +239,13 @@ pub fn install_crates(
 
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
         if let Some(index) = args.index.clone() {
-            let resolved_registry =
-                binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(cargo_home), None);
+            // The global credential providers: unlike cargo, not those of a
+            // registry configured with this index.
+            let registry_auth = resolve_registry_auth(&cargo_config, cargo_home, None, &index);
+            let resolved_registry = binstalk::registry::ResolvedRegistry::new(
+                index.with_cargo_home(cargo_home),
+                Some(registry_auth),
+            );
             let cargo_install_index = resolved_registry.cargo_install_index_arg().into();
 
             (resolved_registry, None, Some(cargo_install_index))
@@ -267,12 +272,15 @@ pub fn install_crates(
                 Default::default()
             };
 
-            // Only for a named registry, as before: a global
-            // `cargo:token-from-stdout` would otherwise run for crates.io too,
-            // whose token is never sent.
-            let registry_auth = registry_name.as_deref().and_then(|registry_name| {
-                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
-            });
+            // The credential providers only run if the registry asks for a
+            // token, so a global `cargo:token-from-stdout` does not run for
+            // crates.io.
+            let registry_auth = Some(resolve_registry_auth(
+                &cargo_config,
+                cargo_home,
+                registry_name.as_deref(),
+                &registry,
+            ));
 
             (
                 binstalk::registry::ResolvedRegistry::new(

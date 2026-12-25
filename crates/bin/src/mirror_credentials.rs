@@ -5,8 +5,9 @@
 //! 1. the token of a cargo registry on the same host (scheme, host and
 //!    port), e.g. an Artifactory serving both a cargo registry and a mirror
 //!    of github.com, found as cargo finds it: `CARGO_REGISTRIES_<NAME>_TOKEN`,
-//!    `credentials.toml` or `cargo:token-from-stdout`, the `--registry` or
-//!    default one first if several share the host;
+//!    `credentials.toml`, `cargo:token-from-stdout` or an external
+//!    credential provider, the `--registry` or default one first if several
+//!    share the host;
 //! 2. the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
 //!    (`~/_netrc` on Windows), as basic auth.
 //!
@@ -16,7 +17,7 @@ use std::{cell::LazyCell, env, path::Path};
 
 use binstalk::{
     errors::FrameExt,
-    helpers::remote::{Mirror, Url, header::HeaderValue},
+    helpers::remote::{Mirror, Url, header::HeaderValue, sensitive_header_value},
     registry::Registry,
 };
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
@@ -24,7 +25,7 @@ use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
 
-use crate::registry_auth::{get_registry_env_var, normalize_registry_name, resolve_registry_auth};
+use crate::registry_auth::{get_registry_env_var, get_registry_token, normalize_registry_name};
 
 /// * `default_registry` - The registry `--registry` or `registry.default`
 ///   names, whose token is preferred when several registries share a host.
@@ -89,7 +90,9 @@ fn registry_names(
             .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix("_INDEX")?;
-        // As cargo names it in the environment.
+        // Cargo writes `-` as `_` in the environment, so the name may have
+        // had either: the names from the config come first, and the lookups
+        // in the environment normalize both alike.
         Some(CompactString::from(
             name.to_ascii_lowercase().replace('_', "-"),
         ))
@@ -123,9 +126,15 @@ fn registry_authorization(
         }
 
         let registry: Registry = index.parse().ok()?;
-        let auth = resolve_registry_auth(cargo_config, cargo_home, Some(name), &registry)?;
+        let token = get_registry_token(cargo_config, cargo_home, name, &registry)?;
+        let header = sensitive_header_value(token)
+            .inspect_err(|_| {
+                // Without the token, which is a secret.
+                warn!(registry = %name, "Not using the token of the registry: it isn't a valid header value")
+            })
+            .ok()?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
-        Some(auth.into_header())
+        Some(header)
     })
 }
 

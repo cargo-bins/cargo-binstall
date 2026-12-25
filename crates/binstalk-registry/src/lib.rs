@@ -16,7 +16,7 @@ use thiserror::Error as ThisError;
 use url::{ParseError as UrlParseError, Url};
 
 mod auth;
-pub use auth::{RegistryAuth, ResolvedRegistry};
+pub use auth::{CredentialProvider, CredentialProviderError, RegistryAuth, ResolvedRegistry};
 
 mod vfs;
 
@@ -244,7 +244,13 @@ impl Registry {
         match self {
             #[cfg(feature = "git")]
             Registry::Git(registry) => registry.url().to_string(),
-            Registry::Sparse(registry) => format!("sparse+{}", registry.url()),
+            // Cargo requires a sparse index url to end with `/`, and passes
+            // it so to credential providers.
+            Registry::Sparse(registry) => {
+                let url = registry.url().as_str();
+                let slash = if url.ends_with('/') { "" } else { "/" };
+                format!("sparse+{url}{slash}")
+            }
         }
     }
 }
@@ -278,23 +284,30 @@ mod test {
 
     /// The token must not show up in the `Debug` of the request, which is
     /// what logs print.
-    #[test]
-    fn apply_auth_hides_token() {
-        let auth =
-            RegistryAuth::new(None, SecretString::from_string("fake-secret".into())).unwrap();
-        let request = apply_auth(
-            create_client().get(Url::parse("https://example.com/").unwrap()),
-            Some(&auth),
-        );
-        assert!(!format!("{request:?}").contains("fake-secret"));
-    }
+    #[tokio::test]
+    async fn apply_auth_hides_token() {
+        struct FakeSecret;
 
-    #[test]
-    fn registry_auth_needs_a_valid_header() {
-        let auth = |token: &str| RegistryAuth::new(None, SecretString::from_string(token.into()));
-        assert_eq!(auth("Bearer t").unwrap().header(), "Bearer t");
-        assert!(auth("").is_none());
-        assert!(auth("a\nb").is_none());
+        impl CredentialProvider for FakeSecret {
+            fn get_token(
+                &self,
+                _: &[String],
+            ) -> Result<Option<SecretString>, CredentialProviderError> {
+                Ok(Some(SecretString::from_string("fake-secret".into())))
+            }
+        }
+
+        let auth = RegistryAuth::new(None, std::sync::Arc::new(FakeSecret));
+        let url = Url::parse("https://example.com/").unwrap();
+        let request = apply_auth(
+            create_client().get(url.clone()),
+            Some(&auth),
+            &url,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!format!("{request:?}").contains("fake-secret"));
     }
 
     #[test]
