@@ -90,14 +90,17 @@ impl GitIndex {
 
     /// WARNING: This is a blocking operation.
     fn cloned(remote: &Remote, cargo_url: Option<&Url>, cargo_home: Option<&Path>) -> Result<Self> {
-        let shared = cargo_home.and_then(|cargo_home| {
-            match open_cargo_clone(remote, cargo_url, cargo_home) {
+        let shared = match cargo_home {
+            None => None,
+            Some(cargo_home) => match open_cargo_clone(remote, cargo_url, cargo_home) {
                 Ok(repo) => repo.map(|repo| {
                     let dir = IndexDir::Cargo {
                         cargo_home: cargo_home.to_owned(),
                     };
                     (dir, repo)
                 }),
+                // Cloning elsewhere would only be cancelled too.
+                Err(err) if remote.cancellation_token.is_cancelled() => return Err(err),
                 Err(err) => {
                     warn!(
                         "Failed to use cargo's clone of git index {} in {}: {}, cloning to a temporary directory instead",
@@ -107,8 +110,8 @@ impl GitIndex {
                     );
                     None
                 }
-            }
-        });
+            },
+        };
         let (dir, repo) = match shared {
             Some(shared) => shared,
             None => clone_to_tempdir(remote)?,
@@ -417,34 +420,33 @@ fn lock_package_cache(
     fs::create_dir_all(cargo_home)?;
 
     let lock_path = cargo_home.join(".package-cache");
-    let file = fs::OpenOptions::new()
+    let mut file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)?;
 
-    let mut lock = FileLock::new_try_exclusive(file);
-    if let Err((_, None)) = lock {
-        info!(
-            "Waiting for cargo's package cache lock {}",
-            lock_path.display()
-        );
-    }
+    let mut waiting = false;
     let lock = loop {
-        match lock {
+        file = match FileLock::new_try_exclusive(file) {
             Ok(lock) => break lock,
             Err((_, Some(err))) => return Err(err.into()),
-            Err(_) if cancellation_token.is_cancelled() => {
-                bail!(message!(
-                    "Cancelled while waiting for cargo's package cache lock"
-                ))
-            }
-            Err((file, None)) => {
-                sleep(Duration::from_millis(100));
-                lock = FileLock::new_try_exclusive(file);
-            }
+            Err((file, None)) => file,
+        };
+        if cancellation_token.is_cancelled() {
+            bail!(message!(
+                "Cancelled while waiting for cargo's package cache lock"
+            ));
         }
+        if !waiting {
+            info!(
+                "Waiting for cargo's package cache lock {}",
+                lock_path.display()
+            );
+            waiting = true;
+        }
+        sleep(Duration::from_millis(100));
     };
 
     Ok(PackageCacheLock {
@@ -894,7 +896,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!waiting.is_finished());
         token.cancel();
-        waiting.await.unwrap().unwrap_err();
+        // Fail instead of hanging: the panic releases the lock.
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
     }
 
     /// A `file://` index is read in place, so cargo's directory is untouched
