@@ -32,7 +32,7 @@ where
     Data: From<T>,
 {
     let path = path.as_ref();
-    let mut file = fs.create_if_not_exist(path)?;
+    let mut file = fs.lock_if_not_exist(path)?;
     // Move the cursor to EOF
     file.seek(io::SeekFrom::End(0))?;
 
@@ -153,7 +153,7 @@ pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
 
 impl Records {
     pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = fs.create_if_not_exist(path.as_ref())?;
+        let mut file = fs.lock_if_not_exist(path.as_ref())?;
         let data = read_records(&mut file)?;
         Ok(Self { file, data })
     }

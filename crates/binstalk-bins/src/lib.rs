@@ -622,6 +622,10 @@ mod tests {
 
         fn keep(&mut self) {}
 
+        fn persist(self: Box<Self>, _: &Path) -> std::io::Result<()> {
+            unimplemented!()
+        }
+
         fn persist_noclobber(self: Box<Self>, _: &Path) -> std::io::Result<()> {
             unimplemented!()
         }

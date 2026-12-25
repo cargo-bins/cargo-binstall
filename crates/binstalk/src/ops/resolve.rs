@@ -1,12 +1,14 @@
 use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
-    cargo_toml_binstall::{BinaryMeta, Strategy},
+    cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
     fs::Fs,
+    redact_url,
 };
 use compact_str::{CompactString, ToCompactString};
-use futures_util::TryFutureExt;
+use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
+use futures_util::{TryFutureExt, future};
 use itertools::Itertools;
 use maybe_owned::MaybeOwned;
 use normalize_path::NormalizePath;
@@ -18,13 +20,16 @@ use url::Url;
 use crate::{
     DesiredTargets, bins,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
-        message,
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
+        is_user_abort, message,
     },
     fetchers::{BinInfo, Data, Fetcher, Found, TargetData},
     helpers::{
-        cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace, remote::Client,
-        target_triple::TargetTriple, tasks::spawn_blocking,
+        cargo_toml::Manifest,
+        cargo_toml_workspace::load_manifest_from_workspace,
+        remote::Client,
+        target_triple::TargetTriple,
+        tasks::{AutoAbortJoinHandle, spawn_blocking},
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -84,17 +89,62 @@ async fn resolve_inner(
         return Ok(Resolution::AlreadyUpToDate);
     };
 
-    let desired_targets = opts
-        .desired_targets
-        .get()
+    // The glibc versions overrides ask the host about, and the targets'
+    // binaries that have them here.
+    let host_glibc_versions = package_info
+        .overrides
+        .collect_host_glibc_versions()
+        .map_err(|version| {
+            Exit::CargoManifest.with(
+                message!("`not(binstall_host_glibc_has = \"{version}\")` is not supported")
+                    .with_help(
+                        "Binstall before 1.32 matches it whatever the host's glibc: \
+                         keep the metadata for older glibc versions as the default",
+                    ),
+            )
+        })?;
+    if host_glibc_versions.len() > MAX_GLIBC_VERSIONS {
+        return Err(Exit::CargoManifest.with(
+            message!(
+                "`binstall_host_glibc_has` asks about {} glibc versions, at most \
+                 {MAX_GLIBC_VERSIONS} are supported",
+                host_glibc_versions.len(),
+            )
+            .with_help("ask about fewer versions in the crate's overrides"),
+        ));
+    }
+    let host_glibc_versions: Arc<[CompactString]> = host_glibc_versions
+        .into_iter()
+        .map(CompactString::from)
+        .collect();
+    let targets = opts.desired_targets.get().await;
+    let host_glibc = if host_glibc_versions.is_empty() {
+        vec![Vec::new(); targets.len()]
+    } else {
+        future::try_join_all(targets.iter().map(|target| {
+            let (target, versions) = (target.clone(), host_glibc_versions.clone());
+            AutoAbortJoinHandle::spawn(async move {
+                available_glibc_versions(&target, &versions)
+                    .await
+                    .into_iter()
+                    .map(host_glibc_has)
+                    .collect::<Vec<_>>()
+            })
+        }))
         .await
+        .or_raise_join()?
+    };
+
+    let desired_targets = targets
         .iter()
-        .map(|target| {
+        .zip(host_glibc)
+        .map(|(target, host_glibc)| {
             debug!("Building metadata for target: {target}");
 
             let target_related_info = TargetTriple::from_str(target)?;
 
-            let cfgs = target_related_info.cfgs();
+            let mut cfgs = target_related_info.cfgs();
+            cfgs.extend(host_glibc);
             let meta = package_info.meta.merge_overrides(
                 iter::once(&opts.cli_overrides).chain(package_info.overrides.get_matching(
                     target,
@@ -103,7 +153,14 @@ async fn resolve_inner(
                 )),
             );
 
-            debug!("Found metadata: {meta:?}");
+            debug!(
+                pkg_url = ?meta.pkg_url.as_deref().map(redact_url),
+                pkg_fmt = ?meta.pkg_fmt,
+                bin_dir = ?meta.bin_dir,
+                signing = ?meta.signing.as_ref().map(|signing| signing.algorithm),
+                disabled_strategies = ?meta.disabled_strategies,
+                "Found metadata",
+            );
 
             Ok(Arc::new(TargetData {
                 target: target.clone(),
