@@ -446,6 +446,10 @@ pub fn install_crates(
             return Err(crate_errors(errors).expect("errors is not empty"));
         }
 
+        // Not kept while crates are built from source, also if none of the
+        // packages is installed.
+        block_in_place(|| binstall_opts.fetch_context.clear_packages());
+
         if let Err(err) = do_install_fetches(
             resolution_fetches,
             manifests_root.as_deref(),
@@ -634,9 +638,6 @@ fn do_install_fetches(
     };
 
     block_in_place(|| {
-        // Not kept while other crates are built from source.
-        binstall_opts.fetch_context.clear_packages();
-
         // Hold the manifest locks while replacing binaries and recording them.
         let manifests = open_manifests(&*binstall_opts.fs, manifests_root)?;
 
