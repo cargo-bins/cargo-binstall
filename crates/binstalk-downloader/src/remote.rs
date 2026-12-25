@@ -921,6 +921,35 @@ mod tests {
         // Nothing listens there any more.
         errors.push(client.get(url(addr)).send(true).await.unwrap_err());
 
+        // Git sends its requests with this client too. Here it is redirected to
+        // a url with a query, which then fails. (The url asked for has no query
+        // yet: simple-git logs it with its query.)
+        #[cfg(feature = "git")]
+        {
+            let server = TestServer::bind().await;
+            let git_addr = server.addr();
+            let moved = "HTTP/1.1 302 Found\r\nLocation: /moved/info/refs?CANARY-QUERY\r\n\
+                Content-Length: 0\r\nConnection: close\r\n\r\n";
+            let served = server.serve([moved.as_bytes().to_vec(), empty_response("404 Not Found")]);
+            // gix sends no credentials over plain http.
+            let git_url = Url::parse(&format!("http://{git_addr}/repo")).unwrap();
+            let client = client.clone();
+            // The logs of this thread are recorded too.
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            let err = tokio::task::spawn_blocking(move || {
+                let _guard = tracing::dispatcher::set_default(&dispatch);
+                let dir = tempfile::tempdir().unwrap();
+                client
+                    .git_fetch_head(&git_url, dir.path(), true, Default::default())
+                    .map(|_| ())
+                    .unwrap_err()
+            })
+            .await
+            .unwrap();
+            errors.push(err);
+            served.requests().await;
+        }
+
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(logs.contains(&addr.to_string()), "{logs}");
         for err in errors {
