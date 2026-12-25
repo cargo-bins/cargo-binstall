@@ -72,7 +72,7 @@ impl LazyJobserverClient {
         Self { jobs, ..self }
     }
 
-    /// Creating the client only makes a pipe (a semaphore on Windows), so it
+    /// Creating the client only makes a fifo (a semaphore on Windows), so it
     /// doesn't block.
     fn get(&self) -> Result<&AsyncAcquireClient> {
         self.client.get_or_try_init(|| {

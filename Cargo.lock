@@ -4128,8 +4128,8 @@ dependencies = [
 
 [[package]]
 name = "jobslot"
-version = "0.3.0"
-source = "git+https://github.com/cargo-bins/jobslot?rev=71c637f81193d9a5e2c08fc7cd449e872376b3e7#71c637f81193d9a5e2c08fc7cd449e872376b3e7"
+version = "0.4.0"
+source = "git+https://github.com/cargo-bins/jobslot?rev=b90f3b4bb6f1ad6c599444e4b5dd829051a00f4e#b90f3b4bb6f1ad6c599444e4b5dd829051a00f4e"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
