@@ -21,7 +21,9 @@ mkfifo "$fifo"
 # Run interactively: binstall stops at the confirmation prompt once resolution
 # is done, which is where the lock must be free.
 start() {
-    "$1" binstall --disable-telemetry cargo-binstall@0.20.1 <"$fifo" >"$log" 2>&1 &
+    # Empty the log before opening the fifo, which waits for `exec` below, so
+    # that `wait_for` never sees the output of the previous run.
+    "$1" binstall --disable-telemetry cargo-binstall@0.20.1 >"$log" 2>&1 <"$fifo" &
     pid="$!"
     exec 8>"$fifo"
 }
@@ -52,7 +54,7 @@ wait_with_lock_held() {
 
 start "$1"
 wait_with_lock_held
-kill -TERM "$pid"
+kill -INT "$pid"
 for _ in $(seq 100); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
