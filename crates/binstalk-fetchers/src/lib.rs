@@ -492,7 +492,17 @@ impl RepoInfo {
             Ok(RepoInfo {
                 is_private: match GhRepo::try_extract_from_url(&repo) {
                     Some(gh_repo) if client.has_gh_token() && !has_public_page => {
-                        gh_get_repo_info(client, &gh_repo).await?.is_private()
+                        match gh_get_repo_info(client, &gh_repo).await {
+                            Ok(gh_repo_info) => gh_repo_info.is_private(),
+                            Err(err) if err.is_not_found() => return Err(err),
+                            Err(err) => {
+                                warn!(
+                                    "Failed to look up whether {repo} is private, trying it as a public one: {}",
+                                    err.display_chain()
+                                );
+                                false
+                            }
+                        }
                     }
                     _ => false,
                 },
@@ -620,7 +630,9 @@ pub type TargetDataErased = TargetData<dyn leon::Values + Send + Sync + 'static>
 mod test {
     use std::num::{NonZeroU16, NonZeroU64};
 
-    use binstalk_downloader::test_server::client_with_404_mirror;
+    use binstalk_downloader::test_server::{
+        TestServer, client_with_404_mirror, client_with_mirror, empty_response,
+    };
 
     use super::*;
 
@@ -859,6 +871,25 @@ mod test {
             info.repo.as_str(),
             "https://github.com/cargo-bins/private-repo-for-testing"
         );
+    }
+
+    /// Neither github.com nor the API says what the repository is: it is
+    /// tried as a public one.
+    #[tokio::test]
+    async fn test_repo_api_error_is_public() {
+        let server = TestServer::bind().await;
+        let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+        server.serve_forever(empty_response("403 Forbidden"));
+        let gh_client = GhApiClient::new(client, Some("token".to_owned().into_boxed_str().into()));
+        let data = Data::new(
+            Default::default(),
+            "test".into(),
+            "1.0.0".into(),
+            Some("https://github.com/cargo-bins/private-repo-for-testing".into()),
+        );
+        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        assert!(!info.is_private);
+        assert!(!info.is_hidden);
     }
 
     /// A mirrored repository's page is not asked for, and the repository is

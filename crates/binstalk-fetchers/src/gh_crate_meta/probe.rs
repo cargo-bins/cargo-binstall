@@ -30,13 +30,12 @@ use binstalk_git_repo_api::{
 };
 use compact_str::CompactString;
 use itertools::Itertools;
-use tokio::time::sleep;
 use url::Url;
 
 use binstalk_types::crate_info::PkgUrlHint;
 
 use super::{Resolved, hosting::RepositoryHost};
-use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver, gh_api_rate_limit_wait};
+use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver};
 
 /// A URL the package may be at, rendered from a `pkg-url` template.
 #[derive(Debug)]
@@ -606,13 +605,16 @@ impl Probe {
                         if let Ok(artifacts) = release {
                             // Fails only if `check` got there first, then that
                             // answer is just as good.
-                            let _ = cell.set(artifacts);
+                            let _ = cell.set(match artifacts {
+                                Some(artifacts) => GhReleaseAssets::Found(artifacts),
+                                None => GhReleaseAssets::NotFound,
+                            });
                         }
                     }
                 }
                 // The repository doesn't exist.
                 Err(err) if err.is_not_found() => cells.iter().for_each(|cell| {
-                    let _ = cell.set(None);
+                    let _ = cell.set(GhReleaseAssets::NotFound);
                 }),
                 Err(err) => {
                     debug!(
@@ -656,14 +658,13 @@ impl Shared {
         };
 
         debug!("Checking for package with the API: '{}'", candidate.url);
-        match self
-            .check_gh_artifact(artifact, candidate.is_private)
-            .await?
-        {
+        match self.check_gh_artifact(artifact, candidate.is_private).await {
             GhAsset::Found(artifact_url) => {
                 Ok(Some(self.resolved(candidate, Some(artifact_url), None)))
             }
             GhAsset::Missing => Ok(None),
+            // github.com answers 404 for it.
+            GhAsset::Unknown if candidate.is_private => Ok(None),
             GhAsset::Unknown => self.check_with_get(candidate).await,
         }
     }
@@ -704,42 +705,19 @@ impl Shared {
     ///
     /// * `is_private` - Whether its repository is private, see
     ///   [`Candidate::is_private`].
-    async fn check_gh_artifact(
-        &self,
-        artifact: &GhReleaseArtifact,
-        is_private: bool,
-    ) -> Result<GhAsset> {
+    async fn check_gh_artifact(&self, artifact: &GhReleaseArtifact, is_private: bool) -> GhAsset {
         let cell = self.data.context.release_artifacts(&artifact.release);
-        loop {
-            let artifacts = cell
-                .get_or_try_init(|| {
-                    get_gh_release_artifacts(&self.gh_api_client, &artifact.release)
-                })
-                .await;
-            match artifacts {
-                Ok(artifacts) => {
-                    return Ok(
-                        match artifacts
-                            .as_ref()
-                            .and_then(|artifacts| artifacts.artifact_url(&artifact.artifact_name))
-                        {
-                            Some(artifact_url) => GhAsset::Found(artifact_url),
-                            None => GhAsset::Missing,
-                        },
-                    );
-                }
-
-                // A public release asset can still be checked with GET.
-                Err(err)
-                    if !is_private && (err.rate_limit().is_some() || err.is_unauthorized()) =>
-                {
-                    return Ok(GhAsset::Unknown);
-                }
-                Err(err) => match err.rate_limit().and_then(gh_api_rate_limit_wait) {
-                    Some(wait) => sleep(wait).await,
-                    None => return Err(err),
-                },
-            }
+        let assets = cell
+            .get_or_init(|| {
+                get_gh_release_assets(&self.gh_api_client, &artifact.release, is_private)
+            })
+            .await;
+        match assets {
+            GhReleaseAssets::Found(artifacts) => artifacts
+                .artifact_url(&artifact.artifact_name)
+                .map_or(GhAsset::Missing, GhAsset::Found),
+            GhReleaseAssets::NotFound => GhAsset::Missing,
+            GhReleaseAssets::Unknown => GhAsset::Unknown,
         }
     }
 }
@@ -751,6 +729,7 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
+    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -1228,6 +1207,44 @@ pub(super) mod test {
                 .is_empty()
         );
         assert_eq!(context.release_assets_pages_len(), 1);
+    }
+
+    /// The API refusing to answer, without saying that it is a rate limit, is
+    /// asked once per release. A public release's assets are then left to
+    /// GET, a private one's can't be checked.
+    #[tokio::test]
+    async fn test_api_error_is_remembered() {
+        let server = TestServer::bind().await;
+        let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+        let served = server.serve(vec![empty_response("403 Forbidden"); 4]);
+        let shared = Shared {
+            data: Arc::new(Data::new(
+                Default::default(),
+                "test".into(),
+                "0.0.0".into(),
+                None,
+            )),
+            gh_api_client: GhApiClient::new(client.clone(), None),
+            client,
+            repo: None,
+            subcrate: None,
+        };
+
+        for asset in ["v1.0.0/a.tgz", "v1.0.0/b.tgz"] {
+            let public = new_candidate(BINSTALL, asset, OTHER_TEMPLATE);
+            assert!(matches!(
+                shared
+                    .check_gh_artifact(public.gh_artifact.as_ref().unwrap(), false)
+                    .await,
+                GhAsset::Unknown
+            ));
+
+            let mut private = new_candidate(PRIVATE, asset, OTHER_TEMPLATE);
+            private.is_private = true;
+            assert!(shared.check(private).await.unwrap().is_none());
+        }
+
+        assert_eq!(served.requests().await.len(), 2);
     }
 
     /// A public repository needs no API even with a token.
