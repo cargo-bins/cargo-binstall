@@ -17,8 +17,7 @@ Review (and write) changes for, in order:
    Measure when a claim matters and give the numbers (bytes of the release
    binary, requests per install). Don't add complexity for micro-savings.
    Count requests per host before and after, and check what a 403/429 does
-   with and without rate-limit headers, with and without a token. New tests
-   must not depend on unauthenticated GitHub API quota.
+   with and without rate-limit headers, with and without a token.
 6. Security: no token/credential in logs, errors, `--help` or install records;
    no executing downloaded binaries; symlinks and paths handled safely.
    Archives, manifests and server responses are untrusted: bound the time and
@@ -31,6 +30,7 @@ Review (and write) changes for, in order:
 
 Tests: cover the behaviour, not the implementation, and check that a new test
 fails without the change (revert or mutate it); vacuous tests slip in often.
+New tests must not depend on unauthenticated GitHub API quota.
 Remember PR CI doesn't run e2e ([e2e-tests.md](e2e-tests.md)).
 
 ## Tone
