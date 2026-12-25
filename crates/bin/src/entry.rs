@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     env, fs,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -27,7 +28,7 @@ use binstalk::{
     },
 };
 use binstalk_manifests::{
-    cargo_toml_binstall::{PkgOverride, Strategy},
+    cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
@@ -100,6 +101,14 @@ pub fn install_crates(
     if crate_names.is_empty() {
         debug!("Nothing to do");
         return Ok(None);
+    }
+
+    // Before any request, so that a typo is reported right away.
+    for target in settings.targets.iter().flatten() {
+        TargetTriple::from_str(target).map_err(|err| {
+            Exit::TargetTripleParse
+                .with(message!("Failed to parse target triple `{target}`: {err}"))
+        })?;
     }
 
     if !args.dry_run {
