@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
 };
 
+use binstalk_downloader::remote::{HttpErrorExt, StatusCode};
 use binstalk_git_repo_api::{
     gh_api_client::{
         GhApiErrorExt, GhRelease, GhReleaseArtifact, GhReleaseArtifactUrl, GhRepo, ReleaseAssets,
@@ -148,6 +149,15 @@ impl CandidateRepo {
             is_hidden: info.is_some_and(|info| info.is_hidden),
         }
     }
+}
+
+/// Whether github.com refused to answer, e.g. a rate limit: it answers 404
+/// for a release asset that doesn't exist.
+fn is_refused(err: &Exn) -> bool {
+    matches!(
+        err.http_status(),
+        Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
+    )
 }
 
 /// What the API says about a GitHub release asset.
@@ -350,8 +360,11 @@ impl Probe {
             let shared = Arc::clone(&shared);
             async move { shared.check(candidate).await }
         }));
-        // A mirror that answers 401 refuses the rest too: stop at the first.
-        resolver.resolve(crate::is_mirror_unauthorized).await
+        // A mirror that answers 401, or github.com refusing a release asset,
+        // refuses the rest too: stop at the first.
+        resolver
+            .resolve(|err| crate::is_mirror_unauthorized(err) || is_refused(err))
+            .await
     }
 
     /// Check the only candidate left of a public repository with GET, e.g.
@@ -665,7 +678,11 @@ impl Shared {
             GhAsset::Missing => Ok(None),
             // github.com answers 404 for it.
             GhAsset::Unknown if candidate.is_private => Ok(None),
-            GhAsset::Unknown => self.check_with_get(candidate).await,
+            GhAsset::Unknown => match self.client.get_response(candidate.url.clone()).await {
+                Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
+                Err(err) if err.http_status().is_some() && !is_refused(&err) => Ok(None),
+                Err(err) => Err(err),
+            },
         }
     }
 

@@ -560,6 +560,18 @@ impl Client {
         })
     }
 
+    /// Like [`Client::get_if_exists`], but an unsuccessful status is an error,
+    /// see [`HttpErrorExt::http_status`].
+    pub fn get_response(&self, url: Url) -> impl Future<Output = Result<GetResponse>> {
+        self.get(url.clone())
+            .send(true)
+            .map_ok(|response| GetResponse {
+                client: self.clone(),
+                url,
+                response,
+            })
+    }
+
     /// Attempt to get final redirected url using `Method::HEAD` or fallback
     /// to `Method::GET`.
     ///

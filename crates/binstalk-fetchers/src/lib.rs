@@ -355,7 +355,7 @@ impl Data {
                     }))
             })
             .map_ok(Option::as_ref)
-            .instrument(info_span!("get_repo_info", self = ?self))
+            .instrument(info_span!("get_repo_info", name = %self.name))
     }
 }
 
@@ -446,12 +446,12 @@ impl RepoInfo {
             // to a mirror, and the API may not be mirrored.
             let has_public_page = redirected.is_ok();
             // github.com answers HEAD like GET, see `trusts_head`.
-            let is_hidden = !client.has_gh_token()
-                && is_github_com(&repo)
+            let is_page_missing = is_github_com(&repo)
                 && matches!(
                     &redirected,
                     Err(err) if err.http_status() == Some(StatusCode::NOT_FOUND)
                 );
+            let is_hidden = is_page_missing && !client.has_gh_token();
             let mut repo = redirected.unwrap_or(repo);
             let repository_host = RepositoryHost::guess_git_hosting_services(&repo);
 
@@ -496,11 +496,15 @@ impl RepoInfo {
                             Ok(gh_repo_info) => gh_repo_info.is_private(),
                             Err(err) if err.is_not_found() => return Err(err),
                             Err(err) => {
+                                let is_private = is_page_missing;
                                 warn!(
-                                    "Failed to look up whether {repo} is private, trying it as a public one: {}",
+                                    "Failed to look up whether {}/{} is private, trying it as a {} one: {}",
+                                    gh_repo.owner,
+                                    gh_repo.repo,
+                                    if is_private { "private" } else { "public" },
                                     err.display_chain()
                                 );
-                                false
+                                is_private
                             }
                         }
                     }
@@ -873,10 +877,10 @@ mod test {
         );
     }
 
-    /// Neither github.com nor the API says what the repository is: it is
-    /// tried as a public one.
+    /// The API can't tell what a repository without a public page is: with a
+    /// token, it is tried as a private one.
     #[tokio::test]
-    async fn test_repo_api_error_is_public() {
+    async fn test_repo_api_error() {
         let server = TestServer::bind().await;
         let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
         server.serve_forever(empty_response("403 Forbidden"));
@@ -888,7 +892,7 @@ mod test {
             Some("https://github.com/cargo-bins/private-repo-for-testing".into()),
         );
         let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
-        assert!(!info.is_private);
+        assert!(info.is_private);
         assert!(!info.is_hidden);
     }
 

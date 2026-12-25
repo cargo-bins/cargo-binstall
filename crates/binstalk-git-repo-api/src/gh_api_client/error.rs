@@ -12,7 +12,7 @@ use thiserror::Error as ThisError;
 #[derive(ThisError, Debug)]
 #[non_exhaustive]
 pub enum GhApiError {
-    #[error("GitHub API rate limit reached{}. A GitHub token raises it from 60 requests per hour", resets_in(*retry_after))]
+    #[error("GitHub API rate limit reached{}. Without a GitHub token it is 60 requests per hour", resets_in(*retry_after))]
     RateLimit { retry_after: Option<Duration> },
 
     #[error("Corresponding resource is not found")]
@@ -25,7 +25,10 @@ pub enum GhApiError {
 /// When the rate limit resets, rounded up to minutes.
 fn resets_in(retry_after: Option<Duration>) -> String {
     retry_after.map_or_else(String::new, |retry_after| {
-        format!(", it resets in {} min", retry_after.as_secs().div_ceil(60))
+        format!(
+            ", it resets in {} min",
+            retry_after.as_millis().div_ceil(60_000)
+        )
     })
 }
 
@@ -200,11 +203,11 @@ mod test {
         let message = |retry_after| GhApiError::RateLimit { retry_after }.to_string();
         assert_eq!(
             message(Some(Duration::from_millis(2_999_572))),
-            "GitHub API rate limit reached, it resets in 50 min. A GitHub token raises it from 60 requests per hour"
+            "GitHub API rate limit reached, it resets in 50 min. Without a GitHub token it is 60 requests per hour"
         );
         assert_eq!(
             message(None),
-            "GitHub API rate limit reached. A GitHub token raises it from 60 requests per hour"
+            "GitHub API rate limit reached. Without a GitHub token it is 60 requests per hour"
         );
     }
 

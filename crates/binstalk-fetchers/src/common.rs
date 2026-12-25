@@ -59,11 +59,11 @@ pub(super) async fn get_gh_release_assets(
         };
 
         match err.gh_api_error() {
-            Some(rate_limit @ GhApiError::RateLimit { .. }) => warn_once(
+            Some(rate_limit @ GhApiError::RateLimit { .. }) if !is_private => warn_once(
                 &WARN_RATE_LIMIT_ONCE,
-                format_args!("{rate_limit}. Public release assets are checked without the API instead."),
+                format_args!("{rate_limit}. Release assets are checked without the API instead."),
             ),
-            Some(GhApiError::Unauthorized) => warn_once(
+            Some(GhApiError::Unauthorized) if !is_private => warn_once(
                 &WARN_UNAUTHORIZED_ONCE,
                 format_args!(
                     "GitHub API somehow requires a token for the API access, so we will fallback to HEAD/GET on the url.
