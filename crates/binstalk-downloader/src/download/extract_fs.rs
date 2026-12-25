@@ -98,8 +98,9 @@ impl ExtractDir {
     /// How many files are written at most, far more than packages have.
     pub const MAX_FILES: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
-    /// Extract to files made by `temp_bins`, up to `limit`, such as the [`Client::unpack_limit`](crate::remote::Client::unpack_limit)
-    /// of the client downloading.
+    /// Extract to files made by `temp_bins`, up to `limit`, such as the
+    /// [`Client::unpack_limit`](crate::remote::Client::unpack_limit) of the
+    /// client downloading.
     pub fn new(temp_bins: Arc<dyn TempBins>, limit: UnpackLimit) -> Self {
         Self {
             temp_bins,
