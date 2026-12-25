@@ -84,8 +84,8 @@ impl ResolutionFetch {
         self,
         InstallRoot { opts, install_dir }: InstallRoot<'_>,
     ) -> Result<CrateInfo> {
-        // A crate is installed as a whole or not at all: cancelled halfway, an old bin
-        // could be gone without a new one.
+        // Not cancelled halfway through a crate: some of its bins would be new and some
+        // old, which no record has.
         let fs = &*opts.fs.uncancellable().or_raise_io()?;
         let install_dir = &*install_dir.uncancellable().or_raise_io()?;
         let overwrite = opts.force || !opts.no_track;
