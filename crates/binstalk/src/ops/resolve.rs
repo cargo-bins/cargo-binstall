@@ -457,10 +457,14 @@ impl PackageInfo {
                 )
             }
             None => {
-                let matched =
-                    Box::pin(opts.registry.find_crate_matched(client, &name, version_req))
-                        .await
-                        .or_raise_err(Exit::Registry)?;
+                let matched = Box::pin(opts.registry.find_crate_matched(
+                    opts.fs.clone(),
+                    client,
+                    &name,
+                    version_req,
+                ))
+                .await
+                .or_raise_err(Exit::Registry)?;
 
                 // The registry index already says which version would be
                 // installed, so don't download the crate just to find out

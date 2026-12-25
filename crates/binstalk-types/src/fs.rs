@@ -1,6 +1,7 @@
 //! The file system, implemented by `binstalk::fs`.
 
 use std::{
+    error,
     ffi::OsStr,
     fmt,
     fs::{File, Metadata, ReadDir},
@@ -23,7 +24,8 @@ pub enum Lock {
     Exclusive,
 }
 
-/// The file system. All of its operations block, and fail once it is cancelled.
+/// The file system. All of its operations block, and fail with [`Cancelled`] once it
+/// is cancelled.
 ///
 /// Files are read and written through the [`File`] it opens, which is not checked.
 pub trait Fs: fmt::Debug + Send + Sync {
@@ -59,6 +61,10 @@ pub trait Fs: fmt::Debug + Send + Sync {
 
     /// Create a directory in `dir` whose name starts with `prefix`.
     fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir>;
+
+    /// Create a directory to clone a git repository to, removed when dropped. Where is up to
+    /// the file system.
+    fn create_temp_git_dir(&self) -> io::Result<TempDir>;
 
     /// Create a file in `dir`, which only the user can read and write.
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
@@ -172,3 +178,16 @@ pub trait TempPath: fmt::Debug + Send + Sync {
     /// Like [`Self::persist`], but fails if `to` exists.
     fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()>;
 }
+
+/// In the [`io::Error`] of an operation of a [`Fs`] that is cancelled, see
+/// `errors::is_cancelled`.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Cancelled")
+    }
+}
+
+impl error::Error for Cancelled {}

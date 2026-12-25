@@ -8,6 +8,7 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
     errors::{Message, Result},
+    fs::Fs,
     message, redact_url,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
@@ -155,15 +156,17 @@ impl Registry {
     /// matched version, if the registry index records it.
     pub fn fetch_crate_matched(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<(Manifest<Meta>, Option<CompactString>)>> {
-        self.fetch_crate_matched_with_auth(client, None, crate_name, version_req, None)
+        self.fetch_crate_matched_with_auth(fs, client, None, crate_name, version_req, None)
     }
 
     pub(crate) async fn fetch_crate_matched_with_auth(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
@@ -171,7 +174,14 @@ impl Registry {
         min_publish_age: Option<Duration>,
     ) -> Result<(Manifest<Meta>, Option<CompactString>)> {
         let matched = self
-            .find_crate_matched_with_auth(client, auth, crate_name, version_req, min_publish_age)
+            .find_crate_matched_with_auth(
+                fs,
+                client,
+                auth,
+                crate_name,
+                version_req,
+                min_publish_age,
+            )
             .await?;
         let pubtime = matched.pubtime().map(CompactString::from);
 
@@ -182,15 +192,18 @@ impl Registry {
     /// without downloading the crate.
     pub fn find_crate_matched(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<MatchedCrate>> {
-        self.find_crate_matched_with_auth(client, None, crate_name, version_req, None)
+        self.find_crate_matched_with_auth(fs, client, None, crate_name, version_req, None)
     }
 
+    #[cfg_attr(not(feature = "git"), expect(unused_variables))]
     pub(crate) async fn find_crate_matched_with_auth(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
@@ -206,7 +219,7 @@ impl Registry {
             #[cfg(feature = "git")]
             Self::Git(git_registry) => {
                 git_registry
-                    .find_crate_matched(client, auth, crate_name, version_req, min_publish_age)
+                    .find_crate_matched(fs, client, auth, crate_name, version_req, min_publish_age)
                     .await
             }
         }
@@ -273,6 +286,7 @@ mod test {
 
     use toml::to_string;
 
+    use binstalk::fs::NativeFs;
     use binstalk_types::SecretString;
 
     use super::*;
@@ -358,7 +372,12 @@ mod test {
                 );
 
                 let (manifest_from_sparse, pubtime) = sparse_registry
-                    .fetch_crate_matched(client, crate_name, &version_req)
+                    .fetch_crate_matched(
+                        Arc::new(NativeFs::default()),
+                        client,
+                        crate_name,
+                        &version_req,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
@@ -454,7 +473,12 @@ mod test {
                 );
 
                 let (manifest_from_git, pubtime) = git_registry
-                    .fetch_crate_matched(client, crate_name, &version_req)
+                    .fetch_crate_matched(
+                        Arc::new(NativeFs::default()),
+                        client,
+                        crate_name,
+                        &version_req,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
@@ -463,7 +487,12 @@ mod test {
         });
 
         let (manifest_from_cratesio_api, _) = Registry::default()
-            .fetch_crate_matched(client, crate_name, version_req)
+            .fetch_crate_matched(
+                Arc::new(NativeFs::default()),
+                client,
+                crate_name,
+                version_req,
+            )
             .await
             .unwrap();
 
