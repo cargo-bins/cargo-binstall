@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 use binstalk_types::{
     TempDir,
@@ -6,12 +6,12 @@ use binstalk_types::{
 };
 use compact_str::{CompactString, ToCompactString};
 use simple_git::{
-    GitCancellationToken, GitError, GitReference as Borrowed, GitUrl, HttpClient, HttpResponse,
+    GitCancellationToken, GitError, GitReference as Borrowed, HttpClient, HttpResponse,
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
 use tokio::task::spawn_blocking;
 
-use super::{Client, Method, StatusCode, header::HeaderMap, parse_url};
+use super::{Client, Inner, StatusCode, Url, header::HeaderMap, parse_url};
 use crate::utils::stream_reader;
 
 /// Which commit to check out: the owned version of [`simple_git::GitReference`].
@@ -46,12 +46,13 @@ impl Client {
     /// Also returns its hash. Git stops if the future is dropped.
     pub async fn git_shallow_clone(
         &self,
-        url: GitUrl,
+        url: &Url,
         reference: GitReference,
     ) -> Result<(TempDir, CompactString)> {
         let cancellation_token = GitCancellationToken::default();
         let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
         let builder = self.git_builder().cancellation_token(cancellation_token);
+        let url = url.as_str().parse().map_err(from_git)?;
 
         spawn_blocking(move || {
             let dir = TempDir::new()?;
@@ -67,8 +68,8 @@ impl Client {
         .await?
     }
 
-    /// Fetch the `HEAD` of `url` as [`Repository::FETCHED_HEAD`] into the clone at
-    /// `path`, which stays shallow or full, or into a new shallow one if `init`.
+    /// Fetch the `HEAD` of `url` as [`GitRepository::FETCHED_HEAD`] into the clone
+    /// at `path`, which stays shallow or full, or into a new shallow one if `init`.
     ///
     /// Also returns whether a pack was received.
     ///
@@ -76,11 +77,11 @@ impl Client {
     /// it in [`spawn_blocking`].
     pub fn git_fetch_head(
         &self,
-        url: GitUrl,
+        url: &Url,
         path: &Path,
         init: bool,
         cancellation_token: GitCancellationToken,
-    ) -> Result<(Repository, bool)> {
+    ) -> Result<(GitRepository, bool)> {
         let inner = || {
             let builder = self.git_builder();
             let repo = if init {
@@ -89,26 +90,45 @@ impl Client {
                 builder.open(path)?
             };
             let shallow = init || repo.is_shallow()?;
-            let fetched = repo.fetch_head(url, shallow, Some(cancellation_token))?;
-            Ok((repo, fetched))
+            let fetched =
+                repo.fetch_head(url.as_str().parse()?, shallow, Some(cancellation_token))?;
+            Ok((GitRepository(repo), fetched))
         };
         inner().map_err(from_git)
     }
 
+    /// [`Repository::open`]
+    pub fn git_open(&self, path: &Path) -> Result<GitRepository> {
+        self.git_builder()
+            .open(path)
+            .map(GitRepository)
+            .map_err(from_git)
+    }
+
     fn git_builder(&self) -> RepositoryBuilder {
-        Repository::builder().http_client(Arc::new(GitClient(self.clone())))
+        Repository::builder().http_client(self.0.clone())
     }
 }
 
-/// [`Repository::open`] with our error.
-pub fn git_open(path: &Path) -> Result<Repository> {
-    Repository::open(path).map_err(from_git)
-}
+/// A [`Repository`] whose methods return our error.
+#[derive(Debug)]
+pub struct GitRepository(Repository);
 
-/// [`Repository::get_entry_data_by_ref_and_path`] with our error.
-pub fn git_read(repo: &Repository, reference: &str, path: &Path) -> Result<Option<Vec<u8>>> {
-    repo.get_entry_data_by_ref_and_path(reference, path)
-        .map_err(from_git)
+impl GitRepository {
+    /// [`Repository::FETCHED_HEAD`]
+    pub const FETCHED_HEAD: &'static str = Repository::FETCHED_HEAD;
+
+    /// [`Repository::git_dir`]
+    pub fn git_dir(&self) -> &Path {
+        self.0.git_dir()
+    }
+
+    /// [`Repository::get_entry_data_by_ref_and_path`]
+    pub fn read(&self, reference: &str, path: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
+        self.0
+            .get_entry_data_by_ref_and_path(reference, path)
+            .map_err(from_git)
+    }
 }
 
 /// The error of a [`Client`] as it raised it if that is the cause, else the tree
@@ -120,9 +140,7 @@ fn from_git(err: GitError) -> Error {
 
 /// The requests of git use the same connections and settings as all others,
 /// except the mirrors, which may not speak the protocol of git.
-struct GitClient(Client);
-
-impl HttpClient for GitClient {
+impl HttpClient for Inner {
     fn send(
         &self,
         url: String,
@@ -131,17 +149,19 @@ impl HttpClient for GitClient {
     ) -> HttpResponseFuture<'_> {
         Box::pin(async move {
             let url = parse_url(&url).map_err(IntoIo::into_io)?;
-            let mut builder = match body {
-                Some(body) => self.0.request(Method::POST, url).body(body),
-                None => self.0.get(url),
+            let builder = match body {
+                Some(body) => self.client.post(url).body(body),
+                None => self.client.get(url),
             };
-            builder.use_mirrors = false;
             // A header may have a token, e.g. of git's `http.extraHeader`.
             headers
                 .values_mut()
                 .for_each(|value| value.set_sensitive(true));
-            builder.inner = builder.inner.headers(headers);
-            let response = builder.send(false).await.map_err(IntoIo::into_io)?;
+            let request = builder.headers(headers).build().map_err(IntoIo::into_io)?;
+            let response = self
+                .send_request(&request, false, false)
+                .await
+                .map_err(IntoIo::into_io)?;
             let response = match response.status() {
                 // gix asks for credentials.
                 StatusCode::UNAUTHORIZED => response,
@@ -165,7 +185,10 @@ impl HttpClient for GitClient {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        num::{NonZeroU16, NonZeroU64},
+    };
 
     use binstalk_types::errors::FrameExt;
 
@@ -176,7 +199,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         Repository::init(dir.path()).unwrap();
         fs::write(dir.path().join(".git/config"), "[core").unwrap();
-        let err = git_open(dir.path()).unwrap_err();
+        let client = Client::from_builder(
+            reqwest::ClientBuilder::new(),
+            NonZeroU16::MIN,
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+        let err = client.git_open(dir.path()).unwrap_err();
         let err = err.display_chain().to_string();
         assert!(err.contains("Could not parse configuration: "), "{err}");
         // `Error::from` also shows how gix classifies the error.
