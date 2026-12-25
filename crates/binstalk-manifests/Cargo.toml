@@ -4,7 +4,7 @@ description = "The binstall toolkit for manipulating with manifest"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-manifests"
 version = "0.20.0"
-rust-version = "1.88.0"
+rust-version = "1.95.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
@@ -28,4 +28,5 @@ winnow = "1.0.5"
 zeroize = "1.9.1"
 
 [dev-dependencies]
+binstalk = { path = "../binstalk", default-features = false }
 detect-targets = { version = "0.1.101", path = "../detect-targets" }

@@ -1,0 +1,158 @@
+//! The file system, implemented by `binstalk::fs`.
+
+use std::{
+    ffi::OsStr,
+    fmt,
+    fs::{File, Metadata, ReadDir},
+    io,
+    path::{Path, PathBuf},
+};
+
+pub use fs_lock::FileLock;
+
+use crate::TempDir;
+#[cfg(feature = "exn")]
+use crate::errors::{Result, ResultExt};
+
+/// How to lock a file, see [`Fs::lock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    /// To read it.
+    Shared,
+    /// To read and write it. It is created if it doesn't exist.
+    Exclusive,
+}
+
+/// The file system. All of its operations block, and fail once it is cancelled.
+///
+/// Files are read and written through the [`File`] it opens, which is not checked.
+pub trait Fs: fmt::Debug + Send + Sync {
+    /// Open the file to read it.
+    fn open(&self, path: &Path) -> io::Result<File>;
+
+    /// Open the file to read and write it. It is created if it doesn't exist.
+    fn open_or_create(&self, path: &Path) -> io::Result<File>;
+
+    /// Open and lock the file, waiting for other processes that hold the lock.
+    fn lock(&self, path: &Path, lock: Lock) -> io::Result<FileLock>;
+
+    /// The content of the file, in a buffer of its size, so that no copy of a secret in
+    /// it is left. Only best effort: one of unknown size, such as a pipe, makes it grow.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir>;
+
+    /// Follows symlinks.
+    fn metadata(&self, path: &Path) -> io::Result<Metadata>;
+
+    fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata>;
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
+
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Create a directory in `dir` whose name starts with `prefix`.
+    fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir>;
+
+    /// Create a file in `dir`, which only the user can read and write.
+    fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
+
+    /// Install the file `from` as `to`, both the same file if possible, or else a copy.
+    /// It fails if `to` exists, unless `overwrite`.
+    fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()>;
+
+    /// Like [`Self::install_file`] with `overwrite`, but `from` is gone if it could be
+    /// moved.
+    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Install `link` as a symlink to `target`, or like [`Self::install_file`] if no
+    /// symlink can be made.
+    fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()>;
+
+    /// The same file system, but not cancelled with this one, for operations that are
+    /// only right together. It fails if this one is cancelled already, so one to clean up
+    /// with is made before what it cleans up.
+    fn uncancellable(&self) -> io::Result<Box<dyn Fs>>;
+
+    /// `false` also if it fails, such as once cancelled.
+    fn exists(&self, path: &Path) -> bool {
+        self.metadata(path).is_ok()
+    }
+
+    /// `false` also if it fails, such as once cancelled.
+    fn is_file(&self, path: &Path) -> bool {
+        self.metadata(path).is_ok_and(|metadata| metadata.is_file())
+    }
+
+    /// [`Self::open_or_create`], with the path in the error.
+    #[cfg(feature = "exn")]
+    fn create_if_not_exist(&self, path: &Path) -> Result<File> {
+        opened(path, self.open_or_create(path))
+    }
+
+    /// The file to read it, or `None` if there is none.
+    #[cfg(feature = "exn")]
+    fn open_if_exists(&self, path: &Path) -> Result<Option<File>> {
+        opened(path, if_exists(self.open(path)))
+    }
+
+    /// The file locked for reading and writing, created if there is none.
+    #[cfg(feature = "exn")]
+    fn lock_if_not_exist(&self, path: &Path) -> Result<FileLock> {
+        opened(path, self.lock(path, Lock::Exclusive))
+    }
+
+    /// The file locked for reading, or `None` if there is none.
+    #[cfg(feature = "exn")]
+    fn lock_if_exists(&self, path: &Path) -> Result<Option<FileLock>> {
+        opened(path, if_exists(self.lock(path, Lock::Shared)))
+    }
+}
+
+#[cfg(feature = "exn")]
+fn opened<T>(path: &Path, res: io::Result<T>) -> Result<T> {
+    res.or_raise_msg(format_args!("Failed to open {}", path.display()))
+}
+
+#[cfg(feature = "exn")]
+fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
+    match res {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// A file made by [`Fs::create_temp_file`], removed when dropped.
+#[derive(Debug)]
+pub struct NamedTempFile {
+    // Dropped first: Windows can't remove an open file.
+    pub file: File,
+    pub path: Box<dyn TempPath>,
+}
+
+impl NamedTempFile {
+    pub fn path(&self) -> &Path {
+        self.path.path()
+    }
+}
+
+/// The path of a [`NamedTempFile`], which is removed when this is dropped.
+pub trait TempPath: fmt::Debug + Send + Sync {
+    fn path(&self) -> &Path;
+
+    /// Leave the file there when dropped.
+    fn keep(&mut self);
+
+    /// Move the file to `to`, replacing that if it exists.
+    fn persist(self: Box<Self>, to: &Path) -> io::Result<()>;
+
+    /// Like [`Self::persist`], but fails if `to` exists.
+    fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()>;
+}

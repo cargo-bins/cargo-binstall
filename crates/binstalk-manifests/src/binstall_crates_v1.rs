@@ -17,35 +17,35 @@ use std::{
 };
 
 use binstalk_types::errors::Result;
+use binstalk_types::fs::{FileLock, Fs};
 use compact_str::CompactString;
-use fs_lock::FileLock;
 use home::cargo_home;
 use serde::{Deserialize, Serialize};
 
-use crate::{crate_info::CrateInfo, helpers::create_if_not_exist};
+use crate::crate_info::CrateInfo;
 
 /// Buffer size for loading and writing binstall_crates_v1 manifest.
 const BUFFER_SIZE: usize = 4096 * 5;
 
-pub fn append_to_path<Iter, T>(path: impl AsRef<Path>, iter: Iter) -> Result<()>
+pub fn append_to_path<Iter, T>(fs: &dyn Fs, path: impl AsRef<Path>, iter: Iter) -> Result<()>
 where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
     let path = path.as_ref();
-    let mut file = create_if_not_exist(path)?;
+    let mut file = fs.lock_if_not_exist(path)?;
     // Move the cursor to EOF
     file.seek(io::SeekFrom::End(0))?;
 
     write_to(&mut file, &mut iter.into_iter().map(Data::from))
 }
 
-pub fn append<Iter, T>(iter: Iter) -> Result<()>
+pub fn append<Iter, T>(fs: &dyn Fs, iter: Iter) -> Result<()>
 where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
-    append_to_path(default_path()?, iter)
+    append_to_path(fs, default_path()?, iter)
 }
 
 pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
@@ -153,14 +153,14 @@ pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
 }
 
 impl Records {
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = create_if_not_exist(path.as_ref())?;
+    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
+        let mut file = fs.lock_if_not_exist(path.as_ref())?;
         let data = read_records(&mut file)?;
         Ok(Self { file, data })
     }
 
-    pub fn load() -> Result<Self> {
-        Self::load_from_path(default_path()?)
+    pub fn load(fs: &dyn Fs) -> Result<Self> {
+        Self::load_from_path(fs, default_path()?)
     }
 
     /// **Warning: This will overwrite all existing records!**
@@ -231,6 +231,7 @@ impl<'a> IntoIterator for &'a Records {
 mod test {
     use super::*;
     use crate::crate_info::CrateSource;
+    use binstalk::fs::NativeFs;
 
     use compact_str::CompactString;
     use detect_targets::TARGET;
@@ -283,14 +284,14 @@ mod test {
             },
         ];
 
-        append_to_path(path, metadata_vec.clone()).unwrap();
+        append_to_path(&NativeFs::default(), path, metadata_vec.clone()).unwrap();
 
         let mut iter = metadata_vec.into_iter();
         iter.next().unwrap();
 
         let mut metadata_set: BTreeSet<_> = iter.collect();
 
-        let mut records = Records::load_from_path(path).unwrap();
+        let mut records = Records::load_from_path(&NativeFs::default(), path).unwrap();
         assert_records_eq!(&records, &metadata_set);
 
         assert!(records.remove("b"));
@@ -298,7 +299,7 @@ mod test {
         assert_eq!(records.len(), metadata_set.len());
         records.overwrite().unwrap();
 
-        let records = Records::load_from_path(path).unwrap();
+        let records = Records::load_from_path(&NativeFs::default(), path).unwrap();
         assert_records_eq!(&records, &metadata_set);
         // Drop the exclusive file lock
         drop(records);
@@ -312,10 +313,10 @@ mod test {
             bins: vec!["1".into(), "2".into()],
             pkg_url_hint: None,
         };
-        append_to_path(path, [new_metadata.clone()]).unwrap();
+        append_to_path(&NativeFs::default(), path, [new_metadata.clone()]).unwrap();
         metadata_set.insert(new_metadata);
 
-        let records = Records::load_from_path(path).unwrap();
+        let records = Records::load_from_path(&NativeFs::default(), path).unwrap();
         assert_records_eq!(&records, &metadata_set);
     }
 }

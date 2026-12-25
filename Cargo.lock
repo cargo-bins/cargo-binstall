@@ -356,6 +356,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 name = "binstalk"
 version = "0.34.0"
 dependencies = [
+ "atomic-file-install",
  "binstalk-bins",
  "binstalk-downloader",
  "binstalk-fetchers",
@@ -367,6 +368,7 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "either",
+ "futures-executor",
  "futures-util",
  "itertools",
  "jobslot",
@@ -377,8 +379,10 @@ dependencies = [
  "semver",
  "strum",
  "strum_macros",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
  "zeroize",
@@ -509,6 +513,7 @@ dependencies = [
 name = "binstalk-manifests"
 version = "0.20.0"
 dependencies = [
+ "binstalk",
  "binstalk-types",
  "compact_str",
  "detect-targets",
@@ -563,6 +568,7 @@ dependencies = [
  "castaway",
  "compact_str",
  "exn",
+ "fs-lock",
  "indexmap",
  "maybe-owned",
  "semver",

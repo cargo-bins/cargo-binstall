@@ -17,13 +17,11 @@ use std::{
 };
 
 use binstalk_types::errors::Result;
+use binstalk_types::fs::{FileLock, Fs};
 use compact_str::CompactString;
-use fs_lock::FileLock;
 use home::cargo_home;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-
-use crate::helpers::create_if_not_exist;
 
 use super::crate_info::CrateInfo;
 
@@ -154,13 +152,13 @@ impl<'v1> CratesToml<'v1> {
         self.v1.iter().map(|(id, bins)| (&**id, &**bins))
     }
 
-    pub fn append_to_path(path: impl AsRef<Path>, crates: &[CrateInfo]) -> Result<()> {
-        let mut file = create_if_not_exist(path.as_ref())?;
+    pub fn append_to_path(fs: &dyn Fs, path: impl AsRef<Path>, crates: &[CrateInfo]) -> Result<()> {
+        let mut file = fs.lock_if_not_exist(path.as_ref())?;
         Self::append_to_file(&mut file, crates)
     }
 
-    pub fn append(crates: &[CrateInfo]) -> Result<()> {
-        Self::append_to_path(Self::default_path()?, crates)
+    pub fn append(fs: &dyn Fs, crates: &[CrateInfo]) -> Result<()> {
+        Self::append_to_path(fs, Self::default_path()?, crates)
     }
 
     /// Return both crate name -> version and crate name -> (version, source, bins).
@@ -200,6 +198,7 @@ mod tests {
     use super::*;
     use crate::crate_info::CrateSource;
 
+    use binstalk::fs::NativeFs;
     use binstalk_types::TempDir;
     use detect_targets::TARGET;
     use semver::Version;
@@ -210,6 +209,7 @@ mod tests {
         let path = tempdir.path().join("crates-v1.toml");
 
         CratesToml::append_to_path(
+            &NativeFs::default(),
             &path,
             &[CrateInfo {
                 name: "cargo-binstall".into(),
@@ -237,6 +237,7 @@ mod tests {
 
         // Update
         CratesToml::append_to_path(
+            &NativeFs::default(),
             &path,
             &[CrateInfo {
                 name: "cargo-binstall".into(),
