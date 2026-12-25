@@ -18,7 +18,7 @@ use binstalk::{
         message,
     },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
-    fs::{NativeFs, NativeTempBins},
+    fs::{NativeFs, NativeTempBins, NativeWriteDir},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
@@ -120,7 +120,7 @@ pub fn install_crates(
     if !args.dry_run {
         // Before downloading anything, so that it fails early.
         for dir in [&cargo_root, &install_path] {
-            fs.create_dir_all(dir).or_raise_io()?;
+            fs.write_dir(dir).create_dir_all(dir).or_raise_io()?;
         }
     }
     // For downloads etc., cleaned up via RAII.
@@ -131,6 +131,7 @@ pub fn install_crates(
         )
         .or_raise_io()
         .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let manifests_dir = manifests_root.map(|root| fs.write_dir(root));
     let install_dir = fs.write_dir(&install_path);
     let temp_bins = NativeTempBins::new(fs.clone(), temp_dir, args.no_cleanup);
 
@@ -448,7 +449,7 @@ pub fn install_crates(
 
         if let Err(err) = do_install_fetches(
             resolution_fetches,
-            manifests_root.as_deref(),
+            manifests_dir.as_ref(),
             &binstall_opts,
             &install_dir,
             continue_on_failure,
@@ -620,7 +621,7 @@ fn pkg_url_hint(installed: Option<&InstalledCrates>, name: &str) -> Option<PkgUr
 #[allow(clippy::vec_box)]
 fn do_install_fetches(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
-    manifests_root: Option<&Path>,
+    manifests_dir: Option<&NativeWriteDir>,
     binstall_opts: &Options,
     install_dir: &dyn WriteDir,
     continue_on_failure: bool,
@@ -637,7 +638,7 @@ fn do_install_fetches(
 
     block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
-        let manifests = open_manifests(&*binstall_opts.fs, manifests_root)?;
+        let manifests = open_manifests(manifests_dir)?;
 
         let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
         for fetch in resolution_fetches {
@@ -673,9 +674,9 @@ fn temp_dir_parent(cargo_root: &Path, dry_run: bool) -> Cow<'_, Path> {
     }
 }
 
-fn open_manifests(fs: &dyn Fs, manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
-    manifests_root
-        .map(|root| Manifests::open_exclusive(fs, root))
+fn open_manifests(manifests_dir: Option<&NativeWriteDir>) -> Result<Option<Manifests>> {
+    manifests_dir
+        .map(|dir| Manifests::open_exclusive(dir))
         .transpose()
 }
 
@@ -687,8 +688,9 @@ pub fn self_install(mut args: Args) -> Result<()> {
     } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
 
     let fs = &NativeFs::default();
-    fs.create_dir_all(&install_path).or_raise_io()?;
-    let manifests = open_manifests(fs, manifests_root.as_deref())?;
+    let install_dir = fs.write_dir(&install_path);
+    install_dir.create_dir_all(&install_path).or_raise_io()?;
+    let manifests = open_manifests(manifests_root.map(|root| fs.write_dir(root)).as_ref())?;
 
     // `cargo uninstall` fails with "corrupt metadata" if a recorded binary does not
     // exist, so record the file name as written: with `.exe` on Windows.
@@ -700,9 +702,7 @@ pub fn self_install(mut args: Args) -> Result<()> {
     let dest = install_path.join(bin_file_name);
 
     let current_exe = env::current_exe().or_raise_io()?;
-    fs.write_dir(install_path)
-        .move_file(&current_exe, &dest)
-        .or_raise_io()?;
+    install_dir.move_file(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
         manifests.update(vec![CrateInfo {
@@ -843,7 +843,8 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
         return Ok(());
     };
 
-    let pruned = Manifests::open_exclusive(&NativeFs::default(), &manifests_root)?.prune_stale()?;
+    let pruned =
+        Manifests::open_exclusive(&NativeFs::default().write_dir(manifests_root))?.prune_stale()?;
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({

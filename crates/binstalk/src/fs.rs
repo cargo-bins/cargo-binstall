@@ -195,22 +195,42 @@ pub struct NativeWriteDir {
 }
 
 impl NativeWriteDir {
-    /// [`NativeFs::run`] an `op` that writes to `path`, if that is in the directory.
-    fn run<T>(&self, path: &Path, op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    /// Fails unless `path` is in the directory.
+    fn check(&self, path: &Path) -> io::Result<()> {
         let in_dir = path.strip_prefix(&self.dir).is_ok_and(|path| {
             (path.components()).all(|component| matches!(component, Component::Normal(_)))
         });
-        if !in_dir {
-            return Err(io::Error::new(
+        if in_dir {
+            Ok(())
+        } else {
+            Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not in {}", path.display(), self.dir.display()),
-            ));
+            ))
         }
+    }
+
+    /// [`NativeFs::run`] an `op` that writes to `path`.
+    fn run<T>(&self, path: &Path, op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        self.check(path)?;
         self.fs.run(op)
     }
 }
 
 impl WriteDir for NativeWriteDir {
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.run(path, || fs::create_dir_all(path))
+    }
+
+    fn lock(&self, path: &Path) -> io::Result<FileLock> {
+        self.check(path)?;
+        self.fs.lock(path, Lock::Exclusive)
+    }
+
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.run(path, || fs::remove_file(path))
     }
@@ -430,7 +450,7 @@ mod tests {
             .unwrap();
         // Neither empties it.
         fs.create_if_not_exist(&path).unwrap();
-        fs.lock_if_not_exist(&path).unwrap();
+        fs.write_dir(dir.path()).lock_if_not_exist(&path).unwrap();
         assert_eq!(fs.read(&path).unwrap(), b"content");
 
         let _locked = fs.lock_if_exists(&path).unwrap().unwrap();
@@ -467,8 +487,8 @@ mod tests {
         let from = root.path().join("from");
         fs::write(&from, "new").unwrap();
         let path = root.path().join("dir");
-        fs::create_dir(&path).unwrap();
         let dir = NativeFs::default().write_dir(&path);
+        dir.create_dir_all(dir.path()).unwrap();
 
         for outside in [
             from.clone(),
@@ -478,6 +498,8 @@ mod tests {
             PathBuf::from("from"),
         ] {
             for res in [
+                dir.create_dir_all(&outside),
+                dir.lock(&outside).map(drop),
                 dir.remove_file(&outside),
                 dir.install_file(&from, &outside, true),
                 dir.move_file(&from, &outside),

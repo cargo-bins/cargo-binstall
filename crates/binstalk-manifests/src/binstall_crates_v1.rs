@@ -5,22 +5,19 @@
 //!
 //! The format is a series of JSON object concatenated together. It is _not_ NLJSON, though writing
 //! NLJSON to the file will be understood fine.
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     borrow::Borrow,
     cmp,
     collections::{BTreeSet, btree_set},
-    fs,
     io::{self, Seek, Write},
     iter::{IntoIterator, Iterator},
     path::{Path, PathBuf},
 };
 
 use binstalk_types::errors::Result;
-use binstalk_types::fs::{FileLock, Fs};
+use binstalk_types::fs::{FileLock, WriteDir};
 use compact_str::CompactString;
-use home::cargo_home;
 use serde::{Deserialize, Serialize};
 
 use crate::crate_info::CrateInfo;
@@ -28,25 +25,28 @@ use crate::crate_info::CrateInfo;
 /// Buffer size for loading and writing binstall_crates_v1 manifest.
 const BUFFER_SIZE: usize = 4096 * 5;
 
-pub fn append_to_path<Iter, T>(fs: &dyn Fs, path: impl AsRef<Path>, iter: Iter) -> Result<()>
+/// In the cargo root.
+pub(crate) const BINSTALL_CRATES_V1: &str = "binstall/crates-v1.json";
+
+pub fn append_to_path<Iter, T>(dir: &dyn WriteDir, path: impl AsRef<Path>, iter: Iter) -> Result<()>
 where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
     let path = path.as_ref();
-    let mut file = fs.lock_if_not_exist(path)?;
+    let mut file = dir.lock_if_not_exist(path)?;
     // Move the cursor to EOF
     file.seek(io::SeekFrom::End(0))?;
 
     write_to(&mut file, &mut iter.into_iter().map(Data::from))
 }
 
-pub fn append<Iter, T>(fs: &dyn Fs, iter: Iter) -> Result<()>
+pub fn append<Iter, T>(cargo_root: &dyn WriteDir, iter: Iter) -> Result<()>
 where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
-    append_to_path(fs, default_path()?, iter)
+    append_to_path(cargo_root, default_path(cargo_root)?, iter)
 }
 
 pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
@@ -63,12 +63,13 @@ pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Re
     Ok(())
 }
 
-pub fn default_path() -> Result<PathBuf> {
-    let dir = cargo_home()?.join("binstall");
+/// Creates the directory of the manifest.
+pub fn default_path(cargo_root: &dyn WriteDir) -> Result<PathBuf> {
+    let path = cargo_root.path().join(BINSTALL_CRATES_V1);
 
-    fs::create_dir_all(&dir)?;
+    cargo_root.create_dir_all(path.parent().unwrap())?;
 
-    Ok(dir.join("crates-v1.json"))
+    Ok(path)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -154,14 +155,14 @@ pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
 }
 
 impl Records {
-    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = fs.lock_if_not_exist(path.as_ref())?;
+    pub fn load_from_path(dir: &dyn WriteDir, path: impl AsRef<Path>) -> Result<Self> {
+        let mut file = dir.lock_if_not_exist(path.as_ref())?;
         let data = read_records(&mut file)?;
         Ok(Self { file, data })
     }
 
-    pub fn load(fs: &dyn Fs) -> Result<Self> {
-        Self::load_from_path(fs, default_path()?)
+    pub fn load(cargo_root: &dyn WriteDir) -> Result<Self> {
+        Self::load_from_path(cargo_root, default_path(cargo_root)?)
     }
 
     /// **Warning: This will overwrite all existing records!**
@@ -233,11 +234,11 @@ mod test {
     use super::*;
     use crate::crate_info::CrateSource;
     use binstalk::fs::NativeFs;
+    use binstalk_types::TempDir;
 
     use compact_str::CompactString;
     use detect_targets::TARGET;
     use semver::Version;
-    use tempfile::NamedTempFile;
 
     macro_rules! assert_records_eq {
         ($records:expr, $metadata_set:expr) => {
@@ -252,8 +253,8 @@ mod test {
     fn rw_test() {
         let target = CompactString::from(TARGET);
 
-        let named_tempfile = NamedTempFile::new().unwrap();
-        let path = named_tempfile.path();
+        let cargo_root = TempDir::new().unwrap();
+        let cargo_root = &NativeFs::default().write_dir(cargo_root.path());
 
         let metadata_vec = [
             CrateInfo {
@@ -285,14 +286,14 @@ mod test {
             },
         ];
 
-        append_to_path(&NativeFs::default(), path, metadata_vec.clone()).unwrap();
+        append(cargo_root, metadata_vec.clone()).unwrap();
 
         let mut iter = metadata_vec.into_iter();
         iter.next().unwrap();
 
         let mut metadata_set: BTreeSet<_> = iter.collect();
 
-        let mut records = Records::load_from_path(&NativeFs::default(), path).unwrap();
+        let mut records = Records::load(cargo_root).unwrap();
         assert_records_eq!(&records, &metadata_set);
 
         assert!(records.remove("b"));
@@ -300,7 +301,7 @@ mod test {
         assert_eq!(records.len(), metadata_set.len());
         records.overwrite().unwrap();
 
-        let records = Records::load_from_path(&NativeFs::default(), path).unwrap();
+        let records = Records::load(cargo_root).unwrap();
         assert_records_eq!(&records, &metadata_set);
         // Drop the exclusive file lock
         drop(records);
@@ -314,10 +315,10 @@ mod test {
             bins: vec!["1".into(), "2".into()],
             pkg_url_hint: None,
         };
-        append_to_path(&NativeFs::default(), path, [new_metadata.clone()]).unwrap();
+        append(cargo_root, [new_metadata.clone()]).unwrap();
         metadata_set.insert(new_metadata);
 
-        let records = Records::load_from_path(&NativeFs::default(), path).unwrap();
+        let records = Records::load(cargo_root).unwrap();
         assert_records_eq!(&records, &metadata_set);
     }
 }
