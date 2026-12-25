@@ -62,7 +62,9 @@ use windows_resolver::WindowsResolver;
 #[cfg(feature = "json")]
 pub use request_builder::JsonError;
 
-const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
+/// Longest rate limit [`Client`] waits for before it retries a request. The
+/// response to a longer one is returned right away.
+pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 #[allow(dead_code)]

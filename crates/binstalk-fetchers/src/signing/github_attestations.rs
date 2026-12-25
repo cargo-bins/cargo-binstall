@@ -14,18 +14,15 @@
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
 
-use std::time::Duration;
-
 use aws_lc_rs::digest;
-use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhApiErrorExt, GhRelease};
+use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhRelease};
 use serde_json::value::RawValue;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
     trust_root::{SigstoreInstance, TrustedRoot},
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
-use tokio::time::sleep;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use super::{
     Verified,
@@ -41,10 +38,6 @@ const ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const RELEASES_IDENTITY: &str = "https://dotcom.releases.github.com";
 
 const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
-
-/// Longest GitHub API rate limit to wait for. Unlike the lookups made to find
-/// a package, this one isn't bound by `--maximum-resolution-timeout`.
-const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(120);
 
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
@@ -88,19 +81,9 @@ impl GithubAttestationsVerifier {
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
-        let digest_hex = digest.to_hex();
-        let look_up = || {
-            gh_api_client.get_attestations::<Box<RawValue>>(repo, &digest_hex, self.is_repo_private)
-        };
-        let mut bundles = look_up().await;
-        if let Err(err) = &bundles
-            && let Some(wait) = err.rate_limit().flatten()
-            && wait <= MAX_RATE_LIMIT_WAIT
-        {
-            info!("The GitHub API is rate limited, waiting {wait:.0?} to look up attestations");
-            sleep(wait).await;
-            bundles = look_up().await;
-        }
+        let bundles = gh_api_client
+            .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
+            .await;
         let bundles = match bundles {
             Ok(bundles) => bundles,
             Err(err) if !self.required => {
