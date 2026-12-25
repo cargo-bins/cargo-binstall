@@ -8,6 +8,7 @@
 //!   [Cargo's `.crates2.json`][cargo_crates_v2] and
 //!   [Binstall's `.crates-v1.json`][binstall_crates_v1]);
 //! - manifests that specify which packages _to_ install (currently none).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod binstall_crates_v1;
 pub mod binstall_settings;

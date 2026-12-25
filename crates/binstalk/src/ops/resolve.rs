@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
+
 use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{

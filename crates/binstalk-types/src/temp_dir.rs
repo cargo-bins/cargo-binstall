@@ -1,4 +1,5 @@
 //! A temporary directory that is safe to drop in async code.
+#![expect(clippy::disallowed_methods, reason = "used by `Fs`")]
 
 use std::{
     ffi::OsStr,

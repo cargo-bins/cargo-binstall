@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
+
 use std::{borrow::Cow, path::Path};
 
 use binstalk::errors::{FrameExt, Result, ResultExt};

@@ -1,6 +1,7 @@
 //! What extraction does to the file system, behind [`ExtractFs`], so that what
 //! an archive may write is decided in one place and each extractor only says
 //! what the archive holds.
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     fs::{self, File},

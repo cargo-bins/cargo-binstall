@@ -1,4 +1,5 @@
 //! binstall's settings, `binstall.toml` in the cargo home by default.
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     fmt,
