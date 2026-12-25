@@ -60,6 +60,24 @@ impl DesiredTargets {
             DesiredTargetsInner::AutoDetect(_) => compat::check(path).await,
         }
     }
+
+    /// The `versions` of glibc, e.g. `2.36`, that binaries for `target`
+    /// can need and still run on this host, see
+    /// [`compat::available_glibc_versions`].
+    ///
+    /// None for targets given explicitly, as for [`Self::check_binary`].
+    pub async fn available_glibc_versions<'a, V: AsRef<str>>(
+        &self,
+        target: &str,
+        versions: &'a [V],
+    ) -> Vec<&'a str> {
+        match self.0 {
+            DesiredTargetsInner::Initialized(_) => Vec::new(),
+            DesiredTargetsInner::AutoDetect(_) => {
+                compat::available_glibc_versions(target, versions).await
+            }
+        }
+    }
 }
 
 /// If opts_targets is `Some`, then it will be used.

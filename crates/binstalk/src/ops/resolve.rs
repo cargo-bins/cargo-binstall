@@ -5,7 +5,7 @@ use binstalk_types::{
     crate_info::{CrateSource, PkgUrlHint, SourceType},
 };
 use compact_str::{CompactString, ToCompactString};
-use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
+use detect_targets::compat::MAX_GLIBC_VERSIONS;
 use futures_util::{TryFutureExt, future};
 use itertools::Itertools;
 use maybe_owned::MaybeOwned;
@@ -120,9 +120,11 @@ async fn resolve_inner(
         vec![Vec::new(); targets.len()]
     } else {
         future::try_join_all(targets.iter().map(|target| {
-            let (target, versions) = (target.clone(), host_glibc_versions.clone());
+            let (opts, target, versions) =
+                (opts.clone(), target.clone(), host_glibc_versions.clone());
             AutoAbortJoinHandle::spawn(async move {
-                available_glibc_versions(&target, &versions)
+                opts.desired_targets
+                    .available_glibc_versions(&target, &versions)
                     .await
                     .into_iter()
                     .map(host_glibc_has)
