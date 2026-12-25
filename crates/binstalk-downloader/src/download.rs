@@ -6,14 +6,10 @@ use std::{
 
 use async_compression::tokio::bufread;
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
-use binstalk_types::errors::{FrameExt, Result};
+use binstalk_types::errors::{FrameExt, Result, bail};
 use binstalk_types::message;
 use bytes::{Bytes, BytesMut};
-use futures_util::{
-    Stream, StreamExt, TryFutureExt,
-    future::{Either, ready},
-    stream::FusedStream,
-};
+use futures_util::{Stream, StreamExt, TryFutureExt, future::Either, stream::FusedStream};
 use thiserror::Error as ThisError;
 use tokio::io::AsyncRead;
 use tracing::{Instrument, error, info_span};
@@ -155,17 +151,16 @@ impl DownloadContent {
     /// The whole body in memory, continuing it with `Range` requests if it
     /// breaks partway, as [`Self::into_byte_stream`] does, with its
     /// `Last-Modified` time.
-    fn into_bytes(self, resume: bool) -> impl Future<Output = Result<(Option<SystemTime>, Bytes)>> {
-        self.into_response().and_then(async move |response| {
-            let last_modified = last_modified(&response.1);
-            let bytes = match response {
-                (Some((client, url)), response) if resume => {
-                    collect_bytes(pin!(resumable_stream(client, url, response))).await
-                }
-                (_, response) => response.bytes().await,
-            }?;
-            Ok((last_modified, bytes))
-        })
+    async fn into_bytes(self, resume: bool) -> Result<(Option<SystemTime>, Bytes)> {
+        let response = self.into_response().await?;
+        let last_modified = last_modified(&response.1);
+        let bytes = match response {
+            (Some((client, url)), response) if resume => {
+                collect_bytes(pin!(resumable_stream(client, url, response))).await
+            }
+            (_, response) => response.bytes().await,
+        }?;
+        Ok((last_modified, bytes))
     }
 }
 
@@ -396,26 +391,22 @@ impl Download<'_> {
         fmt: PkgFmt,
         visitor: &mut dyn ArchiveVisitor,
     ) -> impl Future<Output = Result<()>> {
-        if fmt.is_single_file() {
-            return Either::Left(ready(Err(message!(
-                "{fmt} is a single file, not an archive"
-            )
-            .into())));
+        // Not `#[instrument]`: it keeps the arguments twice in the future.
+        async move {
+            if fmt.is_single_file() {
+                bail!(message!("{fmt} is a single file, not an archive"));
+            }
+            let has_data_verifier = self.data_verifier.is_some();
+            let mut stream = self.get_stream().await?;
+
+            let res = visit(&mut stream, fmt, visitor).await;
+
+            if has_data_verifier {
+                consume_stream(&mut stream).await;
+            }
+            res
         }
-        let has_data_verifier = self.data_verifier.is_some();
-
-        Either::Right(
-            self.get_stream()
-                .and_then(async move |mut stream| {
-                    let res = visit(&mut stream, fmt, visitor).await;
-
-                    if has_data_verifier {
-                        consume_stream(&mut stream).await;
-                    }
-                    res
-                })
-                .instrument(info_span!("and_visit", ?fmt)),
-        )
+        .instrument(info_span!("and_visit", ?fmt))
     }
 
     /// Download a file from the provided URL and extract it to `fs`, such
@@ -434,19 +425,20 @@ impl Download<'_> {
         fmt: PkgFmt,
         mut fs: F,
     ) -> impl Future<Output = Result<F>> {
-        let has_data_verifier = self.data_verifier.is_some();
+        // Not `#[instrument]`: it keeps the arguments twice in the future.
+        async move {
+            let has_data_verifier = self.data_verifier.is_some();
+            let mut stream = self.get_stream().await?;
 
-        self.get_stream()
-            .and_then(async move |mut stream| {
-                let res = extract(&mut stream, &mut fs, fmt).await;
+            let res = extract(&mut stream, &mut fs, fmt).await;
 
-                if has_data_verifier {
-                    consume_stream(&mut stream).await;
-                }
-                res?;
-                Ok(fs)
-            })
-            .instrument(info_span!("and_extract", ?fmt))
+            if has_data_verifier {
+                consume_stream(&mut stream).await;
+            }
+            res?;
+            Ok(fs)
+        }
+        .instrument(info_span!("and_extract", ?fmt))
     }
 
     pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
