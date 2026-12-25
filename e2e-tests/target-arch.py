@@ -40,3 +40,13 @@ with HttpsServer(serve_dir) as server:
         assert server.requests(f"/signing-test-{alias}.tar")
         # A Linux target, so no `.exe` even on Windows.
         assert os.path.isfile(os.path.join(root, "bin", "signing-test"))
+
+    # A target that can't be parsed is refused before anything is asked for.
+    asked = len(server.requests())
+    result = binstall(
+        "--no-confirm", "--index", f"sparse+{server.url}/", "--targets", "x86_64-linux-typo",
+        "signing-test", check=False, capture=True,
+    )
+    assert result.returncode == 97, result.returncode
+    assert "x86_64-linux-typo" in result.stdout
+    assert len(server.requests()) == asked

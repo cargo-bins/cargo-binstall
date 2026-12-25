@@ -136,8 +136,11 @@ cross-lang-fat-lto = ["zstd/fat-lto"]
 
 json = ["serde", "serde_json"]
 
-# Implement `simple_git::HttpClient` for `remote::Client`.
+# `remote::Client::{git_shallow_clone, git_fetch_head}`
 git = ["dep:simple-git"]
+# Inflates git objects with sirocco, about 1.5x faster than zlib-rs, for
+# about 96 KB more binary (`simple-git/git-max-perf-safe` adds nothing yet).
+git-max-perf = ["git", "simple-git/git-max-perf-safe", "simple-git/zlib-sirocco", "zlib-rs"]
 
 # A local HTTP server for the tests of this crate and the ones using it, in
 # `binstalk_downloader::test_server`. Not for use outside of tests.

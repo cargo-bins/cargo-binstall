@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     env,
     ffi::OsStr,
-    fmt, fs, iter,
+    fmt, fs, io, iter,
     mem::DropGuard,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,18 +20,17 @@ use jobslot::{CommandExt as _, JobserverConfig};
 use semver::Version;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
+#[cfg(feature = "git")]
+use url::Url;
 
+#[cfg(feature = "git")]
+use crate::ops::{CargoTomlFetchOverride, GitReference};
 use crate::{
     bins,
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     fetchers::Found,
     manifests::crate_info::{CrateInfo, CrateSource},
     ops::{InstallRoot, Options},
-};
-#[cfg(feature = "git")]
-use crate::{
-    helpers::git::GitUrl,
-    ops::{CargoTomlFetchOverride, GitReference},
 };
 
 pub struct ResolutionFetch {
@@ -93,10 +92,30 @@ impl ResolutionFetch {
             ),
         };
 
+        // No record would have these if a later one fails, so they are removed
+        // then. A bin that replaces a file is kept: the file is likely of an
+        // older version, whose record has it, and may be a link to the bin.
+        let mut new_files = DropGuard::new(Vec::new(), |files: Vec<&BinFile>| {
+            for path in files.into_iter().flat_map(installed_paths) {
+                match fs::remove_file(path) {
+                    Ok(()) => debug!("Removed '{}'", path.display()),
+                    // An alias that was not made yet.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                    Err(err) => warn!("Failed to remove '{}': {err}", path.display()),
+                }
+            }
+        });
+
         info!("Installing binaries...");
         // Bins that are links to another in the package are installed with it.
         for file in &self.bin_files {
+            let is_new = installed_paths(file).all(is_not_found);
             install_bin(file).or_raise_err(Exit::BinFile)?;
+            // Only once installed: with `--no-track` nothing is locked, so
+            // what made this fail may be another process installing it.
+            if is_new {
+                new_files.push(file);
+            }
         }
 
         // Generate symlinks: `link` is only set without `--no-symlinks`, but
@@ -104,6 +123,7 @@ impl ResolutionFetch {
         for file in &self.bin_files {
             install_link(file).or_raise_err(Exit::BinFile)?;
         }
+        DropGuard::dismiss(new_files);
 
         Ok(CrateInfo {
             name: self.name,
@@ -278,6 +298,17 @@ fn is_executable(path: &Path) -> bool {
     let executable = true;
 
     metadata.is_file() && executable
+}
+
+/// Everything that installing `file` creates or replaces.
+fn installed_paths(file: &BinFile) -> impl Iterator<Item = &Path> {
+    file.iter()
+        .flat_map(|bin| iter::once(&bin.dest).chain(&bin.link).chain(&bin.aliases))
+        .map(PathBuf::as_path)
+}
+
+fn is_not_found(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 impl ResolutionSource {
@@ -477,8 +508,8 @@ fn apply_registry_selection(
 /// The url is passed on with its password, if it has one: `format_cmd` hides
 /// it when the command is printed.
 #[cfg(feature = "git")]
-fn apply_git_selection(cmd: &mut Command, git_url: &GitUrl, reference: &GitReference) {
-    cmd.arg("--git").arg(git_url.unredacted().to_string());
+fn apply_git_selection(cmd: &mut Command, git_url: &Url, reference: &GitReference) {
+    cmd.arg("--git").arg(git_url.as_str());
 
     let (flag, value) = match reference {
         GitReference::DefaultBranch => return,
