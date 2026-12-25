@@ -17,7 +17,6 @@ use binstalk_types::{
     fs::{FileLock, Fs, Lock, NamedTempFile, TempPath},
 };
 use futures_executor::block_on;
-use tempfile::PathPersistError;
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::info;
@@ -210,23 +209,19 @@ impl TempPath for NativeTempPath {
         self.path.disable_cleanup(true);
     }
 
-    fn persist(self: Box<Self>, to: &Path) -> io::Result<()> {
-        self.persist_with(|path| path.persist(to))
+    fn persist(mut self: Box<Self>, to: &Path) -> io::Result<()> {
+        // Not `tempfile`'s, which can't replace an open or read-only file on Windows.
+        self.fs.rename(&self.path, to)?;
+        self.keep();
+        Ok(())
     }
 
     fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()> {
-        self.persist_with(|path| path.persist_noclobber(to))
-    }
-}
-
-impl NativeTempPath {
-    fn persist_with(
-        self,
-        persist: impl Fn(tempfile::TempPath) -> Result<(), PathPersistError>,
-    ) -> io::Result<()> {
-        let mut path = Some(self.path);
-        self.fs.run(|| {
-            persist(path.take().expect("put back if it fails")).map_err(|err| {
+        let Self { fs, path } = *self;
+        let mut path = Some(path);
+        fs.run(|| {
+            let to_persist = path.take().expect("put back if it fails");
+            to_persist.persist_noclobber(to).map_err(|err| {
                 path = Some(err.path);
                 err.error
             })
