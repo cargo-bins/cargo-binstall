@@ -85,7 +85,7 @@ impl Default for Registry {
 }
 
 #[derive(Debug, ThisError)]
-#[error("Invalid registry `{src}`, {inner}")]
+#[error("Invalid registry `{}`, {inner}", redact_url(src))]
 pub struct InvalidRegistryError {
     src: CompactString,
     #[source]
@@ -101,7 +101,7 @@ enum InvalidRegistryErrorInner {
     #[error("failed to parse sparse registry url: {0}")]
     UrlParseErr(#[from] UrlParseError),
 
-    #[error("expected protocol http(s), actual url `{0}`")]
+    #[error("expected protocol http(s), actual url `{}`", redact_url(.0.as_str()))]
     InvalidScheme(Box<Url>),
 
     #[cfg(not(feature = "git"))]
@@ -262,8 +262,8 @@ impl fmt::Display for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             #[cfg(feature = "git")]
-            Registry::Git(registry) => fmt::Display::fmt(&registry.url(), f),
-            Registry::Sparse(registry) => fmt::Display::fmt(&registry.url(), f),
+            Registry::Git(registry) => registry.url().fmt(f),
+            Registry::Sparse(registry) => redact_url(registry.url().as_str()).fmt(f),
         }
     }
 }
@@ -318,6 +318,23 @@ mod test {
             err.to_string(),
             "registry requires authentication: https://<redacted>@example.com/index/config.json"
         );
+    }
+
+    #[test]
+    fn registry_and_its_error_hide_credentials() {
+        let url = "sparse+https://user:fake-secret@example.com/index/";
+        let registry: Registry = url.parse().unwrap();
+        assert_eq!(registry.to_string(), "https://<redacted>@example.com/index");
+
+        let err = "sparse+ftp://user:fake-secret@example.com/"
+            .parse::<Registry>()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sparse+ftp://<redacted>@example.com/"),
+            "{err}"
+        );
+        assert!(!err.contains("fake-secret"), "{err}");
     }
 
     fn create_client() -> Client {

@@ -9,7 +9,7 @@ use binstalk_downloader::{
 use binstalk_types::{
     cargo_toml_binstall::{Meta, PkgFmt},
     errors::{Exn, Result, ResultExt, bail},
-    message,
+    message, redact_url,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -41,7 +41,7 @@ impl DataVerifier for Sha256Digest {
 #[instrument(
     skip(client, crate_url),
     fields(
-        crate_url = format_args!("{crate_url}"),
+        crate_url = format_args!("{}", redact_url(crate_url.as_str())),
     ),
 )]
 async fn parse_manifest(
@@ -51,7 +51,10 @@ async fn parse_manifest(
     MatchedVersion { version, cksum, .. }: MatchedVersion,
     auth: Option<&RegistryAuth>,
 ) -> Result<Manifest<Meta>> {
-    debug!("Fetching crate from: {crate_url} and extracting Cargo.toml from it");
+    debug!(
+        "Fetching crate from: {} and extracting Cargo.toml from it",
+        redact_url(crate_url.as_str())
+    );
 
     let mut manifest_visitor = ManifestVisitor::new(format!("{crate_name}-{version}").into());
 

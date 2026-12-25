@@ -12,7 +12,7 @@ pub(super) use binstalk_types::{
     AutoAbortJoinHandle,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
-    message,
+    message, redact_url,
 };
 pub(super) use compact_str::CompactString;
 pub(super) use tracing::{debug, instrument, warn};
