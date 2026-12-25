@@ -3,6 +3,7 @@
 //! This manifest is used by Cargo to load configurations stored by users.
 //!
 //! Binstall reads from them to be compatible with `cargo-install`'s behavior.
+#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry as BTreeMapEntry},

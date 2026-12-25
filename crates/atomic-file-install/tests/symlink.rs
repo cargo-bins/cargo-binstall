@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
 
 use atomic_file_install::{atomic_symlink_file, atomic_symlink_file_noclobber};
