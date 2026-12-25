@@ -1,5 +1,4 @@
 use std::{
-    future::pending,
     num::{NonZeroI32, NonZeroUsize},
     sync::Mutex,
     thread::available_parallelism,
@@ -16,7 +15,7 @@ use crate::errors::{IoResultExt, Result};
 #[derive(Debug)]
 pub struct LazyJobserverClient {
     inherited: Option<Client>,
-    client: OnceCell<(Client, Option<AsyncAcquireClient>)>,
+    client: OnceCell<AsyncAcquireClient>,
     /// The token every process of a jobserver has without acquiring it, here
     /// binstall itself, which gives it to one of its children.
     implicit_token: Semaphore,
@@ -73,7 +72,7 @@ impl LazyJobserverClient {
 
     /// Creating the client only makes a pipe (a semaphore on Windows), so it
     /// doesn't block.
-    fn get(&self) -> Result<&(Client, Option<AsyncAcquireClient>)> {
+    fn get(&self) -> Result<&AsyncAcquireClient> {
         self.client.get_or_try_init(|| {
             let client = match &self.inherited {
                 Some(client) => client.clone(),
@@ -81,18 +80,7 @@ impl LazyJobserverClient {
                 None => Client::new(limit(self.jobs) - 1).or_raise_io()?,
             };
 
-            // Refused for a pipe on other unixes than Linux, as it would break
-            // `make`: there only the implicit token is used, so the children
-            // run one by one.
-            let async_client = client
-                .clone()
-                .into_try_acquire_client()
-                .ok()
-                .map(AsyncAcquireClient::new)
-                .transpose()
-                .or_raise_io()?;
-
-            Ok((client, async_client))
+            AsyncAcquireClient::new(client).or_raise_io()
         })
     }
 
@@ -101,7 +89,7 @@ impl LazyJobserverClient {
     /// The child must be given the client and the token kept until it exits:
     /// it runs one job without acquiring a token for it.
     pub async fn acquire(&self) -> Result<(&Client, JobToken<'_>)> {
-        let (client, async_client) = self.get()?;
+        let client = self.get()?;
 
         tokio::select! {
             // Never leave the implicit token idle if both are free.
@@ -110,12 +98,7 @@ impl LazyJobserverClient {
             permit = self.implicit_token.acquire() => {
                 permit.expect("the semaphore is never closed").forget();
             }
-            token = async {
-                match async_client {
-                    Some(client) => client.acquire().await,
-                    None => pending().await,
-                }
-            } => {
+            token = client.acquire() => {
                 let token = token.or_raise_io()?;
                 self.acquired_tokens.lock().unwrap().push(token);
             }
@@ -135,8 +118,7 @@ fn limit(jobs: Option<NonZeroI32>) -> usize {
     }
 }
 
-// Elsewhere only the implicit token is used.
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(test)]
 mod tests {
     use std::{future::Future, pin::pin, thread, time::Duration};
 
@@ -191,13 +173,6 @@ mod tests {
     #[test]
     fn inherited_jobserver_is_used_as_is() {
         block_on(check_limit(jobserver(Some(Client::new(2).unwrap()), 1), 3));
-    }
-
-    #[test]
-    fn only_the_implicit_token_without_async_client() {
-        let mut jobserver = jobserver(None, 3);
-        jobserver.client = OnceCell::with_value((Client::new(2).unwrap(), None));
-        block_on(check_limit(jobserver, 1));
     }
 
     /// The tokens of children that exited are for the ones still running.

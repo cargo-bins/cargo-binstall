@@ -82,4 +82,4 @@ extend-ignore-words-re = [
 
 # TODO: jobslot 0.4.0, once https://github.com/cargo-bins/jobslot/pull/110 is released
 [patch.crates-io]
-jobslot = { git = "https://github.com/cargo-bins/jobslot", rev = "86ff9a6a0726b2f38e842ddce76eeeeaf71642bf" }
+jobslot = { git = "https://github.com/cargo-bins/jobslot", rev = "71c637f81193d9a5e2c08fc7cd449e872376b3e7" }
