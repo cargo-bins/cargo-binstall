@@ -51,6 +51,15 @@ tracing = "0.1.43"
 url = { version = "2.5.8", features = ["serde"] }
 zeroize = "1.9.1"
 
+[dev-dependencies]
+flate2 = "1.1.8"
+sha2 = "0.11.0"
+tar = "0.4.45"
+tokio = { version = "1.52.3", features = [
+    "macros",
+    "rt-multi-thread",
+], default-features = false }
+
 [features]
 default = [
     "static",

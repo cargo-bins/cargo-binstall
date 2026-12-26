@@ -20,7 +20,6 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_downloader::remote::{HttpErrorExt, StatusCode};
 use binstalk_git_repo_api::{
     gh_api_client::{
         GhApiErrorExt, GhRelease, GhReleaseArtifact, GhReleaseArtifactUrl, GhRepo, ReleaseAssets,
@@ -34,7 +33,7 @@ use futures_util::TryFutureExt;
 use itertools::Itertools;
 use url::Url;
 
-use binstalk_types::crate_info::PkgUrlHint;
+use binstalk_types::{crate_info::PkgUrlHint, downloader::ErrorKind};
 
 use super::{Resolved, hosting::RepositoryHost};
 use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver};
@@ -156,12 +155,13 @@ impl CandidateRepo {
     }
 }
 
-/// Whether github.com refused to answer, e.g. a rate limit: it answers 404
+/// Whether the candidates left would be refused too: by a mirror that wants
+/// credentials, or by github.com, e.g. due to a rate limit, as it answers 404
 /// for a release asset that doesn't exist.
-fn is_refused(err: &Exn) -> bool {
+fn is_refused(client: &dyn Downloader, err: &Exn) -> bool {
     matches!(
-        err.http_status(),
-        Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
+        client.error_kind(err),
+        Some(ErrorKind::MirrorUnauthorized | ErrorKind::Forbidden | ErrorKind::RateLimit { .. })
     )
 }
 
@@ -182,7 +182,7 @@ pub(super) struct Probe {
 /// What checking a candidate needs, shared by the checks running at once.
 struct Shared {
     data: Arc<Data>,
-    client: Client,
+    client: Arc<dyn Downloader>,
     gh_api_client: GhApiClient,
     repo: Option<CompactString>,
     subcrate: Option<CompactString>,
@@ -194,7 +194,7 @@ impl Probe {
     /// treated as any other.
     pub(super) async fn new(
         data: Arc<Data>,
-        client: Client,
+        client: Arc<dyn Downloader>,
         gh_api_client: GhApiClient,
         repo: Option<&str>,
         subcrate: Option<&str>,
@@ -366,10 +366,8 @@ impl Probe {
             let shared = Arc::clone(&shared);
             async move { shared.check(candidate).await }
         }));
-        // A mirror that answers 401, or github.com refusing a release asset,
-        // refuses the rest too: stop at the first.
         resolver
-            .resolve(|err| crate::is_mirror_unauthorized(err) || is_refused(err))
+            .resolve(|err| is_refused(&*shared.client, err))
             .await
     }
 
@@ -441,7 +439,7 @@ impl Probe {
                             .list_private_repo_tags(&gh_repo, unasked)
                             .await
                     }
-                    _ => git_refs::list_tags(&shared.client, repo, unasked, None).await,
+                    _ => git_refs::list_tags(&*shared.client, repo, unasked, None).await,
                 };
                 known.add(
                     listed
@@ -504,7 +502,7 @@ impl Probe {
             });
             let page = self.shared.data.context.release_assets_page(&release);
             let page = page
-                .get_or_init(|| ReleaseAssetsPage::fetch(&self.shared.client, &release))
+                .get_or_init(|| ReleaseAssetsPage::fetch(&*self.shared.client, &release))
                 .await;
             match page.lists(names) {
                 ReleaseAssets::NotFound | ReleaseAssets::NoAssets => (),
@@ -553,7 +551,7 @@ impl Probe {
 
             let list = self.shared.data.context.asset_list(&listing);
             let list = list
-                .get_or_init(|| AssetList::fetch(&self.shared.client, &listing))
+                .get_or_init(|| AssetList::fetch(&*self.shared.client, &listing))
                 .await;
 
             let mut listed = Vec::new();
@@ -692,14 +690,22 @@ impl Shared {
             GhAsset::Missing => Ok(None),
             // github.com answers 404 for it.
             GhAsset::Unknown if candidate.is_private => Ok(None),
-            GhAsset::Unknown => match self.client.get_response(candidate.url.clone()).await {
+            GhAsset::Unknown => match self.client.get(candidate.url.clone()).send().await {
                 Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
-                Err(err) if err.http_status().is_some() && !is_refused(&err) => Ok(None),
-                Err(err) => Err(err),
+                Err(err) => match self.client.error_kind(&err) {
+                    Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Other) => {
+                        Ok(None)
+                    }
+                    _ => Err(err),
+                },
             },
         }
     }
 
+    /// Check it with a GET: HEAD gives false negatives on some hosts, e.g.
+    /// GitHub's release asset storage answers it with 401.
+    ///
+    /// It costs no API quota, unlike asking the GitHub API.
     fn check_with_get(
         &self,
         candidate: Candidate,
@@ -708,7 +714,8 @@ impl Shared {
             "Checking for package at: '{}'",
             redact_url(candidate.url.as_str())
         );
-        get_if_exists(&self.client, &candidate.url).map_ok(|response| {
+        let url = candidate.url.clone();
+        self.client.get_if_exists(url).map_ok(|response| {
             response.map(|response| self.resolved(candidate, None, Some(response)))
         })
     }
@@ -719,7 +726,7 @@ impl Shared {
         &self,
         candidate: Candidate,
         gh_release_artifact_url: Option<GhReleaseArtifactUrl>,
-        response: Option<GetResponse>,
+        response: Option<Box<dyn Response>>,
     ) -> Resolved {
         Resolved {
             url: candidate.url,
@@ -731,7 +738,7 @@ impl Shared {
             is_repo_private: candidate.is_private,
             target_arch: candidate.target_arch,
             pkg_url: candidate.pkg_url,
-            response: response.map(Box::new),
+            response,
             bin: None,
             name: candidate.name,
         }
@@ -766,7 +773,10 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
-    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+    use binstalk_downloader::{
+        remote::Client,
+        test_server::{TestServer, client_with_mirror, empty_response},
+    };
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -837,7 +847,7 @@ pub(super) mod test {
         data.get_repo_info(gh_api_client).await.unwrap().unwrap();
         Probe::new(
             Arc::new(data),
-            (*client()).clone(),
+            client(),
             gh_api_client.clone(),
             Some(repo),
             None,
@@ -1170,7 +1180,7 @@ pub(super) mod test {
             async move {
                 let mut probe = Probe::new(
                     data,
-                    (*client()).clone(),
+                    client(),
                     gh_api_client,
                     Some(BINSTALL),
                     None,
@@ -1263,7 +1273,7 @@ pub(super) mod test {
                 None,
             )),
             gh_api_client: GhApiClient::new(client.clone(), None),
-            client: (*client).clone(),
+            client,
             repo: None,
             subcrate: None,
         };
@@ -1308,14 +1318,14 @@ pub(super) mod test {
                     None,
                 )),
                 gh_api_client: GhApiClient::new(client.clone(), None),
-                client: (*client).clone(),
+                client,
                 repo: None,
                 subcrate: None,
             };
 
             match shared.check(candidate).await {
                 Ok(found) => assert!(!is_error && found.is_none()),
-                Err(err) => assert!(is_error && is_refused(&err)),
+                Err(err) => assert!(is_error && is_refused(&*shared.client, &err)),
             }
             assert_eq!(served.requests().await.len(), 2);
         }
@@ -1490,7 +1500,7 @@ pub(super) mod test {
         // cargo-quickinstall is looked up, and public.
         let probe = Probe::new(
             Arc::new(data),
-            (*client()).clone(),
+            client(),
             GhApiClient::new(client(), None),
             Some(PRIVATE),
             None,
@@ -1532,7 +1542,7 @@ pub(super) mod test {
             .unwrap();
         let probe = Probe::new(
             Arc::new(data),
-            (*client()).clone(),
+            client(),
             GhApiClient::new(client(), None),
             Some(PRIVATE),
             None,

@@ -4,7 +4,6 @@
 use std::{borrow::Cow, collections::BTreeSet, path::Path, sync::Arc};
 
 use binstalk_bins::{BinFile, PackageFiles};
-use binstalk_downloader::download::ExtractedFiles;
 use binstalk_types::{
     cargo_toml_binstall::PkgMeta,
     errors::{FrameExt, Result, bail},
@@ -31,7 +30,7 @@ pub struct Fetched {
     /// [`Found::target_meta`](crate::Found::target_meta).
     pub meta: PkgMeta,
     /// Shared with other crates in the same package.
-    pub files: Arc<ExtractedFiles>,
+    pub files: Arc<dyn PackageFiles>,
 }
 
 /// The bin files of `packages`, fetched for `data` and `target_data`, see

@@ -29,7 +29,7 @@ mod probe;
 use probe::{Candidate, Probe};
 
 pub struct GhCrateMeta {
-    client: Client,
+    client: Arc<dyn Downloader>,
     gh_api_client: GhApiClient,
     data: Arc<Data>,
     target_data: Arc<TargetDataErased>,
@@ -52,7 +52,7 @@ struct Resolved {
     pkg_url: Arc<str>,
     /// The response to the GET that found `url`, its body unread, which
     /// `fetch_bins` takes and downloads instead of asking again.
-    response: Option<Box<GetResponse>>,
+    response: Option<Box<dyn Response>>,
     /// The binary it is the package of, if each binary is in its own
     /// package, see [`Fetched::bin`].
     bin: Option<CompactString>,
@@ -167,7 +167,7 @@ fn candidate_urls(
 #[async_trait::async_trait]
 impl super::Fetcher for GhCrateMeta {
     fn new(
-        client: Client,
+        client: Arc<dyn Downloader>,
         gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
@@ -600,9 +600,12 @@ fn download_signature<'a>(
     let sign_url = context(fetcher, resolved).render_url_with(&template)?;
 
     debug!(url = %redact_url(sign_url.as_str()), "Downloading signature");
-    Ok(Download::new(fetcher.client.clone(), sign_url)
-        .into_bytes()
-        .inspect_ok(|signature| trace!(?signature, "got signature contents")))
+    let client = fetcher.client.clone();
+    Ok(async move {
+        let signature = client.get(sign_url).send().await?.bytes().await?;
+        trace!(?signature, "got signature contents");
+        Ok(signature)
+    })
 }
 
 /// The verifier of the GitHub attestations a signing section requires.
@@ -686,8 +689,8 @@ impl GhCrateMetaFound {
 
     async fn download_and_extract(
         &self,
-        response: Option<Box<GetResponse>>,
-    ) -> Result<ExtractedFiles> {
+        response: Option<Box<dyn Response>>,
+    ) -> Result<Arc<dyn PackageFiles>> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
             // Only GitHub release assets can have any.
@@ -770,7 +773,7 @@ impl GhCrateMetaFound {
                     &bundle,
                     identity,
                     issuer.to_owned(),
-                    Arc::new(fetcher.client.clone()),
+                    fetcher.client.clone(),
                     &fetcher.data.context,
                 )
                 .await?
@@ -798,34 +801,25 @@ impl GhCrateMetaFound {
             "Downloading package",
         );
         let mut data_verifier = verifier.data_verifier();
-        let files = match resolved.gh_release_artifact_url.as_ref() {
-            Some(artifact_url) if resolved.is_repo_private => Download::from_remote(
+        let response = match (&resolved.gh_release_artifact_url, response) {
+            (Some(artifact_url), _) if resolved.is_repo_private => {
                 fetcher
                     .gh_api_client
                     .download_artifact(artifact_url.clone())
-                    .await?,
-                Some(&mut data_verifier),
-            ),
-            _ => response
-                .map(|response| Download::from(*response))
-                .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
-                .with_data_verifier(&mut data_verifier),
-        }
-        .and_extract(
-            resolved.pkg_fmt,
-            fetcher
-                .data
-                .context
-                .extract_dir(
-                    &**fetcher,
-                    &fetcher.data.name,
-                    &fetcher.target_data.target,
-                    fetcher.client.unpack_limit(),
-                )
-                .await?,
-        )
-        .await?
-        .into_extracted_files();
+                    .await?
+            }
+            (_, Some(response)) => response,
+            (_, None) => fetcher.client.get(resolved.url.clone()).send().await?,
+        };
+        let dir = fetcher
+            .data
+            .context
+            .extract_dir(&**fetcher, &fetcher.data.name, &fetcher.target_data.target)
+            .await?;
+        let files = fetcher
+            .client
+            .extract(response, resolved.pkg_fmt, dir, Some(&mut data_verifier))
+            .await?;
         trace!("validating signature (if any)");
         let verified = data_verifier.finish().await?;
 
@@ -858,13 +852,13 @@ impl GhCrateMetaFound {
 impl GhCrateMetaFound {
     /// Fetch and extract it, unless it was for another crate, with `response`
     /// if any.
-    async fn extract(&self, response: Option<Box<GetResponse>>) -> Result<Arc<ExtractedFiles>> {
+    async fn extract(&self, response: Option<Box<dyn Response>>) -> Result<Arc<dyn PackageFiles>> {
         let id = self.package_id()?;
         self.fetcher
             .data
             .context
             .package(&id)
-            .get_or_try_init(|| self.download_and_extract(response).map_ok(Arc::new))
+            .get_or_try_init(|| self.download_and_extract(response))
             .await
             .cloned()
     }
@@ -873,7 +867,7 @@ impl GhCrateMetaFound {
 impl GhCrateMetaFound {
     fn fetch_and_extract(
         &self,
-        response: Option<Box<GetResponse>>,
+        response: Option<Box<dyn Response>>,
     ) -> impl Future<Output = Result<Vec<Fetched>>> {
         let (bin, meta) = (self.resolved.bin.clone(), self.target_meta());
         self.extract(response)
@@ -995,7 +989,7 @@ impl PerBinFound {
     /// Fetch and extract each package, with its response in `responses`.
     async fn fetch_and_extract(
         &self,
-        responses: Vec<Option<Box<GetResponse>>>,
+        responses: Vec<Option<Box<dyn Response>>>,
     ) -> Result<Vec<Fetched>> {
         let mut packages = Vec::with_capacity(self.0.len());
         for (found, response) in self.0.iter().zip(responses) {
@@ -1577,7 +1571,7 @@ mod test {
                 github_attestations,
             };
             let fetcher = Arc::new(GhCrateMeta {
-                client: (*client).clone(),
+                client: client.clone(),
                 gh_api_client: GhApiClient::new(client.clone(), None),
                 data: Arc::new(Data::new(
                     Default::default(),
@@ -1667,7 +1661,7 @@ mod test {
                 None => data,
             };
             GhCrateMeta::new(
-                (*client).clone(),
+                client.clone(),
                 gh_api_client.clone(),
                 Arc::new(data),
                 target_data.clone(),
@@ -1763,7 +1757,7 @@ mod test {
         let client = client_with_404_mirror(&[]).await;
         let find = |pkg_url: &str, pkg_fmt| {
             GhCrateMeta::new(
-                (*client).clone(),
+                client.clone(),
                 GhApiClient::new(client.clone(), None),
                 Arc::new(Data::new(
                     Default::default(),
