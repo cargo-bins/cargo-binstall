@@ -14,8 +14,8 @@ use std::{
 };
 
 use aws_lc_rs::digest;
-use binstalk_downloader::remote::{self, StatusCode, Url};
 use binstalk_types::{
+    downloader::{ErrorKind, Remote, Request, Url},
     errors::{Exn, FrameExt, bail},
     fs::{Fs, WriteDir},
     message,
@@ -64,7 +64,7 @@ impl TrustedRoots {
     pub(super) async fn get(
         &self,
         bundle: &Bundle,
-        client: &remote::Client,
+        client: Arc<dyn Remote>,
     ) -> Result<Arc<TrustedRoot>, String> {
         let instance = instance(bundle);
         let cell = match instance {
@@ -150,7 +150,7 @@ impl MetadataStore for TufCache {
 /// [TUF]: https://theupdateframework.io/
 async fn load(
     instance: SigstoreInstance,
-    client: &remote::Client,
+    client: Arc<dyn Remote>,
     cache: Option<&TufCache>,
 ) -> Result<TrustedRoot, sigstore_verify::trust_root::Error> {
     let cache = cache.and_then(|cache| cache.of_instance(instance));
@@ -181,7 +181,7 @@ async fn load(
         }
     }
     let repository = Box::new(HttpRepository {
-        client: client.clone(),
+        client,
         url: Url::parse(instance.tuf_url()).expect("a valid url"),
     });
     let update = update(instance, repository, cache.as_ref());
@@ -261,7 +261,7 @@ async fn update(
 /// The TUF repository at `url`, asked through `client`, so with its mirrors,
 /// rate limit and retries.
 struct HttpRepository {
-    client: remote::Client,
+    client: Arc<dyn Remote>,
     url: Url,
 }
 
@@ -269,13 +269,15 @@ impl HttpRepository {
     /// The file at `path`, if there is one, of at most `max_length` bytes.
     async fn get(&self, path: &str, max_length: u64) -> Result<Option<Vec<u8>>, Exn> {
         let url = self.url.join(path)?;
-        let response = self.client.get(url).send(false).await?;
-        // Object stores, which Sigstore repositories are commonly hosted on,
-        // answer 403 for a missing file.
-        if [StatusCode::NOT_FOUND, StatusCode::FORBIDDEN].contains(&response.status()) {
-            return Ok(None);
-        }
-        let mut response = response.error_for_status()?;
+        let mut response = match self.client.send(Request::get(url)).await {
+            Ok(response) => response,
+            Err(err) => match self.client.error_kind(&err) {
+                // Object stores, which Sigstore repositories are commonly
+                // hosted on, answer 403 for a missing file.
+                Some(ErrorKind::NotFound | ErrorKind::Forbidden) => return Ok(None),
+                _ => return Err(err),
+            },
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if (bytes.len() + chunk.len()) as u64 > max_length {
@@ -479,7 +481,7 @@ mod tests {
     async fn http_repository() {
         let server = TestServer::bind().await;
         let repository = HttpRepository {
-            client: remote::Client::new(
+            client: binstalk_downloader::remote::Client::new(
                 "test",
                 None,
                 true,
@@ -488,6 +490,7 @@ mod tests {
                 NonZeroU64::MAX,
                 [],
             )
+            .map(Arc::new)
             .unwrap(),
             url: server.url("/"),
         };
@@ -498,7 +501,7 @@ mod tests {
             found,
             empty_response("404 Not Found"),
             empty_response("403 Forbidden"),
-            empty_response("410 Gone"),
+            empty_response("400 Bad Request"),
         ]);
 
         let metadata = |max_length| repository.fetch_metadata("2.root.json", max_length);

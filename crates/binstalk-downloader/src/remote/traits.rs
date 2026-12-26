@@ -223,7 +223,7 @@ mod tests {
         let client_with_mirror = client_with_mirror(server.addr(), &["https://example.com/"]);
         server.serve_forever(empty_response("401 Unauthorized"));
         let url = Url::parse("https://example.com/").unwrap();
-        let err = Remote::get_if_exists(&client_with_mirror, url)
+        let err = Remote::get_if_exists(&*client_with_mirror, url)
             .await
             .unwrap_err();
         assert_eq!(

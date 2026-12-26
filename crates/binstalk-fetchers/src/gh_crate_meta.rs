@@ -770,7 +770,7 @@ impl GhCrateMetaFound {
                     &bundle,
                     identity,
                     issuer.to_owned(),
-                    &fetcher.client,
+                    Arc::new(fetcher.client.clone()),
                     &fetcher.data.context,
                 )
                 .await?
@@ -799,11 +799,13 @@ impl GhCrateMetaFound {
         );
         let mut data_verifier = verifier.data_verifier();
         let files = match resolved.gh_release_artifact_url.as_ref() {
-            Some(artifact_url) if resolved.is_repo_private => fetcher
-                .gh_api_client
-                .download_artifact(artifact_url.clone())
-                .await?
-                .with_data_verifier(&mut data_verifier),
+            Some(artifact_url) if resolved.is_repo_private => Download::from(
+                fetcher
+                    .gh_api_client
+                    .download_artifact(artifact_url.clone())
+                    .await?,
+            )
+            .with_data_verifier(&mut data_verifier),
             _ => response
                 .map(|response| Download::from(*response))
                 .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
@@ -1575,7 +1577,7 @@ mod test {
                 github_attestations,
             };
             let fetcher = Arc::new(GhCrateMeta {
-                client: client.clone(),
+                client: (*client).clone(),
                 gh_api_client: GhApiClient::new(client.clone(), None),
                 data: Arc::new(Data::new(
                     Default::default(),
@@ -1665,7 +1667,7 @@ mod test {
                 None => data,
             };
             GhCrateMeta::new(
-                client.clone(),
+                (*client).clone(),
                 gh_api_client.clone(),
                 Arc::new(data),
                 target_data.clone(),
@@ -1761,7 +1763,7 @@ mod test {
         let client = client_with_404_mirror(&[]).await;
         let find = |pkg_url: &str, pkg_fmt| {
             GhCrateMeta::new(
-                client.clone(),
+                (*client).clone(),
                 GhApiClient::new(client.clone(), None),
                 Arc::new(Data::new(
                     Default::default(),

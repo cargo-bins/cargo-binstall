@@ -4,10 +4,13 @@ use std::{
     fmt::{self, Write},
     future::Future,
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
-use binstalk_downloader::remote::{self};
-use binstalk_types::errors::{Result, bail};
+use binstalk_types::{
+    downloader::Remote,
+    errors::{Result, bail},
+};
 use compact_str::{CompactString, ToCompactString};
 use futures_util::FutureExt;
 use serde::Deserialize;
@@ -72,7 +75,7 @@ impl Artifacts {
 }
 
 pub(super) fn fetch_release_artifacts_restful_api(
-    client: &remote::Client,
+    client: &Arc<dyn Remote>,
     GhRelease {
         repo: GhRepo { owner, repo },
         tag,
@@ -170,7 +173,7 @@ pub(super) fn first_release_query(release: &GhRelease) -> String {
 }
 
 pub(super) fn fetch_release_artifacts_graphql_api(
-    client: &remote::Client,
+    client: &Arc<dyn Remote>,
     release: &GhRelease,
     auth_token: &str,
 ) -> impl Future<Output = Result<Artifacts>> + Send + 'static + use<> {
@@ -195,7 +198,7 @@ pub(super) fn fetch_release_artifacts_graphql_api(
 /// Fetch the assets of the release `tag` of `repo` from `cond` on, adding
 /// them to `artifacts`.
 async fn fetch_remaining_release_artifacts(
-    client: &remote::Client,
+    client: &Arc<dyn Remote>,
     repo: &GhRepo,
     tag: &str,
     auth_token: &str,
@@ -276,7 +279,7 @@ pub(super) enum BatchedRelease {
 /// [`fetch_releases_artifacts_graphql_api`] returned as
 /// [`BatchedRelease::Incomplete`].
 pub(super) fn fetch_rest_of_release_artifacts(
-    client: &remote::Client,
+    client: &Arc<dyn Remote>,
     repo: &GhRepo,
     tag: &str,
     auth_token: &str,
@@ -326,7 +329,7 @@ fn parse_batch(data: GraphQLBatchData, count: usize) -> Result<Vec<BatchedReleas
 ///
 /// Returns one entry per tag, in the same order.
 pub(super) fn fetch_releases_artifacts_graphql_api<'a>(
-    client: &remote::Client,
+    client: &Arc<dyn Remote>,
     repo: &GhRepo,
     tags: impl ExactSizeIterator<Item = &'a str>,
     auth_token: &str,

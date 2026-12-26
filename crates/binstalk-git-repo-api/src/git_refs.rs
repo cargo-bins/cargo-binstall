@@ -11,8 +11,9 @@ use std::{
     io::{self, Write},
 };
 
-use binstalk_downloader::remote;
 use binstalk_types::{
+    SecretString,
+    downloader::{Auth, Remote, Request},
     errors::{OptionExt, Result},
     redact_url,
 };
@@ -25,7 +26,7 @@ use gix_packetline::{
 use tracing::debug;
 use url::Url;
 
-use crate::{gh_api_client::check_http_status_and_header, percent_decode};
+use crate::{gh_api_client::send, percent_decode};
 
 /// A release tag of a git repository.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -183,7 +184,7 @@ fn parse_ls_refs(mut response: &[u8]) -> Option<HashSet<CompactString>> {
 /// credentials or a server without protocol v2: then check each release some
 /// other way.
 pub async fn list_tags(
-    client: &remote::Client,
+    client: &dyn Remote,
     repo: &Url,
     tags: HashSet<CompactString>,
     credentials: Option<(&str, &str)>,
@@ -192,16 +193,16 @@ pub async fn list_tags(
 
     debug!("Listing tags at: '{}'", redact_url(url.as_str()));
 
-    let mut request = client.post(url, ls_refs_request(tags.iter().map(|tag| tag.as_str()))?);
-    if let Some((username, password)) = credentials {
-        request = request.basic_auth(&username, &password);
-    }
-    let response = request
-        .header("Git-Protocol", "version=2")
-        .header("Content-Type", "application/x-git-upload-pack-request")
-        .send(false)
-        .await?;
-    let response = check_http_status_and_header(response)?.bytes().await?;
+    let body = ls_refs_request(tags.iter().map(|tag| tag.as_str()))?;
+    let secret = |s: &str| SecretString::from_string(s.into());
+    let request = Request::post(url, body)
+        .header("git-protocol", "version=2")
+        .header("content-type", "application/x-git-upload-pack-request")
+        .auth(credentials.map(|(user, password)| Auth::Basic {
+            user: secret(user),
+            password: secret(password),
+        }));
+    let response = send(client, request).await?.bytes().await?;
 
     let existing = parse_ls_refs(&response).ok_or_raise_simple_msg("not an ls-refs response")?;
 
@@ -333,7 +334,7 @@ mod test {
 
     #[tokio::test]
     async fn test_list_tags() {
-        let client = remote::Client::new(
+        let client = binstalk_downloader::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
             false,

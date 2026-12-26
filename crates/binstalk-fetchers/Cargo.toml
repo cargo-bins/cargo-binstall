@@ -24,7 +24,7 @@ aws-lc-rs = { version = "=1.20.0", optional = true, default-features = false, fe
 binstalk-bins = { version = "0.11.0", path = "../binstalk-bins" }
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false }
 binstalk-git-repo-api = { version = "0.7.0", path = "../binstalk-git-repo-api" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
 # The version sigstore-verify uses, to build it once.
