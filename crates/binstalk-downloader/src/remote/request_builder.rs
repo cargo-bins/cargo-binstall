@@ -104,7 +104,7 @@ impl RequestBuilder {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
                 Ok(ref request) => client.0.send_request(request, true, error_for_status).await,
-                Err(err) => Err(Exn::from(err)),
+                Err(err) => Err(Exn::from(err.without_url())),
             }
         }
     }
