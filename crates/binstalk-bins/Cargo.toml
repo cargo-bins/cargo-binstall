@@ -1,6 +1,6 @@
 [package]
 name = "binstalk-bins"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 
 description = "The binstall binaries discovery and installation crate."
@@ -11,7 +11,7 @@ authors = ["Jiahao XU <Jiahao_XU@outlook.com>"]
 license = "GPL-3.0-only"
 
 [dependencies]
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.15.0", path = "../binstalk-types", features = ["exn"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
 itertools = "0.15.0"
 leon = "3.0.0"

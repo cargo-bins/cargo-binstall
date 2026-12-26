@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.102](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.101...detect-targets-v0.1.102) - 2026-12-26
+
+### Added
+
+- pick packages by the host glibc with cfg(binstall_host_glibc_has) ([#3003](https://github.com/cargo-bins/cargo-binstall/pull/3003))
+
+### Other
+
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+
 ## [0.1.101](https://github.com/cargo-bins/cargo-binstall/compare/detect-targets-v0.1.100...detect-targets-v0.1.101) - 2026-12-20
 
 ### Added

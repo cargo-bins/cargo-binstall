@@ -3,14 +3,14 @@ name = "binstalk-manifests"
 description = "The binstall toolkit for manipulating with manifest"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-manifests"
-version = "0.20.0"
+version = "0.21.0"
 rust-version = "1.95.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.15.0", path = "../binstalk-types", features = ["exn"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
 home = "0.5.9"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
@@ -27,7 +27,7 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 binstalk = { path = "../binstalk", default-features = false }
-detect-targets = { version = "0.1.101", path = "../detect-targets" }
+detect-targets = { version = "0.1.102", path = "../detect-targets" }
 tempfile = "3.5.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

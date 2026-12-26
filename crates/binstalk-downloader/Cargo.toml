@@ -3,7 +3,7 @@ name = "binstalk-downloader"
 description = "The binstall toolkit for downloading and extracting file"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-downloader"
-version = "0.17.0"
+version = "0.18.0"
 rust-version = "1.95.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
@@ -26,7 +26,7 @@ async-compression = { version = "0.4.29", features = [
     "tokio",
 ] }
 base64 = "0.23.1"
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.15.0", path = "../binstalk-types", features = ["exn"] }
 bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"

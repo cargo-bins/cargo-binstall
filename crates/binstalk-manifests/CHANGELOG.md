@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.20.0...binstalk-manifests-v0.21.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+- *(bin)* honour more of Cargo's http and net config ([#3013](https://github.com/cargo-bins/cargo-binstall/pull/3013))
+
+### Fixed
+
+- [**breaking**] keep the manifests as they are if the disk is full ([#3073](https://github.com/cargo-bins/cargo-binstall/pull/3073))
+- *(binstalk)* [**breaking**] make `cargo install` respect `build.jobs` ([#3048](https://github.com/cargo-bins/cargo-binstall/pull/3048))
+- [**breaking**] write nothing to the install root in a dry run ([#3014](https://github.com/cargo-bins/cargo-binstall/pull/3014))
+
+### Other
+
+- [**breaking**] read config and credentials through `Fs` ([#3069](https://github.com/cargo-bins/cargo-binstall/pull/3069))
+- [**breaking**] write the settings file with a `WriteDir` ([#3065](https://github.com/cargo-bins/cargo-binstall/pull/3065))
+- [**breaking**] record installed crates with a `WriteDir` ([#3064](https://github.com/cargo-bins/cargo-binstall/pull/3064))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+
 ## [0.20.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-manifests-v0.19.15...binstalk-manifests-v0.20.0) - 2026-12-20
 
 ### Other

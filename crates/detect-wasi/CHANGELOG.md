@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.63](https://github.com/cargo-bins/cargo-binstall/compare/detect-wasi-v1.0.62...detect-wasi-v1.0.63) - 2026-12-26
+
+### Other
+
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+
 ## [1.0.62](https://github.com/cargo-bins/cargo-binstall/compare/detect-wasi-v1.0.61...detect-wasi-v1.0.62) - 2026-12-12
 
 ### Other

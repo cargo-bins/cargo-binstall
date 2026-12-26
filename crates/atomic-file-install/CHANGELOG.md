@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v2.0.0...atomic-file-install-v2.0.1) - 2026-12-26
+
+### Other
+
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+
 ## [2.0.0](https://github.com/cargo-bins/cargo-binstall/compare/atomic-file-install-v1.0.17...atomic-file-install-v2.0.0) - 2026-12-20
 
 ### Added
