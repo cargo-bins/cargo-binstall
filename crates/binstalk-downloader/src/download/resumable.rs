@@ -6,7 +6,7 @@
 //! stops before the end is continued with a `Range` request from the byte the
 //! caller has already been given, rather than restarted.
 //!
-//! The continuation is spliced into the stream the caller is already reading, so
+//! The continuation is spliced into the body the caller is already reading, so
 //! a download that resumed reads the same as one that never broke: every byte
 //! yielded once, in order. That is what lets it stay invisible to the
 //! extractors, which decode the octet stream as it arrives and cannot be
@@ -18,14 +18,14 @@
 //! told it the artefact has changed since we started reading. Then the error
 //! that broke the transfer stands.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use binstalk_types::{
+    downloader::{self, BoxFuture},
     errors::{Error, Exn, FrameExt, Result},
     message, redact_url,
 };
 use bytes::Bytes;
-use futures_util::{Stream, stream::try_unfold};
 use tracing::{debug, error, warn};
 
 use crate::remote::{
@@ -47,72 +47,9 @@ const MAX_RESUMES: u8 = 5;
 /// connection isn't immediately asked for another.
 const RESUME_DELAY: Duration = Duration::from_millis(500);
 
-/// Read `response`'s body, continuing it with `Range` requests to `url` when it
+/// A response whose body is continued with `Range` requests to `url` when it
 /// stops before the end.
-///
-/// The stream ends after yielding its first error.
-pub(crate) fn resumable_stream(
-    client: Client,
-    url: Url,
-    response: Response,
-) -> impl Stream<Item = Result<Bytes>> + Send + Sync {
-    let headers = response.headers();
-    let len = content_length(headers);
-    let validator = headers
-        .get(ETAG)
-        .or_else(|| headers.get(LAST_MODIFIED))
-        .cloned();
-    let budget = budget_for(headers);
-
-    let state = Resumable {
-        client,
-        url,
-        inner: response,
-        read: 0,
-        len,
-        validator,
-        budget,
-        spent_at: 0,
-    };
-
-    try_unfold(state, |mut state| async move {
-        loop {
-            match state.inner.chunk().await {
-                Ok(Some(bytes)) => {
-                    state.read += bytes.len() as u64;
-                    return Ok(Some((bytes, state)));
-                }
-                Err(err) => {
-                    warn!(
-                        err = %err.display_chain(),
-                        url = %redact_url(state.url.as_str()),
-                        offset = state.read,
-                        "download broke; trying to continue it",
-                    );
-                    if !state.resume().await {
-                        return Err(err);
-                    }
-                }
-                // A body can also stop early without erroring, which the
-                // promised length gives us away to notice.
-                Ok(None) if state.is_short() => {
-                    warn!(
-                        url = %redact_url(state.url.as_str()),
-                        read = state.read,
-                        expected = ?state.len,
-                        "download ended early; trying to continue it",
-                    );
-                    if !state.resume().await {
-                        return Err(state.truncated());
-                    }
-                }
-                Ok(None) => return Ok(None),
-            }
-        }
-    })
-}
-
-struct Resumable {
+pub(crate) struct Resumable {
     client: Client,
     url: Url,
     /// The response whose body is currently being read.
@@ -132,6 +69,59 @@ struct Resumable {
 }
 
 impl Resumable {
+    pub(crate) fn new(client: Client, url: Url, response: Response) -> Self {
+        let headers = response.headers();
+        Self {
+            client,
+            url,
+            read: 0,
+            len: content_length(headers),
+            validator: headers
+                .get(ETAG)
+                .or_else(|| headers.get(LAST_MODIFIED))
+                .cloned(),
+            budget: budget_for(headers),
+            spent_at: 0,
+            inner: response,
+        }
+    }
+
+    async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            match self.inner.chunk().await {
+                Ok(Some(bytes)) => {
+                    self.read += bytes.len() as u64;
+                    return Ok(Some(bytes));
+                }
+                Err(err) => {
+                    warn!(
+                        err = %err.display_chain(),
+                        url = %redact_url(self.url.as_str()),
+                        offset = self.read,
+                        "download broke; trying to continue it",
+                    );
+                    if !self.resume().await {
+                        return Err(err);
+                    }
+                }
+                // A body can also stop early without erroring, which the
+                // promised length gives us away to notice.
+                Ok(None) if self.is_short() => {
+                    warn!(
+                        url = %redact_url(self.url.as_str()),
+                        read = self.read,
+                        expected = ?self.len,
+                        "download ended early; trying to continue it",
+                    );
+                    if !self.resume().await {
+                        return Err(self.truncated());
+                    }
+                }
+                Ok(None) => return Ok(None),
+            }
+        }
+    }
+
     /// Continue the transfer from [`Self::read`], reporting whether it can go
     /// on. When it can't, the error that broke the body stands.
     async fn resume(&mut self) -> bool {
@@ -198,6 +188,20 @@ impl Resumable {
             self.read,
             self.len.unwrap_or(self.read)
         ))
+    }
+}
+
+impl downloader::Response for Resumable {
+    fn last_modified(&self) -> Option<SystemTime> {
+        self.inner.last_modified()
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        self.inner.retry_after()
+    }
+
+    fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+        Box::pin(self.chunk())
     }
 }
 

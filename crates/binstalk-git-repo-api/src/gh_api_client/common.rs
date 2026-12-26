@@ -5,8 +5,7 @@ use std::{
 };
 
 use binstalk_types::{
-    SecretString,
-    downloader::{Auth, ErrorKind, Remote, Request, Response, Url},
+    downloader::{ErrorKind, Remote, RequestBuilder, Response, Url},
     errors::{Exn, Result},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,10 +14,13 @@ use tracing::debug;
 
 use super::{GhApiError, GhGraphQLErrors};
 
-/// Send `request`, with the failures GitHub is known for as a [`GhApiError`].
-pub(crate) async fn send(client: &dyn Remote, request: Request) -> Result<Response> {
-    client
-        .send(request)
+/// Send `request` of `client`, with the failures GitHub is known for as a [`GhApiError`].
+pub(crate) async fn send(
+    client: &dyn Remote,
+    request: Box<dyn RequestBuilder>,
+) -> Result<Box<dyn Response>> {
+    request
+        .send()
         .await
         .map_err(|err| match client.error_kind(&err) {
             Some(ErrorKind::Unauthorized) => Exn::from(GhApiError::Unauthorized),
@@ -33,11 +35,6 @@ pub(crate) async fn send(client: &dyn Remote, request: Request) -> Result<Respon
 }
 
 const GITHUB_JSON: &str = "application/vnd.github+json";
-
-/// The `Authorization` header for a GitHub token.
-pub(super) fn token_auth(auth_token: &str) -> Auth {
-    Auth::Bearer(SecretString::from_string(auth_token.into()))
-}
 
 fn get_api_endpoint() -> &'static Url {
     static API_ENDPOINT: OnceLock<Url> = OnceLock::new();
@@ -63,10 +60,13 @@ where
 
     debug!("Getting restful API: {url}");
 
-    let request = Request::get(url)
+    let mut request = client
+        .get(url)
         .header("accept", GITHUB_JSON)
-        .header("x-github-api-version", "2022-11-28")
-        .auth(auth_token.map(token_auth));
+        .header("x-github-api-version", "2022-11-28");
+    if let Some(auth_token) = auth_token {
+        request = request.bearer_auth(auth_token);
+    }
     let client = client.clone();
 
     // The request is sent from inside of the future: a future made here
@@ -109,9 +109,10 @@ where
 
         debug!("Sending graphql query to {graphql_endpoint}: '{graphql_query}'");
 
-        Request::post(graphql_endpoint, graphql_query)
+        client
+            .post(graphql_endpoint, graphql_query.into())
             .header("accept", GITHUB_JSON)
-            .auth(Some(token_auth(auth_token)))
+            .bearer_auth(auth_token)
     });
     let client = client.clone();
 
@@ -119,7 +120,7 @@ where
     // would be kept twice, once captured and once being awaited.
     async move {
         let response = send(&*client, request?).await?;
-        let retry_after = response.retry_after;
+        let retry_after = response.retry_after();
 
         let mut response: GraphQLResponse<T> = response.json().await?;
 
@@ -150,7 +151,9 @@ mod test {
             server.serve_forever(empty_response(&format!("429 Too Many Requests{headers}")));
 
             let url = Url::parse("https://api.github.com/repos/o/r").unwrap();
-            let err = send(&*client, Request::get(url)).await.unwrap_err();
+            let err = send(&*client, Remote::get(&*client, url))
+                .await
+                .unwrap_err();
             assert_eq!(err.rate_limit().is_some(), is_rate_limit, "{err:?}");
         }
     }

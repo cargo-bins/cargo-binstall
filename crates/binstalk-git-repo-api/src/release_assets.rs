@@ -11,11 +11,7 @@
 
 use std::{collections::HashSet, fmt};
 
-use binstalk_types::{
-    downloader::{Remote, Request},
-    errors::FrameExt,
-    redact_url,
-};
+use binstalk_types::{downloader::Remote, errors::FrameExt, redact_url};
 use compact_str::CompactString;
 use serde::{Deserialize, de::IgnoredAny};
 use tracing::debug;
@@ -229,7 +225,7 @@ impl AssetList {
         let redacted_url = redact_url(url.as_str());
         debug!("Getting release assets from: '{redacted_url}'");
 
-        let body = match send(client, Request::get(url.clone())).await {
+        let body = match send(client, client.get(url.clone())).await {
             Ok(response) => response.bytes().await,
             // A mirror may 404 a page it doesn't serve.
             Err(err) if err.is_not_found() && !client.is_mirrored(url) => {
