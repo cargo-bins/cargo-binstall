@@ -229,14 +229,15 @@ mod tests {
     use std::io::Write;
 
     use binstalk::fs::NativeFs;
-    use binstalk_types::fs::Fs;
+    use binstalk_types::fs::WriteDir;
 
     use super::*;
 
     /// A file holding `n`, which `stored_file` reads back.
     fn file(n: usize) -> ExtractedFilesEntry {
         let mut file = NativeFs::default()
-            .create_temp_file(&std::env::temp_dir())
+            .write_dir(std::env::temp_dir())
+            .create_temp_file()
             .unwrap();
         write!(file.file, "{n}").unwrap();
         ExtractedFilesEntry::File(Arc::new(file))

@@ -1,23 +1,21 @@
 //! binstall's settings, `binstall.toml` in the cargo home by default.
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     fmt,
-    fs::{self, File},
-    io::{Read, Seek, Write},
+    fs::File,
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
 use binstalk_types::{
     SecretString,
     cargo_toml_binstall::Strategy,
-    errors::{Exn, Message, OptionExt, Result, ResultExt},
+    errors::{Exn, Message, Result, ResultExt},
+    fs::{Fs, WriteDir},
     message,
 };
 use compact_str::CompactString;
-use fs_lock::FileLock;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use tracing::debug;
 use zeroize::Zeroizing;
 
@@ -189,56 +187,50 @@ where
         self.telemetry.enabled = enable;
     }
 
-    /// Loads the settings at `path`, creating the file with the default
-    /// settings if there is none.
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load(path.as_ref())
+    /// Loads the settings at `path`, or `None` if there is no such file.
+    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Option<Self>> {
+        Self::load(fs, path.as_ref())
+    }
+
+    /// Creates the file at `path`, which is right in `dir`, with the default
+    /// settings unless it exists.
+    pub fn create(dir: &dyn WriteDir, path: impl AsRef<Path>) -> Result<()> {
+        Self::create_inner(dir, path.as_ref())
     }
 
     /// Saves the telemetry settings to the file at `path`, keeping the rest
     /// of the file's settings as they are.
-    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
-        self.save(path.as_ref())
+    pub fn save_to_path(&self, dir: &dyn WriteDir, path: impl AsRef<Path>) -> Result<()> {
+        self.save(dir, path.as_ref())
     }
 
-    fn load(path: &Path) -> Result<Self> {
-        let parent = path.parent().ok_or_raise_msg(format_args!(
-            "settings file {} has no parent directory",
-            path.display()
-        ))?;
-        fs::create_dir_all(parent).or_raise_else(|| io_error(path))?;
-
-        debug!(?path, "checking if settings file exists");
-        if !path.exists() {
-            debug!(?path, "trying to create new settings file");
-
-            let mut tempfile = NamedTempFile::new_in(parent).or_raise_else(|| io_error(path))?;
-            let settings = Self::default();
-            settings.write(tempfile.as_file_mut(), path)?;
-
-            if tempfile.persist_noclobber(path).is_ok() {
-                return Ok(settings);
-            }
-        }
-
+    fn load(fs: &dyn Fs, path: &Path) -> Result<Option<Self>> {
         debug!(?path, "loading binstall settings");
-        let mut file = File::open(path)
-            .and_then(FileLock::new_shared)
-            .or_raise_else(|| io_error(path))?;
+        let Some(mut file) = fs.lock_if_exists(path)? else {
+            debug!(?path, "no settings file");
+            return Ok(None);
+        };
         let settings = Self::read_from_file(&mut file, path)?;
 
         debug!(?settings, "loaded binstall settings");
-        Ok(settings)
+        Ok(Some(settings))
     }
 
-    fn save(&self, path: &Path) -> Result<()> {
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .append(false)
-            .open(path)
-            .and_then(FileLock::new_exclusive)
+    fn create_inner(dir: &dyn WriteDir, path: &Path) -> Result<()> {
+        debug!(?path, "creating new settings file");
+        dir.create_dir_all(dir.path())
             .or_raise_else(|| io_error(path))?;
+
+        let mut tempfile = dir.create_temp_file().or_raise_else(|| io_error(path))?;
+        Self::default().write(&mut tempfile.file, path)?;
+        match tempfile.path.persist_noclobber(path) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            res => res.or_raise_else(|| io_error(path)),
+        }
+    }
+
+    fn save(&self, dir: &dyn WriteDir, path: &Path) -> Result<()> {
+        let mut file = dir.lock_if_not_exist(path)?;
         let mut settings = Self::read_from_file(&mut file, path)?;
         settings.telemetry = self.telemetry.clone();
         file.rewind().or_raise_else(|| io_error(path))?;
@@ -284,6 +276,10 @@ where
 
 #[cfg(test)]
 mod test {
+    use std::fs;
+
+    use binstalk::fs::NativeFs;
+
     use super::*;
 
     #[test]
@@ -309,10 +305,18 @@ mod test {
     #[test]
     fn load_and_save() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("binstall.toml");
+        let path = dir.path().join("dir/binstall.toml");
+        let fs = NativeFs::default();
+        let dir = fs.write_dir(path.parent().unwrap());
+        let load = || Settings::<RawMirror>::load_from_path(&fs, &path);
+
+        // Nothing is created by loading.
+        assert!(load().unwrap().is_none());
+        assert!(!dir.path().exists());
 
         // Created with the defaults.
-        let mut settings = Settings::<RawMirror>::load_from_path(&path).unwrap();
+        Settings::<RawMirror>::create(&dir, &path).unwrap();
+        let mut settings = load().unwrap().unwrap();
         assert!(settings.confirm);
         assert!(!settings.telemetry.consent_asked);
 
@@ -322,9 +326,10 @@ mod test {
         fs::write(&path, contents).unwrap();
         settings.confirm = false;
         settings.telemetry_consent(true);
-        settings.save_to_path(&path).unwrap();
+        settings.save_to_path(&dir, &path).unwrap();
+        Settings::<RawMirror>::create(&dir, &path).unwrap();
 
-        let settings = Settings::<RawMirror>::load_from_path(&path).unwrap();
+        let settings = load().unwrap().unwrap();
         assert!(settings.confirm);
         assert!(settings.telemetry.enabled && settings.telemetry.consent_asked);
         assert_eq!(
@@ -334,17 +339,13 @@ mod test {
 
         // The error has the line, not the text there.
         fs::write(&path, "confirm = true\n[mirrors]\n\"a\" = 1\n").unwrap();
-        let err = Settings::<RawMirror>::load_from_path(&path)
-            .unwrap_err()
-            .to_string();
+        let err = load().unwrap_err().to_string();
         assert!(err.contains("on line 3"), "{err}");
         assert!(!err.contains("\"a\""), "{err}");
 
         // Nor a `TO` written as a string, like `BINSTALL_MIRRORS`.
         fs::write(&path, "mirrors = \"https://u:secret-p@m.example.com/\"\n").unwrap();
-        let err = Settings::<RawMirror>::load_from_path(&path)
-            .unwrap_err()
-            .to_string();
+        let err = load().unwrap_err().to_string();
         assert!(err.contains("on line 1"), "{err}");
         assert!(!err.contains("secret-p"), "{err}");
     }

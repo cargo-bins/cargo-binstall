@@ -4,6 +4,7 @@ use std::{
 };
 
 use binstalk::errors::{Result, bail, message};
+use binstalk::fs::NativeFs;
 use binstalk_manifests::cargo_config::Config as CargoConfig;
 use home::cargo_home;
 use tracing::debug;
@@ -22,7 +23,11 @@ pub(crate) struct Init {
 
 /// Creates nothing but the settings file, and not even that for a dry run or
 /// `--list`.
-pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Result<Init> {
+pub(crate) fn initialise(
+    fs: &NativeFs,
+    args: &mut Args,
+    time_in_prompts: &TimeInPrompts,
+) -> Result<Init> {
     let (cargo_config, cargo_home) = if let Ok(home) = cargo_home() {
         (
             Some(CargoConfig::load_from_path(home.join("config.toml"))?),
@@ -75,6 +80,7 @@ pub(crate) fn initialise(args: &mut Args, time_in_prompts: &TimeInPrompts) -> Re
     };
 
     let settings = crate::settings::load(
+        fs,
         args,
         cargo_home.as_ref().unwrap_or(&cargo_root),
         time_in_prompts,

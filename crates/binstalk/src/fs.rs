@@ -94,39 +94,13 @@ impl NativeFs {
     ) -> io::Result<NativeTempDir> {
         let mut builder = tempfile::Builder::new();
         builder.prefix(prefix).disable_cleanup(keep);
-        let dir = self.run(|| builder.tempdir_in(dir))?;
+        let temp_dir = self.run(|| builder.tempdir_in(dir))?;
         Ok(NativeTempDir(Arc::new(TempDirInner {
-            fs: self.clone(),
-            dir: Some(dir),
+            dir: self.write_dir(temp_dir.path()),
+            temp_dir: Some(temp_dir),
             keep,
             parent,
         })))
-    }
-
-    /// `temp_dir`, if it is in one, is only removed after the file.
-    fn create_temp_file_in(
-        &self,
-        dir: &Path,
-        temp_dir: Option<NativeTempDir>,
-    ) -> io::Result<NamedTempFile> {
-        // `tempfile` would mark it temporary on Windows, which an installed bin that is
-        // a hard link to it would be too.
-        let mut options = File::options();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-
-        let (file, path) = self
-            .run(|| tempfile::Builder::new().make_in(dir, |path| options.open(path)))?
-            .into_parts();
-        Ok(NamedTempFile {
-            file,
-            path: Box::new(NativeTempPath {
-                path,
-                _temp_dir: temp_dir,
-                fs: self.clone(),
-            }),
-        })
     }
 }
 
@@ -209,17 +183,13 @@ impl Fs for NativeFs {
             .map(|dir| Arc::new(dir) as _)
     }
 
-    fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile> {
-        self.create_temp_file_in(dir, None)
-    }
-
     fn uncancellable(&self) -> io::Result<Box<dyn Fs>> {
         self.run(|| Ok(Box::new(Self::default()) as _))
     }
 }
 
 /// See [`NativeFs::write_dir`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct NativeWriteDir {
     fs: NativeFs,
     dir: PathBuf,
@@ -253,6 +223,29 @@ impl NativeWriteDir {
     pub fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.run(to, || atomic_install(from, to))
     }
+
+    /// `temp_dir`, if this is one, is only removed after the file.
+    fn create_temp_file_with(&self, temp_dir: Option<NativeTempDir>) -> io::Result<NamedTempFile> {
+        // `tempfile` would mark it temporary on Windows, which an installed bin that is
+        // a hard link to it would be too.
+        let mut options = File::options();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+        let (file, path) = self
+            .fs
+            .run(|| tempfile::Builder::new().make_in(&self.dir, |path| options.open(path)))?
+            .into_parts();
+        Ok(NamedTempFile {
+            file,
+            path: Box::new(NativeTempPath {
+                path,
+                _temp_dir: temp_dir,
+                dir: self.clone(),
+            }),
+        })
+    }
 }
 
 impl WriteDir for NativeWriteDir {
@@ -270,6 +263,10 @@ impl WriteDir for NativeWriteDir {
     fn lock(&self, path: &Path) -> io::Result<FileLock> {
         self.check(path)?;
         self.fs.lock(path, Lock::Exclusive)
+    }
+
+    fn create_temp_file(&self) -> io::Result<NamedTempFile> {
+        self.create_temp_file_with(None)
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -306,9 +303,9 @@ pub struct NativeTempDir(Arc<TempDirInner>);
 
 #[derive(Debug)]
 struct TempDirInner {
-    fs: NativeFs,
-    /// Only taken by drop.
-    dir: Option<tempfile::TempDir>,
+    dir: NativeWriteDir,
+    /// Removes `dir`.
+    temp_dir: Option<tempfile::TempDir>,
     keep: bool,
     /// The one it is in, only removed after it.
     parent: Option<NativeTempDir>,
@@ -316,7 +313,7 @@ struct TempDirInner {
 
 impl TempDir for NativeTempDir {
     fn path(&self) -> &Path {
-        self.0.dir.as_ref().expect("only taken by drop").path()
+        &self.0.dir.dir
     }
 
     fn create_temp_dir(&self, prefix: &str) -> io::Result<Arc<dyn TempDir>> {
@@ -327,15 +324,15 @@ impl TempDir for NativeTempDir {
                 format!("{prefix:?} is no file name"),
             ));
         }
-        let TempDirInner { fs, keep, .. } = &*self.0;
-        fs.create_temp_dir_in(prefix, self.path(), *keep, Some(self.clone()))
+        let TempDirInner { dir, keep, .. } = &*self.0;
+        dir.fs
+            .create_temp_dir_in(prefix, &dir.dir, *keep, Some(self.clone()))
             .map(|dir| Arc::new(dir) as _)
     }
 
     fn create_temp_file(&self) -> io::Result<NamedTempFile> {
-        let TempDirInner { fs, keep, .. } = &*self.0;
-        let mut file = fs.create_temp_file_in(self.path(), Some(self.clone()))?;
-        if *keep {
+        let mut file = self.0.dir.create_temp_file_with(Some(self.clone()))?;
+        if self.0.keep {
             file.path.keep();
         }
         Ok(file)
@@ -345,7 +342,7 @@ impl TempDir for NativeTempDir {
 impl Drop for TempDirInner {
     fn drop(&mut self) {
         // Dropped in this order.
-        let dirs = (self.dir.take(), self.parent.take());
+        let dirs = (self.temp_dir.take(), self.parent.take());
         // Not removed on a thread for async code. The runtime waits for its blocking
         // tasks when it shuts down, so that is done before the process exits.
         if let Ok(handle) = Handle::try_current() {
@@ -354,13 +351,14 @@ impl Drop for TempDirInner {
     }
 }
 
-/// Removed when dropped also if `fs` is cancelled.
+/// Removed when dropped also once cancelled.
 #[derive(Debug)]
 struct NativeTempPath {
     // Dropped before `_temp_dir`, which it is in.
     path: tempfile::TempPath,
     _temp_dir: Option<NativeTempDir>,
-    fs: NativeFs,
+    /// What it can be persisted in.
+    dir: NativeWriteDir,
 }
 
 impl TempPath for NativeTempPath {
@@ -369,7 +367,7 @@ impl TempPath for NativeTempPath {
     }
 
     fn open(&self) -> io::Result<File> {
-        self.fs.open(&self.path)
+        self.dir.fs.open(&self.path)
     }
 
     fn keep(&mut self) {
@@ -378,19 +376,19 @@ impl TempPath for NativeTempPath {
 
     fn persist(mut self: Box<Self>, to: &Path) -> io::Result<()> {
         // Not `tempfile`'s, which can't replace an open or read-only file on Windows.
-        self.fs.rename(&self.path, to)?;
+        self.dir.run(to, || fs::rename(&self.path, to))?;
         self.keep();
         Ok(())
     }
 
     fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()> {
         let Self {
-            fs,
             path,
             _temp_dir,
+            dir,
         } = *self;
         let mut path = Some(path);
-        fs.run(|| {
+        dir.run(to, || {
             let to_persist = path.take().expect("put back if it fails");
             to_persist.persist_noclobber(to).map_err(|err| {
                 path = Some(err.path);
@@ -469,8 +467,9 @@ mod tests {
     fn temp_file_is_removed_unless_kept_or_persisted() {
         let dir = tempfile::tempdir().unwrap();
         let fs = NativeFs::default();
+        let write_dir = fs.write_dir(dir.path());
         let [removed, mut kept, persisted, failed, mut replacing] =
-            [(); 5].map(|()| fs.create_temp_file(dir.path()).unwrap());
+            [(); 5].map(|()| write_dir.create_temp_file().unwrap());
         let kept_path = kept.path().to_owned();
         #[cfg(unix)]
         assert_eq!(
@@ -572,6 +571,8 @@ mod tests {
             PathBuf::from("from"),
         ] {
             for res in [
+                (dir.create_temp_file().unwrap().path).persist(&outside),
+                (dir.create_temp_file().unwrap().path).persist_noclobber(&outside),
                 dir.create_dir_all(&outside),
                 dir.lock(&outside).map(drop),
                 dir.remove_file(&outside),

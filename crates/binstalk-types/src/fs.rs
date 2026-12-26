@@ -58,9 +58,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// Create a directory to clone a git repository to. Where is up to the file system.
     fn create_temp_git_dir(&self) -> io::Result<Arc<dyn TempDir>>;
 
-    /// Create a file in `dir`, which only the user can read and write.
-    fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
-
     /// The same file system, but not cancelled with this one, for operations that are
     /// only right together. It fails if this one is cancelled already, so one to clean up
     /// with is made before what it cleans up.
@@ -123,6 +120,10 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
     /// Like [`Fs::lock`] with [`Lock::Exclusive`].
     fn lock(&self, path: &Path) -> io::Result<FileLock>;
 
+    /// Create a file right in the directory, which only the user can read and write. It
+    /// can only be persisted in the directory too.
+    fn create_temp_file(&self) -> io::Result<NamedTempFile>;
+
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 
     /// Install the file `from`, which can be anywhere, as `to`, both the same file if
@@ -155,11 +156,11 @@ pub trait TempDir: fmt::Debug + Send + Sync {
     /// kind [`io::ErrorKind::InvalidInput`] if it is no file name.
     fn create_temp_dir(&self, prefix: &str) -> io::Result<Arc<dyn TempDir>>;
 
-    /// Create a file in it, as [`Fs::create_temp_file`] does.
+    /// Create a file in it, as [`WriteDir::create_temp_file`] does.
     fn create_temp_file(&self) -> io::Result<NamedTempFile>;
 }
 
-/// A file made by [`Fs::create_temp_file`] or [`TempDir`], removed when dropped.
+/// A file made by [`WriteDir::create_temp_file`] or [`TempDir`], removed when dropped.
 pub struct NamedTempFile {
     // Dropped first: Windows can't remove an open file.
     pub file: File,
