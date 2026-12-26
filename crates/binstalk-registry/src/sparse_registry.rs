@@ -157,3 +157,44 @@ impl SparseRegistry {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+    use binstalk_types::SecretString;
+
+    use super::*;
+
+    /// The token is only sent once the registry asked for it, and then with every request.
+    #[tokio::test]
+    async fn asks_with_the_token_once_the_config_needs_it() {
+        let auth = RegistryAuth::new(None, SecretString::from_string("token".into())).unwrap();
+        let config = r#"{"dl":"https://example.com/","auth-required":true}"#;
+        let config = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{config}",
+            config.len()
+        );
+
+        let server = TestServer::bind().await;
+        let client = client_with_mirror(server.addr(), &[]);
+        let registry = SparseRegistry::new(server.url("/"));
+        let served = server.serve([
+            empty_response("401 Unauthorized"),
+            config.into_bytes(),
+            empty_response("404 Not Found"),
+        ]);
+
+        let err = registry
+            .find_crate_matched(client, Some(&auth), "foo", &VersionReq::STAR, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), not_found("foo").to_string());
+
+        let requests = served.requests().await;
+        let sent_token = |request: &String| request.contains("\r\nauthorization: token\r\n");
+        assert_eq!(
+            requests.iter().map(sent_token).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+    }
+}

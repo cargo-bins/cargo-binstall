@@ -18,7 +18,7 @@ impl RegistryAuth {
         if token.is_empty() {
             return None;
         }
-        if token.contains(|c: char| c.is_control()) {
+        if token.contains(|c: char| c.is_ascii_control() && c != '\t') {
             // Without the token, which is a secret.
             warn!(
                 registry = registry_name.as_deref(),
