@@ -1,10 +1,9 @@
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
-
 use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
+    fs::Fs,
     redact_url,
 };
 use compact_str::{CompactString, ToCompactString};
@@ -419,7 +418,7 @@ impl PackageInfo {
                 .await?,
                 CrateSource {
                     source_type: SourceType::Path,
-                    url: MaybeOwned::Owned(path_source_url(manifest_path)?),
+                    url: MaybeOwned::Owned(path_source_url(&*opts.fs, manifest_path)?),
                 },
                 None,
             ),
@@ -611,12 +610,12 @@ fn exact_version_req(version_req: &VersionReq) -> Option<Version> {
 /// The source url of a crate installed with `--manifest-path`, like the one
 /// cargo writes to `.crates.toml` for `cargo install --path`: the absolute
 /// path of the directory.
-fn path_source_url(manifest_path: &Path) -> Result<Url> {
+fn path_source_url(fs: &dyn Fs, manifest_path: &Path) -> Result<Url> {
     // Like cargo, without resolving symlinks.
     let mut path = std::path::absolute(manifest_path)
         .or_raise_io()?
         .normalize();
-    if path.is_file() {
+    if fs.is_file(&path) {
         path.pop();
     }
 
@@ -676,6 +675,8 @@ pub fn load_manifest_path<P: AsRef<Path>, N: AsRef<str>>(
 
 #[cfg(test)]
 mod path_source_tests {
+    use crate::fs::NativeFs;
+
     use super::*;
 
     #[test]
@@ -685,16 +686,26 @@ mod path_source_tests {
         std::fs::write(&manifest, "").unwrap();
         let expected = Url::from_file_path(dir.path()).unwrap();
 
-        assert_eq!(path_source_url(dir.path()).unwrap(), expected);
-        assert_eq!(path_source_url(&manifest).unwrap(), expected);
         assert_eq!(
-            path_source_url(&dir.path().join("sub/../foo-Cargo.toml")).unwrap(),
+            path_source_url(&NativeFs::default(), dir.path()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            path_source_url(&NativeFs::default(), &manifest).unwrap(),
+            expected
+        );
+        assert_eq!(
+            path_source_url(
+                &NativeFs::default(),
+                &dir.path().join("sub/../foo-Cargo.toml")
+            )
+            .unwrap(),
             expected
         );
 
         // Tests run in the dir of the crate.
         assert_eq!(
-            path_source_url(Path::new("Cargo.toml")).unwrap(),
+            path_source_url(&NativeFs::default(), Path::new("Cargo.toml")).unwrap(),
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
         );
     }

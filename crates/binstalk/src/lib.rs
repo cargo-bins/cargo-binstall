@@ -2,6 +2,7 @@
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/assets/cargo-binstall-logo.svg"
 )]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod errors;
 pub mod fs;
