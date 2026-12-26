@@ -7,9 +7,8 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::Client;
 use binstalk_types::{
-    downloader::{CancelGitOnDrop, FETCHED_HEAD, Git, GitRepository, Remote as _, parse_url},
+    downloader::{CancelGitOnDrop, Downloader, FETCHED_HEAD, Git, GitRepository, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
@@ -492,7 +491,7 @@ impl GitRegistry {
     pub async fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Client,
+        client: Arc<dyn Downloader>,
         auth: Option<&RegistryAuth>,
         name: &str,
         version_req: &VersionReq,
@@ -570,9 +569,10 @@ mod tests {
     };
 
     use binstalk_downloader::{
-        remote::{ClientBuilder, HttpErrorExt, StatusCode},
+        remote::{Client, ClientBuilder, HttpErrorExt, StatusCode},
         test_server::{TestServer, empty_response},
     };
+    use binstalk_types::downloader::Remote as _;
     use tempfile::TempDir;
 
     use binstalk::fs::NativeFs;
@@ -608,7 +608,7 @@ mod tests {
         let err = GitRegistry::new(url.parse().unwrap())
             .find_crate_matched(
                 Arc::new(NativeFs::default()),
-                client(configure),
+                Arc::new(client(configure)),
                 None,
                 "foo",
                 &VersionReq::STAR,
