@@ -308,8 +308,8 @@ pub fn install_crates(
         None => resolved_registry,
     };
 
-    // For downloads etc., cleaned up via RAII. Made as late as possible: Ctrl-C leaves it
-    // there until it is handled, which starts once this function returns.
+    // For downloads etc., cleaned up via RAII. Made as late as possible, as Ctrl-C
+    // leaves it there before it is handled, which starts once this function returns.
     let temp_dir = fs
         .create_temp_dir(
             "cargo-binstall",
