@@ -6,18 +6,20 @@ use std::{
 #[cfg(feature = "json")]
 use binstalk_types::errors::ResultExt;
 use binstalk_types::{
-    SecretString,
+    SecretString, downloader,
     errors::{Exn, Result},
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
+use httpdate::parse_http_date;
 use reqwest::{
     Method,
     header::{HeaderValue, InvalidHeaderValue},
 };
 use zeroize::Zeroizing;
 
-use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
+use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header, rate_limit_retry_after};
+use crate::download::resumable::resumable_stream;
 
 pub use reqwest::Body;
 
@@ -152,6 +154,24 @@ impl Response {
         self.inner
             .bytes_stream()
             .map(move |res| res.map_err(|err| err.raise_http(&method, &url)))
+    }
+
+    /// As the response of a [`Remote`](binstalk_types::downloader::Remote).
+    ///
+    /// Its body is continued with `Range` requests if it breaks partway, if
+    /// `repeat` has the client and url of the plain `GET` it is the response to.
+    pub(crate) fn into_remote(self, repeat: Option<(Client, Url)>) -> downloader::Response {
+        let headers = self.headers();
+        downloader::Response {
+            last_modified: headers
+                .get(header::LAST_MODIFIED)
+                .and_then(|value| parse_http_date(value.to_str().ok()?).ok()),
+            retry_after: rate_limit_retry_after(headers),
+            body: match repeat {
+                Some((client, url)) => Box::pin(resumable_stream(client, url, self)),
+                None => Box::pin(self.bytes_stream()),
+            },
+        }
     }
 
     pub fn status(&self) -> StatusCode {

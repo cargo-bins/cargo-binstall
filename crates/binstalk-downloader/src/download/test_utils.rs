@@ -59,7 +59,7 @@ pub(super) fn temp_dir_in(dir: &Path, keep: bool) -> Arc<dyn TempDir> {
     Arc::new(dir.unwrap())
 }
 
-pub(super) fn temp_dir() -> Arc<dyn TempDir> {
+pub(crate) fn temp_dir() -> Arc<dyn TempDir> {
     temp_dir_in(&env::temp_dir(), false)
 }
 

@@ -51,7 +51,7 @@ const RESUME_DELAY: Duration = Duration::from_millis(500);
 /// stops before the end.
 ///
 /// The stream ends after yielding its first error.
-pub(super) fn resumable_stream(
+pub(crate) fn resumable_stream(
     client: Client,
     url: Url,
     response: Response,

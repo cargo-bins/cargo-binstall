@@ -417,7 +417,7 @@ mod tests {
             files.stored_file(Path::new("l")).map(|file| file.path()),
             files.stored_file(Path::new("b")).map(|file| file.path())
         );
-        assert!(files.get_dir(Path::new("d")).is_some());
+        assert!(files.has_dir(Path::new("d")));
 
         let written: Vec<_> = fs::read_dir(temp_dir.path())
             .unwrap()

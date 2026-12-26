@@ -640,7 +640,21 @@ mod tests {
     /// `package_file`.
     struct Files<H, G>(H, G);
 
-    impl<H: Fn(&Path) -> bool, G: Fn(&Path) -> Option<PackageFile>> PackageFiles for Files<H, G> {
+    impl<H, G> fmt::Debug for Files<H, G> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Files").finish_non_exhaustive()
+        }
+    }
+
+    impl<H, G> PackageFiles for Files<H, G>
+    where
+        H: Fn(&Path) -> bool + Send + Sync,
+        G: Fn(&Path) -> Option<PackageFile> + Send + Sync,
+    {
+        fn dir_names(&self, _: &Path) -> Option<Vec<&OsStr>> {
+            None
+        }
+
         fn has_dir(&self, path: &Path) -> bool {
             (self.0)(path)
         }
