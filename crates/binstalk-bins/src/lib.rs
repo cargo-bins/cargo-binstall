@@ -17,12 +17,12 @@ pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use binstalk_types::{
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, OptionExt, Result, bail},
+    fs::NamedTempFile,
 };
 use compact_str::{CompactString, format_compact};
 use itertools::Itertools;
 use leon::Template;
 use normalize_path::NormalizePath;
-use tempfile::NamedTempFile;
 use thiserror::Error as ThisError;
 use tracing::debug;
 
@@ -399,7 +399,7 @@ impl BinFile {
     fn pre_install_bin(&self) -> Result<&Path> {
         #[cfg(unix)]
         self.source
-            .as_file()
+            .file
             .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
 
         Ok(self.source())
@@ -616,8 +616,11 @@ impl fmt::Display for OptionalLazyFormat<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use binstalk_types::errors::FrameExt;
+    use binstalk::fs::NativeFs;
+    use binstalk_types::{
+        errors::FrameExt,
+        fs::{Fs, TempPath},
+    };
 
     /// The [`Error`] kind `res` failed with, if any.
     fn kind<T>(res: &Result<T>) -> Option<&Error> {
@@ -628,13 +631,41 @@ mod tests {
     /// temporary file.
     fn source_file(path: &Path) -> Arc<NamedTempFile> {
         Arc::new(match std::fs::File::open(path) {
-            Ok(file) => {
-                let mut path = tempfile::TempPath::try_from_path(path).unwrap();
-                path.disable_cleanup(true);
-                NamedTempFile::from_parts(file, path)
-            }
-            Err(_) => NamedTempFile::new().unwrap(),
+            Ok(file) => NamedTempFile {
+                file,
+                path: Box::new(KeptPath(path.into())),
+            },
+            Err(_) => temp_file(),
         })
+    }
+
+    fn temp_file() -> NamedTempFile {
+        NativeFs::default()
+            .create_temp_file(&std::env::temp_dir())
+            .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct KeptPath(PathBuf);
+
+    impl TempPath for KeptPath {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn open(&self) -> std::io::Result<std::fs::File> {
+            unimplemented!()
+        }
+
+        fn keep(&mut self) {}
+
+        fn persist(self: Box<Self>, _: &Path) -> std::io::Result<()> {
+            unimplemented!()
+        }
+
+        fn persist_noclobber(self: Box<Self>, _: &Path) -> std::io::Result<()> {
+            unimplemented!()
+        }
     }
 
     /// Package files with dirs where `has_dir` says, and files from
@@ -976,7 +1007,7 @@ mod tests {
             use std::fs;
 
             for (no_symlinks, target) in [(true, "mycrate"), (false, "mycrate-v1.2.3")] {
-                let tmp = binstalk_types::TempDir::new().unwrap();
+                let tmp = tempfile::TempDir::new().unwrap();
                 let pkg = tmp.path().join("pkg");
                 let install = tmp.path().join("install");
                 fs::create_dir(&pkg).unwrap();
@@ -1181,8 +1212,8 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let install = Path::new("install");
-            let a = &Arc::new(NamedTempFile::new().unwrap());
-            let b = &Arc::new(NamedTempFile::new().unwrap());
+            let a = &Arc::new(temp_file());
+            let b = &Arc::new(temp_file());
             let bins = link_bins(vec![
                 package_bin(install, "ls", a, Some(LinkKind::Symlink)),
                 package_bin(install, "cp", a, Some(LinkKind::HardLink)),
@@ -1208,7 +1239,7 @@ mod tests {
         fn links_are_installed_as_links() {
             use std::{fs, os::unix::fs::MetadataExt};
 
-            let tmp = binstalk_types::TempDir::new().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
             let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
             fs::create_dir(&pkg).unwrap();
             fs::create_dir(&install).unwrap();

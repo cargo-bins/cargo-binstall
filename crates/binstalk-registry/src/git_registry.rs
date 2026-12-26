@@ -12,9 +12,8 @@ use std::{
 
 use binstalk_downloader::remote::{Client, GitCancellationToken, GitRepository, parse_url};
 use binstalk_types::{
-    TempDir,
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
-    fs::{FileLock, Fs, Lock},
+    fs::{FileLock, Fs, Lock, TempDir},
     redact_url,
 };
 use compact_str::{CompactString, ToCompactString};
@@ -40,7 +39,7 @@ enum IndexDir {
     Local,
     /// A fresh clone in a temporary directory, removed on drop, which can
     /// happen in async code.
-    Temp(#[allow(dead_code)] TempDir),
+    Temp(#[allow(dead_code)] Arc<dyn TempDir>),
     /// A clone in cargo's `$CARGO_HOME/registry/index/`, shared with cargo.
     /// It must only be used while holding [`lock_package_cache`].
     Cargo { cargo_home: PathBuf },
@@ -567,6 +566,7 @@ mod tests {
         remote::{ClientBuilder, HttpErrorExt, StatusCode},
         test_server::{TestServer, empty_response},
     };
+    use tempfile::TempDir;
 
     use binstalk::fs::NativeFs;
 

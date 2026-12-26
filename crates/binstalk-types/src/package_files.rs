@@ -2,7 +2,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use tempfile::NamedTempFile;
+use crate::fs::NamedTempFile;
 
 /// How a file in a package is a link to another.
 ///

@@ -238,7 +238,7 @@ mod tests {
 
     use crate::download::{
         ExtractDir, PkgFmt, UnpackLimit, UnpackLimitExceeded,
-        test_utils::{chunked, compress, extract},
+        test_utils::{chunked, compress, extract, temp_dir},
     };
 
     /// Pax records: keys and values.
@@ -596,8 +596,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sparse_bomb_is_stopped() {
         let tar = sparse_tar();
-        let tmp = binstalk_types::TempDir::new().unwrap();
-        let dir = ExtractDir::new(tmp.path(), UnpackLimit::new(1 << 20));
+        let dir = ExtractDir::new(temp_dir(), UnpackLimit::new(1 << 20));
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(10),

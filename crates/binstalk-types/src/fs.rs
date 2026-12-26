@@ -1,17 +1,15 @@
 //! The file system, implemented by `binstalk::fs`.
 
 use std::{
-    error,
-    ffi::OsStr,
-    fmt,
+    error, fmt,
     fs::{File, Metadata, ReadDir},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub use fs_lock::FileLock;
 
-use crate::TempDir;
 #[cfg(feature = "exn")]
 use crate::errors::{Result, ResultExt};
 
@@ -59,12 +57,8 @@ pub trait Fs: fmt::Debug + Send + Sync {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
-    /// Create a directory in `dir` whose name starts with `prefix`.
-    fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir>;
-
-    /// Create a directory to clone a git repository to, removed when dropped. Where is up to
-    /// the file system.
-    fn create_temp_git_dir(&self) -> io::Result<TempDir>;
+    /// Create a directory to clone a git repository to. Where is up to the file system.
+    fn create_temp_git_dir(&self) -> io::Result<Arc<dyn TempDir>>;
 
     /// Create a file in `dir`, which only the user can read and write.
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
@@ -135,23 +129,59 @@ fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// A file made by [`Fs::create_temp_file`], removed when dropped.
-#[derive(Debug)]
+/// A temporary directory, which can only create what is in it, such as what is extracted
+/// of a package.
+///
+/// It is removed once it and everything created by it is dropped, unless the
+/// implementation keeps it. It can be dropped in async code, although removing it blocks.
+pub trait TempDir: fmt::Debug + Send + Sync {
+    fn path(&self) -> &Path;
+
+    /// Create a directory in it whose name starts with `prefix`, which is an error of the
+    /// kind [`io::ErrorKind::InvalidInput`] if it is no file name.
+    fn create_temp_dir(&self, prefix: &str) -> io::Result<Arc<dyn TempDir>>;
+
+    /// Create a file in it, as [`Fs::create_temp_file`] does.
+    fn create_temp_file(&self) -> io::Result<NamedTempFile>;
+}
+
+/// A file made by [`Fs::create_temp_file`] or [`TempDir`], removed when dropped.
 pub struct NamedTempFile {
     // Dropped first: Windows can't remove an open file.
     pub file: File,
     pub path: Box<dyn TempPath>,
 }
 
+/// Only the path: packages are logged with all of their files.
+impl fmt::Debug for NamedTempFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NamedTempFile").field(&self.path()).finish()
+    }
+}
+
 impl NamedTempFile {
     pub fn path(&self) -> &Path {
         self.path.path()
+    }
+
+    /// Open it again, only to read it.
+    ///
+    /// A program can't be run while it is open for writing (`ETXTBSY`), also under the
+    /// name of another hard link.
+    pub fn reopen_to_read(self) -> io::Result<Self> {
+        let Self { file, path } = self;
+        drop(file);
+        let file = path.open()?;
+        Ok(Self { file, path })
     }
 }
 
 /// The path of a [`NamedTempFile`], which is removed when this is dropped.
 pub trait TempPath: fmt::Debug + Send + Sync {
     fn path(&self) -> &Path;
+
+    /// Open the file again, only to read it.
+    fn open(&self) -> io::Result<File>;
 
     /// Leave the file there when dropped.
     fn keep(&mut self);

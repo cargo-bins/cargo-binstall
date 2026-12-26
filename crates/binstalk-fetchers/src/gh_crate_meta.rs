@@ -1,9 +1,4 @@
-use std::{
-    borrow::Cow,
-    fmt, iter,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
 use binstalk_bins::BinFile;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
@@ -22,8 +17,8 @@ use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::{
-    Data, Extracted, Fetched, Found, InvalidPkgFmtError, RepoInfo, SignaturePolicy,
-    SignatureVerifier, TargetDataErased, bin_files::bin_files, common::*, fetch_context::PackageId,
+    Data, Fetched, Found, InvalidPkgFmtError, RepoInfo, SignaturePolicy, SignatureVerifier,
+    TargetDataErased, bin_files::bin_files, common::*, fetch_context::PackageId,
 };
 
 pub const FETCHER_GH_CRATE_META: &str = "GhCrateMeta";
@@ -694,7 +689,6 @@ impl GhCrateMetaFound {
     async fn download_and_extract(
         &self,
         response: Option<Box<GetResponse>>,
-        dst: PathBuf,
     ) -> Result<ExtractedFiles> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
@@ -794,7 +788,6 @@ impl GhCrateMetaFound {
 
         debug!(
             url = %redact_url(resolved.url.as_str()),
-            dst=%dst.display(),
             fmt=?resolved.pkg_fmt,
             "Downloading package",
         );
@@ -812,8 +805,12 @@ impl GhCrateMetaFound {
         }
         .and_extract(
             resolved.pkg_fmt,
-            ExtractDir::new(&dst, fetcher.client.unpack_limit())
-                .keep(fetcher.data.context.keep_extracted),
+            fetcher.data.context.extract_dir(
+                &**fetcher,
+                &fetcher.data.name,
+                &fetcher.target_data.target,
+                fetcher.client.unpack_limit(),
+            )?,
         )
         .await?
         .into_extracted_files();
@@ -847,42 +844,28 @@ impl GhCrateMetaFound {
 }
 
 impl GhCrateMetaFound {
-    /// Fetch and extract it next to `dst`, unless it was for another crate,
-    /// with `response` if any.
-    async fn extract(
-        &self,
-        response: Option<Box<GetResponse>>,
-        dst: &Path,
-    ) -> Result<Arc<Extracted>> {
+    /// Fetch and extract it, unless it was for another crate, with `response`
+    /// if any.
+    async fn extract(&self, response: Option<Box<GetResponse>>) -> Result<Arc<ExtractedFiles>> {
         let id = self.package_id()?;
-        let context = Arc::clone(&self.fetcher.data.context);
-        context
+        self.fetcher
+            .data
+            .context
             .package(&id)
-            .get_or_try_init(|| {
-                Extracted::extract_to(&context, dst, move |dir| {
-                    self.download_and_extract(response, dir)
-                })
-                .map_ok(Arc::new)
-            })
+            .get_or_try_init(|| self.download_and_extract(response).map_ok(Arc::new))
             .await
             .cloned()
     }
 }
 
 impl GhCrateMetaFound {
-    fn fetch_and_extract<'a>(
-        &'a self,
+    fn fetch_and_extract(
+        &self,
         response: Option<Box<GetResponse>>,
-        dst: &'a Path,
-    ) -> impl Future<Output = Result<Vec<Fetched>>> + 'a {
+    ) -> impl Future<Output = Result<Vec<Fetched>>> {
         let (bin, meta) = (self.resolved.bin.clone(), self.target_meta());
-        self.extract(response, dst).map_ok(|extracted| {
-            vec![Fetched {
-                bin,
-                meta,
-                extracted,
-            }]
-        })
+        self.extract(response)
+            .map_ok(|files| vec![Fetched { bin, meta, files }])
     }
 
     fn bin_files(
@@ -906,13 +889,12 @@ impl GhCrateMetaFound {
 impl Found for GhCrateMetaFound {
     fn fetch_bins<'a>(
         &'a mut self,
-        dst: &'a Path,
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
         let response = self.resolved.response.take();
         let this = &*self;
-        this.fetch_and_extract(response, dst)
+        this.fetch_and_extract(response)
             .map(move |packages| this.bin_files(packages?, install_path, no_symlinks))
             .boxed()
     }
@@ -998,24 +980,14 @@ impl PerBinFound {
 }
 
 impl PerBinFound {
-    /// Each package is extracted next to `dst-BIN`, see
-    /// [`Extracted::extract_to`], with its response in `responses`.
+    /// Fetch and extract each package, with its response in `responses`.
     async fn fetch_and_extract(
         &self,
         responses: Vec<Option<Box<GetResponse>>>,
-        dst: &Path,
     ) -> Result<Vec<Fetched>> {
         let mut packages = Vec::with_capacity(self.0.len());
         for (found, response) in self.0.iter().zip(responses) {
-            let bin = found
-                .resolved
-                .bin
-                .as_deref()
-                .expect("PerBinFound is only made of packages of a binary");
-            let mut path = dst.as_os_str().to_owned();
-            path.push("-");
-            path.push(bin);
-            packages.extend(found.fetch_and_extract(response, Path::new(&path)).await?);
+            packages.extend(found.fetch_and_extract(response).await?);
         }
         Ok(packages)
     }
@@ -1024,7 +996,6 @@ impl PerBinFound {
 impl Found for PerBinFound {
     fn fetch_bins<'a>(
         &'a mut self,
-        dst: &'a Path,
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
@@ -1032,7 +1003,7 @@ impl Found for PerBinFound {
             .map(|found| found.resolved.response.take())
             .collect();
         let this = &*self;
-        this.fetch_and_extract(responses, dst)
+        this.fetch_and_extract(responses)
             .map(move |packages| this.first().bin_files(packages?, install_path, no_symlinks))
             .boxed()
     }
@@ -1816,14 +1787,10 @@ mod test {
             .await
             .unwrap()
             .unwrap();
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let errors = [
             // The signature is missing.
-            found
-                .fetch_bins(&dir.path().join("a"), dir.path(), false)
-                .await
-                .err()
-                .unwrap(),
+            found.fetch_bins(dir.path(), false).await.err().unwrap(),
             // An invalid template, and one without a known `pkg-fmt`.
             find("{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
             find("a.tgz?{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),

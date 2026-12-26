@@ -1,8 +1,9 @@
 //! Helpers the tests of the single binary and archive readers share.
 
-use std::{fs, io::Write, path::Path};
+use std::{env, fs, io::Write, path::Path, sync::Arc};
 
-use binstalk_types::errors::Result;
+use binstalk::fs::NativeFs;
+use binstalk_types::{errors::Result, fs::TempDir};
 use bytes::Bytes;
 use futures_util::{Stream, stream};
 
@@ -50,6 +51,16 @@ pub(super) fn chunked(data: Vec<u8>) -> impl Stream<Item = Result<Bytes>> + Send
         .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
         .collect();
     stream::iter(chunks)
+}
+
+/// A directory in `dir`, not removed if `keep`.
+pub(super) fn temp_dir_in(dir: &Path, keep: bool) -> Arc<dyn TempDir> {
+    let dir = NativeFs::default().create_temp_dir("test", dir, keep);
+    Arc::new(dir.unwrap())
+}
+
+pub(super) fn temp_dir() -> Arc<dyn TempDir> {
+    temp_dir_in(&env::temp_dir(), false)
 }
 
 /// Room in the budget for the tree of what is extracted.
