@@ -278,7 +278,8 @@ impl ExtractFs for ExtractDir {
                 io::Result::Ok(Some(NamedTempFile::from_parts(File::open(&path)?, path)))
             });
             // If the runtime was shut down in the meantime, the timeouts of the
-            // download would panic when polled. This ends the task before that.
+            // download would panic when polled. This ends the task before that,
+            // also if writing failed: the rest of the download may still be read.
             yield_now().await;
             filled = 0;
             if let Some(file) = done? {
