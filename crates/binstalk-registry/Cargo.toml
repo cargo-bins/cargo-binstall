@@ -16,7 +16,7 @@ base16 = "0.2.1"
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
     "json",
 ] }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 cargo-toml-workspace = { version = "7.0.13", path = "../cargo-toml-workspace" }
 compact_str = { version = "0.10.0", features = ["serde"] }
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }

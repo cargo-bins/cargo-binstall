@@ -7,8 +7,9 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::{Client, GitCancellationToken, GitRepository, parse_url};
+use binstalk_downloader::remote::Client;
 use binstalk_types::{
+    downloader::{CancelGitOnDrop, FETCHED_HEAD, Git, GitRepository, Remote as _, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
@@ -45,25 +46,24 @@ enum IndexDir {
 #[derive(Debug)]
 struct GitIndex {
     dir: IndexDir,
-    repo: GitRepository,
+    repo: Box<dyn GitRepository>,
     config: RegistryConfig,
 }
 
 /// Where a git index is fetched from, and how.
 struct Remote {
     url: Url,
-    client: Client,
-    cancellation_token: GitCancellationToken,
+    git: Arc<dyn Git>,
     fs: Arc<dyn Fs>,
 }
 
 impl Remote {
-    /// See [`Client::git_fetch_head`].
+    /// See [`Git::fetch_head`].
     ///
     /// WARNING: This is a blocking operation.
-    fn fetch_head(&self, path: &Path, init: bool) -> Result<(GitRepository, bool)> {
-        self.client
-            .git_fetch_head(&self.url, path, init, self.cancellation_token.clone())
+    fn fetch_head(&self, path: &Path, init: bool) -> Result<(Box<dyn GitRepository>, bool)> {
+        self.git
+            .fetch_head(&self.url, path, init)
             .or_raise_simple_msg("Failed to fetch git repository")
     }
 }
@@ -106,11 +106,11 @@ impl GitIndex {
     }
 
     /// WARNING: This is a blocking operation.
-    fn with_repo(remote: &Remote, dir: IndexDir, repo: GitRepository) -> Result<Self> {
+    fn with_repo(remote: &Remote, dir: IndexDir, repo: Box<dyn GitRepository>) -> Result<Self> {
         let config: RegistryConfig = {
             let _lock = dir.lock()?;
             let config = repo
-                .read(dir.reference(), "config.json")
+                .read(dir.reference(), Path::new("config.json"))
                 .or_raise_simple_msg("Failed to read git index")?
                 .ok_or_raise_msg(format_args!(
                     "config.json not found in repository `{}`",
@@ -139,7 +139,7 @@ impl IndexDir {
     fn reference(&self) -> &'static str {
         match self {
             Self::Local => "HEAD",
-            Self::Temp(_) | Self::Cargo { .. } => GitRepository::FETCHED_HEAD,
+            Self::Temp(_) | Self::Cargo { .. } => FETCHED_HEAD,
         }
     }
 }
@@ -148,7 +148,7 @@ impl IndexDir {
 /// machine, so there is nothing to clone or cache.
 ///
 /// WARNING: This is a blocking operation.
-fn open_local(remote: &Remote) -> Option<GitRepository> {
+fn open_local(remote: &Remote) -> Option<Box<dyn GitRepository>> {
     let url = &remote.url;
     if url.scheme() != "file" {
         return None;
@@ -156,8 +156,8 @@ fn open_local(remote: &Remote) -> Option<GitRepository> {
     let path = url.to_file_path().ok()?;
 
     remote
-        .client
-        .git_open(&path)
+        .git
+        .open(&path)
         .inspect_err(|err| {
             debug!(
                 "Cannot read git index {url} in place from {}: {}, cloning it instead",
@@ -169,7 +169,7 @@ fn open_local(remote: &Remote) -> Option<GitRepository> {
 }
 
 /// WARNING: This is a blocking operation.
-fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
+fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, Box<dyn GitRepository>)> {
     let tempdir = remote.fs.create_temp_git_dir()?;
     let (repo, _) = remote.fetch_head(tempdir.path(), true)?;
 
@@ -188,7 +188,10 @@ fn clone_to_tempdir(remote: &Remote) -> Result<(IndexDir, GitRepository)> {
 /// Returns `Ok(None)` if `url` cannot be mapped to cargo's directory name.
 ///
 /// WARNING: This is a blocking operation.
-fn open_cargo_clone(remote: &Remote, cargo_home: &dyn WriteDir) -> Result<Option<GitRepository>> {
+fn open_cargo_clone(
+    remote: &Remote,
+    cargo_home: &dyn WriteDir,
+) -> Result<Option<Box<dyn GitRepository>>> {
     let url = redact_url(&remote.url);
     let Some(name) = cargo_index_dir_name(remote.url.clone()) else {
         debug!("Cannot share cargo's clone of git index {url}: not a URL cargo accepts");
@@ -250,7 +253,7 @@ fn open_cargo_clone(remote: &Remote, cargo_home: &dyn WriteDir) -> Result<Option
     remove_dir_if_exists(cargo_home, &shallow)?;
     cargo_home.rename(&new, &shallow)?;
 
-    remote.client.git_open(&shallow).map(Some)
+    remote.git.open(&shallow).map(Some)
 }
 
 fn remove_dir_if_exists(dir: &dyn WriteDir, path: &Path) -> io::Result<()> {
@@ -263,10 +266,10 @@ fn remove_dir_if_exists(dir: &dyn WriteDir, path: &Path) -> io::Result<()> {
 /// Fetch into an existing clone, keeping it shallow or full like cargo does.
 ///
 /// WARNING: This is a blocking operation.
-fn fetch_existing(remote: &Remote, path: &Path) -> Result<GitRepository> {
+fn fetch_existing(remote: &Remote, path: &Path) -> Result<Box<dyn GitRepository>> {
     let (repo, fetched) = remote.fetch_head(path, false)?;
     if fetched {
-        maybe_gc(&repo);
+        maybe_gc(&*repo);
     }
 
     Ok(repo)
@@ -275,7 +278,7 @@ fn fetch_existing(remote: &Remote, path: &Path) -> Result<GitRepository> {
 /// Run `git gc --auto` after a fetch, as cargo does, so that packs do not
 /// pile up. If git is not installed this does nothing, and
 /// [`has_too_much_garbage`] bounds the size of shallow clones instead.
-fn maybe_gc(repo: &GitRepository) {
+fn maybe_gc(repo: &dyn GitRepository) {
     let git_dir = repo.git_dir();
     match Command::new("git")
         .args(["gc", "--auto", "--quiet"])
@@ -453,7 +456,7 @@ impl GitRegistry {
 
     /// WARNING: This is a blocking operation.
     fn find_crate_matched_ver(
-        repo: &GitRepository,
+        repo: &dyn GitRepository,
         reference: &str,
         crate_name: &str,
         (c1, c2): &(CompactString, Option<CompactString>),
@@ -500,17 +503,17 @@ impl GitRegistry {
         let crate_name = name.to_compact_string();
         let version_req = version_req.clone();
         let this = self.clone();
-        let git_client = client.clone();
 
-        let cancellation_token = GitCancellationToken::default();
+        let git = client
+            .git()
+            .ok_or_raise_simple_msg("Built without support for git registries")?;
         // Cancel git operation if the future is cancelled (dropped).
-        let cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+        let _cancel_on_drop = CancelGitOnDrop(git.clone());
 
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
             let remote = Remote {
                 url: this.0.url.clone(),
-                client: git_client,
-                cancellation_token,
+                git,
                 fs,
             };
             let GitIndex { dir, repo, config } = this
@@ -520,7 +523,7 @@ impl GitRegistry {
             let _lock = dir.lock()?;
 
             let matched_version = Self::find_crate_matched_ver(
-                repo,
+                &**repo,
                 dir.reference(),
                 &crate_name,
                 &crate_prefix,
@@ -538,9 +541,6 @@ impl GitRegistry {
             Ok::<_, Exn>((matched_version, url, config.auth_required))
         })
         .await??;
-
-        // Git operation done, disarm it
-        cancel_on_drop.disarm();
 
         let auth = if auth_required {
             let Some(auth) = auth else {
@@ -586,8 +586,7 @@ mod tests {
     fn local_remote(url: Url) -> Remote {
         Remote {
             url,
-            client: client(|builder| builder),
-            cancellation_token: GitCancellationToken::default(),
+            git: client(|builder| builder).git().unwrap(),
             fs: Arc::new(NativeFs::default()),
         }
     }
@@ -704,7 +703,7 @@ mod tests {
             let _lock = index.dir.lock().unwrap();
             index
                 .repo
-                .read(GitRepository::FETCHED_HEAD, "fo/o/foo")
+                .read(FETCHED_HEAD, Path::new("fo/o/foo"))
                 .unwrap()
         })
         .await
@@ -897,7 +896,10 @@ mod tests {
                     .unwrap();
                 assert!(matches!(index.dir, IndexDir::Local));
                 assert_eq!(index.config.dl, "https://example.com");
-                index.repo.read(index.dir.reference(), "fo/o/foo").unwrap()
+                index
+                    .repo
+                    .read(index.dir.reference(), Path::new("fo/o/foo"))
+                    .unwrap()
             })
         };
 

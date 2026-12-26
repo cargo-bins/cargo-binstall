@@ -6,7 +6,7 @@ use binstalk_types::{
     PackageFiles,
     cargo_toml_binstall::PkgFmt,
     downloader::{
-        self, ArchiveVisitor, BoxFuture, Bytes, DataVerifier, Downloader, ErrorKind, Remote,
+        self, ArchiveVisitor, BoxFuture, Bytes, DataVerifier, Downloader, ErrorKind, Git, Remote,
         Response,
     },
     errors::{Error, FrameExt, Result},
@@ -147,6 +147,13 @@ impl Remote for Client {
             self.head_or_fallback_to_get(url, true, get_after_not_found)
                 .map_ok(|response| response.url().clone()),
         )
+    }
+
+    fn git(&self) -> Option<Arc<dyn Git>> {
+        #[cfg(feature = "git")]
+        return Some(Arc::new(super::git::ClientGit::new(self.0.clone())));
+        #[cfg(not(feature = "git"))]
+        None
     }
 }
 
