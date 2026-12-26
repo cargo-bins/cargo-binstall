@@ -317,6 +317,15 @@ pub fn install_crates(
         None => resolved_registry,
     };
 
+    let fetch_context = FetchContext::new(Arc::new(temp_dir));
+    #[cfg(feature = "sigstore-signing")]
+    let fetch_context = match sigstore_cache_dir() {
+        Some(dir) => {
+            fetch_context.with_sigstore_cache(Arc::new(fs.clone()), Arc::new(fs.write_dir(dir)))
+        }
+        None => fetch_context,
+    };
+
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
         fs: Arc::new(fs),
@@ -391,7 +400,7 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Arc::new(FetchContext::new(Arc::new(temp_dir))),
+        fetch_context: Arc::new(fetch_context),
     });
 
     // Destruct args before any async function to reduce size of the future
@@ -684,6 +693,13 @@ fn temp_dir_parent(cargo_root: &Path, dry_run: bool) -> Cow<'_, Path> {
     } else {
         Cow::Borrowed(cargo_root)
     }
+}
+
+/// Where the trusted roots of Sigstore are cached, unless the user has no home directory.
+#[cfg(feature = "sigstore-signing")]
+fn sigstore_cache_dir() -> Option<PathBuf> {
+    let dirs = directories::ProjectDirs::from("", "", "cargo-binstall")?;
+    Some(dirs.cache_dir().join("sigstore-tuf"))
 }
 
 fn open_manifests(manifests_dir: Option<&NativeWriteDir>) -> Result<Option<Manifests>> {

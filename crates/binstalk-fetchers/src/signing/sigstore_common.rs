@@ -2,15 +2,14 @@
 //! artifact attestations have in common.
 //!
 //! [Sigstore]: https://www.sigstore.dev/
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
 use std::{
     env,
     error::Error,
-    fs,
-    io::Read,
+    io::{self, Read, Write},
     iter::successors,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,11 +17,11 @@ use aws_lc_rs::digest;
 use binstalk_downloader::remote::{self, StatusCode, Url};
 use binstalk_types::{
     errors::{Exn, FrameExt, bail},
+    fs::{Fs, WriteDir},
     message,
 };
-use directories::ProjectDirs;
 use futures_util::TryFutureExt;
-use sigstore_tuf::{FileStore, Repository, StoreRepository, Updater, transport::FetchFuture};
+use sigstore_tuf::{MetadataStore, Repository, StoreRepository, Updater, transport::FetchFuture};
 use sigstore_verify::{
     VerificationPolicy, VerificationResult,
     trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET, TrustedRoot},
@@ -39,26 +38,105 @@ pub(super) const SLSA_PROVENANCE: &str = "https://slsa.dev/provenance/v1";
 /// no overall timeout, and a slow mirror must not hang the install.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The trusted root `bundle` is verified against, loaded once per process
-/// with the client of its first caller.
-pub(super) fn trusted_root(
-    bundle: &Bundle,
-    client: &remote::Client,
-) -> impl Future<Output = Result<&'static TrustedRoot, String>> {
-    static PUBLIC_GOOD: OnceCell<TrustedRoot> = OnceCell::const_new();
-    static GITHUB: OnceCell<TrustedRoot> = OnceCell::const_new();
-
-    let instance = instance(bundle);
-    let cell = match instance {
-        SigstoreInstance::GitHub => &GITHUB,
-        _ => &PUBLIC_GOOD,
-    };
-    cell.get_or_try_init(move || load(instance, client))
-        .map_err(move |err| format!("{instance:?} instance: {err}"))
+/// The trusted roots of Sigstore, each loaded once, with the client of its first caller.
+#[derive(Default)]
+pub(crate) struct TrustedRoots {
+    /// Without one, they are updated on every run.
+    cache: Option<TufCache>,
+    public_good: OnceCell<Arc<TrustedRoot>>,
+    github: OnceCell<Arc<TrustedRoot>>,
 }
 
-/// The instance's trusted root, kept up to date with [TUF] in the cache
-/// directory of Binstall:
+impl TrustedRoots {
+    /// Kept up to date in `dir`.
+    pub(crate) fn cached_in(fs: Arc<dyn Fs>, dir: Arc<dyn WriteDir>) -> Self {
+        Self {
+            cache: Some(TufCache {
+                path: dir.path().to_owned(),
+                fs,
+                dir,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// The one `bundle` is verified against.
+    pub(super) async fn get(
+        &self,
+        bundle: &Bundle,
+        client: &remote::Client,
+    ) -> Result<Arc<TrustedRoot>, String> {
+        let instance = instance(bundle);
+        let cell = match instance {
+            SigstoreInstance::GitHub => &self.github,
+            _ => &self.public_good,
+        };
+        cell.get_or_try_init(|| load(instance, client, self.cache.as_ref()).map_ok(Arc::new))
+            .await
+            .cloned()
+            .map_err(|err| format!("{instance:?} instance: {err}"))
+    }
+}
+
+/// A cache of TUF metadata, Binstall's, by the names it has in a TUF repository.
+#[derive(Clone)]
+struct TufCache {
+    fs: Arc<dyn Fs>,
+    dir: Arc<dyn WriteDir>,
+    /// In `dir`, or itself.
+    path: PathBuf,
+}
+
+impl TufCache {
+    /// The one of the instance, if it can be created.
+    fn of_instance(&self, instance: SigstoreInstance) -> Option<Self> {
+        let path = self.path.join(match instance {
+            SigstoreInstance::GitHub => "github",
+            _ => "public-good",
+        });
+        self.dir
+            .create_dir_all(&path)
+            .inspect_err(|err| debug!("Cannot create {}: {err}", path.display()))
+            .ok()?;
+        Some(Self {
+            path,
+            ..self.clone()
+        })
+    }
+}
+
+impl MetadataStore for TufCache {
+    fn load(&self, name: &str) -> sigstore_tuf::Result<Option<Vec<u8>>> {
+        let path = self.path.join(name);
+        match self.fs.read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(sigstore_tuf::Error::io(
+                format!("reading {}", path.display()),
+                err,
+            )),
+        }
+    }
+
+    /// Other processes only ever see the whole file.
+    fn store(&self, name: &str, bytes: &[u8]) -> sigstore_tuf::Result<()> {
+        let path = self.path.join(name);
+        // The root is stored on every run, though it rarely changes.
+        if self.fs.read(&path).is_ok_and(|stored| stored == bytes) {
+            return Ok(());
+        }
+        let store = || {
+            // `name` can have a directory too.
+            self.dir.create_dir_all(path.parent().unwrap_or(&path))?;
+            let mut file = self.dir.create_temp_file()?;
+            file.file.write_all(bytes)?;
+            file.path.persist(&path)
+        };
+        store().map_err(|err| sigstore_tuf::Error::io(format!("writing {}", path.display()), err))
+    }
+}
+
+/// The instance's trusted root, kept up to date with [TUF] in `cache`:
 ///
 /// 1. from the cache, if its metadata hasn't expired, without any request;
 /// 2. else from the cache of cosign or `gh attestation`, if theirs hasn't
@@ -73,27 +151,31 @@ pub(super) fn trusted_root(
 async fn load(
     instance: SigstoreInstance,
     client: &remote::Client,
+    cache: Option<&TufCache>,
 ) -> Result<TrustedRoot, sigstore_verify::trust_root::Error> {
-    let dir = cache_dir(instance);
-    if let Some(dir) = &dir {
-        let cached = Box::new(StoreRepository::new(FileStore::new(dir)));
-        match update(instance, cached, Some(dir)).await {
+    let cache = cache.and_then(|cache| cache.of_instance(instance));
+    if let Some(cache) = &cache {
+        let cached = Box::new(StoreRepository::new(cache.clone()));
+        match update(instance, cached, Some(cache)).await {
             Ok(root) => return Ok(root),
             Err(err) => debug!("No up-to-date cached {instance:?} trusted root: {err}"),
         }
-        for cache in sigstore_go_caches(instance) {
-            let repository = Box::new(SigstoreGoCache(cache.clone()));
-            match update(instance, repository, Some(dir)).await {
+        for dir in sigstore_go_caches(&*cache.fs, instance) {
+            let repository = Box::new(SigstoreGoCache {
+                fs: cache.fs.clone(),
+                dir: dir.clone(),
+            });
+            match update(instance, repository, Some(cache)).await {
                 Ok(root) => {
                     debug!(
                         "Using the trusted root in the TUF cache in {}",
-                        cache.display()
+                        dir.display()
                     );
                     return Ok(root);
                 }
                 Err(err) => debug!(
                     "No up-to-date trusted root in the TUF cache in {}: {err}",
-                    cache.display()
+                    dir.display()
                 ),
             }
         }
@@ -102,7 +184,7 @@ async fn load(
         client: client.clone(),
         url: Url::parse(instance.tuf_url()).expect("a valid url"),
     });
-    let update = update(instance, repository, dir.as_deref());
+    let update = update(instance, repository, cache.as_ref());
     let err = match timeout(UPDATE_TIMEOUT, update).await {
         Ok(Ok(root)) => return Ok(root),
         Ok(Err(err)) => err,
@@ -114,26 +196,9 @@ async fn load(
     TrustedRoot::from_embedded(instance)
 }
 
-/// The cache of the instance's TUF metadata, if it can be created: without
-/// one, the trusted root is updated on every run.
-fn cache_dir(instance: SigstoreInstance) -> Option<PathBuf> {
-    let name = match instance {
-        SigstoreInstance::GitHub => "github",
-        _ => "public-good",
-    };
-    let dir = ProjectDirs::from("", "", "cargo-binstall")?
-        .cache_dir()
-        .join("sigstore-tuf")
-        .join(name);
-    std::fs::create_dir_all(&dir)
-        .inspect_err(|err| debug!("Cannot create {}: {err}", dir.display()))
-        .ok()?;
-    Some(dir)
-}
-
 /// The TUF caches of the instance that cosign and `gh attestation` keep,
 /// with sigstore-go: cosign only uses the public-good instance.
-fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
+fn sigstore_go_caches(fs: &dyn Fs, instance: SigstoreInstance) -> Vec<PathBuf> {
     let mirror = match instance {
         SigstoreInstance::GitHub => "tuf-repo.github.com",
         SigstoreInstance::PublicGood => "tuf-repo-cdn.sigstore.dev",
@@ -163,7 +228,7 @@ fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .map(|dir| dir.join(mirror))
-        .filter(|dir| dir.join("timestamp.json").is_file())
+        .filter(|dir| fs.is_file(&dir.join("timestamp.json")))
         .collect()
 }
 
@@ -174,12 +239,12 @@ fn sigstore_go_caches(instance: SigstoreInstance) -> Vec<PathBuf> {
 async fn update(
     instance: SigstoreInstance,
     from: Box<dyn Repository>,
-    cache: Option<&Path>,
+    cache: Option<&TufCache>,
 ) -> Result<TrustedRoot, String> {
     let now = jiff::Timestamp::now();
     let mut updater = Updater::new(from, instance.tuf_root()).map_err(|err| error_chain(&err))?;
     if let Some(cache) = cache {
-        updater = updater.with_store(FileStore::new(cache));
+        updater = updater.with_store(cache.clone());
     }
     updater
         .refresh(now)
@@ -246,13 +311,17 @@ impl Repository for HttpRepository {
 ///
 /// Delegated roles and target paths with a `/` aren't found, as sigstore-go
 /// escapes them: only `trusted_root.json` is needed here.
-struct SigstoreGoCache(PathBuf);
+struct SigstoreGoCache {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+}
 
 /// The file `name` in `dir`, if it's a regular file of at most `max_length`
 /// bytes and, with `root_version`, a TUF root of that version. It's checked
 /// and read on the blocking thread pool: opening a FIFO would block.
 async fn read(
-    dir: PathBuf,
+    fs: Arc<dyn Fs>,
+    dir: &Path,
     name: &str,
     max_length: u64,
     root_version: Option<u64>,
@@ -262,11 +331,11 @@ async fn read(
     }
     let path = dir.join(name);
     let bytes = spawn_blocking(move || {
-        if !fs::metadata(&path).ok()?.is_file() {
+        if !fs.is_file(&path) {
             return None;
         }
         let mut bytes = Vec::new();
-        fs::File::open(&path)
+        fs.open(&path)
             .ok()?
             .take(max_length + 1)
             .read_to_end(&mut bytes)
@@ -289,7 +358,13 @@ impl Repository for SigstoreGoCache {
             Some((version, role)) if version.parse::<u64>().is_ok() => (role, None),
             _ => (name, None),
         };
-        Box::pin(read(self.0.clone(), name, max_length, root_version))
+        Box::pin(read(
+            self.fs.clone(),
+            &self.dir,
+            name,
+            max_length,
+            root_version,
+        ))
     }
 
     fn fetch_target<'a>(&'a self, path: &'a str, max_length: u64) -> FetchFuture<'a> {
@@ -298,7 +373,8 @@ impl Repository for SigstoreGoCache {
             .split_once('.')
             .filter(|(hash, _)| hash.len() >= 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .map_or(path, |(_, name)| name);
-        Box::pin(read(self.0.join("targets"), name, max_length, None))
+        let dir = self.dir.join("targets");
+        Box::pin(async move { read(self.fs.clone(), &dir, name, max_length, None).await })
     }
 }
 
@@ -326,7 +402,7 @@ pub(super) fn instance(bundle: &Bundle) -> SigstoreInstance {
 }
 
 /// Verify `bundle` over `digest` with `policy` against `root`, from
-/// [`trusted_root`], returning the Sigstore instance it was made with.
+/// [`TrustedRoots`], returning the Sigstore instance it was made with.
 pub(super) fn verify_bundle(
     bundle: &Bundle,
     digest: &Sha256Hash,
@@ -358,8 +434,12 @@ pub(super) fn sha256(digest: digest::Digest) -> Sha256Hash {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        fs,
+        num::{NonZeroU16, NonZeroU64},
+    };
 
+    use binstalk::fs::NativeFs;
     use binstalk_downloader::test_server::{TestServer, empty_response};
 
     use super::*;
@@ -372,6 +452,22 @@ mod tests {
             fs::write(path, content).unwrap();
         }
         dir
+    }
+
+    fn go_cache(dir: &Path) -> SigstoreGoCache {
+        SigstoreGoCache {
+            fs: Arc::new(NativeFs::default()),
+            dir: dir.into(),
+        }
+    }
+
+    fn tuf_cache(dir: &Path) -> TufCache {
+        let fs = NativeFs::default();
+        TufCache {
+            dir: Arc::new(fs.write_dir(dir)),
+            fs: Arc::new(fs),
+            path: dir.into(),
+        }
     }
 
     async fn fetch(cache: &SigstoreGoCache, name: &str) -> Option<Vec<u8>> {
@@ -430,7 +526,7 @@ mod tests {
             ("snapshot.json", b"s"),
             ("targets/trusted_root.json", b"r"),
         ]);
-        let cache = SigstoreGoCache(dir.path().into());
+        let cache = go_cache(dir.path());
 
         assert_eq!(fetch(&cache, "17.root.json").await.unwrap(), root);
         assert_eq!(fetch(&cache, "16.root.json").await, None);
@@ -465,9 +561,29 @@ mod tests {
         assert!(status.success());
         fs::create_dir(dir.path().join("targets.json")).unwrap();
         for name in ["snapshot.json", "targets.json"] {
-            let read = read(dir.path().into(), name, 1024, None);
+            let read = read(Arc::new(NativeFs::default()), dir.path(), name, 1024, None);
             assert_eq!(read.await.unwrap(), None);
         }
+    }
+
+    /// Files are replaced, no others are left, and none outside of the cache is written.
+    #[test]
+    fn store_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tuf_cache(&dir.path().join("cache"));
+        let github = cache.of_instance(SigstoreInstance::GitHub).unwrap();
+        assert_eq!(github.load("timestamp.json").unwrap(), None);
+        for content in [b"1", b"2"] {
+            for name in ["timestamp.json", "root_history/1.root.json"] {
+                github.store(name, content).unwrap();
+                assert_eq!(github.load(name).unwrap().unwrap(), content);
+            }
+        }
+        github.store("../../outside.json", b"").unwrap_err();
+        let names = files(dir.path()).into_iter().map(|(path, _)| path);
+        let expected = ["root_history/1.root.json", "timestamp.json"]
+            .map(|name| dir.path().join("cache/github").join(name));
+        assert!(names.eq(expected));
     }
 
     /// A cache that doesn't verify is not used, nothing of it is kept, and
@@ -486,8 +602,12 @@ mod tests {
         let before = files(from.path());
 
         let instance = SigstoreInstance::PublicGood;
-        let from_cache = Box::new(SigstoreGoCache(from.path().into()));
-        assert!(update(instance, from_cache, Some(to.path())).await.is_err());
+        let from_cache = Box::new(go_cache(from.path()));
+        assert!(
+            update(instance, from_cache, Some(&tuf_cache(to.path())))
+                .await
+                .is_err()
+        );
         assert_eq!(files(from.path()), before);
         for name in ["timestamp.json", "snapshot.json", "targets.json", "targets"] {
             assert!(!to.path().join(name).exists());

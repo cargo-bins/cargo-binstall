@@ -4,9 +4,11 @@
 //!
 //! The signing certificate must be issued to the `identity` and by the OIDC
 //! `issuer` of the crate's signing section. Bundles are verified against the
-//! trusted roots of [`trusted_root`].
+//! [`TrustedRoots`].
 //!
 //! [Sigstore]: https://www.sigstore.dev/
+
+use std::sync::Arc;
 
 use aws_lc_rs::digest;
 use binstalk_downloader::remote;
@@ -19,7 +21,7 @@ use sigstore_verify::{
 use super::{
     Verified,
     hashing::Hashing,
-    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
+    sigstore_common::{SLSA_PROVENANCE, TrustedRoots, sha256, verify_bundle},
 };
 use binstalk_types::errors::Result;
 
@@ -27,19 +29,20 @@ pub struct SigstoreVerifier {
     bundle: Bundle,
     identity: String,
     issuer: String,
-    root: &'static TrustedRoot,
+    root: Arc<TrustedRoot>,
 }
 
 impl SigstoreVerifier {
-    /// A verifier of `bundle`, fetching its trusted root through `client`.
+    /// A verifier of `bundle`, with its trusted root of `roots`, updated through `client`.
     pub async fn new(
         bundle: &[u8],
         identity: String,
         issuer: String,
         client: &remote::Client,
+        roots: &TrustedRoots,
     ) -> Result<Self> {
         let bundle = Self::parse(bundle)?;
-        let root = trusted_root(&bundle, client).await.map_err(|err| {
+        let root = roots.get(&bundle, client).await.map_err(|err| {
             crate::invalid_signature(&format_args!(
                 "No trusted root for the Sigstore bundle: {err}"
             ))
@@ -85,7 +88,7 @@ impl SigstoreVerifier {
 
     fn verify(&self, digest: &Sha256Hash) -> Result<()> {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
-        verify_bundle(&self.bundle, digest, policy, self.root)
+        verify_bundle(&self.bundle, digest, policy, &self.root)
             .map(|_| ())
             .map_err(|err| {
                 crate::invalid_signature(&format_args!("Sigstore bundle does not verify: {err}"))
@@ -140,7 +143,7 @@ mod tests {
             bundle,
             identity: identity.into(),
             issuer: issuer.into(),
-            root: Box::leak(Box::new(root)),
+            root: Arc::new(root),
         })
     }
 
