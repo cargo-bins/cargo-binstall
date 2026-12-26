@@ -321,7 +321,7 @@ pub fn install_crates(
     #[cfg(feature = "sigstore-signing")]
     let fetch_context = match sigstore_cache_dir() {
         Some(dir) => {
-            fetch_context.sigstore_cache(Arc::new(fs.clone()), Arc::new(fs.write_dir(dir)))
+            fetch_context.with_sigstore_cache(Arc::new(fs.clone()), Arc::new(fs.write_dir(dir)))
         }
         None => fetch_context,
     };
