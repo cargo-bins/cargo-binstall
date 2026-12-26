@@ -322,7 +322,7 @@ impl Mirrors {
             Some((mirror, matched)) => {
                 // Boxed as the error takes it, which keeps the future small.
                 let url = Box::new(mirror.mirrored_url(request.url(), matched));
-                debug!("Sending it to the mirror: '{url}'");
+                debug!("Sending it to the mirror: '{}'", redact_url(url.as_str()));
 
                 let mut request = request
                     .try_clone()
