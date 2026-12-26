@@ -53,15 +53,7 @@ impl RequestBuilder for PageRequest {
         self
     }
 
-    fn sensitive_header(self: Box<Self>, _: &str, _: &str) -> Box<dyn RequestBuilder> {
-        self
-    }
-
     fn basic_auth(self: Box<Self>, _: &str, _: &str) -> Box<dyn RequestBuilder> {
-        self
-    }
-
-    fn bearer_auth(self: Box<Self>, _: &str) -> Box<dyn RequestBuilder> {
         self
     }
 
