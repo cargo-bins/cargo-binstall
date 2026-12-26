@@ -15,7 +15,7 @@ use bytes::BufMut;
 use normalize_path::NormalizePath;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    task::block_in_place,
+    task::{block_in_place, yield_now},
 };
 use tracing::{debug, warn};
 
@@ -266,9 +266,13 @@ impl ExtractFs for ExtractDir {
                     return Ok(None);
                 }
                 file.take().expect("made above").reopen_to_read().map(Some)
-            })?;
+            });
+            // If the runtime was shut down in the meantime, the timeouts of the
+            // download would panic when polled. This ends the task before that,
+            // also if writing failed: the rest of the download may still be read.
+            yield_now().await;
             filled = 0;
-            if let Some(file) = done {
+            if let Some(file) = done? {
                 break file;
             }
         };
@@ -358,12 +362,20 @@ pub(super) mod mem {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        pin::{Pin, pin},
+        task::{Context, Poll},
+        thread,
+        time::Duration,
+    };
 
     use binstalk_types::{
         LinkKind, PackageFiles,
         errors::{FrameExt, IntoExn},
     };
+    use futures_util::FutureExt;
+    use tokio::{io::ReadBuf, runtime::Runtime, time::sleep};
 
     use super::*;
 
@@ -539,6 +551,37 @@ mod tests {
 
         write(&mut dir, "f", b"ok").await.unwrap();
         assert_eq!(read(&dir.into_extracted_files(), "f"), b"ok");
+    }
+
+    /// A download with a timeout, whose timer panics when polled after the shutdown.
+    #[test]
+    fn runtime_shut_down_while_writing_ends_the_task() {
+        struct TimedRead;
+
+        impl AsyncRead for TimedRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                assert!(pin!(sleep(Duration::from_secs(60))).poll(cx).is_pending());
+                buf.put_slice(&[0; 1 << 10]);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for _ in 0..10 {
+            let (mut dir, temp_dir) = extract_dir_in_tmp();
+            let runtime = Runtime::new().unwrap();
+            let task = runtime.spawn(async move {
+                dir.write_file(&name("f"), &mut TimedRead).await.unwrap();
+            });
+            while fs::read_dir(temp_dir.path()).unwrap().next().is_none() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            drop(runtime);
+            assert!(task.now_or_never().unwrap().unwrap_err().is_cancelled());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
