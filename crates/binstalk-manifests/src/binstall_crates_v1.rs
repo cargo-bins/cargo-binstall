@@ -34,14 +34,16 @@ where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
+    use io::Seek;
+
     let mut file = open(cargo_root)?;
     // Move the cursor to EOF
-    io::Seek::seek(&mut file, io::SeekFrom::End(0))?;
+    file.seek(io::SeekFrom::End(0))?;
 
     write_to(&mut file, &mut iter.into_iter().map(Data::from))
 }
 
-pub fn write_to(writer: &mut dyn Write, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
+fn write_to(writer: &mut dyn Write, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
     let mut ser = serde_json::Serializer::new(writer);
 
     for item in iter {

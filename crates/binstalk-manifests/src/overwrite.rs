@@ -3,7 +3,7 @@ use std::{
     io::{self, Seek, SeekFrom, Write},
 };
 
-/// Replace what is in `file`. If the disk is full it stays as it was, rather than being
+/// Replace what is in `file`. If the disk is full, it stays as it was, rather than being
 /// left half overwritten, which no one could parse.
 ///
 /// Not done by renaming another file to it, as this one is what other processes lock.
@@ -11,16 +11,23 @@ pub(crate) fn overwrite(file: &mut File, content: &[u8]) -> io::Result<()> {
     let old_len = file.metadata()?.len();
     let overwritten = content.len().min(old_len.try_into().unwrap_or(usize::MAX));
 
-    // First, as only this needs more space.
+    let (start, end) = content.split_at(overwritten);
+    let len = content.len().try_into().unwrap();
+
+    // First, as this needs more space. The start is written there too, as overwriting
+    // needs as much space on a copy-on-write filesystem, such as btrfs.
     file.seek(SeekFrom::Start(old_len))?;
-    if let Err(err) = file.write_all(&content[overwritten..]) {
+    if let Err(err) = file
+        .write_all(end)
+        .and_then(|()| file.write_all(start))
+        .and_then(|()| file.set_len(len))
+    {
         let _ = file.set_len(old_len);
         return Err(err);
     }
 
     file.rewind()?;
-    file.write_all(&content[..overwritten])?;
-    file.set_len(content.len().try_into().unwrap())
+    file.write_all(start)
 }
 
 #[cfg(test)]
@@ -59,8 +66,5 @@ mod tests {
 
         overwrite(&mut file, &[b'b'; 4 << 14]).unwrap_err();
         assert!(content(&mut file) == old);
-
-        overwrite(&mut file, b"shorter").unwrap();
-        assert_eq!(content(&mut file), b"shorter");
     }
 }

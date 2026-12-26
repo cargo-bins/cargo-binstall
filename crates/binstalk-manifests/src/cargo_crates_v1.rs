@@ -71,9 +71,7 @@ impl<'v1> CratesToml<'v1> {
     }
 
     pub fn write_to_file(&self, file: &mut File) -> Result<()> {
-        let mut data = Vec::new();
-        self.write_to_writer(&mut data)?;
-        Ok(overwrite(file, &data)?)
+        Ok(overwrite(file, toml::to_string_pretty(self)?.as_bytes())?)
     }
 
     pub fn add_crate(&mut self, metadata: &'v1 CrateInfo) {
