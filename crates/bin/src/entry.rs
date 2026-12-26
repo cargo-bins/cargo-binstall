@@ -119,15 +119,6 @@ pub fn install_crates(
             fs.write_dir(dir).create_dir_all(dir).or_raise_io()?;
         }
     }
-    // For downloads etc., cleaned up via RAII.
-    let temp_dir = fs
-        .create_temp_dir(
-            "cargo-binstall",
-            &temp_dir_parent(&cargo_root, args.dry_run),
-            args.no_cleanup,
-        )
-        .or_raise_io()
-        .or_raise_simple_msg("Creating a temporary directory failed.")?;
     let manifests_dir = manifests_root.map(|root| fs.write_dir(root));
     let install_dir = fs.write_dir(&install_path);
 
@@ -317,6 +308,16 @@ pub fn install_crates(
         None => resolved_registry,
     };
 
+    // For downloads etc., cleaned up via RAII. Made as late as possible: Ctrl-C leaves it
+    // there until it is handled, which starts once this function returns.
+    let temp_dir = fs
+        .create_temp_dir(
+            "cargo-binstall",
+            &temp_dir_parent(&cargo_root, args.dry_run),
+            args.no_cleanup,
+        )
+        .or_raise_io()
+        .or_raise_simple_msg("Creating a temporary directory failed.")?;
     let fetch_context = FetchContext::new(Arc::new(temp_dir));
     #[cfg(feature = "sigstore-signing")]
     let fetch_context = match sigstore_cache_dir() {
