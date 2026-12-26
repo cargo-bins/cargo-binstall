@@ -106,7 +106,7 @@ impl FetchContext {
     /// Keep the trusted roots of Sigstore, also those of GitHub attestations, in `dir`
     /// between runs. They are updated by each run otherwise.
     #[cfg(feature = "sigstore-signing")]
-    pub fn sigstore_cache(mut self, fs: Arc<dyn Fs>, dir: Arc<dyn WriteDir>) -> Self {
+    pub fn with_sigstore_cache(mut self, fs: Arc<dyn Fs>, dir: Arc<dyn WriteDir>) -> Self {
         self.trusted_roots = Arc::new(TrustedRoots::cached_in(fs, dir));
         self
     }

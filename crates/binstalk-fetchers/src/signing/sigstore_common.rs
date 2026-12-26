@@ -121,6 +121,10 @@ impl MetadataStore for TufCache {
     /// Other processes only ever see the whole file.
     fn store(&self, name: &str, bytes: &[u8]) -> sigstore_tuf::Result<()> {
         let path = self.path.join(name);
+        // The root is stored on every run, though it rarely changes.
+        if self.fs.read(&path).is_ok_and(|stored| stored == bytes) {
+            return Ok(());
+        }
         let store = || {
             // `name` can have a directory too.
             self.dir.create_dir_all(path.parent().unwrap_or(&path))?;
