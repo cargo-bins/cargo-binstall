@@ -9,7 +9,7 @@ use binstalk_git_repo_api::gh_api_client::{
 pub(super) use binstalk_types::{
     AutoAbortJoinHandle, PackageFiles,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
-    downloader::{Downloader, ErrorKind, Remote, Request, Response, Url, parse_url},
+    downloader::{Downloader, ErrorKind, Remote, Response, Url, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
     message, redact_url,
 };

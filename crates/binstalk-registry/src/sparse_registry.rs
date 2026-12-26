@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use binstalk_types::{
-    downloader::{Downloader, ErrorKind, Remote, Request, parse_url},
+    downloader::{Downloader, ErrorKind, Remote, parse_url},
     errors::{Result, bail},
     redact_url,
 };
@@ -48,13 +48,13 @@ impl SparseRegistry {
                     let mut url = self.url.clone();
                     url.path_segments_mut().unwrap().push("config.json");
 
-                    let response = match client.send(Request::get(url.clone())).await {
+                    let response = match client.get(url.clone()).send().await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
                             let Some(auth) = auth else {
                                 bail!(auth_required(&url));
                             };
 
-                            client.send(apply_auth(Request::get(url), Some(auth))).await
+                            apply_auth(client.get(url), Some(auth)).send().await
                         }
                         response => response,
                     };
@@ -86,8 +86,8 @@ impl SparseRegistry {
             path.push(&crate_name.to_lowercase());
         }
 
-        let request = apply_auth(Request::get(url.clone()), auth);
-        let response = match client.send(request).await {
+        let request = apply_auth(client.get(url.clone()), auth);
+        let response = match request.send().await {
             Ok(response) => response,
             Err(err) => bail!(match client.error_kind(&err) {
                 Some(ErrorKind::NotFound) => not_found(crate_name),

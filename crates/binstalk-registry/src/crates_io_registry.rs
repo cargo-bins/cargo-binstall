@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use binstalk_types::{
     cargo_toml_binstall::Meta,
-    downloader::{Downloader, ErrorKind, Remote, Request, Url, parse_url},
+    downloader::{Downloader, ErrorKind, Remote, Url, parse_url},
     errors::Result,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
@@ -90,11 +90,11 @@ async fn fetch_crate_cratesio_versions(
 
             url.path_segments_mut().unwrap().push(&version);
 
-            let crate_version: CrateVersion = client.send(Request::get(url)).await?.json().await?;
+            let crate_version: CrateVersion = client.get(url).send().await?.json().await?;
             Ok(vec![crate_version.version])
         }
         _ => {
-            let crate_info: CrateInfo = client.send(Request::get(url)).await?.json().await?;
+            let crate_info: CrateInfo = client.get(url).send().await?.json().await?;
             Ok(crate_info.versions)
         }
     }

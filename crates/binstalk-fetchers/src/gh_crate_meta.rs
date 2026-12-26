@@ -52,7 +52,7 @@ struct Resolved {
     pkg_url: Arc<str>,
     /// The response to the GET that found `url`, its body unread, which
     /// `fetch_bins` takes and downloads instead of asking again.
-    response: Option<Box<Response>>,
+    response: Option<Box<dyn Response>>,
     /// The binary it is the package of, if each binary is in its own
     /// package, see [`Fetched::bin`].
     bin: Option<CompactString>,
@@ -602,7 +602,7 @@ fn download_signature<'a>(
     debug!(url = %redact_url(sign_url.as_str()), "Downloading signature");
     let client = fetcher.client.clone();
     Ok(async move {
-        let signature = client.send(Request::get(sign_url)).await?.bytes().await?;
+        let signature = client.get(sign_url).send().await?.bytes().await?;
         trace!(?signature, "got signature contents");
         Ok(signature)
     })
@@ -689,7 +689,7 @@ impl GhCrateMetaFound {
 
     async fn download_and_extract(
         &self,
-        response: Option<Box<Response>>,
+        response: Option<Box<dyn Response>>,
     ) -> Result<Arc<dyn PackageFiles>> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
@@ -808,13 +808,8 @@ impl GhCrateMetaFound {
                     .download_artifact(artifact_url.clone())
                     .await?
             }
-            (_, Some(response)) => *response,
-            (_, None) => {
-                fetcher
-                    .client
-                    .send(Request::get(resolved.url.clone()))
-                    .await?
-            }
+            (_, Some(response)) => response,
+            (_, None) => fetcher.client.get(resolved.url.clone()).send().await?,
         };
         let dir = fetcher
             .data
@@ -823,7 +818,7 @@ impl GhCrateMetaFound {
             .await?;
         let files = fetcher
             .client
-            .extract(response, resolved.pkg_fmt, dir, &mut data_verifier)
+            .extract(response, resolved.pkg_fmt, dir, Some(&mut data_verifier))
             .await?;
         trace!("validating signature (if any)");
         let verified = data_verifier.finish().await?;
@@ -857,7 +852,7 @@ impl GhCrateMetaFound {
 impl GhCrateMetaFound {
     /// Fetch and extract it, unless it was for another crate, with `response`
     /// if any.
-    async fn extract(&self, response: Option<Box<Response>>) -> Result<Arc<dyn PackageFiles>> {
+    async fn extract(&self, response: Option<Box<dyn Response>>) -> Result<Arc<dyn PackageFiles>> {
         let id = self.package_id()?;
         self.fetcher
             .data
@@ -872,7 +867,7 @@ impl GhCrateMetaFound {
 impl GhCrateMetaFound {
     fn fetch_and_extract(
         &self,
-        response: Option<Box<Response>>,
+        response: Option<Box<dyn Response>>,
     ) -> impl Future<Output = Result<Vec<Fetched>>> {
         let (bin, meta) = (self.resolved.bin.clone(), self.target_meta());
         self.extract(response)
@@ -994,7 +989,7 @@ impl PerBinFound {
     /// Fetch and extract each package, with its response in `responses`.
     async fn fetch_and_extract(
         &self,
-        responses: Vec<Option<Box<Response>>>,
+        responses: Vec<Option<Box<dyn Response>>>,
     ) -> Result<Vec<Fetched>> {
         let mut packages = Vec::with_capacity(self.0.len());
         for (found, response) in self.0.iter().zip(responses) {

@@ -5,7 +5,11 @@ use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
 use binstalk_types::errors::{FrameExt, Result, bail};
 use binstalk_types::message;
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, TryStreamExt, future::Either, stream::FusedStream};
+use futures_util::{
+    Stream, StreamExt, TryStreamExt,
+    future::Either,
+    stream::{FusedStream, try_unfold},
+};
 use thiserror::Error as ThisError;
 use tokio::io::AsyncRead;
 use tracing::{Instrument, error, info_span};
@@ -66,18 +70,30 @@ pub struct TooManyFiles {
 
 /// The body of `response`, which `data_verifier` sees as it is read.
 fn verified<'a>(
-    response: Response,
-    data_verifier: &'a mut dyn DataVerifier,
+    response: Box<dyn Response>,
+    mut data_verifier: Option<&'a mut dyn DataVerifier>,
 ) -> impl FusedStream<Item = Result<Bytes>> + Send + Unpin + 'a {
-    if let Some(time) = response.last_modified {
+    if let (Some(data_verifier), Some(time)) = (&mut data_verifier, response.last_modified()) {
         data_verifier.last_modified(time);
     }
-    response
-        .body
-        .inspect_ok(|bytes| data_verifier.update(bytes))
+    body_stream(response)
+        .inspect_ok(move |bytes| {
+            if let Some(data_verifier) = &mut data_verifier {
+                data_verifier.update(bytes);
+            }
+        })
         // Call `fuse` at the end to make sure `data_verifier` is only
         // called when the stream still has elements left.
         .fuse()
+}
+
+/// The body of `response`, which ends after its first error.
+pub(crate) fn body_stream(
+    response: Box<dyn Response>,
+) -> impl Stream<Item = Result<Bytes>> + Send + Unpin {
+    Box::pin(try_unfold(response, async |mut response| {
+        Ok(response.chunk().await?.map(|chunk| (chunk, response)))
+    }))
 }
 
 /// Make sure `stream` is an alias instead of taking the value to avoid
@@ -144,19 +160,22 @@ fn decompress<'r>(
 /// Of GNU sparse files, only the pax 1.0 format, which bsdtar writes, is
 /// supported.
 pub fn visit<'a>(
-    response: Response,
+    response: Box<dyn Response>,
     fmt: PkgFmt,
     visitor: &'a mut dyn ArchiveVisitor,
-    data_verifier: &'a mut dyn DataVerifier,
+    data_verifier: Option<&'a mut dyn DataVerifier>,
 ) -> impl Future<Output = Result<()>> + Send + 'a {
     // Not `#[instrument]`: it keeps the arguments twice in the future.
     async move {
         if fmt.is_single_file() {
             bail!(message!("{fmt} is a single file, not an archive"));
         }
+        let has_data_verifier = data_verifier.is_some();
         let mut stream = verified(response, data_verifier);
         let res = visit_stream(&mut stream, fmt, visitor).await;
-        consume_stream(&mut stream).await;
+        if has_data_verifier {
+            consume_stream(&mut stream).await;
+        }
         res
     }
     .instrument(info_span!("visit", ?fmt))
@@ -175,16 +194,19 @@ pub fn visit<'a>(
 ///
 /// With an [`ExtractDir`], if the tokio runtime is a current-thread one.
 pub fn extract<'a, F: ExtractFs + 'a>(
-    response: Response,
+    response: Box<dyn Response>,
     fmt: PkgFmt,
     mut fs: F,
-    data_verifier: &'a mut dyn DataVerifier,
+    data_verifier: Option<&'a mut dyn DataVerifier>,
 ) -> impl Future<Output = Result<F>> + Send + 'a {
     // Not `#[instrument]`: it keeps the arguments twice in the future.
     async move {
+        let has_data_verifier = data_verifier.is_some();
         let mut stream = verified(response, data_verifier);
         let res = extract_stream(&mut stream, &mut fs, fmt).await;
-        consume_stream(&mut stream).await;
+        if has_data_verifier {
+            consume_stream(&mut stream).await;
+        }
         res?;
         Ok(fs)
     }
@@ -197,8 +219,7 @@ mod test {
 
     use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
 
-    use binstalk_types::downloader::{Remote, Request, Url};
-    use futures_util::stream;
+    use binstalk_types::downloader::{BoxFuture, Remote, Url};
 
     use crate::remote::Client;
 
@@ -247,9 +268,9 @@ mod test {
                 "HTTP/1.1 200 OK\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nbody"
             )]);
             let mut recorder = Recorder::default();
-            let response = client.send(Request::get(url)).await.unwrap();
+            let response = Remote::get(&client, url).send().await.unwrap();
             let dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
-            extract(response, PkgFmt::Bin, dir, &mut recorder)
+            extract(response, PkgFmt::Bin, dir, Some(&mut recorder))
                 .await
                 .unwrap();
             assert_eq!(recorder.last_modified, expected);
@@ -268,6 +289,18 @@ mod test {
             }
         }
 
+        impl Response for Unused {
+            fn last_modified(&self) -> Option<std::time::SystemTime> {
+                unreachable!()
+            }
+            fn retry_after(&self) -> Option<std::time::Duration> {
+                unreachable!()
+            }
+            fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+                unreachable!()
+            }
+        }
+
         for fmt in [
             PkgFmt::Bin,
             PkgFmt::Gz,
@@ -275,12 +308,7 @@ mod test {
             PkgFmt::Xz,
             PkgFmt::Zst,
         ] {
-            let response = Response {
-                last_modified: None,
-                retry_after: None,
-                body: Box::pin(stream::pending()),
-            };
-            let err = visit(response, fmt, &mut Unused, &mut ())
+            let err = visit(Box::new(Unused), fmt, &mut Unused, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -292,9 +320,9 @@ mod test {
 
     async fn get_and_extract(client: &Client, url: &str, fmt: PkgFmt) -> ExtractedFiles {
         let url = Url::parse(url).unwrap();
-        let response = client.send(Request::get(url)).await.unwrap();
+        let response = Remote::get(client, url).send().await.unwrap();
         let dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
-        extract(response, fmt, dir, &mut ())
+        extract(response, fmt, dir, None)
             .await
             .unwrap()
             .into_extracted_files()

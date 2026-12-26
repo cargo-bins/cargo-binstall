@@ -35,7 +35,7 @@ async fn get_quickinstall_supported_targets(
     SUPPORTED_TARGETS
         .get_or_try_init(|| async {
             let url = parse_url(QUICKINSTALL_SUPPORTED_TARGETS_URL)?;
-            let bytes = client.send(Request::get(url)).await?.bytes().await?;
+            let bytes = client.get(url).send().await?.bytes().await?;
 
             let mut v: Vec<CompactString> = String::from_utf8_lossy(&bytes)
                 .split_whitespace()
@@ -105,8 +105,8 @@ impl QuickInstall {
                 Ok(SignatureVerifier::Noop)
             } else {
                 debug!(url=%self.signature_url, "Downloading signature");
-                let request = Request::get(self.signature_url.clone());
-                match self.client.send(request).and_then(Response::bytes).await {
+                let request = self.client.get(self.signature_url.clone());
+                match request.send().and_then(<dyn Response>::bytes).await {
                     Ok(signature) => {
                         trace!(?signature, "got signature contents");
                         let config = PkgSigning {
@@ -175,7 +175,7 @@ impl QuickInstall {
         Ok(Some(Box::new(QuickInstallFound {
             fetcher: self,
             verifier,
-            response: Some(Box::new(response)),
+            response: Some(response),
         }) as Box<dyn Found>))
     }
 
@@ -275,23 +275,26 @@ struct QuickInstallFound {
     verifier: SignatureVerifier,
     /// The response to the GET that found the package, its body unread,
     /// which `fetch_bins` takes and downloads instead of asking again.
-    response: Option<Box<Response>>,
+    response: Option<Box<dyn Response>>,
 }
 
 impl QuickInstallFound {
     async fn download_and_extract(
         &self,
-        response: Option<Box<Response>>,
+        response: Option<Box<dyn Response>>,
     ) -> Result<Arc<dyn PackageFiles>> {
         let fetcher = &self.fetcher;
 
         debug!(url=%fetcher.package_url, "Downloading package");
         let mut data_verifier = self.verifier.data_verifier();
         let response = match response {
-            Some(response) => *response,
+            Some(response) => response,
             None => {
-                let request = Request::get(fetcher.package_url.clone());
-                fetcher.client.send(request).await?
+                fetcher
+                    .client
+                    .get(fetcher.package_url.clone())
+                    .send()
+                    .await?
             }
         };
         let dir = fetcher
@@ -301,7 +304,7 @@ impl QuickInstallFound {
             .await?;
         let files = fetcher
             .client
-            .extract(response, PkgFmt::Tgz, dir, &mut data_verifier)
+            .extract(response, PkgFmt::Tgz, dir, Some(&mut data_verifier))
             .await?;
         trace!("validating signature (if any)");
         if let Some(Verified { info, .. }) = data_verifier.finish().await? {
@@ -317,7 +320,7 @@ impl QuickInstallFound {
 impl QuickInstallFound {
     fn fetch_and_extract(
         &self,
-        response: Option<Box<Response>>,
+        response: Option<Box<dyn Response>>,
     ) -> impl Future<Output = Result<Vec<Fetched>>> {
         // Its URLs are per crate, so it is not kept in `FetchContext`.
         self.download_and_extract(response).map(|ret| {
@@ -405,7 +408,7 @@ impl QuickInstall {
             .append_pair("status", status.as_str());
         debug!("Sending installation report to quickinstall ({url})");
 
-        self.client.send(Request::post(url, "")).await?;
+        self.client.post(url, "".into()).send().await?;
 
         Ok(())
     }

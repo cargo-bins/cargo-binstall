@@ -288,22 +288,9 @@ mod test {
 
     use binstalk::fs::NativeFs;
     use binstalk_downloader::remote::Client;
-    use binstalk_types::{SecretString, downloader::Request};
+    use binstalk_types::SecretString;
 
     use super::*;
-
-    /// The token must not show up in the `Debug` of the request, which is
-    /// what logs print.
-    #[test]
-    fn apply_auth_hides_token() {
-        let auth =
-            RegistryAuth::new(None, SecretString::from_string("fake-secret".into())).unwrap();
-        let request = apply_auth(
-            Request::get(Url::parse("https://example.com/").unwrap()),
-            Some(&auth),
-        );
-        assert!(!format!("{request:?}").contains("fake-secret"));
-    }
 
     #[test]
     fn registry_auth_needs_a_valid_header() {

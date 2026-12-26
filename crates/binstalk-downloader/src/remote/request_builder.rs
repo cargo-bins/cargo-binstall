@@ -1,18 +1,22 @@
-use std::mem;
+use std::{
+    mem,
+    time::{Duration, SystemTime},
+};
 
 use binstalk_types::{
     SecretString,
+    downloader::{self, BoxFuture},
     errors::{Exn, Result},
 };
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use httpdate::parse_http_date;
 use reqwest::{
     Method,
     header::{HeaderValue, InvalidHeaderValue},
 };
 use zeroize::Zeroizing;
 
-use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
+use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header, rate_limit_retry_after};
 
 /// A header value for a secret, such as a token.
 ///
@@ -40,21 +44,6 @@ pub(super) struct RequestBuilder {
 
 impl RequestBuilder {
     pub fn header(self, key: impl AsRef<str>, value: &str) -> Self {
-        Self {
-            client: self.client,
-            inner: self.inner.header(key.as_ref(), value),
-        }
-    }
-
-    /// Set a header whose value is a secret, such as a token, best made
-    /// with [`sensitive_header_value`].
-    ///
-    /// Unlike with [`RequestBuilder::header`], the value is marked
-    /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
-    /// `Debug` output of the request and does not end up in logs, and it
-    /// isn't copied.
-    pub fn sensitive_header(self, key: impl AsRef<str>, mut value: HeaderValue) -> Self {
-        value.set_sensitive(true);
         Self {
             client: self.client,
             inner: self.inner.header(key.as_ref(), value),
@@ -111,15 +100,6 @@ impl Response {
         }
     }
 
-    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes>> {
-        let url = Box::new(self.url().clone());
-        let method = self.method;
-
-        self.inner
-            .bytes_stream()
-            .map(move |res| res.map_err(|err| err.raise_http(&method, &url)))
-    }
-
     pub fn status(&self) -> StatusCode {
         self.inner.status()
     }
@@ -148,5 +128,20 @@ impl Response {
 
     pub fn headers(&self) -> &header::HeaderMap {
         self.inner.headers()
+    }
+}
+
+impl downloader::Response for Response {
+    fn last_modified(&self) -> Option<SystemTime> {
+        let value = self.headers().get(header::LAST_MODIFIED)?;
+        parse_http_date(value.to_str().ok()?).ok()
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        rate_limit_retry_after(self.headers())
+    }
+
+    fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+        Box::pin(self.chunk())
     }
 }

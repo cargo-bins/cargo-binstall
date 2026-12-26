@@ -690,18 +690,15 @@ impl Shared {
             GhAsset::Missing => Ok(None),
             // github.com answers 404 for it.
             GhAsset::Unknown if candidate.is_private => Ok(None),
-            GhAsset::Unknown => {
-                let request = Request::get(candidate.url.clone());
-                match self.client.send(request).await {
-                    Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
-                    Err(err) => match self.client.error_kind(&err) {
-                        Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Other) => {
-                            Ok(None)
-                        }
-                        _ => Err(err),
-                    },
-                }
-            }
+            GhAsset::Unknown => match self.client.get(candidate.url.clone()).send().await {
+                Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
+                Err(err) => match self.client.error_kind(&err) {
+                    Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Other) => {
+                        Ok(None)
+                    }
+                    _ => Err(err),
+                },
+            },
         }
     }
 
@@ -729,7 +726,7 @@ impl Shared {
         &self,
         candidate: Candidate,
         gh_release_artifact_url: Option<GhReleaseArtifactUrl>,
-        response: Option<Response>,
+        response: Option<Box<dyn Response>>,
     ) -> Resolved {
         Resolved {
             url: candidate.url,
@@ -741,7 +738,7 @@ impl Shared {
             is_repo_private: candidate.is_private,
             target_arch: candidate.target_arch,
             pkg_url: candidate.pkg_url,
-            response: response.map(Box::new),
+            response,
             bin: None,
             name: candidate.name,
         }

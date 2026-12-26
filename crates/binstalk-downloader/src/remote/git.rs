@@ -12,7 +12,7 @@ use simple_git::{
 };
 
 use super::{Inner, StatusCode, Url, header::HeaderMap};
-use crate::utils::stream_reader;
+use crate::{download::body_stream, utils::stream_reader};
 
 /// [`Git`], whose requests are sent by a [`Client`](super::Client).
 #[derive(Debug)]
@@ -165,7 +165,7 @@ impl HttpClient for Inner {
                 headers,
                 // The read timeout goes on while git unpacks what it read, so a very
                 // low one may expire in a big pack.
-                body: Box::pin(stream_reader(response.bytes_stream())),
+                body: Box::pin(stream_reader(body_stream(Box::new(response)))),
             })
         })
     }

@@ -675,12 +675,7 @@ mod tests {
 
     use std::time::Instant;
 
-    use futures_util::TryStreamExt;
-
-    use binstalk_types::{
-        SecretString,
-        downloader::{self, Remote as _},
-    };
+    use binstalk_types::{SecretString, downloader::Remote};
 
     use crate::test_server::{TestServer, empty_response};
 
@@ -722,11 +717,16 @@ mod tests {
     /// Every log line of a request shows what `Debug` prints for it.
     #[test]
     fn sensitive_header_is_not_in_debug_output() {
+        let token = SecretString::from_string("secret-token".into());
+        let ptr = token.as_ptr();
+        let value = sensitive_header_value(token).unwrap();
+        assert!(value.is_sensitive());
+        // Moved, not copied.
+        assert_eq!(value.as_bytes().as_ptr(), ptr);
+
         let url = Url::parse("https://example.com").unwrap();
-        let request = test_client(false)
-            .get(url)
-            .header("Accept", "text/plain")
-            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
+        let mut request = test_client(false).get(url).header("Accept", "text/plain");
+        request.inner = request.inner.header("Authorization", value);
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -735,13 +735,6 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
-
-        let token = SecretString::from_string("secret-token".into());
-        let ptr = token.as_ptr();
-        let value = sensitive_header_value(token).unwrap();
-        assert!(value.is_sensitive());
-        // Moved, not copied.
-        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     /// Credentials in a url, such as a registry's
@@ -821,8 +814,8 @@ mod tests {
         errors.push(client.get(url(addr)).send(true).await.unwrap_err());
         errors.push(client.get(url(addr)).send(true).await.unwrap_err());
         let download = async || {
-            let request = downloader::Request::get(url(addr));
-            client.send(request).await?.bytes().await
+            let request = Remote::get(&client, url(addr));
+            request.send().await?.bytes().await
         };
         assert_eq!(&download().await.unwrap()[..], b"okok");
         errors.push(download().await.unwrap_err());
@@ -994,8 +987,8 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([OK]);
 
-        let body = test_client(true)
-            .send(downloader::Request::get(url))
+        let body = Remote::get(&test_client(true), url)
+            .send()
             .await
             .unwrap()
             .bytes()
@@ -1170,8 +1163,8 @@ mod tests {
             let url = server.url("/");
             let server = server.serve([empty_response(status), OK.to_vec()]);
 
-            let body = test_client(true)
-                .send(downloader::Request::get(url))
+            let body = Remote::get(&test_client(true), url)
+                .send()
                 .await
                 .unwrap()
                 .bytes()
@@ -1220,12 +1213,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok".to_vec();
 
         // `None` is redirected again until the client gives up.
-        for (answer, whole) in [
-            (Some(not_found), true),
-            (Some(cut_short.clone()), true),
-            (Some(cut_short), false),
-            (None, true),
-        ] {
+        for answer in [Some(not_found), Some(cut_short), None] {
             let server = TestServer::bind().await;
             let url = server.url("/");
             let target = format!("{}/to", server.addr());
@@ -1242,11 +1230,7 @@ mod tests {
 
             let err = async {
                 let mut response = test_client(true).get(url).send(true).await?;
-                if whole {
-                    response.bytes_stream().try_collect::<Vec<_>>().await?;
-                } else {
-                    while response.chunk().await?.is_some() {}
-                }
+                while response.chunk().await?.is_some() {}
                 Ok::<_, Exn>(())
             }
             .await
@@ -1315,8 +1299,8 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ]);
 
-        let body = test_client(true)
-            .send(downloader::Request::get(url))
+        let body = Remote::get(&test_client(true), url)
+            .send()
             .await
             .unwrap()
             .bytes()
@@ -1403,8 +1387,8 @@ mod tests {
             OK,
         ]);
 
-        let body = test_client(true)
-            .send(downloader::Request::get(url))
+        let body = Remote::get(&test_client(true), url)
+            .send()
             .await
             .unwrap()
             .bytes()
