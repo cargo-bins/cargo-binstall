@@ -119,7 +119,7 @@ impl Remote for Client {
         get_after_not_found: bool,
     ) -> BoxFuture<'_, Result<Url>> {
         Box::pin(
-            self.head_or_fallback_to_get(url, true, get_after_not_found)
+            self.head_or_fallback_to_get(url, get_after_not_found)
                 .map_ok(|response| response.url().clone()),
         )
     }

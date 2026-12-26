@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures_util::{FutureExt, TryFutureExt};
 use httpdate::parse_http_date;
 use reqwest::{
-    Request,
+    Method, Request,
     header::{HeaderMap, HeaderValue, RETRY_AFTER},
 };
 use thiserror::Error as ThisError;
@@ -23,7 +23,7 @@ use tracing::{debug, info, instrument};
 
 use binstalk_types::downloader::MAX_RETRY_DURATION;
 pub use binstalk_types::downloader::Url;
-pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
+pub use reqwest::{Error as ReqwestError, StatusCode, header};
 
 pub use crate::download::UnpackLimit;
 
@@ -144,7 +144,7 @@ impl ReqwestErrorExt for ReqwestError {
 #[derive(Debug, ThisError)]
 #[error("could not {method} {}", redact_url(url.as_str()))]
 pub struct HttpError {
-    method: reqwest::Method,
+    method: Method,
     url: url::Url,
     status: Option<StatusCode>,
     /// How long to wait before the next request, if `status` is from a rate limit.
@@ -366,14 +366,6 @@ impl Client {
     pub fn unpack_limit(&self) -> UnpackLimit {
         self.0.unpack_limit
     }
-
-    /// Whether requests for `url` are sent to a [`Mirror`].
-    ///
-    /// What a mirror answers for a host's own pages and APIs can't be
-    /// relied on, e.g. a 404 may only mean that it doesn't proxy them.
-    pub fn is_mirrored(&self, url: &Url) -> bool {
-        self.0.mirrors.is_mirrored(url)
-    }
 }
 
 impl Inner {
@@ -536,19 +528,16 @@ impl Inner {
 impl Client {
     /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
     ///   `GET`: some servers answer `HEAD` with 404 for a page `GET` finds.
-    async fn head_or_fallback_to_get(
-        &self,
-        url: Url,
-        error_for_status: bool,
-        get_after_404: bool,
-    ) -> Result<Response> {
+    ///   Other failing statuses always fall back to `GET`, since a proxy in
+    ///   between may be the one rejecting `HEAD`.
+    async fn head_or_fallback_to_get(&self, url: Url, get_after_404: bool) -> Result<Response> {
         // Built as `get` builds its requests, which takes the credentials
         // out of the url and sends them as basic auth.
         let mut request = match self.0.client.head(url).build() {
             Ok(request) => request,
             Err(err) => return Err(Exn::from(err.without_url())),
         };
-        let res = self.0.send_request(&request, true, error_for_status).await;
+        let res = self.0.send_request(&request, true, true).await;
 
         let is_retryable = |status| match status {
             StatusCode::NOT_FOUND => get_after_404,
@@ -560,12 +549,9 @@ impl Client {
             _ => false,
         };
 
-        let retry_with_get = match &res {
-            Err(err) => err.http_status().is_some_and(is_retryable),
-            Ok(response) => is_retryable(response.status()),
-        };
-        if !retry_with_get {
-            return res;
+        match &res {
+            Err(err) if err.http_status().is_some_and(is_retryable) => (),
+            _ => return res,
         }
 
         info!(
@@ -573,7 +559,7 @@ impl Client {
             redact_url(request.url().as_str())
         );
         *request.method_mut() = Method::GET;
-        self.0.send_request(&request, true, error_for_status).await
+        self.0.send_request(&request, true, true).await
     }
 
     /// Create a new request.
