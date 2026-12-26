@@ -45,8 +45,8 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::warn;
 
 use super::{
-    TooManyFiles,
-    archive::{ArchiveEntry, ArchiveVisitor, EntryKind, path_from_bytes},
+    ArchiveEntry, ArchiveVisitor, EntryKind, TooManyFiles,
+    archive::path_from_bytes,
     extract_fs::{EntryName, ExtractDir},
 };
 

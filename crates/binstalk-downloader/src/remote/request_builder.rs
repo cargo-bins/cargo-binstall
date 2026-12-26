@@ -1,47 +1,21 @@
 use std::{
-    fmt, mem,
+    fmt,
     ops::{Deref, DerefMut},
 };
 
 #[cfg(feature = "json")]
 use binstalk_types::errors::ResultExt;
-use binstalk_types::{
-    SecretString,
-    errors::{Exn, Result},
-};
+use binstalk_types::errors::{Exn, Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
-use reqwest::{
-    Method,
-    header::{HeaderValue, InvalidHeaderValue},
-};
-use zeroize::Zeroizing;
+use reqwest::{Method, header::HeaderValue};
 
-use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
+use super::{Client, ReqwestErrorExt, StatusCode, Url, check_status, header};
 
 pub use reqwest::Body;
 
 #[cfg(feature = "json")]
 pub use serde_json::Error as JsonError;
-
-/// A header value for a secret, such as a token, to pass to
-/// [`RequestBuilder::sensitive_header`] for each request.
-///
-/// It isn't copied: its clones share the buffer of `value`, which is zeroed
-/// once the last one is dropped. It is also left out of `Debug` output.
-pub fn sensitive_header_value(mut value: SecretString) -> Result<HeaderValue, InvalidHeaderValue> {
-    sensitive_header(Zeroizing::new(mem::take(&mut **value).into_bytes()))
-}
-
-/// A sensitive header value, which keeps `value` without copying it and
-/// zeroes it once its last clone is dropped.
-pub(super) fn sensitive_header(
-    value: Zeroizing<Vec<u8>>,
-) -> Result<HeaderValue, InvalidHeaderValue> {
-    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(value))?;
-    value.set_sensitive(true);
-    Ok(value)
-}
 
 #[derive(Debug)]
 pub struct RequestBuilder {
@@ -72,7 +46,7 @@ impl RequestBuilder {
     }
 
     /// Set a header whose value is a secret, such as a token, best made
-    /// with [`sensitive_header_value`].
+    /// with [`sensitive_header_value`](super::sensitive_header_value).
     ///
     /// Unlike with [`RequestBuilder::header`], the value is marked
     /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
@@ -169,7 +143,7 @@ impl Response {
     }
 
     pub fn error_for_status_ref(&self) -> Result<&Self> {
-        HttpError::check_status(self.method(), self.url(), &self.inner)?;
+        check_status(self.method(), self.url(), &self.inner)?;
         Ok(self)
     }
 

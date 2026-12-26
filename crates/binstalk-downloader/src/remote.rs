@@ -3,26 +3,24 @@ use std::{
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
     ops::ControlFlow,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use binstalk_types::{
-    errors::{Exn, FrameExt, Result, ResultExt},
-    message, redact_url,
+    downloader::{Bytes, DEFAULT_RATE_LIMIT_DELAY, basic_auth},
+    errors::{Exn, Result},
+    message,
 };
-use bytes::Bytes;
 use futures_util::{FutureExt, Stream, TryFutureExt};
-use httpdate::parse_http_date;
-use reqwest::{
-    Request,
-    header::{HeaderMap, HeaderValue, RETRY_AFTER},
-};
-use thiserror::Error as ThisError;
+use reqwest::Request;
 use tokio::time::sleep;
 use tracing::{debug, info, instrument};
 
-pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
-pub use url::Url;
+pub use binstalk_types::downloader::{
+    HttpError, HttpErrorExt, MAX_RETRY_DURATION, Method, MirrorUnauthorized, StatusCode, Url,
+    header, parse_url, rate_limit_retry_after, sensitive_header_value,
+};
+pub use reqwest::Error as ReqwestError;
 
 pub use crate::download::UnpackLimit;
 
@@ -52,7 +50,7 @@ pub use mirror::{Mirror, MirrorError};
 mod proxy;
 
 mod request_builder;
-pub use request_builder::{Body, GetResponse, RequestBuilder, Response, sensitive_header_value};
+pub use request_builder::{Body, GetResponse, RequestBuilder, Response};
 
 mod tls_version;
 pub use tls_version::TLSVersion;
@@ -70,34 +68,12 @@ use windows_resolver::WindowsResolver;
 #[cfg(feature = "json")]
 pub use request_builder::JsonError;
 
-/// Longest rate limit [`Client`] waits for before it retries a request. The
-/// response to a longer one is returned right away.
-pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
-const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a request waits before its third and further retries. Not longer:
 /// binstall gives up on a package after 15s by default, retries included.
 const BACKOFF: Duration = Duration::from_secs(1);
 #[allow(dead_code)]
 const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
-
-/// Parse `url`, with `url` in the error message on failure, without any
-/// credentials, query or fragment, see [`redact_url`].
-#[track_caller]
-pub fn parse_url(url: &str) -> Result<Url> {
-    Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
-}
-
-/// Inspect the [`HttpError`] in an error tree.
-pub trait HttpErrorExt: FrameExt {
-    /// The status the server answered with, if the tree has an [`HttpError`]
-    /// from a status, see [`HttpError::status`].
-    fn http_status(&self) -> Option<StatusCode> {
-        self.find::<HttpError>().and_then(HttpError::status)
-    }
-}
-
-impl<T: FrameExt + ?Sized> HttpErrorExt for T {}
 
 /// Raise a [`ReqwestError`] as a child of an [`HttpError`].
 pub(crate) trait ReqwestErrorExt {
@@ -139,71 +115,28 @@ impl ReqwestErrorExt for ReqwestError {
     }
 }
 
-/// A failed HTTP request, the [`ReqwestError`] or the status is attached as
-/// its child frame.
+/// `Err` unless `response` is a success.
 ///
-/// Find it in an error tree with [`FrameExt::find`] to inspect the status
-/// code.
-#[derive(Debug, ThisError)]
-#[error("could not {method} {}", redact_url(url.as_str()))]
-pub struct HttpError {
-    method: reqwest::Method,
-    url: url::Url,
-    status: Option<StatusCode>,
-}
-
-impl HttpError {
-    /// Returns true if the error is from [`Response::error_for_status`].
-    pub fn is_status(&self) -> bool {
-        self.status.is_some()
+/// Unlike [`reqwest::Response::error_for_status`], a status that is
+/// neither 4xx nor 5xx is an error too, e.g. the 618 GitHub sometimes
+/// answers with.
+#[track_caller]
+fn check_status(method: &Method, url: &Url, response: &reqwest::Response) -> Result<()> {
+    if let Err(err) = response.error_for_status_ref() {
+        return Err(err.raise_http(method, url));
     }
-
-    /// The status the server answered with, if the error is from
-    /// [`Response::error_for_status`].
-    pub fn status(&self) -> Option<StatusCode> {
-        self.status
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(Exn::new(message!("HTTP status error ({status})"))
+            .raise(HttpError {
+                method: method.clone(),
+                url: url.clone(),
+                status: Some(status),
+            })
+            .into())
     }
-
-    /// `Err` unless `response` is a success.
-    ///
-    /// Unlike [`reqwest::Response::error_for_status`], a status that is
-    /// neither 4xx nor 5xx is an error too, e.g. the 618 GitHub sometimes
-    /// answers with.
-    #[track_caller]
-    pub(crate) fn check_status(
-        method: &Method,
-        url: &Url,
-        response: &reqwest::Response,
-    ) -> Result<()> {
-        if let Err(err) = response.error_for_status_ref() {
-            return Err(err.raise_http(method, url));
-        }
-        let status = response.status();
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(Exn::new(message!("HTTP status error ({status})"))
-                .raise(HttpError {
-                    method: method.clone(),
-                    url: url.clone(),
-                    status: Some(status),
-                })
-                .into())
-        }
-    }
-}
-
-/// A [`Mirror`] answered 401 Unauthorized.
-#[derive(Debug, ThisError)]
-#[error(
-    "the mirror answered 401 Unauthorized for {url}: {}",
-    if *.sent_credentials { "it rejected the credentials sent to it" } else { "it needs credentials" }
-)]
-pub struct MirrorUnauthorized {
-    /// Where the request was sent, without credentials.
-    pub url: Box<url::Url>,
-    /// Whether credentials were sent to the mirror.
-    pub sent_credentials: bool,
 }
 
 #[derive(Debug)]
@@ -456,7 +389,7 @@ impl Inner {
             match status {
                 // Delay further request on rate limit
                 StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS => {
-                    add_delay_and_continue(response, DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT)
+                    add_delay_and_continue(response, DEFAULT_RATE_LIMIT_DELAY)
                 }
 
                 // Delay further request on timeout
@@ -646,107 +579,15 @@ impl Client {
     }
 }
 
-/// How long `headers` asks to wait before the next request, if they signal a
-/// rate limit: a `Retry-After`, or `x-ratelimit-remaining: 0` with the
-/// `x-ratelimit-reset` time.
-pub fn rate_limit_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    static HEADER_VALUE_0: HeaderValue = HeaderValue::from_static("0");
-
-    if let Some(duration) = parse_header_retry_after(headers) {
-        Some(duration)
-    } else if headers.get("x-ratelimit-remaining") == Some(&HEADER_VALUE_0) {
-        Some(
-            headers
-                .get("x-ratelimit-reset")
-                .and_then(parse_header_ratelimit_reset)
-                .unwrap_or(DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT),
-        )
-    } else {
-        None
-    }
-}
-
-fn parse_header_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let header = headers
-        .get_all(RETRY_AFTER)
-        .into_iter()
-        .next_back()?
-        .to_str()
-        .ok()?;
-
-    match header.parse::<u64>() {
-        Ok(dur) => Some(Duration::from_secs(dur)),
-        Err(_) => {
-            let system_time = parse_http_date(header).ok()?;
-
-            let retry_after_unix_timestamp =
-                system_time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-
-            let curr_time_unix_timestamp = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .expect("SystemTime before UNIX EPOCH!");
-
-            // retry_after_unix_timestamp - curr_time_unix_timestamp
-            // If underflows, returns Duration::ZERO.
-            Some(retry_after_unix_timestamp.saturating_sub(curr_time_unix_timestamp))
-        }
-    }
-}
-
-/// Parse an `x-ratelimit-reset` header value into a wait [`Duration`].
-///
-/// Handles three formats:
-/// - **Delta-seconds**: e.g. `6` (IETF)
-/// - **Unix epoch timestamp**: e.g. `1771237802` (GitHub)
-/// - **HTTP-date**: e.g. `Fri, 01 Jan 2038 00:00:00 GMT` (RFC 7231)
-///
-/// See <https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api>.
-fn parse_header_ratelimit_reset(value: &HeaderValue) -> Option<Duration> {
-    parse_header_ratelimit_reset_with_current_time(
-        value,
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("SystemTime before UNIX EPOCH!"),
-    )
-}
-
-fn parse_header_ratelimit_reset_with_current_time(
-    value: &HeaderValue,
-    curr_time_unix_timestamp: Duration,
-) -> Option<Duration> {
-    /// Values at or above this are Unix epoch timestamps; below are delta-seconds.
-    const EPOCH_THRESHOLD: u64 = 1_000_000_000; // 2001-09-09T01:46:40Z
-
-    let header = value.to_str().ok()?;
-
-    let reset_unix_timestamp = match header.parse::<u64>() {
-        // Delta-seconds: use directly.
-        Ok(secs) if secs < EPOCH_THRESHOLD => return Some(Duration::from_secs(secs)),
-        // Epoch timestamp (e.g. GitHub x-ratelimit-reset).
-        Ok(epoch) => Duration::from_secs(epoch),
-        // HTTP-date (RFC 7231 IMF-fixdate).
-        Err(_) => parse_http_date(header)
-            .ok()?
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()?,
-    };
-
-    Some(reset_unix_timestamp.saturating_sub(curr_time_unix_timestamp))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use std::time::Instant;
 
-    use binstalk_types::SecretString;
+    use binstalk_types::errors::FrameExt;
 
     use crate::test_server::{TestServer, empty_response};
-
-    fn epoch(secs: u64) -> Duration {
-        Duration::from_secs(secs)
-    }
 
     /// A client allowing plaintext HTTP, with `mirrors`.
     fn test_client_with_mirrors(mirrors: impl IntoIterator<Item = Mirror>) -> Client {
@@ -786,7 +627,10 @@ mod tests {
         let request = test_client(false)
             .get(url)
             .header("Accept", "text/plain")
-            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
+            .sensitive_header(
+                "Authorization",
+                header::HeaderValue::from_static("secret-token"),
+            );
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -795,13 +639,6 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
-
-        let token = SecretString::from_string("secret-token".into());
-        let ptr = token.as_ptr();
-        let value = sensitive_header_value(token).unwrap();
-        assert!(value.is_sensitive());
-        // Moved, not copied.
-        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     #[cfg(feature = "hickory-dns")]
@@ -853,40 +690,6 @@ mod tests {
             )
             .unwrap();
         }
-    }
-
-    #[test]
-    fn delta_seconds() {
-        let dur = parse_header_ratelimit_reset(&HeaderValue::from_static("6")).unwrap();
-        assert_eq!(dur, Duration::from_secs(6));
-    }
-
-    #[test]
-    fn epoch_timestamp() {
-        let now = epoch(1700000000);
-
-        let hv: HeaderValue = format!("{}", 1700000000 + 123).parse().unwrap();
-        let dur = parse_header_ratelimit_reset_with_current_time(&hv, now).unwrap();
-        assert_eq!(dur, Duration::from_secs(123));
-    }
-
-    #[test]
-    fn epoch_in_the_past() {
-        let dur = parse_header_ratelimit_reset_with_current_time(
-            &HeaderValue::from_static("1700000000"),
-            epoch(1700000000 + 30),
-        )
-        .unwrap();
-        assert_eq!(dur, Duration::ZERO);
-    }
-
-    #[test]
-    fn http_date() {
-        // Fri, 01 Jan 2038 00:00:00 GMT = epoch 2145916800
-        let hv = HeaderValue::from_static("Fri, 01 Jan 2038 00:00:00 GMT");
-        let dur =
-            parse_header_ratelimit_reset_with_current_time(&hv, epoch(2145916800 - 600)).unwrap();
-        assert_eq!(dur, Duration::from_secs(600));
     }
 
     #[tokio::test]
@@ -1173,7 +976,7 @@ mod tests {
         let Some(err) = err.find::<HttpError>() else {
             panic!("expected an http error, got {err:?}")
         };
-        assert_eq!(err.status(), Some(StatusCode::from_u16(618).unwrap()));
+        assert_eq!(err.status, Some(StatusCode::from_u16(618).unwrap()));
         assert_eq!(server.requests().await.len(), 1);
     }
 
@@ -1259,7 +1062,7 @@ mod tests {
             panic!("expected an http error, got {err:?}")
         };
         assert_eq!(err.method, Method::HEAD);
-        assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
+        assert_eq!(err.status, Some(StatusCode::NOT_FOUND));
         assert_eq!(server.requests().await.len(), 1);
     }
 

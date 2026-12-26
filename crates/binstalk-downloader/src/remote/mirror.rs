@@ -1,6 +1,5 @@
 use std::{fmt, future::Future, ops::Deref, str::FromStr};
 
-use base64::{Engine, prelude::BASE64_STANDARD};
 use binstalk_types::{
     SecretString, SecretUrl,
     errors::{Exn, Result},
@@ -17,7 +16,7 @@ use tracing::debug;
 use url::{Position, Url};
 use zeroize::Zeroizing;
 
-use super::{MirrorUnauthorized, Response, StatusCode, request_builder::sensitive_header};
+use super::{MirrorUnauthorized, Response, StatusCode, basic_auth};
 
 /// Sends the requests for urls under one prefix to another prefix instead,
 /// e.g. `https://github.com/` to an Artifactory remote repository that
@@ -82,7 +81,7 @@ impl Mirror {
             return Err(MirrorError::CredentialsInFrom(redact(&from)));
         }
 
-        let auth = basic_auth(&to);
+        let auth = url_auth(&to);
         // `TO` with credentials is kept as given: changing it in place could
         // leave a copy of them in a buffer it outgrew, or in its spare
         // capacity. The one requests go to is parsed again without them.
@@ -156,7 +155,7 @@ impl Mirror {
     ///
     /// Both are secrets: a token is commonly passed as either of them.
     pub fn with_basic_auth(mut self, user: &SecretString, password: Option<&SecretString>) -> Self {
-        self.auth = Some(basic_auth_header(
+        self.auth = Some(basic_auth(
             user.as_bytes(),
             password.map(|password| password.as_bytes()),
         ));
@@ -216,7 +215,7 @@ fn redact(url: &Url) -> Box<str> {
 }
 
 /// The basic auth header for the credentials in `url`, if it has any.
-fn basic_auth(url: &Url) -> Option<HeaderValue> {
+fn url_auth(url: &Url) -> Option<HeaderValue> {
     if url.username().is_empty() && url.password().is_none() {
         return None;
     }
@@ -228,30 +227,7 @@ fn basic_auth(url: &Url) -> Option<HeaderValue> {
     };
     let user = decode(url.username());
     let password = url.password().map(decode);
-    Some(basic_auth_header(
-        &user,
-        password.as_deref().map(Vec::as_slice),
-    ))
-}
-
-fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
-    let mut credentials = Zeroizing::new(Vec::with_capacity(
-        user.len() + 1 + password.map_or(0, <[u8]>::len),
-    ));
-    credentials.extend_from_slice(user);
-    credentials.push(b':');
-    credentials.extend_from_slice(password.unwrap_or_default());
-
-    // Encoded in place: growing would leave a copy behind.
-    const BASIC: &[u8] = b"Basic ";
-    let len = base64::encoded_len(credentials.len(), true).expect("not too long");
-    let mut header = Zeroizing::new(vec![0; BASIC.len() + len]);
-    let (basic, encoded) = header.split_at_mut(BASIC.len());
-    basic.copy_from_slice(BASIC);
-    BASE64_STANDARD
-        .encode_slice(&*credentials, encoded)
-        .expect("sized for it");
-    sensitive_header(header).expect("base64 is a valid header value")
+    Some(basic_auth(&user, password.as_deref().map(Vec::as_slice)))
 }
 
 impl fmt::Display for Mirror {
