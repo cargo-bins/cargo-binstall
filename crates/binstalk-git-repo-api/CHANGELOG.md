@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.7.0...binstalk-git-repo-api-v0.8.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+
+### Fixed
+
+- redact urls in the logs and errors of pkg-url, repository and registry ([#3045](https://github.com/cargo-bins/cargo-binstall/pull/3045))
+- *(binstalk-fetchers)* ask the GitHub API about a release once, even if it fails ([#3049](https://github.com/cargo-bins/cargo-binstall/pull/3049))
+- *(binstalk-fetchers)* wait up to 2 minutes for the API to look up attestations ([#3043](https://github.com/cargo-bins/cargo-binstall/pull/3043))
+
+### Other
+
+- move sync prefixes out of async state machines ([#3053](https://github.com/cargo-bins/cargo-binstall/pull/3053))
+
 ## [0.7.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.6.1...binstalk-git-repo-api-v0.7.0) - 2026-12-20
 
 ### Other

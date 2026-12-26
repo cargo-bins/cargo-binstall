@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.17.0...binstalk-downloader-v0.18.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+- *(bin)* send git's requests with the same HTTP client ([#3018](https://github.com/cargo-bins/cargo-binstall/pull/3018))
+- *(bin)* honour more of Cargo's http and net config ([#3013](https://github.com/cargo-bins/cargo-binstall/pull/3013))
+- *(downloader)* read tar with tar-framing, expand pax 1.0 sparse files ([#2999](https://github.com/cargo-bins/cargo-binstall/pull/2999))
+- *(downloader)* cancel dropped Windows lookups, run resolver tests on Windows CI ([#3004](https://github.com/cargo-bins/cargo-binstall/pull/3004))
+
+### Fixed
+
+- *(downloader)* keep credentials and queries out of logs and errors ([#2991](https://github.com/cargo-bins/cargo-binstall/pull/2991))
+- *(downloader)* don't panic on Ctrl-C while extracting ([#3066](https://github.com/cargo-bins/cargo-binstall/pull/3066))
+- *(binstalk-downloader)* wait longer when retrying more than twice ([#3052](https://github.com/cargo-bins/cargo-binstall/pull/3052))
+- clearer errors, logs and --help ([#3050](https://github.com/cargo-bins/cargo-binstall/pull/3050))
+- *(binstalk-fetchers)* ask the GitHub API about a release once, even if it fails ([#3049](https://github.com/cargo-bins/cargo-binstall/pull/3049))
+- *(binstalk-fetchers)* wait up to 2 minutes for the API to look up attestations ([#3043](https://github.com/cargo-bins/cargo-binstall/pull/3043))
+- *(binstalk-fetchers)* [**breaking**] update Sigstore's trusted roots through `Client` ([#3017](https://github.com/cargo-bins/cargo-binstall/pull/3017))
+- *(downloader)* keep the secrets of a redirect out of errors ([#3033](https://github.com/cargo-bins/cargo-binstall/pull/3033))
+
+### Other
+
+- [**breaking**] write the settings file with a `WriteDir` ([#3065](https://github.com/cargo-bins/cargo-binstall/pull/3065))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+- Use simple-git only in binstalk-downloader ([#3037](https://github.com/cargo-bins/cargo-binstall/pull/3037))
+- Report a failed git request like any other ([#3029](https://github.com/cargo-bins/cargo-binstall/pull/3029))
+- move sync prefixes out of async state machines ([#3053](https://github.com/cargo-bins/cargo-binstall/pull/3053))
+- async extraction with block_in_place writes, bins found by fetchers ([#2995](https://github.com/cargo-bins/cargo-binstall/pull/2995))
+
 ## [0.17.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-downloader-v0.16.0...binstalk-downloader-v0.17.0) - 2026-12-20
 
 ### Added

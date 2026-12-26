@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.13.0...binstalk-fetchers-v0.14.0) - 2026-12-26
+
+### Fixed
+
+- *(downloader)* don't panic on Ctrl-C while extracting ([#3066](https://github.com/cargo-bins/cargo-binstall/pull/3066))
+- redact urls in the logs and errors of pkg-url, repository and registry ([#3045](https://github.com/cargo-bins/cargo-binstall/pull/3045))
+- *(binstalk-fetchers)* ask the GitHub API about a release once, even if it fails ([#3049](https://github.com/cargo-bins/cargo-binstall/pull/3049))
+- *(binstalk-fetchers)* wait up to 2 minutes for the API to look up attestations ([#3043](https://github.com/cargo-bins/cargo-binstall/pull/3043))
+- *(binstalk-fetchers)* [**breaking**] update Sigstore's trusted roots through `Client` ([#3017](https://github.com/cargo-bins/cargo-binstall/pull/3017))
+
+### Other
+
+- [**breaking**] keep Sigstore's trusted roots with a `WriteDir` ([#3070](https://github.com/cargo-bins/cargo-binstall/pull/3070))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+- move sync prefixes out of async state machines ([#3053](https://github.com/cargo-bins/cargo-binstall/pull/3053))
+- async extraction with block_in_place writes, bins found by fetchers ([#2995](https://github.com/cargo-bins/cargo-binstall/pull/2995))
+
 ## [0.13.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.12.0...binstalk-fetchers-v0.13.0) - 2026-12-20
 
 ### Added

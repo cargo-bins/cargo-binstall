@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.16.0...binstalk-registry-v0.17.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+- *(bin)* send git's requests with the same HTTP client ([#3018](https://github.com/cargo-bins/cargo-binstall/pull/3018))
+- *(downloader)* read tar with tar-framing, expand pax 1.0 sparse files ([#2999](https://github.com/cargo-bins/cargo-binstall/pull/2999))
+
+### Fixed
+
+- *(binstalk-registry)* [**breaking**] stop waiting for cargo's lock on Ctrl-C ([#3058](https://github.com/cargo-bins/cargo-binstall/pull/3058))
+- redact urls in the logs and errors of pkg-url, repository and registry ([#3045](https://github.com/cargo-bins/cargo-binstall/pull/3045))
+- keep the manifest and repository credentials out of the log ([#3051](https://github.com/cargo-bins/cargo-binstall/pull/3051))
+- clearer errors, logs and --help ([#3050](https://github.com/cargo-bins/cargo-binstall/pull/3050))
+
+### Other
+
+- [**breaking**] write cargo's clones of git indexes with a `WriteDir` ([#3068](https://github.com/cargo-bins/cargo-binstall/pull/3068))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+- Report a failed git request like any other ([#3029](https://github.com/cargo-bins/cargo-binstall/pull/3029))
+
 ## [0.16.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.15.0...binstalk-registry-v0.16.0) - 2026-12-20
 
 ### Other

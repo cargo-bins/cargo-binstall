@@ -1,6 +1,6 @@
 [package]
 name = "atomic-file-install"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 description = "For atomically installing a file or a symlink."
 repository = "https://github.com/cargo-bins/cargo-binstall"
