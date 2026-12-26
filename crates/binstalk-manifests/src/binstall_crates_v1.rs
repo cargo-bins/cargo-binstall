@@ -222,7 +222,7 @@ mod test {
     use super::*;
     use crate::crate_info::CrateSource;
     use binstalk::fs::NativeFs;
-    use binstalk_types::TempDir;
+    use tempfile::TempDir;
 
     use compact_str::CompactString;
     use detect_targets::TARGET;

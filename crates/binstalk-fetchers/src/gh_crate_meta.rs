@@ -805,10 +805,12 @@ impl GhCrateMetaFound {
         }
         .and_extract(
             resolved.pkg_fmt,
-            ExtractDir::new(
-                fetcher.data.context.temp_bins.clone(),
+            fetcher.data.context.extract_dir(
+                &**fetcher,
+                &fetcher.data.name,
+                &fetcher.target_data.target,
                 fetcher.client.unpack_limit(),
-            ),
+            )?,
         )
         .await?
         .into_extracted_files();
@@ -1785,7 +1787,7 @@ mod test {
             .await
             .unwrap()
             .unwrap();
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let errors = [
             // The signature is missing.
             found.fetch_bins(dir.path(), false).await.err().unwrap(),

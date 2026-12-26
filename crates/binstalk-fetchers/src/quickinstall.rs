@@ -298,10 +298,12 @@ impl QuickInstallFound {
             .with_data_verifier(&mut data_verifier)
             .and_extract(
                 PkgFmt::Tgz,
-                ExtractDir::new(
-                    fetcher.data.context.temp_bins.clone(),
+                fetcher.data.context.extract_dir(
+                    &**fetcher,
+                    &fetcher.data.name,
+                    &fetcher.target_data.target,
                     fetcher.client.unpack_limit(),
-                ),
+                )?,
             )
             .await?
             .into_extracted_files();
