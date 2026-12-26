@@ -521,6 +521,7 @@ dependencies = [
  "detect-targets",
  "home",
  "normalize-path",
+ "rustix",
  "semver",
  "serde",
  "serde-tuple-vec-map",

@@ -14,7 +14,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Seek},
+    io,
 };
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use thiserror::Error;
 use crate::{
     cargo_crates_v1::{CratesToml, package_id},
     crate_info::CrateInfo,
+    overwrite::overwrite,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -90,12 +91,7 @@ impl CratesV2 {
     }
 
     pub fn write_to_file(&self, file: &mut File) -> Result<(), CratesV2ParseError> {
-        file.rewind()?;
-        serde_json::to_writer(&mut *file, self)?;
-        let pos = file.stream_position()?;
-        file.set_len(pos)?;
-
-        Ok(())
+        Ok(overwrite(file, &serde_json::to_vec(self)?)?)
     }
 
     /// Record `crates` as freshly installed by binstall, and bring the rest
