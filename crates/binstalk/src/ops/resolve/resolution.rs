@@ -911,7 +911,7 @@ mod rollback_tests {
     struct Package(Arc<NamedTempFile>);
 
     impl PackageFiles for Package {
-        fn dir_names(&self, _: &Path) -> Option<Vec<&OsStr>> {
+        fn sole_root_dir(&self) -> Option<&OsStr> {
             None
         }
 

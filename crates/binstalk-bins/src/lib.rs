@@ -651,7 +651,7 @@ mod tests {
         H: Fn(&Path) -> bool + Send + Sync,
         G: Fn(&Path) -> Option<PackageFile> + Send + Sync,
     {
-        fn dir_names(&self, _: &Path) -> Option<Vec<&OsStr>> {
+        fn sole_root_dir(&self) -> Option<&OsStr> {
             None
         }
 

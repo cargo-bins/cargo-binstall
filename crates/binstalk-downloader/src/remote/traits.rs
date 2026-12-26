@@ -161,7 +161,7 @@ mod tests {
 
     use crate::{
         download::test_utils::temp_dir,
-        test_server::{TestServer, empty_response},
+        test_server::{TestServer, client_with_mirror, empty_response},
     };
 
     fn client() -> Client {
@@ -187,6 +187,12 @@ mod tests {
                     retry_after: Some(Duration::from_secs(3600)),
                 },
             ),
+            (
+                "429 Too Many Requests\r\nretry-after: 3600",
+                ErrorKind::RateLimit {
+                    retry_after: Some(Duration::from_secs(3600)),
+                },
+            ),
             ("400 Bad Request", ErrorKind::Other),
             ("618 Unknown", ErrorKind::Other),
         ] {
@@ -204,6 +210,19 @@ mod tests {
             );
             server.requests().await;
         }
+
+        // Not whether the server that was asked for has it.
+        let server = TestServer::bind().await;
+        let client_with_mirror = client_with_mirror(server.addr(), &["https://example.com/"]);
+        server.serve_forever(empty_response("401 Unauthorized"));
+        let url = Url::parse("https://example.com/").unwrap();
+        let err = Remote::get_if_exists(&client_with_mirror, url)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            client().error_kind(&err),
+            Some(ErrorKind::MirrorUnauthorized)
+        );
 
         // Nothing listens there.
         let url = Url::parse("http://127.0.0.1:1/").unwrap();

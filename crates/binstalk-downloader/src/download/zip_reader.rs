@@ -539,7 +539,7 @@ async fn check_central_directory(
 mod tests {
     use std::{fs, path::Path, sync::Arc};
 
-    use binstalk_types::{PackageFiles, fs::TempDir};
+    use binstalk_types::fs::TempDir;
 
     use super::*;
     use crate::download::{
@@ -769,7 +769,7 @@ mod tests {
 
         assert_eq!(read(&files, "d/a.txt"), b"a");
         assert_eq!(read(&files, "b.txt"), b"b");
-        assert!(files.dir_names(Path::new("d")).is_some());
+        assert!(files.get_dir(Path::new("d")).is_some());
     }
 
     #[test]
@@ -949,7 +949,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(read(&files, "pkg/bin/foo"), b"binary");
-        assert!(files.dir_names(Path::new("pkg/bin")).is_some());
+        assert!(files.get_dir(Path::new("pkg/bin")).is_some());
         assert!(!files.has_file(Path::new("dangling")));
         // Only the file is on disk.
         assert_eq!(fs::read_dir(sb.out.path()).unwrap().count(), 1);
@@ -987,7 +987,7 @@ mod tests {
             ])
             .unwrap();
 
-        assert!(files.dir_names(Path::new("empty")).is_none());
+        assert!(files.get_dir(Path::new("empty")).is_none());
         assert_eq!(read(&files, "ok.txt"), b"ok");
     }
 

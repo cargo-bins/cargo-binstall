@@ -97,11 +97,7 @@ fn package_bin_files(
         .as_deref()
         .map(Cow::Borrowed)
         .unwrap_or_else(|| {
-            let sole_root_dir = files
-                .dir_names(Path::new("."))
-                .and_then(|names| names.into_iter().exactly_one().ok())
-                .filter(|name| files.has_dir(Path::new(name)))
-                .and_then(|name| name.to_str());
+            let sole_root_dir = files.sole_root_dir().and_then(|name| name.to_str());
             binstalk_bins::infer_bin_dir_template(&bin_data, files, sole_root_dir)
         });
     let template = Template::parse(&bin_dir)?;

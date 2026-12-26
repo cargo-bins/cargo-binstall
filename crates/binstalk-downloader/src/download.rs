@@ -205,6 +205,8 @@ impl<'a> Download<'a> {
     ///
     /// A download from [`Download::from_response`] is never continued
     /// regardless, since the request behind it isn't ours to repeat.
+    /// One made from a [`downloader::Response`] still is, if its body is one
+    /// that continues itself.
     pub fn without_resume(self) -> Self {
         Self {
             resume: false,
@@ -386,10 +388,8 @@ mod test {
 
     use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
 
-    use binstalk_types::PackageFiles;
-
-    fn names(names: Option<Vec<&OsStr>>) -> HashSet<&OsStr> {
-        names.unwrap().into_iter().collect()
+    fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
+        dir.unwrap().collect()
     }
 
     /// The data verifier learns when the data was uploaded, before the data.
@@ -524,7 +524,7 @@ mod test {
         assert!(!extracted_files.has_file(Path::new("1234")));
 
         assert_eq!(
-            names(extracted_files.dir_names(Path::new("."))),
+            names(extracted_files.get_dir(Path::new("."))),
             HashSet::from([OsStr::new("cargo-binstall")])
         );
 
@@ -543,12 +543,12 @@ mod test {
         let dir = Path::new("cargo-watch-v8.4.0-aarch64-unknown-linux-gnu");
 
         assert_eq!(
-            names(extracted_files.dir_names(Path::new("."))),
+            names(extracted_files.get_dir(Path::new("."))),
             HashSet::from([dir.as_os_str()])
         );
 
         assert_eq!(
-            names(extracted_files.dir_names(dir)),
+            names(extracted_files.get_dir(dir)),
             HashSet::from_iter(
                 [
                     "README.md",
@@ -563,7 +563,7 @@ mod test {
         );
 
         assert_eq!(
-            names(extracted_files.dir_names(&dir.join("completions"))),
+            names(extracted_files.get_dir(&dir.join("completions"))),
             HashSet::from([OsStr::new("zsh")]),
         );
 
@@ -599,12 +599,12 @@ mod test {
             let dir = Path::new("sccache-v0.3.3-x86_64-pc-windows-msvc");
 
             assert_eq!(
-                names(extracted_files.dir_names(Path::new("."))),
+                names(extracted_files.get_dir(Path::new("."))),
                 HashSet::from([dir.as_os_str()])
             );
 
             assert_eq!(
-                names(extracted_files.dir_names(dir)),
+                names(extracted_files.get_dir(dir)),
                 HashSet::from_iter(
                     ["README.md", "LICENSE", "sccache.exe"]
                         .iter()

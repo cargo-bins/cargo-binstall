@@ -52,7 +52,7 @@ impl<F: ExtractFs> ArchiveVisitor for Extract<'_, F> {
                     Ok(())
                 }
             },
-            _ => Ok(()),
+            EntryKind::Other => Ok(()),
         }
         .into_exn()
     }

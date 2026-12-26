@@ -147,6 +147,18 @@ impl ExtractedFiles {
         None
     }
 
+    /// The names in the dir `path`, following symlinks.
+    pub fn get_dir(&self, path: &Path) -> Option<impl Iterator<Item = &OsStr> + use<'_>> {
+        let (dir, entry) = self.get_entry(path, true)?;
+        matches!(entry, ExtractedFilesEntry::Dir).then(move || {
+            self.entries
+                .keys()
+                .map(Path::new)
+                .filter(move |path| path.parent() == Some(&*dir))
+                .filter_map(Path::file_name)
+        })
+    }
+
     /// The entry `name` itself, without following symlinks.
     pub(super) fn entry(&self, name: &Path) -> Option<&ExtractedFilesEntry> {
         self.entries.get(name.as_os_str())
@@ -167,16 +179,10 @@ impl ExtractedFiles {
 }
 
 impl PackageFiles for ExtractedFiles {
-    fn dir_names(&self, path: &Path) -> Option<Vec<&OsStr>> {
-        let (dir, entry) = self.get_entry(path, true)?;
-        matches!(entry, ExtractedFilesEntry::Dir).then(|| {
-            self.entries
-                .keys()
-                .map(Path::new)
-                .filter(|path| path.parent() == Some(&*dir))
-                .filter_map(Path::file_name)
-                .collect()
-        })
+    fn sole_root_dir(&self) -> Option<&OsStr> {
+        let mut names = self.get_dir(Path::new("."))?;
+        let name = names.next()?;
+        (names.next().is_none() && self.has_dir(Path::new(name))).then_some(name)
     }
 
     fn has_dir(&self, path: &Path) -> bool {
@@ -289,8 +295,8 @@ mod tests {
         assert_eq!(stored_file(&files, "pkg/bin/foo").as_deref(), Some("0"));
         assert_eq!(stored_file(&files, "pkg/bin/bar").as_deref(), Some("0"));
         assert_eq!(stored_file(&files, "up/bin/bar").as_deref(), Some("0"));
-        assert!(files.dir_names(Path::new("pkg/bin")).is_some());
-        assert!(files.dir_names(Path::new("up")).is_some());
+        assert!(files.get_dir(Path::new("pkg/bin")).is_some());
+        assert!(files.get_dir(Path::new("up")).is_some());
         assert!(!files.has_dir(Path::new("pkg/bin/foo")));
         assert!(files.has_dir(Path::new("pkg")));
     }
@@ -390,7 +396,7 @@ mod tests {
         let files = files(&[("b", Some(&target))]);
 
         let start = std::time::Instant::now();
-        assert!(files.dir_names(Path::new("b/x")).is_none());
+        assert!(files.get_dir(Path::new("b/x")).is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
@@ -419,7 +425,10 @@ mod tests {
         let mut files = files(&[("d/f", None)]);
         add(&mut files, "d", ExtractedFilesEntry::Dir).unwrap();
         assert!(files.has_file(Path::new("d/f")));
-        assert_eq!(files.dir_names(Path::new(".")).unwrap().len(), 1);
+        assert_eq!(files.get_dir(Path::new(".")).unwrap().count(), 1);
+        assert_eq!(files.sole_root_dir(), Some(OsStr::new("d")));
+        add(&mut files, "e", ExtractedFilesEntry::Dir).unwrap();
+        assert_eq!(files.sole_root_dir(), None);
     }
 
     #[test]
