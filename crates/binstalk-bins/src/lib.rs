@@ -1,30 +1,26 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fmt, io, iter, mem,
+    fmt, iter, mem,
     path::{self, Component, Path, PathBuf},
     sync::Arc,
 };
 
-use atomic_file_install::{
-    atomic_hard_link_file, atomic_hard_link_file_noclobber, atomic_symlink_file,
-    atomic_symlink_file_noclobber,
-};
 pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use binstalk_types::{
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, OptionExt, Result, bail},
+    fs::{NamedTempFile, WriteDir},
 };
 use compact_str::{CompactString, format_compact};
 use itertools::Itertools;
 use leon::Template;
 use normalize_path::NormalizePath;
-use tempfile::NamedTempFile;
 use thiserror::Error as ThisError;
 use tracing::debug;
-
-type LinkFp = fn(&Path, &Path) -> io::Result<()>;
 
 /// Kinds of errors raised by this crate, found in an error tree with
 /// [`FrameExt::find`](binstalk_types::errors::FrameExt::find).
@@ -397,7 +393,7 @@ impl BinFile {
     fn pre_install_bin(&self) -> Result<&Path> {
         #[cfg(unix)]
         self.source
-            .as_file()
+            .file
             .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
 
         Ok(self.source())
@@ -433,46 +429,24 @@ impl BinFile {
         iter::once(self).chain(&self.links)
     }
 
-    /// Install the binary, then the bins that are links to it.
+    /// Install the binary, then the bins that are links to it. It fails if any of
+    /// them exists, unless `overwrite`.
     ///
     /// The source is left where it is, as it may be installed by other
     /// crates in the same package too.
-    pub fn install_bin(&self) -> Result<()> {
+    pub fn install_bin(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
         let source = self.pre_install_bin()?;
 
         debug!(
-            "Atomically install file '{}' from '{}' to '{}'",
+            overwrite,
+            "Installing file '{}' from '{}' to '{}'",
             self.archive_source_path.display(),
             source.display(),
             self.dest.display()
         );
 
-        atomic_hard_link_file(source, &self.dest)?;
+        dir.install_file(source, &self.dest, overwrite)?;
 
-        self.install_links(atomic_symlink_file, atomic_hard_link_file, "")
-    }
-
-    /// Like [`BinFile::install_bin`], failing if anything installed exists.
-    pub fn install_bin_noclobber(&self) -> Result<()> {
-        let source = self.pre_install_bin()?;
-
-        debug!(
-            "Installing file '{}' from '{}' to '{}' only if dst not exists",
-            self.archive_source_path.display(),
-            source.display(),
-            self.dest.display()
-        );
-
-        atomic_hard_link_file_noclobber(source, &self.dest)?;
-
-        self.install_links(
-            atomic_symlink_file_noclobber,
-            atomic_hard_link_file_noclobber,
-            " only if dst not exists",
-        )
-    }
-
-    fn install_links(&self, symlink: LinkFp, hard_link: LinkFp, extra_msg: &str) -> Result<()> {
         for bin in &self.links {
             // A bin that is a file in the package is linked to another one
             // only when both are the same entry, such as `a/tool` and
@@ -481,19 +455,21 @@ impl BinFile {
                 LinkKind::Symlink => {
                     let to = self.link_dest();
                     debug!(
-                        "Create symlink '{}' pointing to '{}'{extra_msg}",
+                        overwrite,
+                        "Create symlink '{}' pointing to '{}'",
                         bin.dest.display(),
                         to.display()
                     );
-                    symlink(to, &bin.dest)?;
+                    dir.install_symlink(to, &bin.dest, overwrite)?;
                 }
                 LinkKind::HardLink => {
                     debug!(
-                        "Create hard link '{}' to '{}'{extra_msg}",
+                        overwrite,
+                        "Create hard link '{}' to '{}'",
                         bin.dest.display(),
                         self.dest.display()
                     );
-                    hard_link(&self.dest, &bin.dest)?;
+                    dir.install_file(&self.dest, &bin.dest, overwrite)?;
                 }
             }
         }
@@ -502,28 +478,22 @@ impl BinFile {
     }
 
     /// Create `link` (if any) and the aliases, pointing at `dest`, for this
-    /// bin and the bins that are links to it.
+    /// bin and the bins that are links to it. It fails if any of them exists,
+    /// unless `overwrite`.
     ///
     /// A hard link to `dest`, or a copy, is made if creating a symlink fails.
-    pub fn install_link(&self) -> Result<()> {
-        self.install_link_with(atomic_symlink_file, "")
-    }
-
-    pub fn install_link_noclobber(&self) -> Result<()> {
-        self.install_link_with(atomic_symlink_file_noclobber, " only if dst not exists")
-    }
-
-    fn install_link_with(&self, symlink: LinkFp, extra_msg: &str) -> Result<()> {
+    pub fn install_link(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
         for bin in self.iter() {
             let dest = bin.link_dest();
 
             for link in bin.link.iter().chain(&bin.aliases) {
                 debug!(
-                    "Create link '{}' pointing to '{}'{extra_msg}",
+                    overwrite,
+                    "Create link '{}' pointing to '{}'",
                     link.display(),
                     dest.display()
                 );
-                symlink(dest, link)?;
+                dir.install_symlink(dest, link, overwrite)?;
             }
         }
 
@@ -614,6 +584,8 @@ impl fmt::Display for OptionalLazyFormat<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use binstalk::fs::NativeFs;
+    use binstalk_types::fs::TempPath;
 
     use binstalk_types::errors::FrameExt;
 
@@ -626,13 +598,42 @@ mod tests {
     /// temporary file.
     fn source_file(path: &Path) -> Arc<NamedTempFile> {
         Arc::new(match std::fs::File::open(path) {
-            Ok(file) => {
-                let mut path = tempfile::TempPath::try_from_path(path).unwrap();
-                path.disable_cleanup(true);
-                NamedTempFile::from_parts(file, path)
-            }
-            Err(_) => NamedTempFile::new().unwrap(),
+            Ok(file) => NamedTempFile {
+                file,
+                path: Box::new(KeptPath(path.into())),
+            },
+            Err(_) => temp_file(),
         })
+    }
+
+    fn temp_file() -> NamedTempFile {
+        NativeFs::default()
+            .write_dir(std::env::temp_dir())
+            .create_temp_file()
+            .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct KeptPath(PathBuf);
+
+    impl TempPath for KeptPath {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn open(&self) -> std::io::Result<std::fs::File> {
+            unimplemented!()
+        }
+
+        fn keep(&mut self) {}
+
+        fn persist(self: Box<Self>, _: &Path) -> std::io::Result<()> {
+            unimplemented!()
+        }
+
+        fn persist_noclobber(self: Box<Self>, _: &Path) -> std::io::Result<()> {
+            unimplemented!()
+        }
     }
 
     /// Package files with dirs where `has_dir` says, and files from
@@ -974,7 +975,7 @@ mod tests {
             use std::fs;
 
             for (no_symlinks, target) in [(true, "mycrate"), (false, "mycrate-v1.2.3")] {
-                let tmp = binstalk_types::TempDir::new().unwrap();
+                let tmp = tempfile::TempDir::new().unwrap();
                 let pkg = tmp.path().join("pkg");
                 let install = tmp.path().join("install");
                 fs::create_dir(&pkg).unwrap();
@@ -983,8 +984,9 @@ mod tests {
 
                 let bin = new_bin_file(&install, "x86_64-unknown-linux-gnu", no_symlinks, &["mcr"])
                     .unwrap();
-                bin.install_bin().unwrap();
-                bin.install_link().unwrap();
+                let dir = &NativeFs::default().write_dir(&install);
+                bin.install_bin(dir, true).unwrap();
+                bin.install_link(dir, true).unwrap();
 
                 let alias = install.join("mcr");
                 assert_eq!(fs::read_link(&alias).unwrap(), Path::new(target));
@@ -997,11 +999,11 @@ mod tests {
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // Installing again over an existing alias is fine.
-                bin.install_link().unwrap();
+                bin.install_link(dir, true).unwrap();
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // But not without clobbering.
-                bin.install_link_noclobber().unwrap_err();
+                bin.install_link(dir, false).unwrap_err();
             }
         }
     }
@@ -1179,8 +1181,8 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let install = Path::new("install");
-            let a = &Arc::new(NamedTempFile::new().unwrap());
-            let b = &Arc::new(NamedTempFile::new().unwrap());
+            let a = &Arc::new(temp_file());
+            let b = &Arc::new(temp_file());
             let bins = link_bins(vec![
                 package_bin(install, "ls", a, Some(LinkKind::Symlink)),
                 package_bin(install, "cp", a, Some(LinkKind::HardLink)),
@@ -1204,9 +1206,9 @@ mod tests {
         #[test]
         #[cfg(unix)]
         fn links_are_installed_as_links() {
-            use std::{fs, os::unix::fs::MetadataExt};
+            use std::{fs, io, os::unix::fs::MetadataExt};
 
-            let tmp = binstalk_types::TempDir::new().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
             let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
             fs::create_dir(&pkg).unwrap();
             fs::create_dir(&install).unwrap();
@@ -1220,13 +1222,7 @@ mod tests {
             };
             let ino = |path: &Path| fs::metadata(path).unwrap().ino();
 
-            for (i, install_bin) in [
-                BinFile::install_bin as fn(&_) -> _,
-                BinFile::install_bin_noclobber,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for overwrite in [true, false] {
                 for name in ["multi", "ls", "cat", "rm", "cp"] {
                     let _ = fs::remove_file(install.join(name));
                 }
@@ -1242,23 +1238,33 @@ mod tests {
                     ["multi", "ls", "cat", "rm", "cp"]
                 );
 
-                install_bin(&multi).unwrap();
+                multi
+                    .install_bin(&NativeFs::default().write_dir(&install), overwrite)
+                    .unwrap();
 
                 // A hard link to the package's file, the first time, too.
-                assert_eq!(ino(&install.join("multi")), ino(&pkg.join("multi")), "{i}");
+                assert_eq!(
+                    ino(&install.join("multi")),
+                    ino(&pkg.join("multi")),
+                    "{overwrite}"
+                );
                 for name in ["ls", "cat", "rm", "cp"] {
-                    assert_eq!(fs::read(install.join(name)).unwrap(), b"bin", "{name} {i}");
+                    assert_eq!(
+                        fs::read(install.join(name)).unwrap(),
+                        b"bin",
+                        "{name} {overwrite}"
+                    );
                     assert_eq!(
                         ino(&install.join(name)),
                         ino(&install.join("multi")),
-                        "{name} {i}"
+                        "{name} {overwrite}"
                     );
                 }
                 for name in ["rm", "cp"] {
                     assert_eq!(
                         fs::read_link(install.join(name)).unwrap(),
                         Path::new("multi"),
-                        "{name} {i}"
+                        "{name} {overwrite}"
                     );
                 }
             }
@@ -1269,7 +1275,7 @@ mod tests {
             fs::write(install.join("cat"), b"cat").unwrap();
             let mut multi = bin("multi", None);
             multi.add_link(bin("cat", None));
-            let res = multi.install_bin_noclobber();
+            let res = multi.install_bin(&NativeFs::default().write_dir(&install), false);
             assert!(
                 res.as_ref()
                     .err()

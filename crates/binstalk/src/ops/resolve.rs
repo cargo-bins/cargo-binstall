@@ -1,11 +1,14 @@
 use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
-    cargo_toml_binstall::{BinaryMeta, Strategy},
+    cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
+    fs::Fs,
+    redact_url,
 };
 use compact_str::{CompactString, ToCompactString};
-use futures_util::TryFutureExt;
+use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
+use futures_util::{TryFutureExt, future};
 use itertools::Itertools;
 use maybe_owned::MaybeOwned;
 use normalize_path::NormalizePath;
@@ -17,13 +20,16 @@ use url::Url;
 use crate::{
     DesiredTargets, bins,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
-        message,
+        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
+        is_user_abort, message,
     },
     fetchers::{BinInfo, Data, Fetcher, Found, TargetData},
     helpers::{
-        cargo_toml::Manifest, cargo_toml_workspace::load_manifest_from_workspace, remote::Client,
-        target_triple::TargetTriple, tasks::spawn_blocking,
+        cargo_toml::Manifest,
+        cargo_toml_workspace::load_manifest_from_workspace,
+        remote::Client,
+        target_triple::TargetTriple,
+        tasks::{AutoAbortJoinHandle, spawn_blocking},
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
@@ -83,17 +89,62 @@ async fn resolve_inner(
         return Ok(Resolution::AlreadyUpToDate);
     };
 
-    let desired_targets = opts
-        .desired_targets
-        .get()
+    // The glibc versions overrides ask the host about, and the targets'
+    // binaries that have them here.
+    let host_glibc_versions = package_info
+        .overrides
+        .collect_host_glibc_versions()
+        .map_err(|version| {
+            Exit::CargoManifest.with(
+                message!("`not(binstall_host_glibc_has = \"{version}\")` is not supported")
+                    .with_help(
+                        "Binstall before 1.32 matches it whatever the host's glibc: \
+                         keep the metadata for older glibc versions as the default",
+                    ),
+            )
+        })?;
+    if host_glibc_versions.len() > MAX_GLIBC_VERSIONS {
+        return Err(Exit::CargoManifest.with(
+            message!(
+                "`binstall_host_glibc_has` asks about {} glibc versions, at most \
+                 {MAX_GLIBC_VERSIONS} are supported",
+                host_glibc_versions.len(),
+            )
+            .with_help("ask about fewer versions in the crate's overrides"),
+        ));
+    }
+    let host_glibc_versions: Arc<[CompactString]> = host_glibc_versions
+        .into_iter()
+        .map(CompactString::from)
+        .collect();
+    let targets = opts.desired_targets.get().await;
+    let host_glibc = if host_glibc_versions.is_empty() {
+        vec![Vec::new(); targets.len()]
+    } else {
+        future::try_join_all(targets.iter().map(|target| {
+            let (target, versions) = (target.clone(), host_glibc_versions.clone());
+            AutoAbortJoinHandle::spawn(async move {
+                available_glibc_versions(&target, &versions)
+                    .await
+                    .into_iter()
+                    .map(host_glibc_has)
+                    .collect::<Vec<_>>()
+            })
+        }))
         .await
+        .or_raise_join()?
+    };
+
+    let desired_targets = targets
         .iter()
-        .map(|target| {
+        .zip(host_glibc)
+        .map(|(target, host_glibc)| {
             debug!("Building metadata for target: {target}");
 
             let target_related_info = TargetTriple::from_str(target)?;
 
-            let cfgs = target_related_info.cfgs();
+            let mut cfgs = target_related_info.cfgs();
+            cfgs.extend(host_glibc);
             let meta = package_info.meta.merge_overrides(
                 iter::once(&opts.cli_overrides).chain(package_info.overrides.get_matching(
                     target,
@@ -102,7 +153,14 @@ async fn resolve_inner(
                 )),
             );
 
-            debug!("Found metadata: {meta:?}");
+            debug!(
+                pkg_url = ?meta.pkg_url.as_deref().map(redact_url),
+                pkg_fmt = ?meta.pkg_fmt,
+                bin_dir = ?meta.bin_dir,
+                signing = ?meta.signing.as_ref().map(|signing| signing.algorithm),
+                disabled_strategies = ?meta.disabled_strategies,
+                "Found metadata",
+            );
 
             Ok(Arc::new(TargetData {
                 target: target.clone(),
@@ -190,17 +248,8 @@ async fn resolve_inner(
             }
         };
 
-        // Generate temporary binary path
-        let bin_path = opts.temp_dir.join(format!(
-            "bin-{}-{}-{}",
-            package_info.name,
-            found.target(),
-            fetcher.fetcher_name()
-        ));
-
         let ret = download_extract_and_verify(
             found.as_mut(),
-            &bin_path,
             &package_info,
             &opts.install_path,
             opts.no_symlinks,
@@ -288,7 +337,6 @@ async fn resolve_inner(
 /// in the archive downloaded.
 async fn download_extract_and_verify(
     found: &mut dyn Found,
-    bin_path: &Path,
     package_info: &PackageInfo,
     install_path: &Path,
     no_symlinks: bool,
@@ -303,11 +351,9 @@ async fn download_extract_and_verify(
         bail!(bins::Error::UnknownBinary(name.clone()));
     }
 
-    // Download and extract it next to `bin_path`, unless another crate did
-    // already. If that fails, then ignore this fetcher.
-    let bin_files = found
-        .fetch_bins(bin_path, install_path, no_symlinks)
-        .await?;
+    // Download and extract it, unless another crate did already. If that
+    // fails, then ignore this fetcher.
+    let bin_files = found.fetch_bins(install_path, no_symlinks).await?;
 
     bins::check_aliases_unique(&bin_files)?;
 
@@ -372,7 +418,7 @@ impl PackageInfo {
                 .await?,
                 CrateSource {
                     source_type: SourceType::Path,
-                    url: MaybeOwned::Owned(path_source_url(manifest_path)?),
+                    url: MaybeOwned::Owned(path_source_url(&*opts.fs, manifest_path)?),
                 },
                 None,
             ),
@@ -386,13 +432,15 @@ impl PackageInfo {
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
+                    let fs = opts.fs.clone();
                     move || {
-                        let (dir, commit_hash) = client
-                            .git_shallow_clone(&git_url, &reference, cancellation_token)
+                        let dir = fs.create_temp_git_dir().or_raise_io()?;
+                        let commit_hash = client
+                            .git_shallow_clone(&git_url, &reference, dir.path(), cancellation_token)
                             .or_raise_err(Exit::Git)?;
 
                         Ok((
-                            load_manifest_from_workspace(dir.as_ref(), &name)
+                            load_manifest_from_workspace(dir.path(), &name)
                                 .or_raise_err(Exit::LoadManifestFromWorkspace)?,
                             commit_hash,
                         ))
@@ -410,10 +458,14 @@ impl PackageInfo {
                 )
             }
             None => {
-                let matched =
-                    Box::pin(opts.registry.find_crate_matched(client, &name, version_req))
-                        .await
-                        .or_raise_err(Exit::Registry)?;
+                let matched = Box::pin(opts.registry.find_crate_matched(
+                    opts.fs.clone(),
+                    client,
+                    &name,
+                    version_req,
+                ))
+                .await
+                .or_raise_err(Exit::Registry)?;
 
                 // The registry index already says which version would be
                 // installed, so don't download the crate just to find out
@@ -558,12 +610,12 @@ fn exact_version_req(version_req: &VersionReq) -> Option<Version> {
 /// The source url of a crate installed with `--manifest-path`, like the one
 /// cargo writes to `.crates.toml` for `cargo install --path`: the absolute
 /// path of the directory.
-fn path_source_url(manifest_path: &Path) -> Result<Url> {
+fn path_source_url(fs: &dyn Fs, manifest_path: &Path) -> Result<Url> {
     // Like cargo, without resolving symlinks.
     let mut path = std::path::absolute(manifest_path)
         .or_raise_io()?
         .normalize();
-    if path.is_file() {
+    if fs.is_file(&path) {
         path.pop();
     }
 
@@ -623,25 +675,37 @@ pub fn load_manifest_path<P: AsRef<Path>, N: AsRef<str>>(
 
 #[cfg(test)]
 mod path_source_tests {
+    use crate::fs::NativeFs;
+
     use super::*;
 
     #[test]
     fn path_source_url_is_the_absolute_dir() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let manifest = dir.path().join("foo-Cargo.toml");
         std::fs::write(&manifest, "").unwrap();
         let expected = Url::from_file_path(dir.path()).unwrap();
 
-        assert_eq!(path_source_url(dir.path()).unwrap(), expected);
-        assert_eq!(path_source_url(&manifest).unwrap(), expected);
         assert_eq!(
-            path_source_url(&dir.path().join("sub/../foo-Cargo.toml")).unwrap(),
+            path_source_url(&NativeFs::default(), dir.path()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            path_source_url(&NativeFs::default(), &manifest).unwrap(),
+            expected
+        );
+        assert_eq!(
+            path_source_url(
+                &NativeFs::default(),
+                &dir.path().join("sub/../foo-Cargo.toml")
+            )
+            .unwrap(),
             expected
         );
 
         // Tests run in the dir of the crate.
         assert_eq!(
-            path_source_url(Path::new("Cargo.toml")).unwrap(),
+            path_source_url(&NativeFs::default(), Path::new("Cargo.toml")).unwrap(),
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
         );
     }

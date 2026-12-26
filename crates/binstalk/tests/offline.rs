@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    env::temp_dir,
     future::ready,
     num::{NonZeroU16, NonZeroU64},
     sync::Arc,
@@ -11,7 +11,8 @@ use std::{
 };
 
 use binstalk::{
-    fetchers::{Fetcher, GhCrateMeta, SignaturePolicy},
+    fetchers::{FetchContext, Fetcher, GhCrateMeta, SignaturePolicy},
+    fs::NativeFs,
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
@@ -24,7 +25,7 @@ use binstalk::{
     },
     registry::{Registry, ResolvedRegistry},
 };
-use binstalk_types::TempDir;
+use binstalk_types::fs::{TempDir, WriteDir};
 use flate2::{Compression, write::GzEncoder};
 use futures_util::future::BoxFuture;
 use reqwest::{Request, Response, ResponseBuilderExt};
@@ -119,13 +120,14 @@ async fn resolves_and_installs_without_a_network() {
     )
     .unwrap();
 
-    let root = TempDir::new().unwrap();
-    let temp_dir = root.path().join("temp");
+    let fs = NativeFs::default();
+    let root = fs.create_temp_dir("test", &temp_dir(), false).unwrap();
     let install_path = root.path().join("bin");
-    fs::create_dir(&temp_dir).unwrap();
-    fs::create_dir(&install_path).unwrap();
+    let install_dir = fs.write_dir(&install_path);
+    install_dir.create_dir_all(&install_path).unwrap();
 
     let opts = Arc::new(Options {
+        fs: Arc::new(fs),
         no_symlinks: true,
         dry_run: false,
         force: false,
@@ -142,7 +144,6 @@ async fn resolves_and_installs_without_a_network() {
         features: None,
         no_default_features: false,
         all_features: false,
-        temp_dir,
         install_path: install_path.clone(),
         has_overriden_install_path: true,
         cargo_root: None,
@@ -158,7 +159,7 @@ async fn resolves_and_installs_without_a_network() {
         signature_policy: SignaturePolicy::IfPresent,
         disable_telemetry: true,
         maximum_resolution_timeout: Duration::from_secs(10),
-        fetch_context: Default::default(),
+        fetch_context: Arc::new(FetchContext::new(Arc::new(root))),
     });
 
     let resolution = resolve(opts.clone(), "demo".parse().unwrap(), None, None)
@@ -167,7 +168,9 @@ async fn resolves_and_installs_without_a_network() {
     let Resolution::Fetch(fetch) = resolution else {
         panic!("no package to fetch");
     };
-    fetch.install(InstallRoot::new(&opts).unwrap()).unwrap();
+    fetch
+        .install(InstallRoot::new(&opts, &install_dir).unwrap())
+        .unwrap();
 
-    assert_eq!(fs::read(install_path.join("demo")).unwrap(), BIN);
+    assert_eq!(opts.fs.read(&install_path.join("demo")).unwrap(), BIN);
 }

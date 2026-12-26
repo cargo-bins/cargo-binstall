@@ -1,9 +1,6 @@
 use std::path::Path;
 
-use binstalk_types::{
-    TempDir,
-    errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn},
-};
+use binstalk_types::errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn};
 use compact_str::{CompactString, ToCompactString};
 use percent_encoding::percent_decode_str;
 use simple_git::{
@@ -42,25 +39,25 @@ impl GitReference {
 /// The operations of git we use, all of them block. Their requests are sent by
 /// this client.
 impl Client {
-    /// Clone only the commit of `reference` and check it out in a new directory.
+    /// Clone only the commit of `reference` and check it out in `path`, an empty
+    /// directory.
     ///
-    /// Also returns its hash.
+    /// Returns its hash.
     pub fn git_shallow_clone(
         &self,
         url: &Url,
         reference: &GitReference,
+        path: &Path,
         cancellation_token: GitCancellationToken,
-    ) -> Result<(TempDir, CompactString)> {
-        let dir = TempDir::new()?;
+    ) -> Result<CompactString> {
         let inner = || {
             self.git_builder()
                 .cancellation_token(cancellation_token)
-                .shallow_clone_reference(git_url(url)?, dir.path(), reference.as_borrowed())?
+                .shallow_clone_reference(git_url(url)?, path, reference.as_borrowed())?
                 .get_head_commit_hash()
                 .map(|hash| hash.to_compact_string())
         };
-        let hash = inner().map_err(from_git)?;
-        Ok((dir, hash))
+        inner().map_err(from_git)
     }
 
     /// Fetch the `HEAD` of `url` as [`GitRepository::FETCHED_HEAD`] into the clone
@@ -206,7 +203,7 @@ mod tests {
 
     #[test]
     fn keeps_the_errors_of_git() {
-        let dir = TempDir::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         Repository::init(dir.path()).unwrap();
         fs::write(dir.path().join(".git/config"), "[core").unwrap();
         let client = Client::from_builder(

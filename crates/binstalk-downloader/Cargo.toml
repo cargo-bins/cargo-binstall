@@ -4,7 +4,7 @@ description = "The binstall toolkit for downloading and extracting file"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk-downloader"
 version = "0.17.0"
-rust-version = "1.88.0"
+rust-version = "1.95.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
@@ -49,7 +49,6 @@ serde = { version = "1.0.163", features = ["derive"], optional = true }
 serde_json = { version = "1.0.149", optional = true }
 simple-git = { version = "0.3.4", optional = true, default-features = false }
 tar-framing = "0.0.21"
-tempfile = "3.20.0"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
     "macros",
@@ -164,6 +163,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reqwest_unstable)'] }
 
 [dev-dependencies]
+binstalk = { path = "../binstalk", default-features = false }
 tokio = { version = "1.52.3", features = [
     "test-util",
     "macros",
@@ -181,3 +181,4 @@ zip = { version = "9.10.0", default-features = false, features = [
     "zstd",
     "xz",
 ] }
+tempfile = "3.5.0"

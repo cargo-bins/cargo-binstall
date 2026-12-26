@@ -2,6 +2,7 @@
 
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
+use binstalk_types::fs::{Fs, WriteDir};
 use compact_str::CompactString;
 use semver::Version;
 
@@ -42,6 +43,9 @@ pub enum CargoTomlFetchOverride {
 
 #[derive(Debug)]
 pub struct Options {
+    /// The file system.
+    pub fs: Arc<dyn Fs>,
+
     pub no_symlinks: bool,
     pub dry_run: bool,
     pub force: bool,
@@ -71,7 +75,6 @@ pub struct Options {
     /// installing from source.
     pub all_features: bool,
 
-    pub temp_dir: PathBuf,
     pub install_path: PathBuf,
     pub has_overriden_install_path: bool,
     pub cargo_root: Option<PathBuf>,
@@ -109,11 +112,14 @@ pub struct Options {
 /// Make it once it is decided to install: nothing before that installs
 /// anything. The install path must exist.
 #[derive(Clone, Copy, Debug)]
-pub struct InstallRoot<'a>(pub(crate) &'a Options);
+pub struct InstallRoot<'a> {
+    pub(crate) opts: &'a Options,
+    pub(crate) install_dir: &'a dyn WriteDir,
+}
 
 impl<'a> InstallRoot<'a> {
-    /// `None` for a dry run.
-    pub fn new(opts: &'a Options) -> Option<Self> {
-        (!opts.dry_run).then_some(Self(opts))
+    /// `install_dir` writes to [`Options::install_path`]. `None` for a dry run.
+    pub fn new(opts: &'a Options, install_dir: &'a dyn WriteDir) -> Option<Self> {
+        (!opts.dry_run).then_some(Self { opts, install_dir })
     }
 }

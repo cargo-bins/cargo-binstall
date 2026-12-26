@@ -1,18 +1,38 @@
 //! The binaries to install from the packages a [`Found`](crate::Found)
 //! fetched.
 
-use std::{borrow::Cow, collections::BTreeSet, path::Path};
+use std::{borrow::Cow, collections::BTreeSet, path::Path, sync::Arc};
 
 use binstalk_bins::{BinFile, PackageFiles};
+use binstalk_downloader::download::ExtractedFiles;
 use binstalk_types::{
+    cargo_toml_binstall::PkgMeta,
     errors::{FrameExt, Result, bail},
     message,
 };
+use compact_str::CompactString;
 use itertools::Itertools;
 use leon::Template;
 use tracing::{debug, error, warn};
 
-use crate::{Data, Fetched, TargetArchOverride, TargetDataErased};
+use crate::{Data, TargetArchOverride, TargetDataErased};
+
+/// A package that a [`Found`](crate::Found) fetched.
+#[derive(Debug)]
+pub struct Fetched {
+    /// The binary it is the package of, when each binary is in its own
+    /// package because `pkg-url` contains `{ bin }`. `None` if it provides
+    /// all of them.
+    ///
+    /// Optional binaries whose package was not found have none, see
+    /// [`Data::with_bins`](crate::Data::with_bins).
+    pub bin: Option<CompactString>,
+    /// The metadata to find the binaries in it with, see
+    /// [`Found::target_meta`](crate::Found::target_meta).
+    pub meta: PkgMeta,
+    /// Shared with other crates in the same package.
+    pub files: Arc<ExtractedFiles>,
+}
 
 /// The bin files of `packages`, fetched for `data` and `target_data`, see
 /// [`Found::fetch_bins`](crate::Found::fetch_bins).
@@ -53,7 +73,7 @@ fn package_bin_files(
     install_path: &Path,
     no_symlinks: bool,
 ) -> Result<Vec<BinFile>> {
-    let files = package.extracted.files();
+    let files = &*package.files;
 
     // `bin-dir` must use the same `{ target-arch }` as the URL the
     // package was found at.
@@ -148,6 +168,7 @@ But since it requires features {features}, this bin is ignored."
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch_context::temp_dir;
     use binstalk_bins as bins;
     use binstalk_downloader::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
     use binstalk_types::cargo_toml_binstall::PkgMeta;
@@ -164,9 +185,8 @@ mod tests {
     /// its links. With `replace_multi`, the multicall binary is replaced by
     /// a later entry, as in a tar appended to.
     fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
-        let tmp = binstalk_types::TempDir::new().unwrap();
         let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
-        let mut dir = ExtractDir::new(&tmp.path().join("pkg"), UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let write = |dir: &mut ExtractDir, path: &str, content: &[u8]| {
             rt.block_on(dir.write_file(&name(path), &mut &*content))
@@ -197,7 +217,7 @@ mod tests {
             version: "1.0.0",
             repo: None,
             meta: PkgMeta::default(),
-            install_path: &tmp.path().join("bin"),
+            install_path: Path::new("bin"),
             target_related_info: &NoValues,
         };
         let tt = Template::parse(bin_dir).unwrap();

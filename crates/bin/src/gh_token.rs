@@ -16,7 +16,9 @@ pub(super) fn get() -> impl Future<Output = io::Result<Zeroizing<Box<str>>>> {
 
 async fn get_from(gh: &OsStr, git: &OsStr) -> io::Result<Zeroizing<Box<str>>> {
     match Command::new(gh)
-        .args(["auth", "token"])
+        // Without it, `gh` prints the token of `$GH_HOST` or of the only host
+        // it is logged in to, such as a GitHub Enterprise Server.
+        .args(["auth", "token", "--hostname", "github.com"])
         .stdout_with_optional_input(None)
         .await
     {
@@ -139,7 +141,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_git_credential_fill() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         // Prints the token only if git cannot prompt.
         let git = script(
             dir.path(),
@@ -164,13 +166,17 @@ echo password=git-token"#,
             assert_eq!(&**get_with(&gh, &git).unwrap(), "git-token");
         }
 
-        let gh = script(dir.path(), "gh", "echo gh-token");
+        let gh = script(
+            dir.path(),
+            "gh",
+            r#"[ "$*" = "auth token --hostname github.com" ] && echo gh-token"#,
+        );
         assert_eq!(&**get_with(&gh, &git).unwrap(), "gh-token");
     }
 
     #[test]
     fn no_token() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let gh = script(dir.path(), "gh", "exit 1");
         for (name, body) in [
             ("git-fails", "exit 128"),

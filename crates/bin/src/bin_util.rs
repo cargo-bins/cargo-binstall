@@ -5,6 +5,7 @@ use std::{
 
 use binstalk::{
     errors::{Error, Exit, IoResultExt, Result, exit_code},
+    fs::NativeFs,
     helpers::{remote::is_hickory_dns_error, tasks::AutoAbortJoinHandle},
 };
 use tokio::runtime::Runtime;
@@ -64,14 +65,17 @@ impl MainExit {
 /// It will cancel the future if user requested cancellation
 /// via signal.
 pub fn run_tokio_main(
-    f: impl FnOnce() -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
+    f: impl FnOnce(NativeFs) -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
 ) -> Result<()> {
     let rt = Runtime::new().or_raise_io()?;
     let _guard = rt.enter();
 
-    if let Some(handle) = f()? {
-        rt.block_on(cancel_on_user_sig_term(handle))?
-    } else {
-        Ok(())
+    let fs = NativeFs::default();
+    // Dropped before the runtime, which waits for its blocking tasks.
+    let _cancel = fs.cancel_on_drop();
+
+    match f(fs)? {
+        Some(handle) => rt.block_on(cancel_on_user_sig_term(handle)).flatten(),
+        None => Ok(()),
     }
 }

@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{fmt, str::FromStr, sync::Arc, time::Duration};
@@ -7,6 +8,7 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
     errors::{Message, Result},
+    fs::{Fs, WriteDir},
     message, redact_url,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
@@ -83,7 +85,7 @@ impl Default for Registry {
 }
 
 #[derive(Debug, ThisError)]
-#[error("Invalid registry `{src}`, {inner}")]
+#[error("Invalid registry `{}`, {inner}", redact_url(src))]
 pub struct InvalidRegistryError {
     src: CompactString,
     #[source]
@@ -95,7 +97,7 @@ enum InvalidRegistryErrorInner {
     #[error("failed to parse registry url: {0}")]
     UrlParseErr(#[from] UrlParseError),
 
-    #[error("expected protocol http(s), actual url `{0}`")]
+    #[error("expected protocol http(s), actual url `{}`", redact_url(.0.as_str()))]
     InvalidScheme(Box<Url>),
 
     #[cfg(not(feature = "git"))]
@@ -117,7 +119,7 @@ impl Registry {
     ///
     /// Does nothing for a sparse registry.
     #[cfg_attr(not(feature = "git"), allow(unused_variables))]
-    pub fn with_cargo_home(self, cargo_home: impl Into<std::path::PathBuf>) -> Self {
+    pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
         match self {
             #[cfg(feature = "git")]
             Self::Git(registry) => Self::Git(registry.with_cargo_home(cargo_home)),
@@ -154,15 +156,17 @@ impl Registry {
     /// matched version, if the registry index records it.
     pub fn fetch_crate_matched(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<(Manifest<Meta>, Option<CompactString>)>> {
-        self.fetch_crate_matched_with_auth(client, None, crate_name, version_req, None)
+        self.fetch_crate_matched_with_auth(fs, client, None, crate_name, version_req, None)
     }
 
     pub(crate) async fn fetch_crate_matched_with_auth(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
@@ -170,7 +174,14 @@ impl Registry {
         min_publish_age: Option<Duration>,
     ) -> Result<(Manifest<Meta>, Option<CompactString>)> {
         let matched = self
-            .find_crate_matched_with_auth(client, auth, crate_name, version_req, min_publish_age)
+            .find_crate_matched_with_auth(
+                fs,
+                client,
+                auth,
+                crate_name,
+                version_req,
+                min_publish_age,
+            )
             .await?;
         let pubtime = matched.pubtime().map(CompactString::from);
 
@@ -181,15 +192,18 @@ impl Registry {
     /// without downloading the crate.
     pub fn find_crate_matched(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<MatchedCrate>> {
-        self.find_crate_matched_with_auth(client, None, crate_name, version_req, None)
+        self.find_crate_matched_with_auth(fs, client, None, crate_name, version_req, None)
     }
 
+    #[cfg_attr(not(feature = "git"), expect(unused_variables))]
     pub(crate) async fn find_crate_matched_with_auth(
         &self,
+        fs: Arc<dyn Fs>,
         client: Client,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
@@ -205,7 +219,7 @@ impl Registry {
             #[cfg(feature = "git")]
             Self::Git(git_registry) => {
                 git_registry
-                    .find_crate_matched(client, auth, crate_name, version_req, min_publish_age)
+                    .find_crate_matched(fs, client, auth, crate_name, version_req, min_publish_age)
                     .await
             }
         }
@@ -272,6 +286,7 @@ mod test {
 
     use toml::to_string;
 
+    use binstalk::fs::NativeFs;
     use binstalk_types::SecretString;
 
     use super::*;
@@ -307,6 +322,23 @@ mod test {
         );
     }
 
+    #[test]
+    fn registry_and_its_error_hide_credentials() {
+        let url = "sparse+https://user:fake-secret@example.com/index/";
+        let registry: Registry = url.parse().unwrap();
+        assert_eq!(registry.to_string(), "https://<redacted>@example.com/index");
+
+        let err = "sparse+ftp://user:fake-secret@example.com/"
+            .parse::<Registry>()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sparse+ftp://<redacted>@example.com/"),
+            "{err}"
+        );
+        assert!(!err.contains("fake-secret"), "{err}");
+    }
+
     fn create_client() -> Client {
         Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
@@ -340,7 +372,12 @@ mod test {
                 );
 
                 let (manifest_from_sparse, pubtime) = sparse_registry
-                    .fetch_crate_matched(client, crate_name, &version_req)
+                    .fetch_crate_matched(
+                        Arc::new(NativeFs::default()),
+                        client,
+                        crate_name,
+                        &version_req,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
@@ -370,10 +407,10 @@ mod test {
     /// in CI, nearly all of the unit tests' time, and is a network flake
     /// risk; the git registry code path is the same for a local index.
     #[cfg(feature = "git")]
-    fn create_local_git_index() -> binstalk_types::TempDir {
+    fn create_local_git_index() -> tempfile::TempDir {
         use std::{fs, process::Command};
 
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path();
 
         fs::write(
@@ -436,7 +473,12 @@ mod test {
                 );
 
                 let (manifest_from_git, pubtime) = git_registry
-                    .fetch_crate_matched(client, crate_name, &version_req)
+                    .fetch_crate_matched(
+                        Arc::new(NativeFs::default()),
+                        client,
+                        crate_name,
+                        &version_req,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
@@ -445,7 +487,12 @@ mod test {
         });
 
         let (manifest_from_cratesio_api, _) = Registry::default()
-            .fetch_crate_matched(client, crate_name, version_req)
+            .fetch_crate_matched(
+                Arc::new(NativeFs::default()),
+                client,
+                crate_name,
+                version_req,
+            )
             .await
             .unwrap();
 

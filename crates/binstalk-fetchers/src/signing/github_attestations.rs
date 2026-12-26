@@ -8,11 +8,13 @@
 //! - provenance made by a GitHub Actions workflow of the repository, e.g.
 //!   with [`actions/attest`].
 //!
-//! Bundles are verified against the trusted roots of [`trusted_root`].
+//! Bundles are verified against the [`TrustedRoots`].
 //!
 //! [GitHub artifact attestations]: https://docs.github.com/en/actions/concepts/security/artifact-attestations
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
+
+use std::sync::Arc;
 
 use aws_lc_rs::digest;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhRelease};
@@ -27,7 +29,7 @@ use tracing::{debug, error, warn};
 use super::{
     Verified,
     hashing::Hashing,
-    sigstore_common::{SLSA_PROVENANCE, sha256, trusted_root, verify_bundle},
+    sigstore_common::{SLSA_PROVENANCE, TrustedRoots, sha256, verify_bundle},
 };
 use binstalk_types::errors::{FrameExt, Result};
 
@@ -43,6 +45,7 @@ pub struct GithubAttestationsVerifier {
     release: GhRelease,
     is_repo_private: bool,
     gh_api_client: GhApiClient,
+    roots: Arc<TrustedRoots>,
     /// Whether the package must have an attestation. If not, it is only
     /// checked if it has any.
     required: bool,
@@ -59,12 +62,14 @@ impl GithubAttestationsVerifier {
         release: GhRelease,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
+        roots: Arc<TrustedRoots>,
         required: bool,
     ) -> Self {
         Self {
             release,
             is_repo_private,
             gh_api_client: gh_api_client.clone(),
+            roots,
             required,
         }
     }
@@ -122,8 +127,8 @@ impl GithubAttestationsVerifier {
         for bundle in bundles {
             let attested_by = async {
                 let bundle = parse_bundle(&bundle)?;
-                let root = trusted_root(&bundle, client).await?;
-                self.attested_by(&bundle, digest, root)
+                let root = self.roots.get(&bundle, client).await?;
+                self.attested_by(&bundle, digest, &root)
             };
             match attested_by.await {
                 Ok(attested_by) => return Ok(Some(attested_by)),
@@ -303,6 +308,7 @@ mod tests {
             },
             false,
             &GhApiClient::new(client, None),
+            Default::default(),
             true,
         )
     }

@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // For the boxed `Found::fetch_bins` futures, see rust-lang/rust#159228.
 #![recursion_limit = "256"]
@@ -13,7 +14,7 @@ use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
     errors::{Exn, FrameExt, Result},
-    message,
+    message, redact_url,
 };
 use futures_util::{TryFutureExt, future::BoxFuture};
 use thiserror::Error as ThisError;
@@ -40,10 +41,8 @@ mod futures_resolver;
 mod fetch_context;
 pub use fetch_context::FetchContext;
 
-mod extracted;
-use extracted::{Extracted, Fetched};
-
 mod bin_files;
+use bin_files::Fetched;
 
 use gh_crate_meta::hosting::RepositoryHost;
 
@@ -65,7 +64,10 @@ fn gh_api_rate_limit_wait(retry_after: Option<Duration>) -> Option<Duration> {
 }
 
 #[derive(Debug, ThisError)]
-#[error("Invalid pkg-url {pkg_url} for {crate_name}@{version} on {target}: {reason}")]
+#[error(
+    "Invalid pkg-url {} for {crate_name}@{version} on {target}: {reason}",
+    redact_url(pkg_url)
+)]
 pub struct InvalidPkgFmtError {
     pub crate_name: CompactString,
     pub version: CompactString,
@@ -144,9 +146,6 @@ pub trait Fetcher: Send + Sync {
 
     /// A short human-readable name, must contains only characters
     /// and numbers and it also must be unique.
-    ///
-    /// It is used to create a temporary dir where it is used for
-    /// [`Found::fetch_bins`].
     fn fetcher_name(&self) -> &'static str;
 
     /// The strategy used by this fetcher
@@ -159,10 +158,9 @@ pub trait Found: Send + Sync {
     /// it, to be installed to `install_path`. A missing one is an error,
     /// unless it is optional.
     ///
-    /// The package is extracted to a new temporary directory next to `dst`,
-    /// named after it, unless it was extracted for another crate already,
-    /// see [`FetchContext`]. When `pkg-url` contains `{ bin }`, there is one
-    /// package per binary, each next to `dst-BIN`.
+    /// The package is extracted to a directory of its own in the `TempDir` of the
+    /// [`FetchContext`], unless it was for another crate already. When `pkg-url`
+    /// contains `{ bin }`, there is one package per binary.
     ///
     /// The bins of the same file in the package, such as a multicall binary
     /// under several names, are added to one of them, see
@@ -172,7 +170,6 @@ pub trait Found: Send + Sync {
     /// the package.
     fn fetch_bins<'a>(
         &'a mut self,
-        dst: &'a Path,
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>>;
@@ -525,7 +522,14 @@ impl RepoInfo {
 
                 let repo_info = get_repo_info_inner(repo, client).await?;
 
-                debug!("Resolved repo_info = {repo_info:#?}");
+                debug!(
+                    repo = %redact_url(repo_info.repo.as_str()),
+                    repository_host = ?repo_info.repository_host,
+                    subcrate = ?repo_info.subcrate,
+                    is_private = repo_info.is_private,
+                    is_hidden = repo_info.is_hidden,
+                    "Resolved repo_info",
+                );
 
                 Ok(Some(repo_info))
             })

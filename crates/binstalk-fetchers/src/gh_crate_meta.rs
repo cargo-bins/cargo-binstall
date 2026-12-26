@@ -1,9 +1,4 @@
-use std::{
-    borrow::Cow,
-    fmt, iter,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
 use binstalk_bins::BinFile;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
@@ -22,8 +17,8 @@ use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::{
-    Data, Extracted, Fetched, Found, InvalidPkgFmtError, RepoInfo, SignaturePolicy,
-    SignatureVerifier, TargetDataErased, bin_files::bin_files, common::*, fetch_context::PackageId,
+    Data, Fetched, Found, InvalidPkgFmtError, RepoInfo, SignaturePolicy, SignatureVerifier,
+    TargetDataErased, bin_files::bin_files, common::*, fetch_context::PackageId,
 };
 
 pub const FETCHER_GH_CRATE_META: &str = "GhCrateMeta";
@@ -41,7 +36,6 @@ pub struct GhCrateMeta {
     signature_policy: SignaturePolicy,
 }
 
-#[derive(Debug)]
 struct Resolved {
     url: Url,
     pkg_fmt: PkgFmt,
@@ -264,6 +258,7 @@ impl super::Fetcher for GhCrateMeta {
                     archive-suffix.\nbinstall was able to guess that from pkg-url, but \
                     just note that it could be wrong:\npkg-fmt=\"{pkg_fmt}\", pkg-url=\"{pkg_url}\"",
                     pkg_fmt = guessed,
+                    pkg_url = redact_url(pkg_url),
                 );
             }
 
@@ -292,7 +287,8 @@ impl super::Fetcher for GhCrateMeta {
                         "Unknown repository {}, cargo-binstall cannot provide default pkg_url for it.\n",
                         "Please ask the upstream to provide it for target {}."
                     ),
-                    repo, self.target_data.target
+                    redact_url(repo.as_str()),
+                    self.target_data.target
                 );
 
                 return Ok(None);
@@ -452,7 +448,7 @@ impl GhCrateMeta {
         if let Some(hint) = self.data.pkg_url_hint(&self.target_data.target) {
             if let Some(resolved) = probe.resolve_hint(hint).await? {
                 debug!(
-                    ?resolved,
+                    url = %redact_url(resolved.url.as_str()),
                     "Found package with the pkg-url of the last install"
                 );
                 return Ok(Some(resolved));
@@ -460,13 +456,13 @@ impl GhCrateMeta {
 
             debug!(
                 "pkg-url {} of the last install did not match, trying all pkg-url",
-                hint.pkg_url
+                redact_url(&hint.pkg_url)
             );
         }
 
         let resolved = probe.resolve().await?;
         if let Some(resolved) = &resolved {
-            debug!(?resolved, "Winning URL found!");
+            debug!(url = %redact_url(resolved.url.as_str()), "Winning URL found!");
         }
         Ok(resolved)
     }
@@ -601,20 +597,16 @@ fn download_signature<'a>(
         Some(file) => parse_template(file)?,
         None => default,
     };
-    trace!(?template, "parsed signature file template");
     let sign_url = context(fetcher, resolved).render_url_with(&template)?;
 
-    debug!(?sign_url, "Downloading signature");
+    debug!(url = %redact_url(sign_url.as_str()), "Downloading signature");
     Ok(Download::new(fetcher.client.clone(), sign_url)
         .into_bytes()
         .inspect_ok(|signature| trace!(?signature, "got signature contents")))
 }
 
 /// The verifier of the GitHub attestations a signing section requires.
-fn github_attestations(
-    resolved: &Resolved,
-    gh_api_client: &GhApiClient,
-) -> Result<SignatureVerifier> {
+fn github_attestations(fetcher: &GhCrateMeta, resolved: &Resolved) -> Result<SignatureVerifier> {
     if !cfg!(feature = "github-attestations") {
         error!("Built without the `github-attestations` feature");
         return Err(crate::unsupported_signing_algorithm(
@@ -624,12 +616,13 @@ fn github_attestations(
     SignatureVerifier::github_attestations(
         &resolved.url,
         resolved.is_repo_private,
-        gh_api_client,
+        &fetcher.gh_api_client,
+        &fetcher.data.context,
         true,
     )
     .ok_or_else(|| {
         error!(
-            url=%resolved.url,
+            url = %redact_url(resolved.url.as_str()),
             "Only GitHub release assets can have GitHub attestations"
         );
         crate::missing_signature()
@@ -694,7 +687,6 @@ impl GhCrateMetaFound {
     async fn download_and_extract(
         &self,
         response: Option<Box<GetResponse>>,
-        dst: PathBuf,
     ) -> Result<ExtractedFiles> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
@@ -704,11 +696,12 @@ impl GhCrateMetaFound {
                     &self.resolved.url,
                     self.resolved.is_repo_private,
                     &self.fetcher.gh_api_client,
+                    &self.fetcher.data.context,
                     false,
                 );
                 if verifier.is_none() {
                     debug!(
-                        url=%self.resolved.url,
+                        url = %redact_url(self.resolved.url.as_str()),
                         "Not checking GitHub attestations: {}",
                         if cfg!(feature = "github-attestations") {
                             "not a GitHub release asset"
@@ -720,12 +713,11 @@ impl GhCrateMetaFound {
                 verifier
             }
             // `find` refuses `Unknown`.
-            GithubAttestations::Required | GithubAttestations::Unknown => Some(
-                github_attestations(&self.resolved, &self.fetcher.gh_api_client)?,
-            ),
+            GithubAttestations::Required | GithubAttestations::Unknown => {
+                Some(github_attestations(&self.fetcher, &self.resolved)?)
+            }
         };
         let Self { fetcher, resolved } = self;
-        trace!(?resolved, "preparing to fetch");
 
         let verifier = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
             (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => {
@@ -738,6 +730,7 @@ impl GhCrateMetaFound {
                     &resolved.url,
                     resolved.is_repo_private,
                     &fetcher.gh_api_client,
+                    &fetcher.data.context,
                     true,
                 ) {
                     Some(verifier) => verifier,
@@ -755,7 +748,7 @@ impl GhCrateMetaFound {
                 SignatureVerifier::Noop
             }
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                github_attestations(resolved, &fetcher.gh_api_client)?
+                github_attestations(fetcher, resolved)?
             }
             #[cfg(not(feature = "sigstore-signing"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
@@ -773,8 +766,14 @@ impl GhCrateMetaFound {
                     leon_macros::template!("{ url }.sigstore.json"),
                 )?
                 .await?;
-                SignatureVerifier::sigstore(&bundle, identity, issuer.to_owned(), &fetcher.client)
-                    .await?
+                SignatureVerifier::sigstore(
+                    &bundle,
+                    identity,
+                    issuer.to_owned(),
+                    &fetcher.client,
+                    &fetcher.data.context,
+                )
+                .await?
             }
             (_, Some(config)) => {
                 let signature = download_signature(
@@ -794,8 +793,7 @@ impl GhCrateMetaFound {
         };
 
         debug!(
-            url=%resolved.url,
-            dst=%dst.display(),
+            url = %redact_url(resolved.url.as_str()),
             fmt=?resolved.pkg_fmt,
             "Downloading package",
         );
@@ -813,8 +811,16 @@ impl GhCrateMetaFound {
         }
         .and_extract(
             resolved.pkg_fmt,
-            ExtractDir::new(&dst, fetcher.client.unpack_limit())
-                .keep(fetcher.data.context.keep_extracted),
+            fetcher
+                .data
+                .context
+                .extract_dir(
+                    &**fetcher,
+                    &fetcher.data.name,
+                    &fetcher.target_data.target,
+                    fetcher.client.unpack_limit(),
+                )
+                .await?,
         )
         .await?
         .into_extracted_files();
@@ -848,42 +854,28 @@ impl GhCrateMetaFound {
 }
 
 impl GhCrateMetaFound {
-    /// Fetch and extract it next to `dst`, unless it was for another crate,
-    /// with `response` if any.
-    async fn extract(
-        &self,
-        response: Option<Box<GetResponse>>,
-        dst: &Path,
-    ) -> Result<Arc<Extracted>> {
+    /// Fetch and extract it, unless it was for another crate, with `response`
+    /// if any.
+    async fn extract(&self, response: Option<Box<GetResponse>>) -> Result<Arc<ExtractedFiles>> {
         let id = self.package_id()?;
-        let context = Arc::clone(&self.fetcher.data.context);
-        context
+        self.fetcher
+            .data
+            .context
             .package(&id)
-            .get_or_try_init(|| {
-                Extracted::extract_to(&context, dst, move |dir| {
-                    self.download_and_extract(response, dir)
-                })
-                .map_ok(Arc::new)
-            })
+            .get_or_try_init(|| self.download_and_extract(response).map_ok(Arc::new))
             .await
             .cloned()
     }
 }
 
 impl GhCrateMetaFound {
-    fn fetch_and_extract<'a>(
-        &'a self,
+    fn fetch_and_extract(
+        &self,
         response: Option<Box<GetResponse>>,
-        dst: &'a Path,
-    ) -> impl Future<Output = Result<Vec<Fetched>>> + 'a {
+    ) -> impl Future<Output = Result<Vec<Fetched>>> {
         let (bin, meta) = (self.resolved.bin.clone(), self.target_meta());
-        self.extract(response, dst).map_ok(|extracted| {
-            vec![Fetched {
-                bin,
-                meta,
-                extracted,
-            }]
-        })
+        self.extract(response)
+            .map_ok(|files| vec![Fetched { bin, meta, files }])
     }
 
     fn bin_files(
@@ -907,13 +899,12 @@ impl GhCrateMetaFound {
 impl Found for GhCrateMetaFound {
     fn fetch_bins<'a>(
         &'a mut self,
-        dst: &'a Path,
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
         let response = self.resolved.response.take();
         let this = &*self;
-        this.fetch_and_extract(response, dst)
+        this.fetch_and_extract(response)
             .map(move |packages| this.bin_files(packages?, install_path, no_symlinks))
             .boxed()
     }
@@ -999,24 +990,14 @@ impl PerBinFound {
 }
 
 impl PerBinFound {
-    /// Each package is extracted next to `dst-BIN`, see
-    /// [`Extracted::extract_to`], with its response in `responses`.
+    /// Fetch and extract each package, with its response in `responses`.
     async fn fetch_and_extract(
         &self,
         responses: Vec<Option<Box<GetResponse>>>,
-        dst: &Path,
     ) -> Result<Vec<Fetched>> {
         let mut packages = Vec::with_capacity(self.0.len());
         for (found, response) in self.0.iter().zip(responses) {
-            let bin = found
-                .resolved
-                .bin
-                .as_deref()
-                .expect("PerBinFound is only made of packages of a binary");
-            let mut path = dst.as_os_str().to_owned();
-            path.push("-");
-            path.push(bin);
-            packages.extend(found.fetch_and_extract(response, Path::new(&path)).await?);
+            packages.extend(found.fetch_and_extract(response).await?);
         }
         Ok(packages)
     }
@@ -1025,7 +1006,6 @@ impl PerBinFound {
 impl Found for PerBinFound {
     fn fetch_bins<'a>(
         &'a mut self,
-        dst: &'a Path,
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
@@ -1033,7 +1013,7 @@ impl Found for PerBinFound {
             .map(|found| found.resolved.response.take())
             .collect();
         let this = &*self;
-        this.fetch_and_extract(responses, dst)
+        this.fetch_and_extract(responses)
             .map(move |packages| this.first().bin_files(packages?, install_path, no_symlinks))
             .boxed()
     }
@@ -1095,21 +1075,30 @@ impl fmt::Debug for Context<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Context")
             .field("name", &self.name)
-            .field("repo", &self.repo)
+            .field("repo", &self.repo.map(redact_url))
             .field("target", &self.target)
             .field("version", &self.version)
             .field("bin", &self.bin)
             .field("archive_format", &self.archive_format)
             .field("binary_ext", &self.binary_ext)
             .field("subcrate", &self.subcrate)
-            .field("url", &self.url)
+            .field("url", &self.url.map(|url| redact_url(url.as_str())))
             .finish_non_exhaustive()
     }
 }
 
 #[track_caller]
 fn parse_template(template: &str) -> Result<Template<'_>> {
-    Template::parse(template).or_raise_simple_msg("Failed to parse template")
+    if let Ok(template) = Template::parse(template) {
+        return Ok(template);
+    }
+    // The error quotes the template, so give the one of its redacted version,
+    // unless what is wrong with it is in what was redacted.
+    let redacted = redact_url(template).to_string();
+    Template::parse(&redacted).or_raise_simple_msg("Failed to parse template")?;
+    bail!(message!(
+        "Failed to parse template `{redacted}`: the mistake is in a redacted part"
+    ));
 }
 
 impl leon::Values for Context<'_> {
@@ -1189,7 +1178,15 @@ impl<'c> Context<'c> {
     }
 
     fn render_url_with(&self, template: &Template<'_>) -> Result<Url> {
-        debug!(?template, context=?self, "render url template");
+        debug!(
+            template = %{
+                let mut s = String::new();
+                write_template(template, &mut s);
+                redact_url(s)
+            },
+            context = ?self,
+            "render url template",
+        );
         let url = template
             .render(self)
             .or_raise_simple_msg("Failed to render template")?;
@@ -1715,5 +1712,119 @@ mod test {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// The credentials and the query of a `pkg-url` or of a signature file are
+    /// left out of the log lines and errors of this crate.
+    #[tokio::test]
+    async fn no_credentials_in_logs_or_errors() {
+        use std::{
+            io,
+            sync::{Arc, Mutex},
+        };
+
+        use binstalk_downloader::test_server::{
+            TestServer, client_with_404_mirror, empty_response,
+        };
+        use binstalk_types::cargo_toml_binstall::{PkgMeta, PkgSigning, SigningAlgorithm};
+
+        use crate::{
+            Fetcher, GhCrateMeta, SignaturePolicy, TargetData,
+            common::{FrameExt, GhApiClient},
+        };
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let server = TestServer::bind().await;
+        let base = format!("http://CANARY-USER:CANARY-PASSWORD@{}", server.addr());
+        // Nothing is mirrored, and plain http is allowed.
+        let client = client_with_404_mirror(&[]).await;
+        let find = |pkg_url: &str, pkg_fmt| {
+            GhCrateMeta::new(
+                client.clone(),
+                GhApiClient::new(client.clone(), None),
+                Arc::new(Data::new(
+                    Default::default(),
+                    "a".into(),
+                    "1.0.0".into(),
+                    None,
+                )),
+                Arc::new(TargetData {
+                    target: "x86_64-unknown-linux-musl".into(),
+                    meta: PkgMeta {
+                        pkg_url: Some(format!("{base}/{pkg_url}?CANARY-QUERY")),
+                        pkg_fmt,
+                        signing: Some(PkgSigning {
+                            algorithm: SigningAlgorithm::Minisign,
+                            pubkey: "".into(),
+                            file: Some(format!("{base}/a.sig?CANARY-QUERY")),
+                            identity: None,
+                            issuer: None,
+                            github_attestations: Default::default(),
+                        }),
+                        ..Default::default()
+                    },
+                    target_related_info: leon::vals(|_| None),
+                }),
+                SignaturePolicy::IfPresent,
+                false,
+            )
+            .find()
+        };
+        server.serve([empty_response("200 OK"), empty_response("404 Not Found")]);
+
+        let mut found = find("{ name }.tgz", Some(PkgFmt::Tgz))
+            .await
+            .unwrap()
+            .unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let errors = [
+            // The signature is missing.
+            found.fetch_bins(dir.path(), false).await.err().unwrap(),
+            // An invalid template, and one without a known `pkg-fmt`.
+            find("{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
+            find("a.tgz?{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
+            find("{ name }", None).await.err().unwrap(),
+        ];
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        // Not those of the downloader, which are its own to check.
+        let logs: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("binstalk_fetchers"))
+            .collect();
+        for text in [
+            "Checking for package",
+            "Winning URL",
+            "Downloading signature",
+        ] {
+            assert!(logs.iter().any(|line| line.contains(text)), "{logs:#?}");
+        }
+        let errors = errors.map(|err| err.display_chain().to_string());
+        assert!(errors[1].contains("not opening or closing"), "{errors:#?}");
+        assert!(errors[2].contains("in a redacted part"), "{errors:#?}");
+        for shown in logs.into_iter().chain(errors.iter().map(String::as_str)) {
+            assert!(!shown.contains("CANARY"), "{shown}");
+        }
     }
 }

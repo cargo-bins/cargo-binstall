@@ -1,12 +1,12 @@
 use std::{
     borrow::Cow,
-    env, fs,
+    env,
+    num::NonZeroI32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
     errors::{
@@ -14,6 +14,7 @@ use binstalk::{
         message,
     },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
+    fs::{NativeFs, NativeWriteDir},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
@@ -27,11 +28,12 @@ use binstalk::{
     },
 };
 use binstalk_manifests::{
+    cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::TempDir;
+use binstalk_types::fs::{Fs, WriteDir};
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
@@ -50,6 +52,7 @@ use crate::{
 };
 
 pub fn install_crates(
+    fs: NativeFs,
     mut args: Args,
     cli_overrides: PkgOverride,
     jobserver_client: LazyJobserverClient,
@@ -62,7 +65,7 @@ pub fn install_crates(
         cargo_root,
         install_path,
         manifests_root,
-    } = crate::initialise::initialise(&mut args, &time_in_prompts)?;
+    } = crate::initialise::initialise(&fs, &mut args, &time_in_prompts)?;
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
     let mut cargo_install_fallback = false;
@@ -85,7 +88,7 @@ pub fn install_crates(
     // are opened, and locked, again right before installing.
     let installed = manifests_root
         .as_deref()
-        .map(InstalledCrates::load)
+        .map(|root| InstalledCrates::load(&fs, root))
         .transpose()?;
 
     // Remove installed crates
@@ -113,14 +116,20 @@ pub fn install_crates(
     if !args.dry_run {
         // Before downloading anything, so that it fails early.
         for dir in [&cargo_root, &install_path] {
-            fs::create_dir_all(dir).or_raise_io()?;
+            fs.write_dir(dir).create_dir_all(dir).or_raise_io()?;
         }
     }
     // For downloads etc., cleaned up via RAII.
-    let temp_dir =
-        TempDir::with_prefix_in("cargo-binstall", temp_dir_parent(&cargo_root, args.dry_run))
-            .or_raise_io()
-            .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let temp_dir = fs
+        .create_temp_dir(
+            "cargo-binstall",
+            &temp_dir_parent(&cargo_root, args.dry_run),
+            args.no_cleanup,
+        )
+        .or_raise_io()
+        .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let manifests_dir = manifests_root.map(|root| fs.write_dir(root));
+    let install_dir = fs.write_dir(&install_path);
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -145,6 +154,7 @@ pub fn install_crates(
         args.allow_insecure_http,
         args.dns.into(),
         &mut read_root_certs(
+            &fs,
             args.root_certificates,
             env::var_os("CARGO_HTTP_CAINFO")
                 .filter(|path| !path.is_empty())
@@ -186,6 +196,14 @@ pub fn install_crates(
         client_builder = client_builder.max_retries(retry);
     }
 
+    // `None` is the number of CPUs, as with Cargo's `default`.
+    let jobs = non_empty_env("CARGO_BUILD_JOBS")
+        .and_then(|jobs| jobs.parse().ok())
+        .or_else(|| match cargo_config.build.as_ref()?.jobs {
+            Some(Jobs::Number(jobs)) => NonZeroI32::new(jobs),
+            _ => None,
+        });
+
     let registry_name = args.registry.clone().or_else(|| {
         cargo_config
             .registry
@@ -196,6 +214,7 @@ pub fn install_crates(
     let client = Client::from_builder(
         client_builder
             .mirrors(mirror_credentials::fill(
+                &fs,
                 settings.mirrors,
                 &cargo_config,
                 cargo_home,
@@ -214,7 +233,7 @@ pub fn install_crates(
             if args.no_discover_github_token {
                 None
             } else {
-                git_credentials::try_from_home()
+                git_credentials::try_from_home(&fs)
             }
         })
         .map(|token| LazyGhApiClient::new(client.clone(), Some(token)))
@@ -237,10 +256,13 @@ pub fn install_crates(
             }
         });
 
+    let cargo_home_dir = Arc::new(fs.write_dir(cargo_home));
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
         if let Some(index) = args.index.clone() {
-            let resolved_registry =
-                binstalk::registry::ResolvedRegistry::new(index.with_cargo_home(cargo_home), None);
+            let resolved_registry = binstalk::registry::ResolvedRegistry::new(
+                index.with_cargo_home(cargo_home_dir),
+                None,
+            );
             let cargo_install_index = resolved_registry.cargo_install_index_arg().into();
 
             (resolved_registry, None, Some(cargo_install_index))
@@ -271,12 +293,18 @@ pub fn install_crates(
             // `cargo:token-from-stdout` would otherwise run for crates.io too,
             // whose token is never sent.
             let registry_auth = registry_name.as_deref().and_then(|registry_name| {
-                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
+                resolve_registry_auth(
+                    &fs,
+                    &cargo_config,
+                    cargo_home,
+                    Some(registry_name),
+                    &registry,
+                )
             });
 
             (
                 binstalk::registry::ResolvedRegistry::new(
-                    registry.with_cargo_home(cargo_home),
+                    registry.with_cargo_home(cargo_home_dir),
                     registry_auth,
                 ),
                 registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),
@@ -289,8 +317,19 @@ pub fn install_crates(
         None => resolved_registry,
     };
 
+    let fetch_context = FetchContext::new(Arc::new(temp_dir));
+    #[cfg(feature = "sigstore-signing")]
+    let fetch_context = match sigstore_cache_dir() {
+        Some(dir) => {
+            fetch_context.with_sigstore_cache(Arc::new(fs.clone()), Arc::new(fs.write_dir(dir)))
+        }
+        None => fetch_context,
+    };
+
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
+        fs: Arc::new(fs),
+
         no_symlinks: args.no_symlinks,
         dry_run: args.dry_run,
         force: args.force,
@@ -333,7 +372,6 @@ pub fn install_crates(
         no_default_features: args.no_default_features,
         all_features: args.all_features,
 
-        temp_dir: temp_dir.path().to_owned(),
         install_path,
         has_overriden_install_path: args.install_path.is_some(),
         cargo_root: Some(cargo_root),
@@ -346,7 +384,7 @@ pub fn install_crates(
 
         client,
         gh_api_client,
-        jobserver_client,
+        jobserver_client: jobserver_client.with_jobs(jobs),
         registry: resolved_registry,
 
         signature_policy: if args.only_signed {
@@ -362,17 +400,12 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Arc::new(
-            FetchContext::default()
-                .keep_extracted(args.no_cleanup)
-                .temp_dir(&temp_dir),
-        ),
+        fetch_context: Arc::new(fetch_context),
     });
 
     // Destruct args before any async function to reduce size of the future
     let dry_run = args.dry_run;
     let no_confirm = !settings.confirm;
-    let no_cleanup = args.no_cleanup;
     let continue_on_failure = settings.continue_on_failure;
 
     // Resolve crates
@@ -430,12 +463,15 @@ pub fn install_crates(
             return Err(crate_errors(errors).expect("errors is not empty"));
         }
 
+        // Not kept while crates are built from source, also if none of the
+        // packages is installed.
+        block_in_place(|| binstall_opts.fetch_context.clear_packages());
+
         if let Err(err) = do_install_fetches(
             resolution_fetches,
-            manifests_root.as_deref(),
+            manifests_dir.as_ref(),
             &binstall_opts,
-            temp_dir,
-            no_cleanup,
+            &install_dir,
             continue_on_failure,
             &mut errors,
         ) {
@@ -478,7 +514,7 @@ fn parse_cargo_ssl_version(version: &str) -> Result<TLSVersion> {
     }
 }
 
-fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
+fn do_read_root_cert(fs: &dyn Fs, path: &Path) -> Result<Vec<Certificate>> {
     use std::io::{BufRead, BufReader, Read};
 
     const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----";
@@ -489,7 +525,7 @@ fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
     // up to this size.
     const MAX_PREAMBLE: u64 = 64 * 1024;
 
-    let mut file = BufReader::new(fs::File::open(path).or_raise_io()?);
+    let mut file = BufReader::new(fs.open(path).or_raise_io()?);
     let mut buffer = Vec::new();
 
     let is_der = file.fill_buf().or_raise_io()?.starts_with(DER);
@@ -520,13 +556,14 @@ fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
 }
 
 fn read_root_certs(
+    fs: &dyn Fs,
     root_certificate_paths: Vec<PathBuf>,
     config_cainfo: Option<PathBuf>,
 ) -> impl Iterator<Item = Certificate> {
     root_certificate_paths
         .into_iter()
         .chain(config_cainfo)
-        .flat_map(|path| match do_read_root_cert(&path) {
+        .flat_map(|path| match do_read_root_cert(fs, &path) {
             Ok(certs) => certs,
             Err(err) => {
                 warn!(
@@ -605,10 +642,9 @@ fn pkg_url_hint(installed: Option<&InstalledCrates>, name: &str) -> Option<PkgUr
 #[allow(clippy::vec_box)]
 fn do_install_fetches(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
-    manifests_root: Option<&Path>,
+    manifests_dir: Option<&NativeWriteDir>,
     binstall_opts: &Options,
-    temp_dir: TempDir,
-    no_cleanup: bool,
+    install_dir: &dyn WriteDir,
     continue_on_failure: bool,
     errors: &mut Vec<Exn>,
 ) -> Result<()> {
@@ -616,14 +652,14 @@ fn do_install_fetches(
         return Ok(());
     }
 
-    let Some(install_root) = InstallRoot::new(binstall_opts) else {
+    let Some(install_root) = InstallRoot::new(binstall_opts, install_dir) else {
         info!("Dry-run: Not proceeding to install fetched binaries");
         return Ok(());
     };
 
     block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
-        let manifests = open_manifests(manifests_root)?;
+        let manifests = open_manifests(manifests_dir)?;
 
         let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
         for fetch in resolution_fetches {
@@ -639,7 +675,10 @@ fn do_install_fetches(
         }
 
         // Also after a failure: the crates before it are installed.
-        update_manifest(manifests, temp_dir, no_cleanup, metadata_vec)
+        if let Some(manifests) = manifests {
+            manifests.update(metadata_vec)?;
+        }
+        Ok(())
     })
 }
 
@@ -656,41 +695,30 @@ fn temp_dir_parent(cargo_root: &Path, dry_run: bool) -> Cow<'_, Path> {
     }
 }
 
-fn open_manifests(manifests_root: Option<&Path>) -> Result<Option<Manifests>> {
-    manifests_root.map(Manifests::open_exclusive).transpose()
+/// Where the trusted roots of Sigstore are cached, unless the user has no home directory.
+#[cfg(feature = "sigstore-signing")]
+fn sigstore_cache_dir() -> Option<PathBuf> {
+    let dirs = directories::ProjectDirs::from("", "", "cargo-binstall")?;
+    Some(dirs.cache_dir().join("sigstore-tuf"))
 }
 
-fn update_manifest(
-    manifests: Option<Manifests>,
-    temp_dir: TempDir,
-    no_cleanup: bool,
-    metadata_vec: Vec<CrateInfo>,
-) -> Result<()> {
-    if let Some(manifests) = manifests {
-        manifests.update(metadata_vec)?;
-    }
-
-    if no_cleanup {
-        // Consume temp_dir without removing it from fs.
-        let _ = temp_dir.keep();
-    } else {
-        temp_dir.close().unwrap_or_else(|err| {
-            warn!("Failed to clean up some resources: {err}");
-        });
-    }
-
-    Ok(())
+fn open_manifests(manifests_dir: Option<&NativeWriteDir>) -> Result<Option<Manifests>> {
+    manifests_dir
+        .map(|dir| Manifests::open_exclusive(dir))
+        .transpose()
 }
 
 pub fn self_install(mut args: Args) -> Result<()> {
+    let fs = &NativeFs::default();
     let Init {
         install_path,
         manifests_root,
         ..
-    } = crate::initialise::initialise(&mut args, &TimeInPrompts::default())?;
+    } = crate::initialise::initialise(fs, &mut args, &TimeInPrompts::default())?;
 
-    fs::create_dir_all(&install_path).or_raise_io()?;
-    let manifests = open_manifests(manifests_root.as_deref())?;
+    let install_dir = fs.write_dir(&install_path);
+    install_dir.create_dir_all(&install_path).or_raise_io()?;
+    let manifests = open_manifests(manifests_root.map(|root| fs.write_dir(root)).as_ref())?;
 
     // `cargo uninstall` fails with "corrupt metadata" if a recorded binary does not
     // exist, so record the file name as written: with `.exe` on Windows.
@@ -702,7 +730,7 @@ pub fn self_install(mut args: Args) -> Result<()> {
     let dest = install_path.join(bin_file_name);
 
     let current_exe = env::current_exe().or_raise_io()?;
-    atomic_install(&current_exe, &dest).or_raise_io()?;
+    install_dir.move_file(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
         manifests.update(vec![CrateInfo {
@@ -732,9 +760,9 @@ fn print_divider(width: usize) {
 }
 
 /// `None`, after saying so, if installs aren't tracked.
-fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
+fn tracked_manifests_root(fs: &NativeFs, args: &mut Args) -> Result<Option<PathBuf>> {
     let Init { manifests_root, .. } =
-        crate::initialise::initialise(args, &TimeInPrompts::default())?;
+        crate::initialise::initialise(fs, args, &TimeInPrompts::default())?;
 
     if manifests_root.is_none() {
         if args.json_output {
@@ -748,11 +776,12 @@ fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
 }
 
 pub fn list_crates(mut args: Args) -> Result<()> {
-    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
+    let fs = &NativeFs::default();
+    let Some(manifests_root) = tracked_manifests_root(fs, &mut args)? else {
         return Ok(());
     };
 
-    let crates = InstalledCrates::load(&manifests_root)?.list_crates();
+    let crates = InstalledCrates::load(fs, &manifests_root)?.list_crates();
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&crates)?;
@@ -839,11 +868,12 @@ pub fn list_crates(mut args: Args) -> Result<()> {
 }
 
 pub fn prune_crates(mut args: Args) -> Result<()> {
-    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
+    let fs = &NativeFs::default();
+    let Some(manifests_root) = tracked_manifests_root(fs, &mut args)? else {
         return Ok(());
     };
 
-    let pruned = Manifests::open_exclusive(&manifests_root)?.prune_stale()?;
+    let pruned = Manifests::open_exclusive(&fs.write_dir(manifests_root))?.prune_stale()?;
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({
@@ -870,7 +900,10 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        fs,
+        num::{NonZeroU16, NonZeroU64},
+    };
 
     use super::*;
 
@@ -893,7 +926,7 @@ mod tests {
         const PEM: &[u8] = include_bytes!("../tests/root-certificates/isrg-root-x2.pem");
         const DER: &[u8] = include_bytes!("../tests/root-certificates/isrg-root-x2.der");
 
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -902,7 +935,7 @@ mod tests {
         let read = |contents: &[u8]| {
             let path = dir.path().join("cert");
             fs::write(&path, contents).unwrap();
-            let certs = do_read_root_cert(&path)?;
+            let certs = do_read_root_cert(&NativeFs::default(), &path)?;
             let count = certs.len();
             // With rustls, certificates are only parsed here.
             Client::new(
@@ -956,7 +989,7 @@ mod tests {
 
     #[test]
     fn installed_version_is_kept_if_it_satisfies_the_version_req() {
-        let root = binstalk_types::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
         fs::write(
             root.path().join(".crates.toml"),
             r#"[v1]
@@ -964,7 +997,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let installed_crates = InstalledCrates::load(root.path()).unwrap();
+        let installed_crates = InstalledCrates::load(&NativeFs::default(), root.path()).unwrap();
 
         let curr_version = |name: &str, force| {
             filter_out_installed_crates(
