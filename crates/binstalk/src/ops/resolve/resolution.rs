@@ -719,50 +719,52 @@ mod shadowing_tests {
             fs::create_dir(&dir).unwrap();
             dir
         });
+        // Windows only runs files with an extension, as in `DEFAULT_PATHEXT`.
+        let [fnm, dir] = ["fnm.EXE", "dir.EXE"];
         let write_exe = |path: PathBuf| {
             fs::write(&path, b"").unwrap();
             #[cfg(unix)]
             fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
         };
-        write_exe(install.join("fnm"));
-        write_exe(late.join("fnm"));
+        write_exe(install.join(fnm));
+        write_exe(late.join(fnm));
 
         let path = |dirs: &[&Path]| env::join_paths(dirs).unwrap();
 
         // Nothing earlier in PATH has it, and later ones don't matter.
         let p = path(&[&early, &install, &late]);
         assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
             None
         );
 
         // An earlier dir has it.
-        write_exe(early.join("fnm"));
+        write_exe(early.join(fnm));
         assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
-            Some(early.join("fnm"))
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
+            Some(early.join(fnm))
         );
 
         // The install path comes first.
         let p = path(&[&install, &early]);
         assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
             None
         );
 
         // The install path is not in PATH, so any match runs instead.
         let p = path(&[&late]);
         assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
-            Some(late.join("fnm"))
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
+            Some(late.join(fnm))
         );
 
         // A dir with that name is not a file that runs.
-        fs::create_dir(early.join("dir")).unwrap();
+        fs::create_dir(early.join(dir)).unwrap();
         let p = path(&[&early, &install]);
         assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "dir"),
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, dir),
             None
         );
     }
