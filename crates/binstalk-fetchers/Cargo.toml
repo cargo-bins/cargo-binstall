@@ -28,13 +28,13 @@ binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
 # The version sigstore-verify uses, to build it once.
-der = { version = "0.7.10", optional = true, features = ["alloc"] }
+der = { version = "0.8.3", optional = true, features = ["alloc"] }
 digest = { version = "0.10.7", optional = true }
 either = "1.11.0"
 futures-util = "0.3.30"
 httpdate = { version = "1.0.2", optional = true }
 jiff = { version = "1.0.1", optional = true, default-features = false, features = ["std"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 leon = "3.0.0"
 leon-macros = "1.0.1"
 minisign-verify = "0.3.2"

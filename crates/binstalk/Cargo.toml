@@ -28,7 +28,7 @@ detect-targets = { version = "0.1.101", path = "../detect-targets", features = [
 either = "1.11.0"
 futures-executor = { version = "0.3.30", default-features = false, features = ["std"] }
 futures-util = "0.3.30"
-itertools = "0.15.0"
+itertools = "0.16.0"
 jobslot = { version = "0.4.0", features = ["tokio"] }
 leon = "3.0.0"
 maybe-owned = "0.3.4"
