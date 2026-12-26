@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_git_credential_fill() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         // Prints the token only if git cannot prompt.
         let git = script(
             dir.path(),
@@ -176,7 +176,7 @@ echo password=git-token"#,
 
     #[test]
     fn no_token() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let gh = script(dir.path(), "gh", "exit 1");
         for (name, body) in [
             ("git-fails", "exit 128"),

@@ -127,12 +127,13 @@ mod tests {
             ExtractDir,
             mem::{MemFs, Node},
         },
-        test_utils::{NAMES, chunked, compress, extract, stored},
+        test_utils::{NAMES, chunked, compress, extract, stored, temp_dir, temp_dir_in},
     };
 
-    use std::{fs, io};
+    use std::io;
 
     use binstalk_types::errors::FrameExt;
+    use tempfile::TempDir;
     use tokio::io::AsyncRead;
 
     #[tokio::test(flavor = "multi_thread")]
@@ -151,20 +152,18 @@ mod tests {
         }
         let tgz = compress(PkgFmt::Tgz, &builder.into_inner().unwrap());
 
-        let dir = binstalk_types::TempDir::new().unwrap();
-        let path = dir.path().join("out");
-
-        let dir = ExtractDir::new(&path, UnpackLimit::new((1 << 20) + (1 << 19))).keep(true);
+        let root = TempDir::new().unwrap();
+        let out = temp_dir_in(root.path(), true);
+        let dir = ExtractDir::new(out.clone(), UnpackLimit::new((1 << 20) + (1 << 19)));
         let err = extract(chunked(tgz.clone()), dir, PkgFmt::Tgz)
             .await
             .unwrap_err();
         assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
         // `a` whole, and no more of `b` than is left.
-        let written = stored(&path);
+        let written = stored(out.path());
         assert!(written <= (1 << 20) + (1 << 19), "{written}");
 
-        fs::remove_dir_all(&path).unwrap();
-        let dir = ExtractDir::new(&path, UnpackLimit::new((2 << 20) + NAMES));
+        let dir = ExtractDir::new(temp_dir(), UnpackLimit::new((2 << 20) + NAMES));
         let extracted = extract(chunked(tgz), dir, PkgFmt::Tgz)
             .await
             .unwrap()
@@ -240,8 +239,7 @@ mod tests {
         }
         let tgz = compress(PkgFmt::Tgz, &builder.into_inner().unwrap());
 
-        let tmp = binstalk_types::TempDir::new().unwrap();
-        let mut dir = ExtractDir::new(tmp.path(), UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
         dir.max_files = std::num::NonZeroU32::new(2).unwrap();
         let err = extract(chunked(tgz), dir, PkgFmt::Tgz).await.unwrap_err();
         assert!(

@@ -266,7 +266,7 @@ mod tests {
     use std::{env, io::Cursor, sync::Mutex};
 
     use super::*;
-    use binstalk_types::TempDir;
+    use tempfile::TempDir;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 

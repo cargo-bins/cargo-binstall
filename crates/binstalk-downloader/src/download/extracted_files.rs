@@ -6,8 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_types::{LinkKind, PackageFile, PackageFiles};
-use tempfile::NamedTempFile;
+use binstalk_types::{LinkKind, PackageFile, PackageFiles, fs::NamedTempFile};
 
 use super::{EntryName, extract_fs::is_root};
 
@@ -227,14 +226,19 @@ fn normalize(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use std::io::Write;
+
+    use binstalk::fs::NativeFs;
+    use binstalk_types::fs::Fs;
 
     use super::*;
 
     /// A file holding `n`, which `stored_file` reads back.
     fn file(n: usize) -> ExtractedFilesEntry {
-        let mut file = NamedTempFile::new().unwrap();
-        write!(file, "{n}").unwrap();
+        let mut file = NativeFs::default()
+            .create_temp_file(&std::env::temp_dir())
+            .unwrap();
+        write!(file.file, "{n}").unwrap();
         ExtractedFilesEntry::File(Arc::new(file))
     }
 
@@ -265,9 +269,7 @@ mod tests {
     }
 
     fn read(file: &NamedTempFile) -> String {
-        let mut n = String::new();
-        file.reopen().unwrap().read_to_string(&mut n).unwrap();
-        n
+        std::fs::read_to_string(file.path()).unwrap()
     }
 
     fn stored_file(files: &ExtractedFiles, path: &str) -> Option<String> {

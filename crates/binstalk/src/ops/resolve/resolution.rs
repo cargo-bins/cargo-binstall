@@ -717,7 +717,7 @@ mod shadowing_tests {
 
     #[test]
     fn shadowing_file_is_found_before_the_install_path() {
-        let tmp = binstalk_types::TempDir::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
         let [early, install, late] = ["early", "install", "late"].map(|dir| {
             let dir = tmp.path().join(dir);
             fs::create_dir(&dir).unwrap();
@@ -766,7 +766,7 @@ mod shadowing_tests {
     #[cfg(unix)]
     #[test]
     fn non_executable_file_does_not_shadow() {
-        let tmp = binstalk_types::TempDir::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
         let [early, install] = ["early", "install"].map(|dir| {
             let dir = tmp.path().join(dir);
             fs::create_dir(&dir).unwrap();
@@ -786,7 +786,7 @@ mod shadowing_tests {
     #[cfg(windows)]
     #[test]
     fn other_pathext_extensions_shadow() {
-        let tmp = binstalk_types::TempDir::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
         let [early, install] = ["early", "install"].map(|dir| {
             let dir = tmp.path().join(dir);
             fs::create_dir(&dir).unwrap();

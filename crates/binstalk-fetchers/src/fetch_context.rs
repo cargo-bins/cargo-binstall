@@ -16,29 +16,33 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use binstalk_downloader::download::{ExtractDir, ExtractedFiles, UnpackLimit};
 use binstalk_git_repo_api::{
     gh_api_client::{GhRelease, ReleaseAssetsPage},
     git_refs::RepoTags,
     release_assets::{AssetList, AssetListing},
 };
 use compact_str::CompactString;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::{
+    sync::{Mutex, OnceCell},
+    task::{block_in_place, yield_now},
+};
 use url::Url;
 
 use binstalk_types::{
-    TempDir, WeakTempDir,
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
+    errors::Result,
+    fs::TempDir,
 };
 
-use crate::{Extracted, RepoInfo, common::GhReleaseAssets};
-#[cfg(test)]
-use binstalk_types::errors::FrameExt;
+use crate::{Fetcher, RepoInfo, common::GhReleaseAssets};
 
 /// Shared by the fetchers of all crates resolved together, through
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
 /// about a repository isn't asked again for another crate.
-#[derive(Default)]
 pub struct FetchContext {
+    /// What packages are extracted to, each in a directory of its own.
+    temp_dir: Arc<dyn TempDir>,
     /// By the `repository` of the crates' manifests.
     repo_infos: Cells<String, OnceCell<Option<RepoInfo>>>,
     /// By [`RepoInfo::repo`], so that crates whose `repository` points at
@@ -52,11 +56,24 @@ pub struct FetchContext {
     asset_lists: Cells<AssetListing, OnceCell<AssetList>>,
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
-    packages: Cells<PackageId, OnceCell<Arc<Extracted>>>,
-    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
-    pub(crate) keep_extracted: bool,
-    /// The install's temp dir, which packages are extracted in.
-    pub(crate) temp_dir: Option<WeakTempDir>,
+    packages: Cells<PackageId, OnceCell<Arc<ExtractedFiles>>>,
+}
+
+#[cfg(test)]
+pub(crate) fn temp_dir() -> Arc<dyn TempDir> {
+    let dir = std::env::temp_dir();
+    Arc::new(
+        binstalk::fs::NativeFs::default()
+            .create_temp_dir("test", &dir, false)
+            .unwrap(),
+    )
+}
+
+#[cfg(test)]
+impl Default for FetchContext {
+    fn default() -> Self {
+        Self::new(temp_dir())
+    }
 }
 
 impl fmt::Debug for FetchContext {
@@ -66,18 +83,33 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
-    /// Keep failed extractions rather than removing them, for `--no-cleanup`.
-    pub fn keep_extracted(mut self, keep: bool) -> Self {
-        self.keep_extracted = keep;
-        self
+    pub fn new(temp_dir: Arc<dyn TempDir>) -> Self {
+        Self {
+            temp_dir,
+            repo_infos: Default::default(),
+            repo_tags: Default::default(),
+            release_assets_pages: Default::default(),
+            release_artifacts: Default::default(),
+            asset_lists: Default::default(),
+            packages: Default::default(),
+        }
     }
 
-    /// The install's temp dir, which packages are extracted in: each is
-    /// removed before it, see [`TempDir::with_prefix_in_temp_dir`]. It is not
-    /// kept from being removed by this.
-    pub fn temp_dir(mut self, temp_dir: &TempDir) -> Self {
-        self.temp_dir = Some(temp_dir.downgrade());
-        self
+    /// Where to extract the package that `fetcher` found of the crate `name`: which one
+    /// it is of can be told from the name of the directory, for `--no-cleanup`. A package
+    /// of several crates is extracted once, for the first of them.
+    pub(crate) async fn extract_dir(
+        &self,
+        fetcher: &dyn Fetcher,
+        name: &str,
+        target: &str,
+        limit: UnpackLimit,
+    ) -> Result<ExtractDir> {
+        let prefix = format!("{name}-{target}-{}-", fetcher.fetcher_name());
+        let dir = block_in_place(|| self.temp_dir.create_temp_dir(&prefix));
+        // Ends the task if it was cancelled in the meantime, as `ExtractDir` does.
+        yield_now().await;
+        Ok(ExtractDir::new(dir?, limit))
     }
 
     /// Where what is known about the repository `repo` is kept, `None` if
@@ -112,10 +144,16 @@ impl FetchContext {
 
     /// Where the package `id` is kept once extracted, so that it is
     /// extracted once for every crate in it: the first to get here extracts
-    /// it, see [`Extracted::extract_to`], and the others wait for that one.
+    /// it, and the others wait for that one.
     /// If extracting it for one crate fails, the next tries again.
-    pub(crate) fn package(&self, id: &PackageId) -> Arc<OnceCell<Arc<Extracted>>> {
+    pub(crate) fn package(&self, id: &PackageId) -> Arc<OnceCell<Arc<ExtractedFiles>>> {
         self.packages.get(id)
+    }
+
+    /// Remove the packages extracted so far, except the ones still to be
+    /// installed, for once no more crates are resolved.
+    pub fn clear_packages(&self) {
+        self.packages.0.write().unwrap().clear();
     }
 
     #[cfg(test)]
@@ -229,25 +267,6 @@ impl<K: Eq + Hash, V: Default> Cells<K, V> {
 mod test {
     use super::*;
 
-    use std::path::{Path, PathBuf};
-
-    use binstalk_downloader::download::ExtractedFiles;
-    use binstalk_types::errors::Result;
-    use futures_util::TryFutureExt;
-
-    async fn extract_once<F: Future<Output = Result<ExtractedFiles>>>(
-        context: &FetchContext,
-        id: PackageId,
-        dst: &Path,
-        extract: impl FnOnce(PathBuf) -> F,
-    ) -> Result<Arc<Extracted>> {
-        context
-            .package(&id)
-            .get_or_try_init(|| Extracted::extract_to(context, dst, extract).map_ok(Arc::new))
-            .await
-            .cloned()
-    }
-
     #[test]
     fn test_tags_failed() {
         let mut tags = Tags::default();
@@ -258,78 +277,5 @@ mod test {
         tags.add(None);
         assert!(tags.unasked(["v1.0.0", "v2.0.0"]).is_empty());
         assert_eq!(tags.exists("v1.0.0"), None);
-    }
-
-    #[test]
-    fn failed_extraction_is_removed_and_retried() {
-        let root = TempDir::new().unwrap();
-        // Without `temp_dir`: extracted next to `dst`.
-        let context = FetchContext::default();
-        let id = PackageId {
-            url: Url::parse("https://example.com/pkg.tgz").unwrap(),
-            pkg_fmt: PkgFmt::Tgz,
-            signing: None,
-            github_attestations: GithubAttestations::No,
-        };
-        let dst = root.path().join("a");
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let err = extract_once(&context, id.clone(), &dst, async |dir| {
-                std::fs::create_dir(&dir).unwrap();
-                std::fs::write(dir.join("partial"), b"x").unwrap();
-                Err(crate::missing_signature())
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(err.to_string(), "No signature present", "{err:?}");
-
-            // Not cached: the next crate tries again.
-            let err = extract_once(&context, id, &dst, async |_| {
-                Err(crate::invalid_signature(&"test"))
-            })
-            .await
-            .unwrap_err();
-            assert!(err.contains::<crate::InvalidSignature>(), "{err:?}");
-        });
-        // Waits for the removals on the blocking pool.
-        drop(rt);
-        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
-    }
-
-    #[test]
-    fn cancelled_extraction_is_removed() {
-        let root = TempDir::new().unwrap();
-        let context = Arc::new(FetchContext::default().temp_dir(&root));
-        let dst = root.path().join("a");
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let task = tokio::spawn(async move {
-                let id = PackageId {
-                    url: Url::parse("https://example.com/pkg.tgz").unwrap(),
-                    pkg_fmt: PkgFmt::Tgz,
-                    signing: None,
-                    github_attestations: GithubAttestations::No,
-                };
-                extract_once(&context, id, &dst, async |dir| {
-                    std::fs::create_dir(&dir).unwrap();
-                    tx.send(()).unwrap();
-                    std::future::pending().await
-                })
-                .await
-            });
-            rx.await.unwrap();
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
-        });
-        // Waits for the removal on the blocking pool.
-        drop(rt);
-        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }

@@ -546,7 +546,7 @@ custom = ["cargo-credential-example", "--account", "test"]
 
     #[test]
     fn test_relative_install_root_and_include() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path().join("home");
         let cargo_home = home.join(".cargo");
         std::fs::create_dir_all(&cargo_home).unwrap();

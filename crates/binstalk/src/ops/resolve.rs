@@ -249,17 +249,8 @@ async fn resolve_inner(
             }
         };
 
-        // Generate temporary binary path
-        let bin_path = opts.temp_dir.join(format!(
-            "bin-{}-{}-{}",
-            package_info.name,
-            found.target(),
-            fetcher.fetcher_name()
-        ));
-
         let ret = download_extract_and_verify(
             found.as_mut(),
-            &bin_path,
             &package_info,
             &opts.install_path,
             opts.no_symlinks,
@@ -347,7 +338,6 @@ async fn resolve_inner(
 /// in the archive downloaded.
 async fn download_extract_and_verify(
     found: &mut dyn Found,
-    bin_path: &Path,
     package_info: &PackageInfo,
     install_path: &Path,
     no_symlinks: bool,
@@ -362,11 +352,9 @@ async fn download_extract_and_verify(
         bail!(bins::Error::UnknownBinary(name.clone()));
     }
 
-    // Download and extract it next to `bin_path`, unless another crate did
-    // already. If that fails, then ignore this fetcher.
-    let bin_files = found
-        .fetch_bins(bin_path, install_path, no_symlinks)
-        .await?;
+    // Download and extract it, unless another crate did already. If that
+    // fails, then ignore this fetcher.
+    let bin_files = found.fetch_bins(install_path, no_symlinks).await?;
 
     bins::check_aliases_unique(&bin_files)?;
 
@@ -445,13 +433,15 @@ impl PackageInfo {
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
+                    let fs = opts.fs.clone();
                     move || {
-                        let (dir, commit_hash) = client
-                            .git_shallow_clone(&git_url, &reference, cancellation_token)
+                        let dir = fs.create_temp_git_dir().or_raise_io()?;
+                        let commit_hash = client
+                            .git_shallow_clone(&git_url, &reference, dir.path(), cancellation_token)
                             .or_raise_err(Exit::Git)?;
 
                         Ok((
-                            load_manifest_from_workspace(dir.as_ref(), &name)
+                            load_manifest_from_workspace(dir.path(), &name)
                                 .or_raise_err(Exit::LoadManifestFromWorkspace)?,
                             commit_hash,
                         ))
@@ -690,7 +680,7 @@ mod path_source_tests {
 
     #[test]
     fn path_source_url_is_the_absolute_dir() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let manifest = dir.path().join("foo-Cargo.toml");
         std::fs::write(&manifest, "").unwrap();
         let expected = Url::from_file_path(dir.path()).unwrap();
