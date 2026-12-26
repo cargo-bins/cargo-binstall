@@ -25,7 +25,7 @@ use binstalk_git_repo_api::{
 use compact_str::CompactString;
 use tokio::{
     sync::{Mutex, OnceCell},
-    task::block_in_place,
+    task::{block_in_place, yield_now},
 };
 use url::Url;
 
@@ -98,7 +98,7 @@ impl FetchContext {
     /// Where to extract the package that `fetcher` found of the crate `name`: which one
     /// it is of can be told from the name of the directory, for `--no-cleanup`. A package
     /// of several crates is extracted once, for the first of them.
-    pub(crate) fn extract_dir(
+    pub(crate) async fn extract_dir(
         &self,
         fetcher: &dyn Fetcher,
         name: &str,
@@ -106,8 +106,10 @@ impl FetchContext {
         limit: UnpackLimit,
     ) -> Result<ExtractDir> {
         let prefix = format!("{name}-{target}-{}-", fetcher.fetcher_name());
-        let dir = block_in_place(|| self.temp_dir.create_temp_dir(&prefix))?;
-        Ok(ExtractDir::new(dir, limit))
+        let dir = block_in_place(|| self.temp_dir.create_temp_dir(&prefix));
+        // Ends the task if it was cancelled in the meantime, as `ExtractDir` does.
+        yield_now().await;
+        Ok(ExtractDir::new(dir?, limit))
     }
 
     /// Where what is known about the repository `repo` is kept, `None` if

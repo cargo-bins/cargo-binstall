@@ -805,12 +805,16 @@ impl GhCrateMetaFound {
         }
         .and_extract(
             resolved.pkg_fmt,
-            fetcher.data.context.extract_dir(
-                &**fetcher,
-                &fetcher.data.name,
-                &fetcher.target_data.target,
-                fetcher.client.unpack_limit(),
-            )?,
+            fetcher
+                .data
+                .context
+                .extract_dir(
+                    &**fetcher,
+                    &fetcher.data.name,
+                    &fetcher.target_data.target,
+                    fetcher.client.unpack_limit(),
+                )
+                .await?,
         )
         .await?
         .into_extracted_files();
