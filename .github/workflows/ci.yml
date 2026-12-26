@@ -53,6 +53,7 @@ jobs:
       has_fs_lock_changed: ${{ steps.list-changed-files.outputs.has_fs_lock_changed }}
       has_atomic_file_install_changed: ${{ steps.list-changed-files.outputs.has_atomic_file_install_changed }}
       has_binstalk_downloader_changed: ${{ steps.list-changed-files.outputs.has_binstalk_downloader_changed }}
+      has_native_fs_changed: ${{ steps.list-changed-files.outputs.has_native_fs_changed }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,11 +83,14 @@ jobs:
           has_fs_lock_changed="$(echo "$crates_changed" | grep -q fs-lock && echo true || echo false)"
           has_atomic_file_install_changed="$(echo "$crates_changed" | grep -q atomic-file-install && echo true || echo false)"
           has_binstalk_downloader_changed="$(echo "$crates_changed" | grep -q binstalk-downloader && echo true || echo false)"
+          # `NativeFs` is in binstalk, and uses the others.
+          has_native_fs_changed="$(echo "$crates_changed" | grep -qxE 'binstalk|binstalk-bins|binstalk-types|atomic-file-install|fs-lock' && echo true || echo false)"
           echo "crates_changed=${crates_changed//$'\n'/ }" | tee -a "$GITHUB_OUTPUT"
           echo "has_detect_target_changed=$has_detect_target_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_fs_lock_changed=$has_fs_lock_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_atomic_file_install_changed=$has_atomic_file_install_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_binstalk_downloader_changed=$has_binstalk_downloader_changed" | tee -a "$GITHUB_OUTPUT"
+          echo "has_native_fs_changed=$has_native_fs_changed" | tee -a "$GITHUB_OUTPUT"
 
   unit-tests:
     needs: changed-files
@@ -716,6 +720,26 @@ jobs:
         run: cargo test --lib -- --ignored matches_getaddrinfo_hosts_file cancels_
         working-directory: crates/binstalk-downloader
 
+  # The unit-tests job runs on Linux only; this runs binstalk's tests on Windows,
+  # where files are locked, replaced and linked to in other ways.
+  binstalk-windows-test:
+    needs: changed-files
+    if: needs.changed-files.outputs.has_native_fs_changed == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
+          save-if: ${{ github.event_name != 'merge_group' }}
+      - name: Test binstalk
+        run: cargo test --lib --no-default-features
+        # Set working directory here, otherwise `cargo` would download
+        # and build quite a few unused dependencies.
+        working-directory: crates/binstalk
+
   fs-lock-cross-check:
     needs: changed-files
     if: needs.changed-files.outputs.has_fs_lock_changed == 'true'
@@ -825,6 +849,7 @@ jobs:
       - detect-targets-android-check
       - atomic-file-install-windows-test
       - binstalk-downloader-windows-test
+      - binstalk-windows-test
       - fs-lock-cross-check
       - artifactory-mirror
     if: always() # always run even if dependencies fail
