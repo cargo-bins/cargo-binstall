@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     env,
     ffi::OsStr,
-    fmt, io, iter,
+    fmt, iter,
     mem::DropGuard,
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,6 +32,7 @@ use crate::{
     bins,
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     fetchers::Found,
+    fs::RollbackDir,
     manifests::crate_info::{CrateInfo, CrateSource},
     ops::{InstallRoot, Options},
 };
@@ -279,68 +280,34 @@ fn is_executable(fs: &dyn Fs, path: &Path) -> bool {
 }
 
 /// Install all of `bin_files` and the links to them. If one fails, those installed are
-/// removed, except for bins that replaced a file, and the links to them.
+/// removed, as no record would have them, except for a bin that replaced a file: the file
+/// is likely of an older version, whose record has it.
 fn install_bin_files(
     fs: &dyn Fs,
     dir: &dyn WriteDir,
     bin_files: &[BinFile],
     overwrite: bool,
 ) -> Result<()> {
-    // No record would have these if a later one fails, so they are removed
-    // then. A bin that replaces a file is kept: the file is likely of an
-    // older version, whose record has it, and may be a link to the bin.
-    //
-    // Only what is installed: with `--no-track` nothing is locked, so what
-    // makes one fail may be another process installing it.
-    let mut new_paths = DropGuard::new(Vec::new(), |paths: Vec<&Path>| {
-        for path in paths {
-            match dir.remove_file(path) {
-                Ok(()) => debug!("Removed '{}'", path.display()),
-                Err(err) => warn!("Failed to remove '{}': {err}", path.display()),
-            }
-        }
-    });
-    let mut kept_paths = Vec::new();
-    let mut are_new = Vec::with_capacity(bin_files.len());
+    let bins: Vec<_> = bin_files
+        .iter()
+        .map(|file| (file, RollbackDir::new(fs, dir)))
+        .collect();
 
     // Bins that are links to another in the package are installed with it.
-    for file in bin_files {
-        // Without `overwrite` nothing is replaced. Checked right before, as another
-        // process may have installed it since the last one.
-        let is_new = !overwrite || installed_paths(file).all(|path| is_not_found(fs, path));
-        are_new.push(is_new);
-        let installed = if is_new {
-            &mut *new_paths
-        } else {
-            &mut kept_paths
-        };
-        file.install_bin(dir, overwrite, installed)?;
+    for (file, dir) in &bins {
+        file.install_bin(dir, overwrite)?;
     }
 
     // Generate symlinks: `link` is only set without `--no-symlinks`, but
     // the aliases are always created.
-    for (file, is_new) in bin_files.iter().zip(are_new) {
-        let installed = if is_new {
-            &mut *new_paths
-        } else {
-            &mut kept_paths
-        };
-        file.install_link(dir, overwrite, installed)?;
+    for (file, dir) in &bins {
+        file.install_link(dir, overwrite)?;
     }
-    DropGuard::dismiss(new_paths);
+
+    for (_, dir) in &bins {
+        dir.keep();
+    }
     Ok(())
-}
-
-/// Everything that installing `file` creates or replaces.
-fn installed_paths(file: &BinFile) -> impl Iterator<Item = &Path> {
-    file.iter()
-        .flat_map(|bin| iter::once(&bin.dest).chain(&bin.link).chain(&bin.aliases))
-        .map(PathBuf::as_path)
-}
-
-fn is_not_found(fs: &dyn Fs, path: &Path) -> bool {
-    fs.symlink_metadata(path)
-        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 impl ResolutionSource {
@@ -867,7 +834,7 @@ mod shadowing_tests {
 mod rollback_tests {
     use std::{
         collections::BTreeSet,
-        fs,
+        fs, io,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -1017,6 +984,7 @@ mod rollback_tests {
                 };
                 let res = install_bin_files(&native, &dir, &bin_files, true);
                 let mut files = file_names(&install_path);
+                let other = fs::read_link(install_path.join("other"));
                 fs::remove_dir_all(&install_path).unwrap();
 
                 if res.is_ok() {
@@ -1025,10 +993,9 @@ mod rollback_tests {
                     assert_eq!(files.len(), 10);
                     break;
                 }
-                if existing.contains(&"other") {
-                    // Kept, as `other` may be a link to it.
-                    files.remove("other-v1.0.0");
-                    files.remove("alias");
+                if existing.contains(&"other") && other.is_ok() {
+                    // It is a link to this now, so both are kept.
+                    assert!(files.remove("other-v1.0.0"));
                 }
                 assert!(
                     files.iter().eq(existing.iter().sorted()),
@@ -1046,21 +1013,26 @@ mod rollback_tests {
         let install_path = tmp.path().join("bin");
         let bin_files = bin_files(&native, tmp.path());
 
-        for existing in bin_files.iter().flat_map(installed_paths) {
+        for existing in [
+            "multi-v1.0.0",
+            "multi",
+            "ls-v1.0.0",
+            "ls",
+            "cp-v1.0.0",
+            "cp",
+            "other-v1.0.0",
+            "other",
+            "alias",
+        ] {
             fs::create_dir(&install_path).unwrap();
-            fs::write(existing, b"").unwrap();
+            fs::write(install_path.join(existing), b"").unwrap();
 
             install_bin_files(&native, &native.write_dir(&install_path), &bin_files, false)
                 .unwrap_err();
             let files = file_names(&install_path);
             fs::remove_dir_all(&install_path).unwrap();
 
-            assert!(
-                files
-                    .iter()
-                    .eq([existing.file_name().unwrap().to_str().unwrap()]),
-                "{existing:?}: {files:?}"
-            );
+            assert!(files.iter().eq([existing]), "{existing}: {files:?}");
         }
     }
 }
