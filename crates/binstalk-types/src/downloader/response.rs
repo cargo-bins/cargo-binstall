@@ -19,7 +19,7 @@ pub trait Response: Send + Sync {
     fn retry_after(&self) -> Option<Duration>;
 
     /// The next chunk of the body, or `None` once it has all been read. Not to be called again
-    /// after an error.
+    /// after an error, or if the future of an earlier call was dropped before it was done.
     fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>>;
 }
 
