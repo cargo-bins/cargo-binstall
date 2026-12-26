@@ -14,7 +14,7 @@ use binstalk::{
     },
     registry::{Registry, ResolvedRegistry},
 };
-use binstalk_downloader::download::{Download, ExtractDir, UnpackLimit};
+use binstalk_downloader::download::{self, ExtractDir, UnpackLimit};
 use binstalk_types::{
     PackageFiles,
     cargo_toml_binstall::PkgFmt,
@@ -78,11 +78,7 @@ impl Downloader for Pages {
         visitor: &'a mut dyn ArchiveVisitor,
         data_verifier: &'a mut dyn DataVerifier,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(
-            Download::from(response)
-                .with_data_verifier(data_verifier)
-                .and_visit(fmt, visitor),
-        )
+        Box::pin(download::visit(response, fmt, visitor, data_verifier))
     }
 
     fn extract<'a>(
@@ -94,10 +90,7 @@ impl Downloader for Pages {
     ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>> {
         Box::pin(async move {
             let dir = ExtractDir::new(dir, UnpackLimit::DEFAULT);
-            let dir = Download::from(response)
-                .with_data_verifier(data_verifier)
-                .and_extract(fmt, dir)
-                .await?;
+            let dir = download::extract(response, fmt, dir, data_verifier).await?;
             Ok(Arc::new(dir.into_extracted_files()) as _)
         })
     }
