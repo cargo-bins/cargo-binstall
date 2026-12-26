@@ -23,9 +23,11 @@ pub(crate) async fn send(client: &dyn Remote, request: Request) -> Result<Respon
         .map_err(|err| match client.error_kind(&err) {
             Some(ErrorKind::Unauthorized) => Exn::from(GhApiError::Unauthorized),
             Some(ErrorKind::NotFound) => Exn::from(GhApiError::NotFound),
-            Some(ErrorKind::RateLimit { retry_after }) => {
-                Exn::from(GhApiError::RateLimit { retry_after })
-            }
+            // GitHub says how long to wait: a 429 that doesn't isn't its rate
+            // limit, and would be waited for again and again.
+            Some(ErrorKind::RateLimit {
+                retry_after: retry_after @ Some(_),
+            }) => Exn::from(GhApiError::RateLimit { retry_after }),
             _ => err,
         })
 }
@@ -102,17 +104,15 @@ pub(super) fn issue_graphql_query<T>(
 where
     T: DeserializeOwned + Debug,
 {
-    let make_request = || {
-        let graphql_query = to_json_string(&GraphQLQuery { query })?;
+    let request = to_json_string(&GraphQLQuery { query }).map(|graphql_query| {
         let graphql_endpoint = get_graphql_endpoint();
 
         debug!("Sending graphql query to {graphql_endpoint}: '{graphql_query}'");
 
-        Ok(Request::post(graphql_endpoint, graphql_query)
+        Request::post(graphql_endpoint, graphql_query)
             .header("accept", GITHUB_JSON)
-            .auth(Some(token_auth(auth_token))))
-    };
-    let request: Result<_> = make_request();
+            .auth(Some(token_auth(auth_token)))
+    });
     let client = client.clone();
 
     // The request is sent from inside of the future: a future made here
@@ -131,6 +131,27 @@ where
             Err(error.classify(retry_after))
         } else {
             Ok(response.data)
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+
+    use super::*;
+    use crate::gh_api_client::GhApiErrorExt;
+
+    #[tokio::test]
+    async fn only_a_429_with_a_wait_is_a_rate_limit() {
+        for (headers, is_rate_limit) in [("", false), ("\r\nretry-after: 3600", true)] {
+            let server = TestServer::bind().await;
+            let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+            server.serve_forever(empty_response(&format!("429 Too Many Requests{headers}")));
+
+            let url = Url::parse("https://api.github.com/repos/o/r").unwrap();
+            let err = send(&*client, Request::get(url)).await.unwrap_err();
+            assert_eq!(err.rate_limit().is_some(), is_rate_limit, "{err:?}");
         }
     }
 }
