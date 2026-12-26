@@ -810,6 +810,44 @@ mod tests {
         assert!(is_cancelled(&err), "{err:?}");
     }
 
+    /// Ctrl-C while a new clone is made: it is removed, and the old one kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_clone_is_removed() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url: Url = format!("http://{}/git", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let native = NativeFs::default();
+        let cancel = native.cancel_on_drop();
+        let dir = TempDir::new().unwrap();
+        let home: Arc<dyn WriteDir> = Arc::new(native.write_dir(dir.path()));
+        let index = dir.path().join("registry/index");
+        let new = index.join(format!(
+            "{}-shallow.new",
+            cargo_index_dir_name(url.clone()).unwrap()
+        ));
+        let answer = std::thread::spawn({
+            let new = new.clone();
+            move || {
+                let (mut stream, _) = server.accept().unwrap();
+                assert!(new.exists());
+                drop(cancel);
+                let _ = io::Read::read(&mut stream, &mut [0; 4096]);
+                io::Write::write_all(&mut stream, &empty_response("404 Not Found")).unwrap();
+            }
+        });
+        let remote = Remote {
+            fs: Arc::new(native),
+            ..local_remote(url)
+        };
+        let err = spawn_blocking(move || GitIndex::cloned(&remote, Some(&home)).unwrap_err())
+            .await
+            .unwrap();
+        answer.join().unwrap();
+        assert!(is_cancelled(&err), "{err:?}");
+        assert_eq!(index_entries(dir.path()), [""; 0]);
+    }
+
     /// A full clone made the way cargo makes one is used, and kept full.
     #[tokio::test(flavor = "multi_thread")]
     async fn cargo_full_clone_is_reused() {
