@@ -200,9 +200,9 @@ mod tests {
     use crate::crate_info::CrateSource;
 
     use binstalk::fs::NativeFs;
-    use binstalk_types::TempDir;
     use detect_targets::TARGET;
     use semver::Version;
+    use tempfile::TempDir;
 
     #[test]
     fn test_empty() {

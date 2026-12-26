@@ -1,7 +1,7 @@
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use binstalk_downloader::remote::{header::HeaderValue, sensitive_header_value};
-use binstalk_types::SecretString;
+use binstalk_types::{SecretString, fs::Fs};
 use compact_str::CompactString;
 use tracing::warn;
 
@@ -82,6 +82,7 @@ impl ResolvedRegistry {
 
     pub fn fetch_crate_matched(
         &self,
+        fs: Arc<dyn Fs>,
         client: binstalk_downloader::remote::Client,
         crate_name: &str,
         version_req: &semver::VersionReq,
@@ -92,6 +93,7 @@ impl ResolvedRegistry {
         )>,
     > {
         self.registry.fetch_crate_matched_with_auth(
+            fs,
             client,
             self.auth.as_ref(),
             crate_name,
@@ -104,11 +106,13 @@ impl ResolvedRegistry {
     /// without downloading the crate.
     pub fn find_crate_matched(
         &self,
+        fs: Arc<dyn Fs>,
         client: binstalk_downloader::remote::Client,
         crate_name: &str,
         version_req: &semver::VersionReq,
     ) -> impl Future<Output = binstalk_types::errors::Result<crate::MatchedCrate>> {
         self.registry.find_crate_matched_with_auth(
+            fs,
             client,
             self.auth.as_ref(),
             crate_name,

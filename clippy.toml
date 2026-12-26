@@ -69,7 +69,4 @@ disallowed-methods = [
     { path = "atomic_file_install::atomic_hard_link_file_noclobber", reason = "use `WriteDir`" },
     { path = "atomic_file_install::atomic_symlink_file", reason = "use `WriteDir`" },
     { path = "atomic_file_install::atomic_symlink_file_noclobber", reason = "use `WriteDir`" },
-    { path = "binstalk_types::TempDir::new", reason = "use `Fs`", allow-invalid = true },
-    { path = "binstalk_types::TempDir::new_in", reason = "use `Fs`", allow-invalid = true },
-    { path = "binstalk_types::TempDir::with_prefix_in", reason = "use `Fs`", allow-invalid = true },
 ]

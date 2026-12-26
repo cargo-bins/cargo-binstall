@@ -168,7 +168,7 @@ But since it requires features {features}, this bin is ignored."
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fetch_context::temp_bins;
+    use crate::fetch_context::temp_dir;
     use binstalk_bins as bins;
     use binstalk_downloader::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
     use binstalk_types::cargo_toml_binstall::PkgMeta;
@@ -186,7 +186,7 @@ mod tests {
     /// a later entry, as in a tar appended to.
     fn linked(bins: &[&str], bin_dir: &str, replace_multi: bool) -> Vec<String> {
         let name = |name: &str| EntryName::new(Path::new(name)).unwrap();
-        let mut dir = ExtractDir::new(temp_bins(), UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let write = |dir: &mut ExtractDir, path: &str, content: &[u8]| {
             rt.block_on(dir.write_file(&name(path), &mut &*content))

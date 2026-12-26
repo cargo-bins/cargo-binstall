@@ -1,14 +1,9 @@
 //! Helpers the tests of the single binary and archive readers share.
 
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{env, fs, io::Write, path::Path, sync::Arc};
 
-use binstalk::fs::{NativeFs, NativeTempBins};
-use binstalk_types::{TempDir, errors::Result, fs::TempBins};
+use binstalk::fs::NativeFs;
+use binstalk_types::{errors::Result, fs::TempDir};
 use bytes::Bytes;
 use futures_util::{Stream, stream};
 
@@ -58,16 +53,14 @@ pub(super) fn chunked(data: Vec<u8>) -> impl Stream<Item = Result<Bytes>> + Send
     stream::iter(chunks)
 }
 
-/// Extracts to `dir`, and the path of `dir`, which is there as long as the [`TempBins`]
-/// is, or if `keep`.
-pub(super) fn temp_bins_in(dir: TempDir, keep: bool) -> (Arc<dyn TempBins>, PathBuf) {
-    let path = dir.path().to_owned();
-    let temp_bins = NativeTempBins::new(NativeFs::default(), dir, keep);
-    (Arc::new(temp_bins), path)
+/// A directory in `dir`, not removed if `keep`.
+pub(super) fn temp_dir_in(dir: &Path, keep: bool) -> Arc<dyn TempDir> {
+    let dir = NativeFs::default().create_temp_dir("test", dir, keep);
+    Arc::new(dir.unwrap())
 }
 
-pub(super) fn new_temp_bins() -> Arc<dyn TempBins> {
-    temp_bins_in(TempDir::new().unwrap(), false).0
+pub(super) fn temp_dir() -> Arc<dyn TempDir> {
+    temp_dir_in(&env::temp_dir(), false)
 }
 
 /// Room in the budget for the tree of what is extracted.

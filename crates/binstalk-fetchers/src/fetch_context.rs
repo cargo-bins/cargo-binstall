@@ -16,29 +16,33 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use binstalk_downloader::download::ExtractedFiles;
+use binstalk_downloader::download::{ExtractDir, ExtractedFiles, UnpackLimit};
 use binstalk_git_repo_api::{
     gh_api_client::{GhRelease, ReleaseAssetsPage},
     git_refs::RepoTags,
     release_assets::{AssetList, AssetListing},
 };
 use compact_str::CompactString;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::{
+    sync::{Mutex, OnceCell},
+    task::block_in_place,
+};
 use url::Url;
 
 use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
-    fs::TempBins,
+    errors::Result,
+    fs::TempDir,
 };
 
-use crate::{RepoInfo, common::GhReleaseAssets};
+use crate::{Fetcher, RepoInfo, common::GhReleaseAssets};
 
 /// Shared by the fetchers of all crates resolved together, through
 /// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
 /// about a repository isn't asked again for another crate.
 pub struct FetchContext {
-    /// What packages are extracted to.
-    pub(crate) temp_bins: Arc<dyn TempBins>,
+    /// What packages are extracted to, each in a directory of its own.
+    temp_dir: Arc<dyn TempDir>,
     /// By the `repository` of the crates' manifests.
     repo_infos: Cells<String, OnceCell<Option<RepoInfo>>>,
     /// By [`RepoInfo::repo`], so that crates whose `repository` points at
@@ -56,18 +60,19 @@ pub struct FetchContext {
 }
 
 #[cfg(test)]
-pub(crate) fn temp_bins() -> Arc<dyn TempBins> {
-    use binstalk::fs::{NativeFs, NativeTempBins};
-    use binstalk_types::TempDir;
-
-    let dir = TempDir::new().unwrap();
-    Arc::new(NativeTempBins::new(NativeFs::default(), dir, false))
+pub(crate) fn temp_dir() -> Arc<dyn TempDir> {
+    let dir = std::env::temp_dir();
+    Arc::new(
+        binstalk::fs::NativeFs::default()
+            .create_temp_dir("test", &dir, false)
+            .unwrap(),
+    )
 }
 
 #[cfg(test)]
 impl Default for FetchContext {
     fn default() -> Self {
-        Self::new(temp_bins())
+        Self::new(temp_dir())
     }
 }
 
@@ -78,9 +83,9 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
-    pub fn new(temp_bins: Arc<dyn TempBins>) -> Self {
+    pub fn new(temp_dir: Arc<dyn TempDir>) -> Self {
         Self {
-            temp_bins,
+            temp_dir,
             repo_infos: Default::default(),
             repo_tags: Default::default(),
             release_assets_pages: Default::default(),
@@ -88,6 +93,20 @@ impl FetchContext {
             asset_lists: Default::default(),
             packages: Default::default(),
         }
+    }
+
+    /// Where to extract the package that `fetcher` found of the crate `name`: which one
+    /// it is of can be told from the name of the directory, for `--no-cleanup`.
+    pub(crate) fn extract_dir(
+        &self,
+        fetcher: &dyn Fetcher,
+        name: &str,
+        target: &str,
+        limit: UnpackLimit,
+    ) -> Result<ExtractDir> {
+        let prefix = format!("{name}-{target}-{}-", fetcher.fetcher_name());
+        let dir = block_in_place(|| self.temp_dir.create_temp_dir(&prefix))?;
+        Ok(ExtractDir::new(dir, limit))
     }
 
     /// Where what is known about the repository `repo` is kept, `None` if
