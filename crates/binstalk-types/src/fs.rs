@@ -88,12 +88,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
         opened(path, if_exists(self.open(path)))
     }
 
-    /// The file locked for reading and writing, created if there is none.
-    #[cfg(feature = "exn")]
-    fn lock_if_not_exist(&self, path: &Path) -> Result<FileLock> {
-        opened(path, self.lock(path, Lock::Exclusive))
-    }
-
     /// The file locked for reading, or `None` if there is none.
     #[cfg(feature = "exn")]
     fn lock_if_exists(&self, path: &Path) -> Result<Option<FileLock>> {
@@ -120,6 +114,15 @@ fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
 /// are followed, so what is written to may still be elsewhere, and on Windows a running
 /// program that is replaced is moved to the temporary directory.
 pub trait WriteDir: fmt::Debug + Send + Sync {
+    /// The directory. It may not exist yet.
+    fn path(&self) -> &Path;
+
+    /// Also creates the parents of the directory itself.
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+
+    /// Like [`Fs::lock`] with [`Lock::Exclusive`].
+    fn lock(&self, path: &Path) -> io::Result<FileLock>;
+
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 
     /// Install the file `from`, which can be anywhere, as `to`, both the same file if
@@ -132,6 +135,12 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
 
     /// See [`Fs::uncancellable`].
     fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>>;
+
+    /// The file locked for reading and writing, created if there is none.
+    #[cfg(feature = "exn")]
+    fn lock_if_not_exist(&self, path: &Path) -> Result<FileLock> {
+        opened(path, self.lock(path))
+    }
 }
 
 /// A temporary directory, which can only create what is in it, such as what is extracted

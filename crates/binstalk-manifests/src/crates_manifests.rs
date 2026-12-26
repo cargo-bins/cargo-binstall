@@ -6,22 +6,20 @@ use std::{
 
 use binstalk_types::{
     errors::{Exn, Result, ResultExt},
-    fs::{FileLock, Fs},
+    fs::{FileLock, Fs, WriteDir},
 };
 use tracing::warn;
 
 use crate::{
     CompactString, Version,
     binstall_crates_v1::{
-        Data as BinstallRecord, Records as BinstallCratesV1Records, read_records,
+        BINSTALL_CRATES_V1, Data as BinstallRecord, Records as BinstallCratesV1Records,
+        read_records,
     },
-    cargo_crates_v1::{CratesDetailsMap, CratesToml, Source},
+    cargo_crates_v1::{CARGO_CRATES_V1, CratesDetailsMap, CratesToml, Source},
     cargo_crates_v2::{CratesV2, CratesV2ParseError},
     crate_info::CrateInfo,
 };
-
-const BINSTALL_CRATES_V1: &str = "binstall/crates-v1.json";
-const CARGO_CRATES_V1: &str = ".crates.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InstalledMethod {
@@ -132,16 +130,14 @@ pub struct Manifests {
 }
 
 impl Manifests {
-    pub fn open_exclusive(fs: &dyn Fs, cargo_roots: &Path) -> Result<Self> {
+    pub fn open_exclusive(cargo_root: &dyn WriteDir) -> Result<Self> {
         // Read cargo_binstall_metadata
-        let metadata_path = cargo_roots.join(BINSTALL_CRATES_V1);
-        fs.create_dir_all(metadata_path.parent().unwrap())?;
-
-        let binstall = BinstallCratesV1Records::load_from_path(fs, &metadata_path)
-            .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
+        let binstall = BinstallCratesV1Records::load(cargo_root)
+            .or_raise_simple_msg("failed to load binstall crates-v1 manifest")?;
 
         // Read cargo_install_v1_metadata
-        let mut cargo_crates_v1 = fs.lock_if_not_exist(&cargo_roots.join(CARGO_CRATES_V1))?;
+        let mut cargo_crates_v1 =
+            cargo_root.lock_if_not_exist(&cargo_root.path().join(CARGO_CRATES_V1))?;
 
         let installed_crates = CratesToml::load_from_reader(&mut cargo_crates_v1)
             .and_then(CratesToml::collect_into_crates_versions)
@@ -151,9 +147,9 @@ impl Manifests {
         //
         // Cargo locks `.crates.toml` first, then `.crates2.json`; take the
         // locks in the same order so neither can deadlock the other.
-        let manifest_path = cargo_roots.join(".crates2.json");
+        let manifest_path = cargo_root.path().join(".crates2.json");
 
-        let mut file = fs.lock_if_not_exist(&manifest_path)?;
+        let mut file = cargo_root.lock_if_not_exist(&manifest_path)?;
 
         let cargo_crates_v2 = match CratesV2::load_from_reader(&mut file) {
             Ok(v2) => Some((file, v2)),
@@ -233,7 +229,7 @@ impl Manifests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binstall_crates_v1::append_to_path;
+    use crate::binstall_crates_v1::append;
     use binstalk::fs::NativeFs;
     use binstalk_types::crate_info::{CrateInfo, CrateSource};
     use std::fs::{self, File};
@@ -261,10 +257,6 @@ mod tests {
             .unwrap();
 
         // 2. Write mock binstall crates-v1.json
-        let binstall_dir = cargo_roots.join("binstall");
-        fs::create_dir_all(&binstall_dir).unwrap();
-        let binstall_json_path = binstall_dir.join("crates-v1.json");
-
         let binstall_data = vec![
             CrateInfo {
                 name: "cargo-watch".into(),
@@ -296,7 +288,7 @@ mod tests {
                 pkg_url_hint: None,
             },
         ];
-        append_to_path(&NativeFs::default(), &binstall_json_path, binstall_data).unwrap();
+        append(&NativeFs::default().write_dir(cargo_roots), binstall_data).unwrap();
 
         // Test list_crates
         let installed = InstalledCrates::load(&NativeFs::default(), cargo_roots).unwrap();
@@ -339,7 +331,7 @@ mod tests {
         assert_eq!(git.method, InstalledMethod::Git);
 
         // Test prune_stale
-        let pruned = Manifests::open_exclusive(&NativeFs::default(), cargo_roots)
+        let pruned = Manifests::open_exclusive(&NativeFs::default().write_dir(cargo_roots))
             .unwrap()
             .prune_stale()
             .unwrap();
@@ -360,7 +352,7 @@ mod tests {
         assert_eq!(watch_after.method, InstalledMethod::Binstall);
 
         // Second prune should prune 0 crates
-        let pruned_again = Manifests::open_exclusive(&NativeFs::default(), cargo_roots)
+        let pruned_again = Manifests::open_exclusive(&NativeFs::default().write_dir(cargo_roots))
             .unwrap()
             .prune_stale()
             .unwrap();
@@ -397,10 +389,6 @@ mod tests {
             .write_all(toml_data)
             .unwrap();
 
-        let binstall_dir = cargo_roots.join("binstall");
-        fs::create_dir_all(&binstall_dir).unwrap();
-        let binstall_json_path = binstall_dir.join("crates-v1.json");
-
         let binstall_data = vec![CrateInfo {
             name: "sccache".into(),
             version_req: "0.17.0".into(),
@@ -410,9 +398,10 @@ mod tests {
             bins: vec!["sccache".into()],
             pkg_url_hint: None,
         }];
-        append_to_path(&NativeFs::default(), &binstall_json_path, binstall_data).unwrap();
+        append(&NativeFs::default().write_dir(cargo_roots), binstall_data).unwrap();
 
-        let manifests = Manifests::open_exclusive(&NativeFs::default(), cargo_roots).unwrap();
+        let manifests =
+            Manifests::open_exclusive(&NativeFs::default().write_dir(cargo_roots)).unwrap();
         let new_crate = CrateInfo {
             name: "new-tool".into(),
             version_req: "1.0.0".into(),
@@ -424,11 +413,8 @@ mod tests {
         };
         manifests.update(vec![new_crate]).unwrap();
 
-        let records = crate::binstall_crates_v1::Records::load_from_path(
-            &NativeFs::default(),
-            &binstall_json_path,
-        )
-        .unwrap();
+        let records =
+            BinstallCratesV1Records::load(&NativeFs::default().write_dir(cargo_roots)).unwrap();
         assert_eq!(records.len(), 1);
         assert!(records.get("new-tool").is_some());
         assert!(records.get("sccache").is_none());
