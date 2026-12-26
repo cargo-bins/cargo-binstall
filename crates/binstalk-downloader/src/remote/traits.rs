@@ -59,14 +59,6 @@ impl ClientRequest {
 
 impl downloader::RequestBuilder for ClientRequest {
     fn header(self: Box<Self>, name: &str, value: &str) -> Box<dyn downloader::RequestBuilder> {
-        self.map(|request| request.header(name, value))
-    }
-
-    fn sensitive_header(
-        self: Box<Self>,
-        name: &str,
-        value: &str,
-    ) -> Box<dyn downloader::RequestBuilder> {
         let value = Secret(Zeroizing::new(value.into()));
         self.map(|request| request.header(name, value))
     }
@@ -359,7 +351,7 @@ mod tests {
                 "authorization: Bearer token\r\n",
             ),
             (
-                |request| request.sensitive_header("authorization", "token"),
+                |request| request.header("authorization", "token"),
                 "authorization: token\r\n",
             ),
         ];
