@@ -799,13 +799,13 @@ impl GhCrateMetaFound {
         );
         let mut data_verifier = verifier.data_verifier();
         let files = match resolved.gh_release_artifact_url.as_ref() {
-            Some(artifact_url) if resolved.is_repo_private => Download::from(
+            Some(artifact_url) if resolved.is_repo_private => Download::from_remote(
                 fetcher
                     .gh_api_client
                     .download_artifact(artifact_url.clone())
                     .await?,
-            )
-            .with_data_verifier(&mut data_verifier),
+                Some(&mut data_verifier),
+            ),
             _ => response
                 .map(|response| Download::from(*response))
                 .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))

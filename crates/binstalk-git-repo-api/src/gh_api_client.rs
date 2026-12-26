@@ -10,7 +10,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{MAX_RETRY_DURATION, Remote, Request, Response},
+    downloader::{MAX_RETRY_DURATION, Remote, Response},
     errors::{Exn, OptionExt, Result, ResultExt, bail},
 };
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -456,14 +456,20 @@ impl GhApiClient {
     }
 
     /// The response with the artifact.
-    pub async fn download_artifact(&self, artifact_url: GhReleaseArtifactUrl) -> Result<Response> {
+    pub async fn download_artifact(
+        &self,
+        artifact_url: GhReleaseArtifactUrl,
+    ) -> Result<Box<dyn Response>> {
         self.check_retry_after()?;
 
         let auth_token = self.require_auth_token()?;
 
-        let request = Request::get(artifact_url.0)
+        let request = self
+            .0
+            .client
+            .get(artifact_url.0)
             .header("accept", "application/octet-stream")
-            .auth(Some(common::token_auth(auth_token)));
+            .bearer_auth(auth_token);
 
         match send(&*self.0.client, request).await {
             Err(err) if err.is_unauthorized() => {
@@ -1124,9 +1130,7 @@ mod test {
                             ))
                             .unwrap();
                             let client = client.remote_client().clone();
-                            tokio::spawn(async move {
-                                client.send(Request::get(url)).await?.bytes().await
-                            })
+                            tokio::spawn(async move { client.get(url).send().await?.bytes().await })
                         });
                         let artifact_url = has_release_artifact(&client, &artifact)
                             .await
