@@ -11,18 +11,19 @@ use binstalk_types::{
     message, redact_url,
 };
 use bytes::Bytes;
-use futures_util::{FutureExt, Stream, TryFutureExt};
+use futures_util::{FutureExt, TryFutureExt};
 use httpdate::parse_http_date;
 use reqwest::{
-    Request,
+    Method, Request,
     header::{HeaderMap, HeaderValue, RETRY_AFTER},
 };
 use thiserror::Error as ThisError;
 use tokio::time::sleep;
 use tracing::{debug, info, instrument};
 
-pub use binstalk_types::downloader::{MAX_RETRY_DURATION, Url, parse_url};
-pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
+use binstalk_types::downloader::MAX_RETRY_DURATION;
+pub use binstalk_types::downloader::Url;
+pub use reqwest::{Error as ReqwestError, StatusCode, header};
 
 pub use crate::download::UnpackLimit;
 
@@ -48,7 +49,10 @@ pub use mirror::{Mirror, MirrorError};
 mod proxy;
 
 mod request_builder;
-pub use request_builder::{Body, GetResponse, RequestBuilder, Response, sensitive_header_value};
+pub use request_builder::sensitive_header_value;
+use request_builder::{RequestBuilder, Response};
+
+mod resumable;
 
 mod traits;
 
@@ -64,9 +68,6 @@ use resolver::TrustDnsResolver;
 mod windows_resolver;
 #[cfg(windows)]
 use windows_resolver::WindowsResolver;
-
-#[cfg(feature = "json")]
-pub use request_builder::JsonError;
 
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
@@ -143,7 +144,7 @@ impl ReqwestErrorExt for ReqwestError {
 #[derive(Debug, ThisError)]
 #[error("could not {method} {}", redact_url(url.as_str()))]
 pub struct HttpError {
-    method: reqwest::Method,
+    method: Method,
     url: url::Url,
     status: Option<StatusCode>,
     /// How long to wait before the next request, if `status` is from a rate limit.
@@ -151,13 +152,12 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    /// Returns true if the error is from [`Response::error_for_status`].
+    /// Whether the server answered, with a status that is no success.
     pub fn is_status(&self) -> bool {
         self.status.is_some()
     }
 
-    /// The status the server answered with, if the error is from
-    /// [`Response::error_for_status`].
+    /// The status the server answered with, if it did.
     pub fn status(&self) -> Option<StatusCode> {
         self.status
     }
@@ -366,14 +366,6 @@ impl Client {
     pub fn unpack_limit(&self) -> UnpackLimit {
         self.0.unpack_limit
     }
-
-    /// Whether requests for `url` are sent to a [`Mirror`].
-    ///
-    /// What a mirror answers for a host's own pages and APIs can't be
-    /// relied on, e.g. a 404 may only mean that it doesn't proxy them.
-    pub fn is_mirrored(&self, url: &Url) -> bool {
-        self.0.mirrors.is_mirrored(url)
-    }
 }
 
 impl Inner {
@@ -536,19 +528,16 @@ impl Inner {
 impl Client {
     /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
     ///   `GET`: some servers answer `HEAD` with 404 for a page `GET` finds.
-    async fn head_or_fallback_to_get(
-        &self,
-        url: Url,
-        error_for_status: bool,
-        get_after_404: bool,
-    ) -> Result<Response> {
+    ///   Other failing statuses always fall back to `GET`, since a proxy in
+    ///   between may be the one rejecting `HEAD`.
+    async fn head_or_fallback_to_get(&self, url: Url, get_after_404: bool) -> Result<Response> {
         // Built as `get` builds its requests, which takes the credentials
         // out of the url and sends them as basic auth.
         let mut request = match self.0.client.head(url).build() {
             Ok(request) => request,
             Err(err) => return Err(Exn::from(err.without_url())),
         };
-        let res = self.0.send_request(&request, true, error_for_status).await;
+        let res = self.0.send_request(&request, true, true).await;
 
         let is_retryable = |status| match status {
             StatusCode::NOT_FOUND => get_after_404,
@@ -560,12 +549,9 @@ impl Client {
             _ => false,
         };
 
-        let retry_with_get = match &res {
-            Err(err) => err.http_status().is_some_and(is_retryable),
-            Ok(response) => is_retryable(response.status()),
-        };
-        if !retry_with_get {
-            return res;
+        match &res {
+            Err(err) if err.http_status().is_some_and(is_retryable) => (),
+            _ => return res,
         }
 
         info!(
@@ -573,70 +559,11 @@ impl Client {
             redact_url(request.url().as_str())
         );
         *request.method_mut() = Method::GET;
-        self.0.send_request(&request, true, error_for_status).await
-    }
-
-    /// Check if remote exists using `Method::GET`.
-    pub fn remote_gettable(&self, url: Url) -> impl Future<Output = Result<bool>> {
-        self.get_if_exists(url)
-            .map_ok(|response| response.is_some())
-    }
-
-    /// `GET` `url`, returning the response if it is a success, `None` if
-    /// the server answered with any other status.
-    ///
-    /// Its body is left unread: convert it into a
-    /// [`Download`](crate::download::Download) to download it without asking
-    /// again, or drop it if only whether `url` exists matters.
-    pub fn get_if_exists(&self, url: Url) -> impl Future<Output = Result<Option<GetResponse>>> {
-        self.get(url.clone()).send(false).map_ok(|response| {
-            response.status().is_success().then(|| GetResponse {
-                client: self.clone(),
-                url,
-                response,
-            })
-        })
-    }
-
-    /// Like [`Client::get_if_exists`], but an unsuccessful status is an error,
-    /// see [`HttpErrorExt::http_status`].
-    pub fn get_response(&self, url: Url) -> impl Future<Output = Result<GetResponse>> {
-        self.get(url.clone())
-            .send(true)
-            .map_ok(|response| GetResponse {
-                client: self.clone(),
-                url,
-                response,
-            })
-    }
-
-    /// Attempt to get final redirected url using `Method::HEAD` or fallback
-    /// to `Method::GET`.
-    ///
-    /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
-    ///   `GET`. Pass `false` for servers known to answer `HEAD` like `GET`,
-    ///   such as github.com. Other failing statuses always fall back to
-    ///   `GET`, since a proxy in between may be the one rejecting `HEAD`.
-    pub fn get_redirected_final_url(
-        &self,
-        url: Url,
-        get_after_404: bool,
-    ) -> impl Future<Output = Result<Url>> {
-        self.head_or_fallback_to_get(url, true, get_after_404)
-            .map_ok(|response| response.url().clone())
-    }
-
-    /// Create `GET` request to `url` and return a stream of the response data.
-    /// On status code other than 200, it will return an error.
-    pub fn get_stream(
-        &self,
-        url: Url,
-    ) -> impl Future<Output = Result<impl Stream<Item = Result<Bytes>> + use<>>> {
-        self.get(url).send(true).map_ok(Response::bytes_stream)
+        self.0.send_request(&request, true, true).await
     }
 
     /// Create a new request.
-    pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
+    fn request(&self, method: Method, url: Url) -> RequestBuilder {
         RequestBuilder {
             client: self.clone(),
             inner: self.0.client.request(method, url),
@@ -644,20 +571,20 @@ impl Client {
     }
 
     /// Create a new GET request.
-    pub fn get(&self, url: Url) -> RequestBuilder {
+    fn get(&self, url: Url) -> RequestBuilder {
         self.request(Method::GET, url)
     }
 
     /// Create a new POST request.
-    pub fn post(&self, url: Url, body: impl Into<Body>) -> RequestBuilder {
-        self.request(Method::POST, url).body(body.into())
+    fn post(&self, url: Url, body: Bytes) -> RequestBuilder {
+        self.request(Method::POST, url).body(body)
     }
 }
 
 /// How long `headers` asks to wait before the next request, if they signal a
 /// rate limit: a `Retry-After`, or `x-ratelimit-remaining: 0` with the
 /// `x-ratelimit-reset` time.
-pub fn rate_limit_retry_after(headers: &HeaderMap) -> Option<Duration> {
+fn rate_limit_retry_after(headers: &HeaderMap) -> Option<Duration> {
     static HEADER_VALUE_0: HeaderValue = HeaderValue::from_static("0");
 
     if let Some(duration) = parse_header_retry_after(headers) {
@@ -748,7 +675,7 @@ mod tests {
 
     use std::time::Instant;
 
-    use binstalk_types::SecretString;
+    use binstalk_types::{SecretString, downloader::Remote};
 
     use crate::test_server::{TestServer, empty_response};
 
@@ -790,11 +717,16 @@ mod tests {
     /// Every log line of a request shows what `Debug` prints for it.
     #[test]
     fn sensitive_header_is_not_in_debug_output() {
+        let token = SecretString::from_string("secret-token".into());
+        let ptr = token.as_ptr();
+        let value = sensitive_header_value(token).unwrap();
+        assert!(value.is_sensitive());
+        // Moved, not copied.
+        assert_eq!(value.as_bytes().as_ptr(), ptr);
+
         let url = Url::parse("https://example.com").unwrap();
-        let request = test_client(false)
-            .get(url)
-            .header("Accept", "text/plain")
-            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
+        let mut request = test_client(false).get(url).header("Accept", "text/plain");
+        request.inner = request.inner.header("Authorization", value);
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -803,13 +735,6 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
-
-        let token = SecretString::from_string("secret-token".into());
-        let ptr = token.as_ptr();
-        let value = sensitive_header_value(token).unwrap();
-        assert!(value.is_sensitive());
-        // Moved, not copied.
-        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     /// Credentials in a url, such as a registry's
@@ -888,7 +813,10 @@ mod tests {
             .unwrap();
         errors.push(client.get(url(addr)).send(true).await.unwrap_err());
         errors.push(client.get(url(addr)).send(true).await.unwrap_err());
-        let download = || crate::download::Download::new(client.clone(), url(addr)).into_bytes();
+        let download = async || {
+            let request = Remote::get(&client, url(addr));
+            request.send().await?.bytes().await
+        };
         assert_eq!(&download().await.unwrap()[..], b"okok");
         errors.push(download().await.unwrap_err());
         // Continued once the server is gone.
@@ -938,7 +866,8 @@ mod tests {
             let err = tokio::task::spawn_blocking(move || {
                 let _guard = tracing::dispatcher::set_default(&dispatch);
                 let dir = tempfile::tempdir().unwrap();
-                binstalk_types::downloader::Remote::git(&client)
+                client
+                    .git()
                     .unwrap()
                     .fetch_head(&git_url, dir.path(), true)
                     .unwrap_err()
@@ -1058,9 +987,8 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([OK]);
 
-        let body = test_client(true)
-            .get(url)
-            .send(true)
+        let body = Remote::get(&test_client(true), url)
+            .send()
             .await
             .unwrap()
             .bytes()
@@ -1090,15 +1018,15 @@ mod tests {
                 .unwrap()]);
         assert!(client.is_mirrored(&Url::parse("https://github.com/o/r").unwrap()));
         assert!(!client.is_mirrored(&Url::parse("https://gitlab.com/o/r").unwrap()));
-        let response = client
+        let mut response = client
             .get(Url::parse("https://github.com/old/repo?x=1").unwrap())
-            .bearer_auth(&"gh-token")
+            .header("authorization", "Bearer gh-token")
             .send(true)
             .await
             .unwrap();
         // The url asked for, not where the mirror redirected to.
         assert_eq!(response.url().as_str(), "https://github.com/old/repo?x=1");
-        assert_eq!(&response.bytes().await.unwrap()[..], b"ok");
+        assert_eq!(&response.chunk().await.unwrap().unwrap()[..], b"ok");
 
         let heads = server
             .requests()
@@ -1235,9 +1163,8 @@ mod tests {
             let url = server.url("/");
             let server = server.serve([empty_response(status), OK.to_vec()]);
 
-            let body = test_client(true)
-                .get(url)
-                .send(true)
+            let body = Remote::get(&test_client(true), url)
+                .send()
                 .await
                 .unwrap()
                 .bytes()
@@ -1286,12 +1213,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok".to_vec();
 
         // `None` is redirected again until the client gives up.
-        for (answer, whole) in [
-            (Some(not_found), true),
-            (Some(cut_short.clone()), true),
-            (Some(cut_short), false),
-            (None, true),
-        ] {
+        for answer in [Some(not_found), Some(cut_short), None] {
             let server = TestServer::bind().await;
             let url = server.url("/");
             let target = format!("{}/to", server.addr());
@@ -1308,11 +1230,7 @@ mod tests {
 
             let err = async {
                 let mut response = test_client(true).get(url).send(true).await?;
-                if whole {
-                    response.bytes().await?;
-                } else {
-                    while response.chunk().await?.is_some() {}
-                }
+                while response.chunk().await?.is_some() {}
                 Ok::<_, Exn>(())
             }
             .await
@@ -1381,9 +1299,8 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ]);
 
-        let body = test_client(true)
-            .get(url)
-            .send(true)
+        let body = Remote::get(&test_client(true), url)
+            .send()
             .await
             .unwrap()
             .bytes()
@@ -1470,9 +1387,8 @@ mod tests {
             OK,
         ]);
 
-        let body = test_client(true)
-            .get(url)
-            .send(true)
+        let body = Remote::get(&test_client(true), url)
+            .send()
             .await
             .unwrap()
             .bytes()

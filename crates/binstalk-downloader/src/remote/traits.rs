@@ -18,9 +18,9 @@ use zeroize::Zeroizing;
 
 use super::{
     Client, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, StatusCode, Url,
-    mirror::basic_auth_header, request_builder::sensitive_header,
+    mirror::basic_auth_header, request_builder::sensitive_header, resumable::Resumable,
 };
-use crate::download::{Download, ExtractDir};
+use crate::download::{ExtractDir, extract, visit};
 
 /// The value of a sensitive header, for [`RequestBuilder`] to make it of.
 struct Secret(Zeroizing<Vec<u8>>);
@@ -78,11 +78,10 @@ impl downloader::RequestBuilder for ClientRequest {
             resume_url,
         } = *self;
         let repeat = resume_url.map(|url| (builder.client.clone(), url));
-        Box::pin(
-            builder
-                .send(true)
-                .map_ok(|response| response.into_remote(repeat)),
-        )
+        Box::pin(builder.send(true).map_ok(|response| match repeat {
+            Some((client, url)) => Box::new(Resumable::new(client, url, response)) as _,
+            None => Box::new(response) as _,
+        }))
     }
 }
 
@@ -144,7 +143,7 @@ impl Remote for Client {
         get_after_not_found: bool,
     ) -> BoxFuture<'_, Result<Url>> {
         Box::pin(
-            self.head_or_fallback_to_get(url, true, get_after_not_found)
+            self.head_or_fallback_to_get(url, get_after_not_found)
                 .map_ok(|response| response.url().clone()),
         )
     }
@@ -165,7 +164,7 @@ impl Downloader for Client {
         visitor: &'a mut dyn ArchiveVisitor,
         data_verifier: Option<&'a mut dyn DataVerifier>,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(Download::from_remote(response, data_verifier).and_visit(fmt, visitor))
+        Box::pin(visit(response, fmt, visitor, data_verifier))
     }
 
     fn extract<'a>(
@@ -177,9 +176,7 @@ impl Downloader for Client {
     ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>> {
         Box::pin(async move {
             let dir = ExtractDir::new(dir, self.unpack_limit());
-            let dir = Download::from_remote(response, data_verifier)
-                .and_extract(fmt, dir)
-                .await?;
+            let dir = extract(response, fmt, dir, data_verifier).await?;
             Ok(Arc::new(dir.into_extracted_files()) as _)
         })
     }
@@ -241,12 +238,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(client().error_kind(&err), Some(kind), "{err:?}");
-            assert!(
-                Remote::get_if_exists(&client(), url)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(client().get_if_exists(url).await.unwrap().is_none());
             server.requests().await;
         }
 
@@ -255,9 +247,7 @@ mod tests {
         let client_with_mirror = client_with_mirror(server.addr(), &["https://example.com/"]);
         server.serve_forever(empty_response("401 Unauthorized"));
         let url = Url::parse("https://example.com/").unwrap();
-        let err = Remote::get_if_exists(&*client_with_mirror, url)
-            .await
-            .unwrap_err();
+        let err = client_with_mirror.get_if_exists(url).await.unwrap_err();
         assert_eq!(
             client().error_kind(&err),
             Some(ErrorKind::MirrorUnauthorized)
@@ -265,7 +255,7 @@ mod tests {
 
         // Nothing listens there.
         let url = Url::parse("http://127.0.0.1:1/").unwrap();
-        let err = Remote::get_if_exists(&client(), url).await.unwrap_err();
+        let err = client().get_if_exists(url).await.unwrap_err();
         assert_eq!(client().error_kind(&err), Some(ErrorKind::Connect));
     }
 

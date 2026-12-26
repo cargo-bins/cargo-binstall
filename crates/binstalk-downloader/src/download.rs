@@ -1,12 +1,12 @@
-use std::{fmt, pin::Pin};
+use std::pin::Pin;
 
 use async_compression::tokio::bufread;
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
 use binstalk_types::errors::{FrameExt, Result, bail};
-use binstalk_types::{downloader, message};
+use binstalk_types::message;
 use bytes::Bytes;
 use futures_util::{
-    Stream, StreamExt, TryFutureExt,
+    Stream, StreamExt, TryStreamExt,
     future::Either,
     stream::{FusedStream, try_unfold},
 };
@@ -15,16 +15,17 @@ use tokio::io::AsyncRead;
 use tracing::{Instrument, error, info_span};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
-pub use binstalk_types::downloader::{ArchiveEntry, ArchiveVisitor, DataVerifier, EntryKind};
+pub use binstalk_types::downloader::{
+    ArchiveEntry, ArchiveVisitor, DataVerifier, EntryKind, Response,
+};
 
-use crate::remote::{Client, GetResponse, Response, Url};
 use crate::utils::stream_reader;
 
 /// A download, as the readers of archives and single binaries take it.
 type DynStream<'a> = dyn Stream<Item = Result<Bytes>> + Send + Unpin + 'a;
 
 mod archive;
-use archive::{extract_archive, visit};
+use archive::{extract_archive, visit_stream};
 
 mod bin;
 use bin::extract_bin;
@@ -41,8 +42,6 @@ pub(crate) mod test_utils;
 
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
-
-pub(crate) mod resumable;
 
 mod unpack_limit;
 use unpack_limit::UnpackBudget;
@@ -69,189 +68,28 @@ pub struct TooManyFiles {
     pub limit: u32,
 }
 
-#[derive(Debug)]
-enum DownloadContent {
-    ToIssue {
-        client: Client,
-        url: Url,
-    },
-    /// Continued like the response [`DownloadContent::ToIssue`] gets.
-    Got(GetResponse),
-    Response(Response),
-    /// Of any [`Remote`](downloader::Remote), which continues it if it can.
-    Remote(Box<dyn downloader::Response>),
-}
-
-impl DownloadContent {
-    /// The response to read, whose body is continued with `Range` requests if
-    /// it breaks partway.
-    ///
-    /// Only a download of a plain `GET` can be continued: a caller-supplied
-    /// [`Response`] came from a request that isn't ours to repeat, since its
-    /// headers and its authorisation are not recorded here, so its body is read
-    /// as-is.
-    async fn into_response(self, resume: bool) -> Result<Box<dyn downloader::Response>> {
-        let (repeat, response) = match self {
-            DownloadContent::ToIssue { client, url } => {
-                let response = client.get(url.clone()).send(true).await?;
-                (Some((client, url)), response)
+/// The body of `response`, which `data_verifier` sees as it is read.
+fn verified<'a>(
+    response: Box<dyn Response>,
+    mut data_verifier: Option<&'a mut dyn DataVerifier>,
+) -> impl FusedStream<Item = Result<Bytes>> + Send + Unpin + 'a {
+    if let (Some(data_verifier), Some(time)) = (&mut data_verifier, response.last_modified()) {
+        data_verifier.last_modified(time);
+    }
+    body_stream(response)
+        .inspect_ok(move |bytes| {
+            if let Some(data_verifier) = &mut data_verifier {
+                data_verifier.update(bytes);
             }
-            DownloadContent::Got(GetResponse {
-                client,
-                url,
-                response,
-            }) => (Some((client, url)), response),
-            DownloadContent::Response(response) => (None, response),
-            DownloadContent::Remote(response) => return Ok(response),
-        };
-        Ok(response.into_remote(repeat.filter(|_| resume)))
-    }
-}
-
-pub struct Download<'a> {
-    content: DownloadContent,
-    data_verifier: Option<&'a mut dyn DataVerifier>,
-    resume: bool,
-}
-
-impl fmt::Debug for Download<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.content, f)
-    }
-}
-
-impl Download<'static> {
-    pub fn new(client: Client, url: Url) -> Self {
-        Self {
-            content: DownloadContent::ToIssue { client, url },
-            data_verifier: None,
-            resume: true,
-        }
-    }
-
-    pub fn from_response(response: Response) -> Self {
-        Self {
-            content: DownloadContent::Response(response),
-            data_verifier: None,
-            resume: true,
-        }
-    }
-}
-
-/// Download the body of a response, for instance from
-/// [`Client::get_if_exists`], instead of asking for it again.
-///
-/// Unlike [`Download::from_response`], it is continued with `Range` requests
-/// if it breaks partway, as [`Download::new`] is.
-impl From<GetResponse> for Download<'static> {
-    fn from(response: GetResponse) -> Self {
-        Self {
-            content: DownloadContent::Got(response),
-            data_verifier: None,
-            resume: true,
-        }
-    }
-}
-
-impl<'a> Download<'a> {
-    /// Download the body of the response of any
-    /// [`Remote`](binstalk_types::downloader::Remote).
-    pub fn from_remote(
-        response: Box<dyn downloader::Response>,
-        data_verifier: Option<&'a mut dyn DataVerifier>,
-    ) -> Self {
-        Self {
-            content: DownloadContent::Remote(response),
-            data_verifier,
-            resume: true,
-        }
-    }
-
-    pub fn new_with_data_verifier(
-        client: Client,
-        url: Url,
-        data_verifier: &'a mut dyn DataVerifier,
-    ) -> Self {
-        Self {
-            content: DownloadContent::ToIssue { client, url },
-            data_verifier: Some(data_verifier),
-            resume: true,
-        }
-    }
-
-    pub fn from_response_with_data_verifier(
-        response: Response,
-        data_verifier: &'a mut dyn DataVerifier,
-    ) -> Self {
-        Self {
-            content: DownloadContent::Response(response),
-            data_verifier: Some(data_verifier),
-            resume: true,
-        }
-    }
-
-    pub fn with_data_verifier(self, data_verifier: &mut dyn DataVerifier) -> Download<'_> {
-        Download {
-            content: self.content,
-            data_verifier: Some(data_verifier),
-            resume: self.resume,
-        }
-    }
-
-    /// Read the body in a single request, without continuing it if it stops
-    /// early.
-    ///
-    /// By default a body that breaks partway is picked up with a `Range`
-    /// request from where it stopped, so a long transfer over a lossy link
-    /// doesn't have to start again. Turn that off for a download that must be
-    /// exactly one request, because the caller retries at its own level or
-    /// because requests to the host are metered or rate-limited more tightly
-    /// than the bytes are.
-    ///
-    /// A download from [`Download::from_response`] is never continued
-    /// regardless, since the request behind it isn't ours to repeat.
-    /// One from [`Download::from_remote`] still is, if its body is one
-    /// that continues itself.
-    pub fn without_resume(self) -> Self {
-        Self {
-            resume: false,
-            ..self
-        }
-    }
-
-    fn get_stream(
-        self,
-    ) -> impl Future<Output = Result<impl FusedStream<Item = Result<Bytes>> + Send + Unpin + 'a>>
-    {
-        let mut data_verifier = self.data_verifier;
-        self.content
-            .into_response(self.resume)
-            .map_ok(move |response| {
-                if let (Some(data_verifier), Some(time)) =
-                    (&mut data_verifier, response.last_modified())
-                {
-                    data_verifier.last_modified(time);
-                }
-                body(response)
-                    .map(move |res| {
-                        let bytes = res?;
-
-                        if let Some(data_verifier) = &mut data_verifier {
-                            data_verifier.update(&bytes);
-                        }
-
-                        Ok(bytes)
-                    })
-                    // Call `fuse` at the end to make sure `data_verifier` is only
-                    // called when the stream still has elements left.
-                    .fuse()
-            })
-    }
+        })
+        // Call `fuse` at the end to make sure `data_verifier` is only
+        // called when the stream still has elements left.
+        .fuse()
 }
 
 /// The body of `response`, which ends after its first error.
-fn body(
-    response: Box<dyn downloader::Response>,
+pub(crate) fn body_stream(
+    response: Box<dyn Response>,
 ) -> impl Stream<Item = Result<Bytes>> + Send + Unpin {
     Box::pin(try_unfold(response, async |mut response| {
         Ok(response.chunk().await?.map(|chunk| (chunk, response)))
@@ -275,7 +113,7 @@ where
 }
 
 /// Extract the `fmt` download `stream` holds to `fs`.
-fn extract<'a>(
+fn extract_stream<'a>(
     stream: &'a mut DynStream<'_>,
     fs: &'a mut impl ExtractFs,
     fmt: PkgFmt,
@@ -316,83 +154,63 @@ fn decompress<'r>(
     }
 }
 
-impl Download<'_> {
-    /// Download a file from the provided URL, a `fmt` archive, and hand
-    /// each of its entries to `visitor`. A single file `fmt` is refused
-    /// before anything is downloaded.
-    ///
-    /// Of GNU sparse files, only the pax 1.0 format, which bsdtar writes, is
-    /// supported.
-    pub fn and_visit(
-        self,
-        fmt: PkgFmt,
-        visitor: &mut dyn ArchiveVisitor,
-    ) -> impl Future<Output = Result<()>> {
-        // Not `#[instrument]`: it keeps the arguments twice in the future.
-        async move {
-            if fmt.is_single_file() {
-                bail!(message!("{fmt} is a single file, not an archive"));
-            }
-            let has_data_verifier = self.data_verifier.is_some();
-            let mut stream = self.get_stream().await?;
-
-            let res = visit(&mut stream, fmt, visitor).await;
-
-            if has_data_verifier {
-                consume_stream(&mut stream).await;
-            }
-            res
+/// Implements [`Downloader::visit`](binstalk_types::downloader::Downloader::visit)
+/// for any implementation of it.
+///
+/// Of GNU sparse files, only the pax 1.0 format, which bsdtar writes, is
+/// supported.
+pub fn visit<'a>(
+    response: Box<dyn Response>,
+    fmt: PkgFmt,
+    visitor: &'a mut dyn ArchiveVisitor,
+    data_verifier: Option<&'a mut dyn DataVerifier>,
+) -> impl Future<Output = Result<()>> + Send + 'a {
+    // Not `#[instrument]`: it keeps the arguments twice in the future.
+    async move {
+        if fmt.is_single_file() {
+            bail!(message!("{fmt} is a single file, not an archive"));
         }
-        .instrument(info_span!("and_visit", ?fmt))
-    }
-
-    /// Download a file from the provided URL and extract it to `fs`, such
-    /// as an [`ExtractDir`], which is returned.
-    ///
-    /// A single binary ([`PkgFmt::is_single_file`]) is extracted as the file
-    /// [`PkgFmt::SINGLE_FILE_NAME`]. Of an archive, only directories, regular
-    /// files, symlinks and (from tar) hard links are extracted, of the
-    /// entries [`Self::and_visit`] reads.
-    ///
-    /// # Panics
-    ///
-    /// With an [`ExtractDir`], if the tokio runtime is a current-thread one.
-    pub fn and_extract<F: ExtractFs>(
-        self,
-        fmt: PkgFmt,
-        mut fs: F,
-    ) -> impl Future<Output = Result<F>> {
-        // Not `#[instrument]`: it keeps the arguments twice in the future.
-        async move {
-            let has_data_verifier = self.data_verifier.is_some();
-            let mut stream = self.get_stream().await?;
-
-            let res = extract(&mut stream, &mut fs, fmt).await;
-
-            if has_data_verifier {
-                consume_stream(&mut stream).await;
-            }
-            res?;
-            Ok(fs)
+        let has_data_verifier = data_verifier.is_some();
+        let mut stream = verified(response, data_verifier);
+        let res = visit_stream(&mut stream, fmt, visitor).await;
+        if has_data_verifier {
+            consume_stream(&mut stream).await;
         }
-        .instrument(info_span!("and_extract", ?fmt))
+        res
     }
+    .instrument(info_span!("visit", ?fmt))
+}
 
-    pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
-        async move {
-            let response = self.content.into_response(self.resume).await?;
-            let last_modified = response.last_modified();
-            let bytes = response.bytes().await?;
-            if let Some(verifier) = self.data_verifier {
-                if let Some(time) = last_modified {
-                    verifier.last_modified(time);
-                }
-                verifier.update(&bytes);
-            }
-            Ok(bytes)
+/// Implements [`Downloader::extract`](binstalk_types::downloader::Downloader::extract)
+/// for any implementation of it and any `fs`, such as an [`ExtractDir`], which
+/// is returned.
+///
+/// A single binary ([`PkgFmt::is_single_file`]) is extracted as the file
+/// [`PkgFmt::SINGLE_FILE_NAME`]. Of an archive, only directories, regular
+/// files, symlinks and (from tar) hard links are extracted, of the entries
+/// [`visit`] reads.
+///
+/// # Panics
+///
+/// With an [`ExtractDir`], if the tokio runtime is a current-thread one.
+pub fn extract<'a, F: ExtractFs + 'a>(
+    response: Box<dyn Response>,
+    fmt: PkgFmt,
+    mut fs: F,
+    data_verifier: Option<&'a mut dyn DataVerifier>,
+) -> impl Future<Output = Result<F>> + Send + 'a {
+    // Not `#[instrument]`: it keeps the arguments twice in the future.
+    async move {
+        let has_data_verifier = data_verifier.is_some();
+        let mut stream = verified(response, data_verifier);
+        let res = extract_stream(&mut stream, &mut fs, fmt).await;
+        if has_data_verifier {
+            consume_stream(&mut stream).await;
         }
-        .instrument(info_span!("into_bytes"))
+        res?;
+        Ok(fs)
     }
+    .instrument(info_span!("extract", ?fmt))
 }
 
 #[cfg(test)]
@@ -400,6 +218,10 @@ mod test {
     use super::{test_utils::temp_dir, *};
 
     use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
+
+    use binstalk_types::downloader::{BoxFuture, Remote, Url};
+
+    use crate::remote::Client;
 
     fn names<'a>(dir: Option<impl Iterator<Item = &'a OsStr>>) -> HashSet<&'a OsStr> {
         dir.unwrap().collect()
@@ -440,32 +262,22 @@ mod test {
             ),
             ("", None),
         ] {
-            for into_bytes in [false, true] {
-                let server = crate::test_server::TestServer::bind().await;
-                let url = server.url("/bin");
-                server.serve([format!(
-                    "HTTP/1.1 200 OK\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nbody"
-                )]);
-                let mut recorder = Recorder::default();
-                let download = Download::new_with_data_verifier(client.clone(), url, &mut recorder);
-                if into_bytes {
-                    download.into_bytes().await.unwrap();
-                } else {
-                    download
-                        .and_extract(
-                            PkgFmt::Bin,
-                            ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT),
-                        )
-                        .await
-                        .unwrap();
-                }
-                assert_eq!(recorder.last_modified, expected);
-                assert!(!recorder.seen_data_first || expected.is_none());
-            }
+            let server = crate::test_server::TestServer::bind().await;
+            let url = server.url("/bin");
+            server.serve([format!(
+                "HTTP/1.1 200 OK\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nbody"
+            )]);
+            let mut recorder = Recorder::default();
+            let response = Remote::get(&client, url).send().await.unwrap();
+            let dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
+            extract(response, PkgFmt::Bin, dir, Some(&mut recorder))
+                .await
+                .unwrap();
+            assert_eq!(recorder.last_modified, expected);
+            assert!(!recorder.seen_data_first || expected.is_none());
         }
     }
 
-    /// A single file is refused before anything is downloaded.
     #[tokio::test]
     async fn single_file_is_not_visited() {
         struct Unused;
@@ -477,18 +289,18 @@ mod test {
             }
         }
 
-        let client = crate::remote::Client::new(
-            "cargo-binstall-test",
-            None,
-            true,
-            Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            1.try_into().unwrap(),
-            [],
-        )
-        .unwrap();
-        // Nothing listens there, so a request would fail with another error.
-        let url = Url::parse("http://127.0.0.1:1/bin").unwrap();
+        impl Response for Unused {
+            fn last_modified(&self) -> Option<std::time::SystemTime> {
+                unreachable!()
+            }
+            fn retry_after(&self) -> Option<std::time::Duration> {
+                unreachable!()
+            }
+            fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+                unreachable!()
+            }
+        }
+
         for fmt in [
             PkgFmt::Bin,
             PkgFmt::Gz,
@@ -496,8 +308,7 @@ mod test {
             PkgFmt::Xz,
             PkgFmt::Zst,
         ] {
-            let err = Download::new(client.clone(), url.clone())
-                .and_visit(fmt, &mut Unused)
+            let err = visit(Box::new(Unused), fmt, &mut Unused, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -507,8 +318,18 @@ mod test {
         }
     }
 
+    async fn get_and_extract(client: &Client, url: &str, fmt: PkgFmt) -> ExtractedFiles {
+        let url = Url::parse(url).unwrap();
+        let response = Remote::get(client, url).send().await.unwrap();
+        let dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
+        extract(response, fmt, dir, None)
+            .await
+            .unwrap()
+            .into_extracted_files()
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_and_extract() {
+    async fn test_extract() {
         let client = crate::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
@@ -523,15 +344,7 @@ mod test {
         // cargo-binstall
         let cargo_binstall_url = "https://github.com/cargo-bins/cargo-binstall/releases/download/v0.20.1/cargo-binstall-aarch64-unknown-linux-musl.tgz";
 
-        let extracted_files =
-            Download::new(client.clone(), Url::parse(cargo_binstall_url).unwrap())
-                .and_extract(
-                    PkgFmt::Tgz,
-                    ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT),
-                )
-                .await
-                .unwrap()
-                .into_extracted_files();
+        let extracted_files = get_and_extract(&client, cargo_binstall_url, PkgFmt::Tgz).await;
 
         assert!(extracted_files.has_file(Path::new("cargo-binstall")));
         assert!(!extracted_files.has_file(Path::new("1234")));
@@ -544,14 +357,7 @@ mod test {
         // cargo-watch
         let cargo_watch_url = "https://github.com/watchexec/cargo-watch/releases/download/v8.4.0/cargo-watch-v8.4.0-aarch64-unknown-linux-gnu.tar.xz";
 
-        let extracted_files = Download::new(client.clone(), Url::parse(cargo_watch_url).unwrap())
-            .and_extract(
-                PkgFmt::Txz,
-                ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT),
-            )
-            .await
-            .unwrap()
-            .into_extracted_files();
+        let extracted_files = get_and_extract(&client, cargo_watch_url, PkgFmt::Txz).await;
 
         let dir = Path::new("cargo-watch-v8.4.0-aarch64-unknown-linux-gnu");
 
@@ -603,11 +409,7 @@ mod test {
         ];
 
         for (sccache_url, fmt) in sccache_config {
-            let extracted_files = Download::new(client.clone(), Url::parse(sccache_url).unwrap())
-                .and_extract(fmt, ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT))
-                .await
-                .unwrap()
-                .into_extracted_files();
+            let extracted_files = get_and_extract(&client, sccache_url, fmt).await;
 
             let dir = Path::new("sccache-v0.3.3-x86_64-pc-windows-msvc");
 

@@ -21,7 +21,7 @@ pub(super) async fn extract_archive(
     fmt: PkgFmt,
     fs: &mut impl ExtractFs,
 ) -> Result<()> {
-    visit(stream, fmt, &mut Extract(fs)).await
+    visit_stream(stream, fmt, &mut Extract(fs)).await
 }
 
 struct Extract<'a, F>(&'a mut F);
@@ -59,7 +59,7 @@ impl<F: ExtractFs> ArchiveVisitor for Extract<'_, F> {
 }
 
 /// Hand each entry of the `fmt` archive `stream` holds to `visitor`.
-pub(super) fn visit<'a>(
+pub(super) fn visit_stream<'a>(
     stream: &'a mut DynStream<'_>,
     fmt: PkgFmt,
     visitor: &'a mut dyn ArchiveVisitor,

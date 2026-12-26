@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use binstalk_types::{
-    downloader::{Git, GitReference, GitRepository},
+    downloader::{Git, GitReference, GitRepository, parse_url},
     errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn},
 };
 use compact_str::{CompactString, ToCompactString};
@@ -11,8 +11,8 @@ use simple_git::{
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
 
-use super::{Inner, StatusCode, Url, header::HeaderMap, parse_url};
-use crate::utils::stream_reader;
+use super::{Inner, StatusCode, Url, header::HeaderMap};
+use crate::{download::body_stream, utils::stream_reader};
 
 /// [`Git`], whose requests are sent by a [`Client`](super::Client).
 #[derive(Debug)]
@@ -165,7 +165,7 @@ impl HttpClient for Inner {
                 headers,
                 // The read timeout goes on while git unpacks what it read, so a very
                 // low one may expire in a big pack.
-                body: Box::pin(stream_reader(response.bytes_stream())),
+                body: Box::pin(stream_reader(body_stream(Box::new(response)))),
             })
         })
     }
