@@ -116,6 +116,10 @@ jobs:
           ARGS=""
           for crate in $CRATES_CHANGED; do
               ARGS="$ARGS -p $crate"
+              if [ "$crate" = binstalk-downloader ]; then
+                  # Off by default, and so are their tests.
+                  ARGS="$ARGS --features $crate/git,$crate/hickory-dns"
+              fi
           done
           echo "CARGO_NEXTEST_ADDITIONAL_ARGS=$ARGS" | tee -a "$GITHUB_ENV"
 
