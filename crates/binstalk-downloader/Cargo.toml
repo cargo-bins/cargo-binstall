@@ -181,3 +181,4 @@ zip = { version = "9.10.0", default-features = false, features = [
     "zstd",
     "xz",
 ] }
+tempfile = "3.5.0"

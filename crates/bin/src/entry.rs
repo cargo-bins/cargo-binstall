@@ -2,9 +2,7 @@
 
 use std::{
     borrow::Cow,
-    env,
-    ffi::OsStr,
-    fs,
+    env, fs,
     num::NonZeroI32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,7 +16,7 @@ use binstalk::{
         message,
     },
     fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
-    fs::{NativeFs, NativeTempBins, NativeWriteDir},
+    fs::{NativeFs, NativeWriteDir},
     get_desired_targets,
     helpers::{
         jobserver_client::LazyJobserverClient,
@@ -37,7 +35,7 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::fs::{Fs, WriteDir};
+use binstalk_types::fs::WriteDir;
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
@@ -126,14 +124,14 @@ pub fn install_crates(
     // For downloads etc., cleaned up via RAII.
     let temp_dir = fs
         .create_temp_dir(
-            OsStr::new("cargo-binstall"),
+            "cargo-binstall",
             &temp_dir_parent(&cargo_root, args.dry_run),
+            args.no_cleanup,
         )
         .or_raise_io()
         .or_raise_simple_msg("Creating a temporary directory failed.")?;
     let manifests_dir = manifests_root.map(|root| fs.write_dir(root));
     let install_dir = fs.write_dir(&install_path);
-    let temp_bins = NativeTempBins::new(fs.clone(), temp_dir, args.no_cleanup);
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -384,7 +382,7 @@ pub fn install_crates(
             args.maximum_resolution_timeout.get().into(),
         ),
 
-        fetch_context: Arc::new(FetchContext::new(Arc::new(temp_bins))),
+        fetch_context: Arc::new(FetchContext::new(Arc::new(temp_dir))),
     });
 
     // Destruct args before any async function to reduce size of the future
@@ -898,7 +896,7 @@ mod tests {
         const PEM: &[u8] = include_bytes!("../tests/root-certificates/isrg-root-x2.pem");
         const DER: &[u8] = include_bytes!("../tests/root-certificates/isrg-root-x2.der");
 
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -961,7 +959,7 @@ mod tests {
 
     #[test]
     fn installed_version_is_kept_if_it_satisfies_the_version_req() {
-        let root = binstalk_types::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
         fs::write(
             root.path().join(".crates.toml"),
             r#"[v1]

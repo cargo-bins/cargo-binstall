@@ -14,6 +14,8 @@ use compact_str::{CompactString, ToCompactString};
 
 pub use exn::{self, ErrorExt, Exn, Frame, IteratorExt, bail, ensure};
 
+use crate::fs::Cancelled;
+
 /// A type-erased tree of errors.
 pub type Error = Exn;
 
@@ -444,9 +446,30 @@ impl<T> IntoExn for io::Result<T> {
     }
 }
 
+/// Whether it failed as the [`Fs`](crate::fs::Fs) is cancelled, so nothing else should be tried.
+pub fn is_cancelled(err: &Error) -> bool {
+    let is_cancelled = |err: &io::Error| err.get_ref().is_some_and(|err| err.is::<Cancelled>());
+
+    err.any(is_cancelled)
+        // From `from_io`.
+        || err.any(|err: &Arc<io::Error>| is_cancelled(err))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_cancelled_in_any_io_error() {
+        for from in [Error::from, from_io] {
+            let failed =
+                |err| is_cancelled(&Err::<(), _>(from(err)).or_raise_simple_msg("").unwrap_err());
+
+            assert!(failed(io::Error::other(Cancelled)));
+            assert!(!failed(io::Error::other("other")));
+            assert!(!failed(io::ErrorKind::NotFound.into()));
+        }
+    }
 
     #[derive(Debug)]
     struct Kind;

@@ -523,7 +523,7 @@ mod test {
 
     #[test]
     fn load_from_path() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join(".netrc");
         assert!(Netrc::load_from_path(&path).unwrap().0.is_empty());
 

@@ -231,10 +231,10 @@ mod tests {
     use super::*;
     use crate::binstall_crates_v1::append;
     use binstalk::fs::NativeFs;
-    use binstalk_types::TempDir;
     use binstalk_types::crate_info::{CrateInfo, CrateSource};
     use std::fs::{self, File};
     use std::io::Write;
+    use tempfile::TempDir;
 
     #[test]
     fn test_list_and_prune() {
