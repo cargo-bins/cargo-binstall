@@ -279,34 +279,29 @@ fn is_executable(fs: &dyn Fs, path: &Path) -> bool {
     metadata.is_file() && executable
 }
 
-/// Install all of `bin_files` and the links to them. If one fails, those installed are
-/// removed, as no record would have them, except for a bin that replaced a file: the file
-/// is likely of an older version, whose record has it.
+/// Install all of `bin_files` and the links to them. If one fails, the new files are
+/// removed, as no record would have them. One that replaced a file is kept: that is likely
+/// of an older version, whose record has it.
 fn install_bin_files(
     fs: &dyn Fs,
     dir: &dyn WriteDir,
     bin_files: &[BinFile],
     overwrite: bool,
 ) -> Result<()> {
-    let bins: Vec<_> = bin_files
-        .iter()
-        .map(|file| (file, RollbackDir::new(fs, dir)))
-        .collect();
+    let dir = RollbackDir::new(fs, dir);
 
     // Bins that are links to another in the package are installed with it.
-    for (file, dir) in &bins {
-        file.install_bin(dir, overwrite)?;
+    for file in bin_files {
+        file.install_bin(&dir, overwrite)?;
     }
 
     // Generate symlinks: `link` is only set without `--no-symlinks`, but
     // the aliases are always created.
-    for (file, dir) in &bins {
-        file.install_link(dir, overwrite)?;
+    for file in bin_files {
+        file.install_link(&dir, overwrite)?;
     }
 
-    for (_, dir) in &bins {
-        dir.keep();
-    }
+    dir.keep();
     Ok(())
 }
 
@@ -971,8 +966,12 @@ mod rollback_tests {
         let install_path = tmp.path().join("bin");
         let bin_files = bin_files(&native, tmp.path());
 
-        // `other` replaces one of an older version.
-        for existing in [&["unrelated"][..], &["unrelated", "other"]] {
+        // `other` and `ls` replace one of an older version, and link to `kept` then.
+        for (existing, kept) in [
+            (&["unrelated"][..], &[][..]),
+            (&["other", "unrelated"], &["other-v1.0.0"]),
+            (&["ls", "unrelated"], &["ls-v1.0.0", "multi-v1.0.0"]),
+        ] {
             for installs in 0.. {
                 fs::create_dir(&install_path).unwrap();
                 for name in existing {
@@ -983,8 +982,8 @@ mod rollback_tests {
                     installs: installs.into(),
                 };
                 let res = install_bin_files(&native, &dir, &bin_files, true);
-                let mut files = file_names(&install_path);
-                let other = fs::read_link(install_path.join("other"));
+                let files = file_names(&install_path);
+                let replaced = fs::read_link(install_path.join(existing[0])).is_ok();
                 fs::remove_dir_all(&install_path).unwrap();
 
                 if res.is_ok() {
@@ -993,12 +992,9 @@ mod rollback_tests {
                     assert_eq!(files.len(), 10);
                     break;
                 }
-                if existing.contains(&"other") && other.is_ok() {
-                    // It is a link to this now, so both are kept.
-                    assert!(files.remove("other-v1.0.0"));
-                }
+                let kept = if replaced { kept } else { &[] };
                 assert!(
-                    files.iter().eq(existing.iter().sorted()),
+                    files.iter().eq(existing.iter().chain(kept).sorted()),
                     "{installs}: {files:?}"
                 );
             }

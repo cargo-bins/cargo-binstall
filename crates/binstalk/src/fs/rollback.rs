@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -7,15 +8,14 @@ use std::{
 use binstalk_types::fs::{FileLock, Fs, NamedTempFile, WriteDir};
 use tracing::{debug, warn};
 
-/// A [`WriteDir`] that removes all that was installed with it when dropped, unless
-/// [`Self::keep`] is called or it replaced something: an older version may be a link to
-/// what was installed.
+/// A [`WriteDir`] that removes the new files installed with it when dropped, unless
+/// [`Self::keep`] is called. A file that replaced another is kept, with what it links to.
 #[derive(Debug)]
 pub(crate) struct RollbackDir<'a> {
     fs: &'a dyn Fs,
     dir: &'a dyn WriteDir,
-    /// `None` if all is kept.
-    installed: Mutex<Option<Vec<PathBuf>>>,
+    /// Each new file, with its target if it is a symlink.
+    new_files: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
 }
 
 impl<'a> RollbackDir<'a> {
@@ -23,26 +23,35 @@ impl<'a> RollbackDir<'a> {
         Self {
             fs,
             dir,
-            installed: Mutex::new(Some(Vec::new())),
+            new_files: Mutex::default(),
         }
     }
 
-    pub(crate) fn keep(&self) {
-        *self.installed.lock().unwrap() = None;
+    pub(crate) fn keep(self) {
+        self.new_files.lock().unwrap().clear();
     }
 
     /// Only recorded once installed: what makes it fail may be that another process
     /// has installed it.
-    fn install(&self, path: &Path, install: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fn install(
+        &self,
+        path: &Path,
+        mut target: Option<PathBuf>,
+        install: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let is_new = self
             .fs
             .symlink_metadata(path)
             .is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
         install()?;
-        if !is_new {
-            self.keep();
-        } else if let Some(installed) = &mut *self.installed.lock().unwrap() {
-            installed.push(path.to_owned());
+        let mut new_files = self.new_files.lock().unwrap();
+        if is_new {
+            new_files.insert(path.to_owned(), target);
+        } else {
+            // The target can be a symlink too.
+            while let Some(path) = target {
+                target = new_files.remove(&path).flatten();
+            }
         }
         Ok(())
     }
@@ -50,8 +59,8 @@ impl<'a> RollbackDir<'a> {
 
 impl Drop for RollbackDir<'_> {
     fn drop(&mut self) {
-        for path in self.installed.get_mut().unwrap().take().unwrap_or_default() {
-            match self.dir.remove_file(&path) {
+        for path in self.new_files.get_mut().unwrap().keys() {
+            match self.dir.remove_file(path) {
                 Ok(()) => debug!("Removed '{}'", path.display()),
                 Err(err) => warn!("Failed to remove '{}': {err}", path.display()),
             }
@@ -89,11 +98,14 @@ impl WriteDir for RollbackDir<'_> {
     }
 
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
-        self.install(to, || self.dir.install_file(from, to, overwrite))
+        self.install(to, None, || self.dir.install_file(from, to, overwrite))
     }
 
     fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()> {
-        self.install(link, || self.dir.install_symlink(target, link, overwrite))
+        let path = link.parent().map(|dir| dir.join(target));
+        self.install(link, path, || {
+            self.dir.install_symlink(target, link, overwrite)
+        })
     }
 
     fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>> {
