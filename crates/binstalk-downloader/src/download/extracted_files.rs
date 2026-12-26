@@ -426,9 +426,14 @@ mod tests {
         add(&mut files, "d", ExtractedFilesEntry::Dir).unwrap();
         assert!(files.has_file(Path::new("d/f")));
         assert_eq!(files.get_dir(Path::new(".")).unwrap().count(), 1);
-        assert_eq!(files.sole_root_dir(), Some(OsStr::new("d")));
-        add(&mut files, "e", ExtractedFilesEntry::Dir).unwrap();
-        assert_eq!(files.sole_root_dir(), None);
+    }
+
+    #[test]
+    fn sole_root_dir_is_a_dir() {
+        let one = files(&[("d/f", None)]);
+        assert_eq!(one.sole_root_dir(), Some(OsStr::new("d")));
+        assert_eq!(files(&[("d/f", None), ("e/f", None)]).sole_root_dir(), None);
+        assert_eq!(files(&[("foo", None)]).sole_root_dir(), None);
     }
 
     #[test]
