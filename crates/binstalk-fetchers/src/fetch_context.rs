@@ -96,7 +96,8 @@ impl FetchContext {
     }
 
     /// Where to extract the package that `fetcher` found of the crate `name`: which one
-    /// it is of can be told from the name of the directory, for `--no-cleanup`.
+    /// it is of can be told from the name of the directory, for `--no-cleanup`. A package
+    /// of several crates is extracted once, for the first of them.
     pub(crate) fn extract_dir(
         &self,
         fetcher: &dyn Fetcher,
