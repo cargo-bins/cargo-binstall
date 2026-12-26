@@ -20,7 +20,7 @@ use crate::{
 pub mod resolve;
 
 #[cfg(feature = "git")]
-pub use crate::helpers::remote::GitReference;
+pub use binstalk_types::downloader::GitReference;
 
 /// [`Fetcher::new`]
 pub type Resolver = fn(

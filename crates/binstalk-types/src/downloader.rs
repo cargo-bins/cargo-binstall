@@ -21,6 +21,9 @@ use crate::{
     redact_url,
 };
 
+mod git;
+pub use git::{CancelGitOnDrop, FETCHED_HEAD, Git, GitReference, GitRepository};
+
 mod request;
 pub use request::{Auth, Request};
 
@@ -60,6 +63,11 @@ pub trait Remote: fmt::Debug + Send + Sync {
         url: Url,
         get_after_not_found: bool,
     ) -> BoxFuture<'_, Result<Url>>;
+
+    /// Git operations, or `None` if it is built without git.
+    ///
+    /// Each call returns another [`Git`], and cancelling one doesn't cancel the others.
+    fn git(&self) -> Option<Arc<dyn Git>>;
 
     /// Get `url`, or `None` if the server answered that it can't be had.
     ///

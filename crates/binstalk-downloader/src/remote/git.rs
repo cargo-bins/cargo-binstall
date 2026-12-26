@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use binstalk_types::errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn};
 use compact_str::{CompactString, ToCompactString};
@@ -8,93 +8,102 @@ use simple_git::{
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
 
-use super::{Client, Inner, StatusCode, Url, header::HeaderMap, parse_url};
+use binstalk_types::downloader::{Git, GitReference, GitRepository};
+
+use super::{Inner, StatusCode, Url, header::HeaderMap, parse_url};
 use crate::utils::stream_reader;
 
-/// Which commit to check out: the owned version of [`simple_git::GitReference`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum GitReference {
-    /// The commit the remote `HEAD` points to.
-    #[default]
-    DefaultBranch,
-    /// `--branch`
-    Branch(CompactString),
-    /// `--tag`
-    Tag(CompactString),
-    /// `--rev`
-    Rev(CompactString),
+/// [`Git`], whose requests are sent by a [`Client`](super::Client).
+#[derive(Debug)]
+pub(super) struct ClientGit {
+    client: Arc<Inner>,
+    cancellation_token: GitCancellationToken,
 }
 
-impl GitReference {
-    fn as_borrowed(&self) -> Borrowed<'_> {
-        match self {
-            Self::DefaultBranch => Borrowed::DefaultBranch,
-            Self::Branch(branch) => Borrowed::Branch(branch),
-            Self::Tag(tag) => Borrowed::Tag(tag),
-            Self::Rev(rev) => Borrowed::Rev(rev),
+impl ClientGit {
+    pub(super) fn new(client: Arc<Inner>) -> Self {
+        Self {
+            client,
+            cancellation_token: GitCancellationToken::default(),
         }
+    }
+
+    fn builder(&self) -> RepositoryBuilder {
+        Repository::builder().http_client(self.client.clone())
     }
 }
 
-/// The operations of git we use, all of them block. Their requests are sent by
-/// this client.
-impl Client {
-    /// Clone only the commit of `reference` and check it out in `path`, an empty
-    /// directory.
-    ///
-    /// Returns its hash.
-    pub fn git_shallow_clone(
+impl Git for ClientGit {
+    fn shallow_clone(
         &self,
         url: &Url,
         reference: &GitReference,
         path: &Path,
-        cancellation_token: GitCancellationToken,
     ) -> Result<CompactString> {
+        let reference = match reference {
+            GitReference::DefaultBranch => Borrowed::DefaultBranch,
+            GitReference::Branch(branch) => Borrowed::Branch(branch),
+            GitReference::Tag(tag) => Borrowed::Tag(tag),
+            GitReference::Rev(rev) => Borrowed::Rev(rev),
+        };
         let inner = || {
-            self.git_builder()
-                .cancellation_token(cancellation_token)
-                .shallow_clone_reference(git_url(url)?, path, reference.as_borrowed())?
+            self.builder()
+                .cancellation_token(self.cancellation_token.clone())
+                .shallow_clone_reference(git_url(url)?, path, reference)?
                 .get_head_commit_hash()
                 .map(|hash| hash.to_compact_string())
         };
         inner().map_err(from_git)
     }
 
-    /// Fetch the `HEAD` of `url` as [`GitRepository::FETCHED_HEAD`] into the clone
-    /// at `path`, which stays shallow or full, or into a new shallow one if `init`.
-    ///
-    /// Also returns what [`Repository::fetch_head`] does.
-    pub fn git_fetch_head(
+    fn fetch_head(
         &self,
         url: &Url,
         path: &Path,
         init: bool,
-        cancellation_token: GitCancellationToken,
-    ) -> Result<(GitRepository, bool)> {
+    ) -> Result<(Box<dyn GitRepository>, bool)> {
         let inner = || {
-            let builder = self.git_builder();
+            let builder = self.builder();
             let repo = if init {
                 builder.init(path)?
             } else {
                 builder.open(path)?
             };
             let shallow = init || repo.is_shallow()?;
-            let fetched = repo.fetch_head(git_url(url)?, shallow, Some(cancellation_token))?;
-            Ok((GitRepository(repo), fetched))
+            let fetched = repo.fetch_head(
+                git_url(url)?,
+                shallow,
+                Some(self.cancellation_token.clone()),
+            )?;
+            Ok((Box::new(ClientRepository(repo)) as _, fetched))
         };
         inner().map_err(from_git)
     }
 
-    /// [`Repository::open`]
-    pub fn git_open(&self, path: &Path) -> Result<GitRepository> {
-        self.git_builder()
-            .open(path)
-            .map(GitRepository)
-            .map_err(from_git)
+    fn open(&self, path: &Path) -> Result<Box<dyn GitRepository>> {
+        match self.builder().open(path) {
+            Ok(repo) => Ok(Box::new(ClientRepository(repo))),
+            Err(err) => Err(from_git(err)),
+        }
     }
 
-    fn git_builder(&self) -> RepositoryBuilder {
-        Repository::builder().http_client(self.0.clone())
+    fn cancel(&self) {
+        self.cancellation_token.cancel();
+    }
+}
+
+#[derive(Debug)]
+struct ClientRepository(Repository);
+
+impl GitRepository for ClientRepository {
+    fn git_dir(&self) -> &Path {
+        self.0.git_dir()
+    }
+
+    fn read(&self, reference: &str, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.0
+            .get_entry_data_by_ref_and_path(reference, path)
+            .map_err(from_git)
     }
 }
 
@@ -109,28 +118,7 @@ fn git_url(url: &Url) -> Result<GitUrl, GitError> {
     }
 }
 
-/// A [`Repository`] whose methods return our error.
-#[derive(Debug)]
-pub struct GitRepository(Repository);
-
-impl GitRepository {
-    /// [`Repository::FETCHED_HEAD`]
-    pub const FETCHED_HEAD: &'static str = Repository::FETCHED_HEAD;
-
-    /// [`Repository::git_dir`]
-    pub fn git_dir(&self) -> &Path {
-        self.0.git_dir()
-    }
-
-    /// [`Repository::get_entry_data_by_ref_and_path`]
-    pub fn read(&self, reference: &str, path: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
-        self.0
-            .get_entry_data_by_ref_and_path(reference, path)
-            .map_err(from_git)
-    }
-}
-
-/// The error of a [`Client`] as it raised it if that is the cause, else the tree
+/// The error of a request as it raised it if that is the cause, else the tree
 /// of errors of git.
 fn from_git(err: GitError) -> Error {
     downcast_into_exn(err, GitError::downcast_any_ref)
@@ -192,6 +180,16 @@ mod tests {
     use binstalk_types::errors::FrameExt;
 
     use super::*;
+    use crate::remote::Client;
+    use binstalk_types::downloader::Remote as _;
+
+    #[test]
+    fn fetched_head_is_what_is_fetched_to() {
+        assert_eq!(
+            binstalk_types::downloader::FETCHED_HEAD,
+            Repository::FETCHED_HEAD
+        );
+    }
 
     #[test]
     fn decodes_the_path_of_a_file_url() {
@@ -212,7 +210,7 @@ mod tests {
             NonZeroU64::MIN,
         )
         .unwrap();
-        let err = client.git_open(dir.path()).unwrap_err();
+        let err = client.git().unwrap().open(dir.path()).unwrap_err();
         let err = err.display_chain().to_string();
         assert!(err.contains("Could not parse configuration: "), "{err}");
         // `Error::from` also shows how gix classifies the error.

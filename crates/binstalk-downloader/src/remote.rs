@@ -40,10 +40,6 @@ pub use client_builder::ClientBuilder;
 
 #[cfg(feature = "git")]
 mod git;
-#[cfg(feature = "git")]
-pub use git::{GitReference, GitRepository};
-#[cfg(feature = "git")]
-pub use simple_git::GitCancellationToken;
 
 mod mirror;
 use mirror::Mirrors;
