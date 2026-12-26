@@ -8,8 +8,8 @@ use crate::errors::Result;
 /// The reference that [`Git::fetch_head`] fetches to.
 pub const FETCHED_HEAD: &str = "refs/remotes/origin/HEAD";
 
-/// The operations of git, all of which block. Once cancelled, those that send requests
-/// fail.
+/// The operations of git, all of which block. Once cancelled, those that have to receive
+/// objects fail.
 pub trait Git: fmt::Debug + Send + Sync {
     /// Clone only the commit of `reference` and check it out in `path`, an empty directory.
     ///
