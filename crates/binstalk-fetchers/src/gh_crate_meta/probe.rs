@@ -705,6 +705,10 @@ impl Shared {
         }
     }
 
+    /// Check it with a GET: HEAD gives false negatives on some hosts, e.g.
+    /// GitHub's release asset storage answers it with 401.
+    ///
+    /// It costs no API quota, unlike asking the GitHub API.
     fn check_with_get(
         &self,
         candidate: Candidate,
