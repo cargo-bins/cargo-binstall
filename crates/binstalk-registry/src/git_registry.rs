@@ -810,7 +810,7 @@ mod tests {
         assert!(is_cancelled(&err), "{err:?}");
     }
 
-    /// Ctrl-C while a new clone is made: it is removed, and the old one kept.
+    /// Ctrl-C while a new clone is made: it is removed.
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelled_clone_is_removed() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
