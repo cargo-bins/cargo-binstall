@@ -776,7 +776,7 @@ pub(super) mod test {
     const QUICKINSTALL: &str = "https://github.com/cargo-bins/cargo-quickinstall";
     const PRIVATE: &str = "https://github.com/cargo-bins/private-repo-for-testing";
 
-    pub(in crate::gh_crate_meta) fn client() -> Client {
+    pub(in crate::gh_crate_meta) fn client() -> Arc<Client> {
         Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
@@ -786,6 +786,7 @@ pub(super) mod test {
             NonZeroU64::new(1).unwrap(),
             [],
         )
+        .map(Arc::new)
         .unwrap()
     }
 
@@ -836,7 +837,7 @@ pub(super) mod test {
         data.get_repo_info(gh_api_client).await.unwrap().unwrap();
         Probe::new(
             Arc::new(data),
-            client(),
+            (*client()).clone(),
             gh_api_client.clone(),
             Some(repo),
             None,
@@ -1169,7 +1170,7 @@ pub(super) mod test {
             async move {
                 let mut probe = Probe::new(
                     data,
-                    client(),
+                    (*client()).clone(),
                     gh_api_client,
                     Some(BINSTALL),
                     None,
@@ -1262,7 +1263,7 @@ pub(super) mod test {
                 None,
             )),
             gh_api_client: GhApiClient::new(client.clone(), None),
-            client,
+            client: (*client).clone(),
             repo: None,
             subcrate: None,
         };
@@ -1307,7 +1308,7 @@ pub(super) mod test {
                     None,
                 )),
                 gh_api_client: GhApiClient::new(client.clone(), None),
-                client,
+                client: (*client).clone(),
                 repo: None,
                 subcrate: None,
             };
@@ -1489,7 +1490,7 @@ pub(super) mod test {
         // cargo-quickinstall is looked up, and public.
         let probe = Probe::new(
             Arc::new(data),
-            client(),
+            (*client()).clone(),
             GhApiClient::new(client(), None),
             Some(PRIVATE),
             None,
@@ -1531,7 +1532,7 @@ pub(super) mod test {
             .unwrap();
         let probe = Probe::new(
             Arc::new(data),
-            client(),
+            (*client()).clone(),
             GhApiClient::new(client(), None),
             Some(PRIVATE),
             None,

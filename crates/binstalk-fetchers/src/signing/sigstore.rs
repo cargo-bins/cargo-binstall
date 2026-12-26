@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
-use binstalk_downloader::remote;
+use binstalk_types::downloader::Remote;
 use sigstore_verify::{
     VerificationPolicy,
     trust_root::TrustedRoot,
@@ -38,7 +38,7 @@ impl SigstoreVerifier {
         bundle: &[u8],
         identity: String,
         issuer: String,
-        client: &remote::Client,
+        client: Arc<dyn Remote>,
         roots: &TrustedRoots,
     ) -> Result<Self> {
         let bundle = Self::parse(bundle)?;
@@ -112,7 +112,7 @@ impl SigstoreDataVerifier<'_> {
 
 #[cfg(test)]
 mod tests {
-    use binstalk_downloader::download::DataVerifier;
+    use binstalk_types::downloader::DataVerifier;
     use bytes::Bytes;
 
     use super::{super::sigstore_common::instance, *};

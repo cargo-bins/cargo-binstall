@@ -7,14 +7,13 @@
 
 use std::fmt;
 
-use binstalk_downloader::remote;
-use binstalk_types::errors::FrameExt;
+use binstalk_types::{downloader::Remote, errors::FrameExt};
 use futures_util::FutureExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tracing::debug;
 use url::Url;
 
-use super::{GhApiErrorExt, GhRelease, GhRepo, check_http_status_and_header};
+use super::{GhApiErrorExt, GhRelease, GhRepo, send};
 
 fn release_url(
     GhRelease {
@@ -65,7 +64,7 @@ impl ReleaseAssetsPage {
     /// Only use it for a public repository, github.com answers 404 for a
     /// private one. The page is not documented, so anything unexpected
     /// gives [`ReleaseAssets::Unknown`] instead of hiding an asset.
-    pub fn fetch(client: &remote::Client, release: &GhRelease) -> impl Future<Output = Self> {
+    pub fn fetch(client: &dyn Remote, release: &GhRelease) -> impl Future<Output = Self> {
         fetch_release_assets(client, release).map(Self)
     }
 
@@ -188,13 +187,12 @@ impl ReleaseAssetList {
     }
 }
 
-async fn fetch_release_assets(client: &remote::Client, release: &GhRelease) -> Page {
+async fn fetch_release_assets(client: &dyn Remote, release: &GhRelease) -> Page {
     let url = release_url(release, "expanded_assets");
 
     debug!("Getting release assets from: '{url}'");
 
-    let response = client.get(url.clone()).send(false).await;
-    let html = match response.and_then(check_http_status_and_header) {
+    let html = match send(client, client.get(url.clone())).await {
         Ok(response) => response.bytes().await,
         // A mirror may 404 a page it doesn't serve.
         Err(err) if err.is_not_found() && !client.is_mirrored(&url) => return Page::NotFound,
@@ -523,7 +521,7 @@ mod test {
             tag: CompactString::const_new("v1"),
         };
         let page = ReleaseAssetsPage::fetch(
-            &client_with_404_mirror(&["https://github.com/"]).await,
+            &*client_with_404_mirror(&["https://github.com/"]).await,
             &release,
         )
         .await;

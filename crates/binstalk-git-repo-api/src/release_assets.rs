@@ -11,15 +11,14 @@
 
 use std::{collections::HashSet, fmt};
 
-use binstalk_downloader::remote;
-use binstalk_types::{errors::FrameExt, redact_url};
+use binstalk_types::{downloader::Remote, errors::FrameExt, redact_url};
 use compact_str::CompactString;
 use serde::{Deserialize, de::IgnoredAny};
 use tracing::debug;
 use url::Url;
 
 use crate::{
-    gh_api_client::{GhApiErrorExt, check_http_status_and_header},
+    gh_api_client::{GhApiErrorExt, send},
     percent_decode,
 };
 
@@ -221,17 +220,12 @@ enum List {
 
 impl AssetList {
     /// Get the assets listed at `listing`, with one request.
-    pub async fn fetch(client: &remote::Client, listing: &AssetListing) -> Self {
+    pub async fn fetch(client: &dyn Remote, listing: &AssetListing) -> Self {
         let AssetListing { kind, url } = listing;
         let redacted_url = redact_url(url.as_str());
         debug!("Getting release assets from: '{redacted_url}'");
 
-        let response = client
-            .get(url.clone())
-            .send(false)
-            .await
-            .and_then(check_http_status_and_header);
-        let body = match response {
+        let body = match send(client, client.get(url.clone())).await {
             Ok(response) => response.bytes().await,
             // A mirror may 404 a page it doesn't serve.
             Err(err) if err.is_not_found() && !client.is_mirrored(url) => {
@@ -703,8 +697,8 @@ mod test {
         assert!(parse(&kind, b"<!doctype html><html></html>").is_none());
     }
 
-    fn client() -> remote::Client {
-        remote::Client::new(
+    fn client() -> binstalk_downloader::remote::Client {
+        binstalk_downloader::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
             false,
@@ -819,7 +813,7 @@ mod test {
         )
         .unwrap();
         let client = client_with_404_mirror(&["https://gitlab.com/"]).await;
-        let list = AssetList::fetch(&client, &asset.listing).await;
+        let list = AssetList::fetch(&*client, &asset.listing).await;
         assert_eq!(list.lists(&asset.name), None);
     }
 }

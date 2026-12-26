@@ -1,9 +1,11 @@
-use binstalk_types::errors::Result;
+use std::sync::Arc;
+
+use binstalk_types::{downloader::Remote, errors::Result};
 use compact_str::format_compact;
 use futures_util::TryFutureExt;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use super::{GhRepo, common::issue_restful_api, remote};
+use super::{GhRepo, common::issue_restful_api};
 
 #[derive(Deserialize)]
 struct Attestations<T> {
@@ -18,7 +20,7 @@ struct Attestation<T> {
 }
 
 pub(super) fn fetch_attestations_restful_api<T: DeserializeOwned>(
-    client: &remote::Client,
+    client: &Arc<dyn Remote>,
     GhRepo { owner, repo }: &GhRepo,
     sha256: &str,
     auth_token: Option<&str>,

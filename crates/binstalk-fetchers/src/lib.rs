@@ -731,6 +731,7 @@ mod test {
                 NonZeroU64::new(1000).unwrap(),
                 [],
             )
+            .map(Arc::new)
             .unwrap(),
             None,
         );
@@ -832,6 +833,7 @@ mod test {
                 NonZeroU64::new(1000).unwrap(),
                 [],
             )
+            .map(Arc::new)
             .unwrap(),
             None,
         );
@@ -863,6 +865,7 @@ mod test {
                 NonZeroU64::new(1000).unwrap(),
                 [],
             )
+            .map(Arc::new)
             .unwrap(),
             None,
         );
