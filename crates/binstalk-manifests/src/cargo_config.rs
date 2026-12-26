@@ -3,8 +3,6 @@
 //! This manifest is used by Cargo to load configurations stored by users.
 //!
 //! Binstall reads from them to be compatible with `cargo-install`'s behavior.
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
-
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry as BTreeMapEntry},
     fs::File,
@@ -14,10 +12,10 @@ use std::{
 
 use binstalk_types::{
     errors::{Result, bail},
+    fs::Fs,
     message,
 };
 use compact_str::CompactString;
-use fs_lock::FileLock;
 use home::cargo_home;
 use normalize_path::NormalizePath;
 use serde::{Deserialize, Deserializer};
@@ -265,12 +263,15 @@ impl IncludedConfig {
         }
     }
 
-    fn open(&self) -> io::Result<Option<FileLock>> {
-        let path = self.path().canonicalize()?;
+    /// The file and its canonicalized path.
+    fn open(&self, fs: &dyn Fs) -> io::Result<Option<(File, PathBuf)>> {
+        let file = fs
+            .canonicalize(self.path())
+            .and_then(|path| Ok((fs.open(&path)?, path)));
 
-        match File::open(&path) {
+        match file {
             Err(err) if err.kind() == io::ErrorKind::NotFound && self.optional() => Ok(None),
-            res => Ok(Some(FileLock::new_shared(res?)?.set_file_path(path))),
+            res => res.map(Some),
         }
     }
 }
@@ -345,6 +346,7 @@ fn join_if_relative(path: Option<&mut PathBuf>, dir: &Path) {
 }
 
 fn iterate_reverse_preorder(
+    fs: &dyn Fs,
     mut stack: Vec<IncludedConfig>,
     mut load_config: impl FnMut(&mut dyn io::Read, &Path) -> Result<Vec<IncludedConfig>>,
 ) -> Result<()> {
@@ -352,11 +354,10 @@ fn iterate_reverse_preorder(
     let mut visited_path = HashSet::new();
 
     while let Some(config_path) = stack.pop() {
-        let Some(file) = config_path.open()? else {
+        let Some((mut file, path)) = config_path.open(fs)? else {
             continue;
         };
 
-        let path = file.get_file_path().unwrap(); // canonicalized path
         // Original path, normalized so that `parent()` of it, which relative
         // paths in the config are relative to, is not taken lexically on a
         // `..`, e.g. of `include = ["../extra.toml"]`.
@@ -369,7 +370,7 @@ fn iterate_reverse_preorder(
         //
         // Even if one config file has two symlinks, the content might be different
         // if relative path is present.
-        if !visited_path.insert((path.to_owned(), parent.clone())) {
+        if !visited_path.insert((path.clone(), parent.clone())) {
             bail!(message!(
                 "Detect deadloop in toml at `{}` with parent `{}`",
                 path.display(),
@@ -377,7 +378,7 @@ fn iterate_reverse_preorder(
             ));
         }
 
-        stack.extend(load_config(&mut (&file), &parent)?);
+        stack.extend(load_config(&mut file, &parent)?);
     }
 
     Ok(())
@@ -388,8 +389,8 @@ impl Config {
         Ok(cargo_home()?.join("config.toml"))
     }
 
-    pub fn load() -> Result<Self> {
-        Self::load_from_path(Self::default_path()?)
+    pub fn load(fs: &dyn Fs) -> Result<Self> {
+        Self::load_from_path(fs, Self::default_path()?)
     }
 
     fn load_from_reader_inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Self> {
@@ -444,11 +445,11 @@ impl Config {
     /// * `dir` - path to the dir where the config.toml is located.
     ///   As in Cargo, a relative path in the config is relative to the
     ///   parent of `dir`, except for `include`, which is relative to `dir`.
-    pub fn load_from_reader<R: io::Read>(mut reader: R, dir: &Path) -> Result<Self> {
-        fn inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Config> {
+    pub fn load_from_reader<R: io::Read>(fs: &dyn Fs, mut reader: R, dir: &Path) -> Result<Self> {
+        fn inner(fs: &dyn Fs, reader: &mut dyn io::Read, dir: &Path) -> Result<Config> {
             let mut root_config = Config::load_from_reader_inner(reader, dir)?;
 
-            iterate_reverse_preorder(mem::take(&mut root_config.include), |file, parent| {
+            iterate_reverse_preorder(fs, mem::take(&mut root_config.include), |file, parent| {
                 let mut config = Config::load_from_reader_inner(file, parent)?;
                 let includes = mem::take(&mut config.include);
                 root_config.merge(config);
@@ -458,23 +459,19 @@ impl Config {
             Ok(root_config)
         }
 
-        inner(&mut reader, dir)
+        inner(fs, &mut reader, dir)
     }
 
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        fn inner(path: &Path) -> Result<Config> {
-            match File::open(path) {
-                Ok(file) => {
-                    let file = FileLock::new_shared(file)?.set_file_path(path);
-                    // Any regular file must have a parent dir
-                    Config::load_from_reader(file, path.parent().unwrap())
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
-                Err(err) => Err(err.into()),
+    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
+        fn inner(fs: &dyn Fs, path: &Path) -> Result<Config> {
+            match fs.open_if_exists(path)? {
+                // Any regular file must have a parent dir
+                Some(file) => Config::load_from_reader(fs, file, path.parent().unwrap()),
+                None => Ok(Default::default()),
             }
         }
 
-        inner(path.as_ref())
+        inner(fs, path.as_ref())
     }
 
     pub fn get_registry_index(&self, name: &str) -> Option<&str> {
@@ -501,6 +498,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use binstalk::fs::NativeFs;
 
     use std::{io::Cursor, path::MAIN_SEPARATOR};
 
@@ -569,7 +567,8 @@ custom = ["cargo-credential-example", "--account", "test"]
         )
         .unwrap();
 
-        let config = Config::load_from_path(cargo_home.join("config.toml")).unwrap();
+        let config =
+            Config::load_from_path(&NativeFs::default(), cargo_home.join("config.toml")).unwrap();
 
         assert_eq!(config.install.unwrap().root.unwrap(), home.join("tools"));
         assert_eq!(config.http.unwrap().cainfo.unwrap(), home.join("cert.pem"));
@@ -584,11 +583,31 @@ custom = ["cargo-credential-example", "--account", "test"]
     }
 
     #[test]
+    fn test_missing_include() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let load = |include| {
+            Config::load_from_reader(
+                &NativeFs::default(),
+                Cursor::new(format!("include = [{include}]\n[net]\nretry = 5\n")),
+                dir.path(),
+            )
+        };
+
+        let config = load("{ path = 'missing.toml', optional = true }").unwrap();
+        assert_eq!(config.net.unwrap().retry, Some(5));
+
+        load("'missing.toml'").unwrap_err();
+    }
+
+    #[test]
     fn test_loading() {
         // Relative paths are relative to the parent of the `.cargo` dir.
-        let config =
-            Config::load_from_reader(Cursor::new(&CONFIG), &Path::new("root").join(".cargo"))
-                .unwrap();
+        let config = Config::load_from_reader(
+            &NativeFs::default(),
+            Cursor::new(&CONFIG),
+            &Path::new("root").join(".cargo"),
+        )
+        .unwrap();
 
         assert_eq!(
             config.install.unwrap().root.as_deref().unwrap(),
@@ -858,7 +877,11 @@ custom = ["cargo-credential-example", "--account", "test"]
 
     #[test]
     fn test_default_jobs() {
-        let config = Config::load_from_reader(&b"build.jobs = 'default'"[..], Path::new(""));
+        let config = Config::load_from_reader(
+            &NativeFs::default(),
+            &b"build.jobs = 'default'"[..],
+            Path::new(""),
+        );
         assert_eq!(
             config.unwrap().build.unwrap().jobs,
             Some(Jobs::String(CompactString::const_new("default")))
@@ -869,8 +892,10 @@ custom = ["cargo-credential-example", "--account", "test"]
     /// doesn't hide the `min` of a lower-precedence config.
     #[test]
     fn test_merge_ssl_version_tables() {
-        let load =
-            |config: &str| Config::load_from_reader(config.as_bytes(), Path::new("")).unwrap();
+        let load = |config: &str| {
+            Config::load_from_reader(&NativeFs::default(), config.as_bytes(), Path::new(""))
+                .unwrap()
+        };
 
         let mut config = load("[http]\nssl-version.max = 'tlsv1.3'");
         config.merge(load("[http]\nssl-version.min = 'tlsv1.3'"));

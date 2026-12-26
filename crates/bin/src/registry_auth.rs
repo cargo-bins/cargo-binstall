@@ -9,7 +9,7 @@ use binstalk_manifests::{
     cargo_config::{Config as CargoConfig, CredentialProvider},
     cargo_credentials::Credentials,
 };
-use binstalk_types::SecretString;
+use binstalk_types::{SecretString, fs::Fs};
 use compact_str::CompactString;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -242,6 +242,7 @@ fn resolve_cargo_token_from_stdout(
 }
 
 pub(crate) fn resolve_registry_auth(
+    fs: &dyn Fs,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     registry_name: Option<&str>,
@@ -250,7 +251,7 @@ pub(crate) fn resolve_registry_auth(
     let provider = resolve_registry_credential_provider(cargo_config, registry_name)?;
     let token = match provider {
         SupportedRegistryCredentialProvider::CargoToken => {
-            let cargo_credentials = Credentials::load_from_home(cargo_home).ok()?;
+            let cargo_credentials = Credentials::load_from_home(fs, cargo_home).ok()?;
             resolve_cargo_token(&cargo_credentials, registry_name)?
         }
         SupportedRegistryCredentialProvider::CargoTokenFromStdout(provider_args) => {
@@ -263,6 +264,7 @@ pub(crate) fn resolve_registry_auth(
 
 #[cfg(test)]
 mod tests {
+    use binstalk::fs::NativeFs;
     use std::{env, io::Cursor, sync::Mutex};
 
     use super::*;
@@ -311,6 +313,7 @@ mod tests {
         };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -333,6 +336,7 @@ credential-provider = "cargo:token"
     fn test_registry_provider_alias_enables_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -366,6 +370,7 @@ custom = "cargo:token"
         };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -394,6 +399,7 @@ custom = "cargo:token"
     fn test_registry_provider_alias_non_token_disables_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -415,6 +421,7 @@ custom = ["cargo-credential-example", "--account", "test"]
     fn test_registry_provider_array_alias_enables_cargo_token() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -439,6 +446,7 @@ custom = "cargo:token"
     fn test_registry_provider_builtin_cargo_names_do_not_use_aliases() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -460,6 +468,7 @@ credential-provider = "cargo:token-from-stdout"
     fn test_registry_provider_string_enables_cargo_token_from_stdout() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -483,6 +492,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
     fn test_registry_provider_alias_enables_cargo_token_from_stdout() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -509,6 +519,7 @@ custom = ["cargo:token-from-stdout", "rustc", "--print", "sysroot"]
     fn test_global_provider_prefers_last_supported_provider() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registry]
@@ -534,6 +545,7 @@ global-credential-providers = [
     fn test_resolve_registry_auth_uses_token_from_stdout_provider() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -549,9 +561,14 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             .parse()
             .unwrap();
 
-        let auth =
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
-                .unwrap();
+        let auth = resolve_registry_auth(
+            &NativeFs::default(),
+            &config,
+            tempdir.path(),
+            Some("private-registry"),
+            &registry,
+        )
+        .unwrap();
 
         assert!(!auth.header().is_empty());
         assert_eq!(auth.registry_name(), Some("private-registry"));
@@ -561,6 +578,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
     fn test_resolve_registry_auth_uses_credentials_when_cargo_token_is_enabled() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -584,9 +602,14 @@ token = "secret-token"
             .parse()
             .unwrap();
 
-        let auth =
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
-                .unwrap();
+        let auth = resolve_registry_auth(
+            &NativeFs::default(),
+            &config,
+            tempdir.path(),
+            Some("private-registry"),
+            &registry,
+        )
+        .unwrap();
 
         assert_eq!(auth.header(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
@@ -600,6 +623,7 @@ token = "secret-token"
         unsafe { env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token") };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -615,9 +639,14 @@ credential-provider = "cargo:token"
             .parse()
             .unwrap();
 
-        let auth =
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry)
-                .unwrap();
+        let auth = resolve_registry_auth(
+            &NativeFs::default(),
+            &config,
+            tempdir.path(),
+            Some("private-registry"),
+            &registry,
+        )
+        .unwrap();
 
         assert_eq!(auth.header(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
@@ -635,6 +664,7 @@ credential-provider = "cargo:token"
         unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN") };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -652,8 +682,14 @@ token = "secret-token"
             .unwrap();
 
         assert!(
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry,)
-                .is_none()
+            resolve_registry_auth(
+                &NativeFs::default(),
+                &config,
+                tempdir.path(),
+                Some("private-registry"),
+                &registry,
+            )
+            .is_none()
         );
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other
@@ -669,6 +705,7 @@ token = "secret-token"
         unsafe { env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token") };
 
         let config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             Cursor::new(
                 r#"
 [registries.private-registry]
@@ -685,8 +722,14 @@ credential-provider = "cargo:libsecret"
             .unwrap();
 
         assert!(
-            resolve_registry_auth(&config, tempdir.path(), Some("private-registry"), &registry,)
-                .is_none()
+            resolve_registry_auth(
+                &NativeFs::default(),
+                &config,
+                tempdir.path(),
+                Some("private-registry"),
+                &registry,
+            )
+            .is_none()
         );
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other

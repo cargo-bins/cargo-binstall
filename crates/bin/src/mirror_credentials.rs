@@ -20,6 +20,7 @@ use binstalk::{
     registry::Registry,
 };
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
+use binstalk_types::fs::Fs;
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
@@ -29,19 +30,28 @@ use crate::registry_auth::{get_registry_env_var, normalize_registry_name, resolv
 /// * `default_registry` - The registry `--registry` or `registry.default`
 ///   names, whose token is preferred when several registries share a host.
 pub(crate) fn fill(
+    fs: &dyn Fs,
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     default_registry: Option<&str>,
 ) -> Vec<Mirror> {
-    fill_with(mirrors, cargo_config, cargo_home, default_registry, || {
-        Netrc::load()
-            .inspect_err(|err| warn!("Not using the netrc file: {}", err.display_chain()))
-            .ok()
-    })
+    fill_with(
+        fs,
+        mirrors,
+        cargo_config,
+        cargo_home,
+        default_registry,
+        || {
+            Netrc::load(fs)
+                .inspect_err(|err| warn!("Not using the netrc file: {}", err.display_chain()))
+                .ok()
+        },
+    )
 }
 
 fn fill_with(
+    fs: &dyn Fs,
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
@@ -60,7 +70,7 @@ fn fill_with(
             }
 
             if let Some(header) =
-                registry_authorization(mirror.to(), &registries, cargo_config, cargo_home)
+                registry_authorization(fs, mirror.to(), &registries, cargo_config, cargo_home)
             {
                 return mirror.with_authorization(header);
             }
@@ -107,6 +117,7 @@ fn registry_names(
 /// The token of a cargo registry on the host of `to`, if one has one, as
 /// the `Authorization` header.
 fn registry_authorization(
+    fs: &dyn Fs,
     to: &Url,
     registries: &[CompactString],
     cargo_config: &CargoConfig,
@@ -123,7 +134,7 @@ fn registry_authorization(
         }
 
         let registry: Registry = index.parse().ok()?;
-        let auth = resolve_registry_auth(cargo_config, cargo_home, Some(name), &registry)?;
+        let auth = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
         Some(auth.into_header())
     })
@@ -131,6 +142,7 @@ fn registry_authorization(
 
 #[cfg(test)]
 mod test {
+    use binstalk::fs::NativeFs;
     use std::fs;
 
     use super::*;
@@ -147,7 +159,7 @@ mod test {
             "[registries.artifactory]\ntoken = \"Bearer secret\"\n",
         )
         .unwrap();
-        let cargo_config = CargoConfig::load_from_reader(
+        let cargo_config = CargoConfig::load_from_reader(&NativeFs::default(),
             "[registries.artifactory]\nindex = \"sparse+https://artifactory.example.com/artifactory/api/cargo/crates/index/\"\n"
                 .as_bytes(),
             cargo_home.path(),
@@ -157,6 +169,7 @@ mod test {
         let same_host = mirror("https://artifactory.example.com/artifactory/github/");
         assert!(!same_host.has_credentials());
         let filled = fill_with(
+            &NativeFs::default(),
             vec![
                 same_host,
                 mirror("https://artifactory.example.com:8443/github/"),
@@ -189,7 +202,7 @@ mod test {
             env::set_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN", "env-token");
         }
         let cargo_home = tempfile::TempDir::new().unwrap();
-        let cargo_config = CargoConfig::load_from_reader(
+        let cargo_config = CargoConfig::load_from_reader(&NativeFs::default(),
             "[registries.b]\nindex = \"sparse+https://b.example.com/\"\n[registries.a]\nindex = \"sparse+https://a.example.com/\"\n"
                 .as_bytes(),
             cargo_home.path(),
@@ -201,6 +214,7 @@ mod test {
         assert!(names.iter().any(|name| name == "mirror-env-only"));
 
         let filled = fill_with(
+            &NativeFs::default(),
             vec![mirror("https://env-only.example.com/github/")],
             &cargo_config,
             cargo_home.path(),

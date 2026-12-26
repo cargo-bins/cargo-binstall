@@ -1,8 +1,6 @@
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
-
 use std::{
     borrow::Cow,
-    env, fs,
+    env,
     num::NonZeroI32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -35,7 +33,7 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::fs::WriteDir;
+use binstalk_types::fs::{Fs, WriteDir};
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
@@ -156,6 +154,7 @@ pub fn install_crates(
         args.allow_insecure_http,
         args.dns.into(),
         &mut read_root_certs(
+            &fs,
             args.root_certificates,
             env::var_os("CARGO_HTTP_CAINFO")
                 .filter(|path| !path.is_empty())
@@ -215,6 +214,7 @@ pub fn install_crates(
     let client = Client::from_builder(
         client_builder
             .mirrors(mirror_credentials::fill(
+                &fs,
                 settings.mirrors,
                 &cargo_config,
                 cargo_home,
@@ -233,7 +233,7 @@ pub fn install_crates(
             if args.no_discover_github_token {
                 None
             } else {
-                git_credentials::try_from_home()
+                git_credentials::try_from_home(&fs)
             }
         })
         .map(|token| LazyGhApiClient::new(client.clone(), Some(token)))
@@ -293,7 +293,13 @@ pub fn install_crates(
             // `cargo:token-from-stdout` would otherwise run for crates.io too,
             // whose token is never sent.
             let registry_auth = registry_name.as_deref().and_then(|registry_name| {
-                resolve_registry_auth(&cargo_config, cargo_home, Some(registry_name), &registry)
+                resolve_registry_auth(
+                    &fs,
+                    &cargo_config,
+                    cargo_home,
+                    Some(registry_name),
+                    &registry,
+                )
             });
 
             (
@@ -499,7 +505,7 @@ fn parse_cargo_ssl_version(version: &str) -> Result<TLSVersion> {
     }
 }
 
-fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
+fn do_read_root_cert(fs: &dyn Fs, path: &Path) -> Result<Vec<Certificate>> {
     use std::io::{BufRead, BufReader, Read};
 
     const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----";
@@ -510,7 +516,7 @@ fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
     // up to this size.
     const MAX_PREAMBLE: u64 = 64 * 1024;
 
-    let mut file = BufReader::new(fs::File::open(path).or_raise_io()?);
+    let mut file = BufReader::new(fs.open(path).or_raise_io()?);
     let mut buffer = Vec::new();
 
     let is_der = file.fill_buf().or_raise_io()?.starts_with(DER);
@@ -541,13 +547,14 @@ fn do_read_root_cert(path: &Path) -> Result<Vec<Certificate>> {
 }
 
 fn read_root_certs(
+    fs: &dyn Fs,
     root_certificate_paths: Vec<PathBuf>,
     config_cainfo: Option<PathBuf>,
 ) -> impl Iterator<Item = Certificate> {
     root_certificate_paths
         .into_iter()
         .chain(config_cainfo)
-        .flat_map(|path| match do_read_root_cert(&path) {
+        .flat_map(|path| match do_read_root_cert(fs, &path) {
             Ok(certs) => certs,
             Err(err) => {
                 warn!(
@@ -737,9 +744,9 @@ fn print_divider(width: usize) {
 }
 
 /// `None`, after saying so, if installs aren't tracked.
-fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
+fn tracked_manifests_root(fs: &NativeFs, args: &mut Args) -> Result<Option<PathBuf>> {
     let Init { manifests_root, .. } =
-        crate::initialise::initialise(&NativeFs::default(), args, &TimeInPrompts::default())?;
+        crate::initialise::initialise(fs, args, &TimeInPrompts::default())?;
 
     if manifests_root.is_none() {
         if args.json_output {
@@ -753,11 +760,12 @@ fn tracked_manifests_root(args: &mut Args) -> Result<Option<PathBuf>> {
 }
 
 pub fn list_crates(mut args: Args) -> Result<()> {
-    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
+    let fs = &NativeFs::default();
+    let Some(manifests_root) = tracked_manifests_root(fs, &mut args)? else {
         return Ok(());
     };
 
-    let crates = InstalledCrates::load(&NativeFs::default(), &manifests_root)?.list_crates();
+    let crates = InstalledCrates::load(fs, &manifests_root)?.list_crates();
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&crates)?;
@@ -844,12 +852,12 @@ pub fn list_crates(mut args: Args) -> Result<()> {
 }
 
 pub fn prune_crates(mut args: Args) -> Result<()> {
-    let Some(manifests_root) = tracked_manifests_root(&mut args)? else {
+    let fs = &NativeFs::default();
+    let Some(manifests_root) = tracked_manifests_root(fs, &mut args)? else {
         return Ok(());
     };
 
-    let pruned =
-        Manifests::open_exclusive(&NativeFs::default().write_dir(manifests_root))?.prune_stale()?;
+    let pruned = Manifests::open_exclusive(&fs.write_dir(manifests_root))?.prune_stale()?;
 
     if args.json_output {
         let json_str = serde_json::to_string_pretty(&serde_json::json!({
@@ -876,7 +884,10 @@ pub fn prune_crates(mut args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::{
+        fs,
+        num::{NonZeroU16, NonZeroU64},
+    };
 
     use super::*;
 
@@ -908,7 +919,7 @@ mod tests {
         let read = |contents: &[u8]| {
             let path = dir.path().join("cert");
             fs::write(&path, contents).unwrap();
-            let certs = do_read_root_cert(&path)?;
+            let certs = do_read_root_cert(&NativeFs::default(), &path)?;
             let count = certs.len();
             // With rustls, certificates are only parsed here.
             Client::new(
