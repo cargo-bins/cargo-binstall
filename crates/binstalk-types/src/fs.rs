@@ -13,7 +13,8 @@ pub use fs_lock::FileLock;
 #[cfg(feature = "exn")]
 use crate::errors::{Result, ResultExt};
 
-/// The file system, which can only read. A [`WriteDir`] writes.
+/// The file system, which can only read, except for the temporary directories it makes
+/// itself. A [`WriteDir`] writes.
 ///
 /// All of its operations block, and fail with [`Cancelled`] once it is cancelled. Files
 /// are read through the [`File`] it opens, which is not checked.

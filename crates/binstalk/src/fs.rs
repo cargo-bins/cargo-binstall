@@ -183,6 +183,7 @@ impl NativeWriteDir {
     /// Fails unless `path` is in the directory, which it isn't itself.
     fn check(&self, path: &Path) -> io::Result<()> {
         // Also only what is normalized already, as `a/..` is elsewhere if `a` is a symlink.
+        // That refuses the directory itself too: the empty rest is normalized to `.`.
         let in_dir = path
             .strip_prefix(&self.dir)
             .is_ok_and(|path| path.try_normalize().is_some_and(|normal| normal == path));
@@ -571,6 +572,9 @@ mod tests {
                 dir.create_dir_all(&outside),
                 dir.lock(&outside).map(drop),
                 dir.remove_file(&outside),
+                dir.remove_dir_all(&outside),
+                dir.rename(&outside, &path.join("to")),
+                dir.rename(&path.join("to"), &outside),
                 dir.install_file(&from, &outside, true),
                 dir.move_file(&from, &outside),
                 dir.install_symlink(&from, &outside, true),
@@ -582,6 +586,7 @@ mod tests {
         for itself in [path.clone(), path.join(""), path.join(".")] {
             for res in [
                 dir.remove_file(&itself),
+                dir.remove_dir_all(&itself),
                 dir.install_file(&from, &itself, true),
                 dir.install_symlink(&from, &itself, true),
             ] {
