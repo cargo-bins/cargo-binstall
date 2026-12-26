@@ -7,20 +7,14 @@
 //! Binstall writes to this manifest when installing a crate, for interoperability with the Cargo
 //! ecosystem.
 
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    fs::File,
-    io::{self, Seek},
-    str::FromStr,
-};
+use std::{borrow::Cow, collections::BTreeMap, fs::File, io, str::FromStr};
 
 use binstalk_types::errors::Result;
 use compact_str::CompactString;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use super::crate_info::CrateInfo;
+use super::{crate_info::CrateInfo, overwrite::overwrite};
 
 pub mod crate_version_source;
 pub use crate_version_source::*;
@@ -77,11 +71,7 @@ impl<'v1> CratesToml<'v1> {
     }
 
     pub fn write_to_file(&self, file: &mut File) -> Result<()> {
-        self.write_to_writer(&mut *file)?;
-        let pos = file.stream_position()?;
-        file.set_len(pos)?;
-
-        Ok(())
+        Ok(overwrite(file, toml::to_string_pretty(self)?.as_bytes())?)
     }
 
     pub fn add_crate(&mut self, metadata: &'v1 CrateInfo) {
@@ -116,7 +106,6 @@ impl<'v1> CratesToml<'v1> {
             c1.add_crate(metadata);
         }
 
-        file.rewind()?;
         c1.write_to_file(file)?;
 
         Ok(c1)
@@ -162,6 +151,8 @@ pub(crate) fn package_id(metadata: &CrateInfo) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Seek;
+
     use super::*;
     use crate::crate_info::CrateSource;
 

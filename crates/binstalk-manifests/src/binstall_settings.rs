@@ -3,7 +3,7 @@
 use std::{
     fmt,
     fs::File,
-    io::{self, Read, Seek, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,8 @@ use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 use zeroize::Zeroizing;
+
+use crate::overwrite::overwrite;
 
 /// The settings, with the mirrors of `[mirrors]` as `M`.
 ///
@@ -233,7 +235,6 @@ where
         let mut file = dir.lock_if_not_exist(path)?;
         let mut settings = Self::read_from_file(&mut file, path)?;
         settings.telemetry = self.telemetry.clone();
-        file.rewind().or_raise_else(|| io_error(path))?;
         settings.write(&mut file, path)
     }
 
@@ -243,9 +244,7 @@ where
         let settings = Zeroizing::new(
             toml::to_string_pretty(self).or_raise_simple_msg("failed to write settings")?,
         );
-        file.write_all(settings.as_bytes())
-            .and_then(|()| file.set_len(settings.len().try_into().unwrap()))
-            .or_raise_else(|| io_error(path))
+        overwrite(file, settings.as_bytes()).or_raise_else(|| io_error(path))
     }
 
     fn read_from_file(file: &mut File, path: &Path) -> Result<Self> {

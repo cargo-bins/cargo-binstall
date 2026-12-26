@@ -10,7 +10,7 @@ use std::{
     borrow::Borrow,
     cmp,
     collections::{BTreeSet, btree_set},
-    io::{self, Seek, Write},
+    io::{self, Write},
     iter::{IntoIterator, Iterator},
 };
 
@@ -19,9 +19,9 @@ use binstalk_types::fs::{FileLock, WriteDir};
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
-use crate::crate_info::CrateInfo;
+use crate::{crate_info::CrateInfo, overwrite::overwrite};
 
-/// Buffer size for loading and writing binstall_crates_v1 manifest.
+/// Buffer size for loading binstall_crates_v1 manifest.
 const BUFFER_SIZE: usize = 4096 * 5;
 
 /// In the cargo root.
@@ -34,6 +34,8 @@ where
     Iter: IntoIterator<Item = T>,
     Data: From<T>,
 {
+    use io::Seek;
+
     let mut file = open(cargo_root)?;
     // Move the cursor to EOF
     file.seek(io::SeekFrom::End(0))?;
@@ -41,16 +43,12 @@ where
     write_to(&mut file, &mut iter.into_iter().map(Data::from))
 }
 
-pub fn write_to(file: &mut FileLock, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
-    let writer = io::BufWriter::with_capacity(BUFFER_SIZE, file);
-
+fn write_to(writer: &mut dyn Write, iter: &mut dyn Iterator<Item = Data>) -> Result<()> {
     let mut ser = serde_json::Serializer::new(writer);
 
     for item in iter {
         item.serialize(&mut ser)?;
     }
-
-    ser.into_inner().flush()?;
 
     Ok(())
 }
@@ -155,13 +153,9 @@ impl Records {
 
     /// **Warning: This will overwrite all existing records!**
     pub fn overwrite(mut self) -> Result<()> {
-        self.file.rewind()?;
-        write_to(&mut self.file, &mut self.data.into_iter())?;
-
-        let len = self.file.stream_position()?;
-        self.file.set_len(len)?;
-
-        Ok(())
+        let mut data = Vec::new();
+        write_to(&mut data, &mut self.data.into_iter())?;
+        Ok(overwrite(&mut self.file, &data)?)
     }
 
     pub fn get(&self, value: impl AsRef<str>) -> Option<&CrateInfo> {
