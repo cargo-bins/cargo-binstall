@@ -1,3 +1,5 @@
+use zeroize::Zeroizing;
+
 use super::{BoxFuture, Response};
 use crate::errors::Result;
 
@@ -13,7 +15,11 @@ pub trait RequestBuilder: Send {
 
     fn basic_auth(self: Box<Self>, user: &str, password: &str) -> Box<dyn RequestBuilder>;
 
-    fn bearer_auth(self: Box<Self>, token: &str) -> Box<dyn RequestBuilder>;
+    fn bearer_auth(self: Box<Self>, token: &str) -> Box<dyn RequestBuilder> {
+        // Made in one go, so that no copy of the token is left.
+        let value = Zeroizing::new(["Bearer ", token].concat());
+        self.sensitive_header("authorization", &value)
+    }
 
     /// Send it, following redirects. Any answer but a success is an error, see
     /// [`Remote::error_kind`](super::Remote::error_kind).

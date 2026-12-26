@@ -80,12 +80,6 @@ impl downloader::RequestBuilder for ClientRequest {
         self.map(|request| request.header(AUTHORIZATION, value))
     }
 
-    fn bearer_auth(self: Box<Self>, token: &str) -> Box<dyn downloader::RequestBuilder> {
-        // Made in one go, so that no copy of the token is left.
-        let value = Secret(Zeroizing::new(["Bearer ", token].concat().into_bytes()));
-        self.map(|request| request.header(AUTHORIZATION, value))
-    }
-
     fn send(self: Box<Self>) -> BoxFuture<'static, Result<Box<dyn Response>>> {
         let Self {
             builder,
@@ -278,12 +272,19 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_plain_get_is_continued() {
-        for (header, expected) in [(None, Some("body")), (Some(("accept", "*/*")), None)] {
+        type MakeRequest = fn(Url) -> Box<dyn downloader::RequestBuilder>;
+
+        let cases: [(MakeRequest, Option<&str>); 3] = [
+            (|url| Remote::get(&client(), url), Some("body")),
+            (
+                |url| Remote::get(&client(), url).header("accept", "*/*"),
+                None,
+            ),
+            (|url| Remote::post(&client(), url, Bytes::new()), None),
+        ];
+        for (make_request, expected) in cases {
             let server = TestServer::bind().await;
-            let mut request = Remote::get(&client(), server.url("/"));
-            if let Some((name, value)) = header {
-                request = request.header(name, value);
-            }
+            let request = make_request(server.url("/"));
             server.serve([
                 "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbo",
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\
@@ -387,6 +388,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(client().error_kind(&err), None);
         assert!(!format!("{err:?}").contains("a\\nb"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn retry_after_of_a_success() {
+        for header in [None, Some(("accept", "*/*"))] {
+            let server = TestServer::bind().await;
+            let mut request = Remote::get(&client(), server.url("/"));
+            if let Some((name, value)) = header {
+                request = request.header(name, value);
+            }
+            server.serve([empty_response(
+                "200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600",
+            )]);
+            let response = request.send().await.unwrap();
+            assert_eq!(response.retry_after(), Some(Duration::from_secs(3600)));
+        }
     }
 
     #[test]

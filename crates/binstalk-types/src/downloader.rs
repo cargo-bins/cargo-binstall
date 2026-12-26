@@ -105,10 +105,14 @@ pub enum ErrorKind {
 impl ErrorKind {
     /// Whether the server that was asked for answered.
     pub fn is_answer(self) -> bool {
-        !matches!(
-            self,
-            Self::Connect | Self::Timeout | Self::MirrorUnauthorized
-        )
+        match self {
+            Self::Connect | Self::Timeout | Self::MirrorUnauthorized => false,
+            Self::NotFound
+            | Self::Unauthorized
+            | Self::Forbidden
+            | Self::RateLimit { .. }
+            | Self::Other => true,
+        }
     }
 }
 
