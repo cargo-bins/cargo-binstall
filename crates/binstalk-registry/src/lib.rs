@@ -8,7 +8,7 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
     errors::{Message, Result},
-    fs::Fs,
+    fs::{Fs, WriteDir},
     message, redact_url,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
@@ -119,7 +119,7 @@ impl Registry {
     ///
     /// Does nothing for a sparse registry.
     #[cfg_attr(not(feature = "git"), allow(unused_variables))]
-    pub fn with_cargo_home(self, cargo_home: impl Into<std::path::PathBuf>) -> Self {
+    pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
         match self {
             #[cfg(feature = "git")]
             Self::Git(registry) => Self::Git(registry.with_cargo_home(cargo_home)),

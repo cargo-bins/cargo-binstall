@@ -14,9 +14,7 @@ use atomic_file_install::{
     atomic_hard_link_file, atomic_hard_link_file_noclobber, atomic_install, atomic_symlink_file,
     atomic_symlink_file_noclobber,
 };
-use binstalk_types::fs::{
-    Cancelled, FileLock, Fs, Lock, NamedTempFile, TempDir, TempPath, WriteDir,
-};
+use binstalk_types::fs::{Cancelled, FileLock, Fs, NamedTempFile, TempDir, TempPath, WriteDir};
 use futures_executor::block_on;
 use normalize_path::NormalizePath;
 use tokio::{runtime::Handle, sync::oneshot};
@@ -73,6 +71,32 @@ impl NativeFs {
         }
     }
 
+    /// To read the file, or if `exclusive` to write it too, which creates it.
+    fn lock(&self, path: &Path, exclusive: bool) -> io::Result<FileLock> {
+        let mut options = File::options();
+        options.read(true);
+        let (try_lock, wait): (fn(_) -> _, fn(_) -> _) = if exclusive {
+            options.write(true).create(true).truncate(false);
+            (FileLock::new_try_exclusive, FileLock::new_exclusive)
+        } else {
+            (FileLock::new_try_shared, FileLock::new_shared)
+        };
+        let locked = self.run(|| match try_lock(options.open(path)?) {
+            Ok(file) => Ok(Some(file)),
+            Err((_, None)) => Ok(None),
+            Err((_, Some(err))) => Err(err),
+        })?;
+        let file = match locked {
+            Some(file) => file,
+            None => {
+                info!("Blocking waiting for file lock on {}", path.display());
+                let path = path.to_owned();
+                self.run_and_wait(move || wait(options.open(&path)?))?
+            }
+        };
+        Ok(file.set_file_path(path))
+    }
+
     /// Create a directory in `dir` whose name starts with `prefix`. It, and all created
     /// in it, is left there when dropped if `keep`.
     pub fn create_temp_dir(
@@ -114,36 +138,8 @@ impl Fs for NativeFs {
         self.run(|| File::open(path))
     }
 
-    fn open_or_create(&self, path: &Path) -> io::Result<File> {
-        let mut options = File::options();
-        options.read(true).write(true).create(true).truncate(false);
-        self.run(|| options.open(path))
-    }
-
-    fn lock(&self, path: &Path, lock: Lock) -> io::Result<FileLock> {
-        let mut options = File::options();
-        options.read(true);
-        let (try_lock, wait): (fn(_) -> _, fn(_) -> _) = match lock {
-            Lock::Shared => (FileLock::new_try_shared, FileLock::new_shared),
-            Lock::Exclusive => {
-                options.write(true).create(true).truncate(false);
-                (FileLock::new_try_exclusive, FileLock::new_exclusive)
-            }
-        };
-        let locked = self.run(|| match try_lock(options.open(path)?) {
-            Ok(file) => Ok(Some(file)),
-            Err((_, None)) => Ok(None),
-            Err((_, Some(err))) => Err(err),
-        })?;
-        let file = match locked {
-            Some(file) => file,
-            None => {
-                info!("Blocking waiting for file lock on {}", path.display());
-                let path = path.to_owned();
-                self.run_and_wait(move || wait(options.open(&path)?))?
-            }
-        };
-        Ok(file.set_file_path(path))
+    fn lock_shared(&self, path: &Path) -> io::Result<FileLock> {
+        self.lock(path, false)
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -164,18 +160,6 @@ impl Fs for NativeFs {
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         self.run(|| fs::canonicalize(path))
-    }
-
-    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        self.run(|| fs::create_dir_all(path))
-    }
-
-    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-        self.run(|| fs::remove_dir_all(path))
-    }
-
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.run(|| fs::rename(from, to))
     }
 
     fn create_temp_git_dir(&self) -> io::Result<Arc<dyn TempDir>> {
@@ -262,7 +246,7 @@ impl WriteDir for NativeWriteDir {
 
     fn lock(&self, path: &Path) -> io::Result<FileLock> {
         self.check(path)?;
-        self.fs.lock(path, Lock::Exclusive)
+        self.fs.lock(path, true)
     }
 
     fn create_temp_file(&self) -> io::Result<NamedTempFile> {
@@ -271,6 +255,15 @@ impl WriteDir for NativeWriteDir {
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.run(path, || fs::remove_file(path))
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.run(path, || fs::remove_dir_all(path))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.check(from)?;
+        self.run(to, || fs::rename(from, to))
     }
 
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
@@ -411,13 +404,13 @@ mod tests {
     fn cancels_waiting_for_a_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
-        let held = NativeFs::default().lock(&path, Lock::Exclusive).unwrap();
+        let held = NativeFs::default().lock(&path, true).unwrap();
 
         let fs = NativeFs::default();
         let (sender, receiver) = mpsc::channel();
         thread::spawn({
             let (fs, path) = (fs.clone(), path.clone());
-            move || sender.send(fs.lock(&path, Lock::Shared))
+            move || sender.send(fs.lock_shared(&path))
         });
         receiver
             .recv_timeout(Duration::from_millis(100))
@@ -433,11 +426,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new");
         let fs = NativeFs::default();
+        let write_dir = fs.write_dir(dir.path());
         fs.0.cancel();
 
         for res in [
-            fs.create_dir_all(&path),
-            fs.lock(&path, Lock::Exclusive).map(drop),
+            write_dir.create_dir_all(&path),
+            write_dir.lock(&path).map(drop),
         ] {
             assert!(is_cancelled(&res.unwrap_err().into()));
         }
@@ -507,13 +501,14 @@ mod tests {
 
         assert!(fs.open_if_exists(&path).unwrap().is_none());
         assert!(fs.lock_if_exists(&path).unwrap().is_none());
-        fs.create_if_not_exist(&path)
+        let write_dir = fs.write_dir(dir.path());
+        write_dir
+            .lock_if_not_exist(&path)
             .unwrap()
             .write_all(b"content")
             .unwrap();
-        // Neither empties it.
-        fs.create_if_not_exist(&path).unwrap();
-        fs.write_dir(dir.path()).lock_if_not_exist(&path).unwrap();
+        // This doesn't empty it.
+        write_dir.lock_if_not_exist(&path).unwrap();
         assert_eq!(fs.read(&path).unwrap(), b"content");
 
         let _locked = fs.lock_if_exists(&path).unwrap().unwrap();

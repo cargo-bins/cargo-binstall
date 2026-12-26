@@ -13,28 +13,16 @@ pub use fs_lock::FileLock;
 #[cfg(feature = "exn")]
 use crate::errors::{Result, ResultExt};
 
-/// How to lock a file, see [`Fs::lock`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lock {
-    /// To read it.
-    Shared,
-    /// To read and write it. It is created if it doesn't exist.
-    Exclusive,
-}
-
-/// The file system. All of its operations block, and fail with [`Cancelled`] once it
-/// is cancelled.
+/// The file system, which can only read. A [`WriteDir`] writes.
 ///
-/// Files are read and written through the [`File`] it opens, which is not checked.
+/// All of its operations block, and fail with [`Cancelled`] once it is cancelled. Files
+/// are read through the [`File`] it opens, which is not checked.
 pub trait Fs: fmt::Debug + Send + Sync {
     /// Open the file to read it.
     fn open(&self, path: &Path) -> io::Result<File>;
 
-    /// Open the file to read and write it. It is created if it doesn't exist.
-    fn open_or_create(&self, path: &Path) -> io::Result<File>;
-
-    /// Open and lock the file, waiting for other processes that hold the lock.
-    fn lock(&self, path: &Path, lock: Lock) -> io::Result<FileLock>;
+    /// Open the file and lock it to read it, waiting for other processes that write it.
+    fn lock_shared(&self, path: &Path) -> io::Result<FileLock>;
 
     /// The content of the file, in a buffer of its size, so that no copy of a secret in
     /// it is left. Only best effort: one of unknown size, such as a pipe, makes it grow.
@@ -48,12 +36,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
     fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata>;
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
-
-    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
-
-    fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
-
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     /// Create a directory to clone a git repository to. Where is up to the file system.
     fn create_temp_git_dir(&self) -> io::Result<Arc<dyn TempDir>>;
@@ -73,12 +55,6 @@ pub trait Fs: fmt::Debug + Send + Sync {
         self.metadata(path).is_ok_and(|metadata| metadata.is_file())
     }
 
-    /// [`Self::open_or_create`], with the path in the error.
-    #[cfg(feature = "exn")]
-    fn create_if_not_exist(&self, path: &Path) -> Result<File> {
-        opened(path, self.open_or_create(path))
-    }
-
     /// The file to read it, or `None` if there is none.
     #[cfg(feature = "exn")]
     fn open_if_exists(&self, path: &Path) -> Result<Option<File>> {
@@ -88,7 +64,7 @@ pub trait Fs: fmt::Debug + Send + Sync {
     /// The file locked for reading, or `None` if there is none.
     #[cfg(feature = "exn")]
     fn lock_if_exists(&self, path: &Path) -> Result<Option<FileLock>> {
-        opened(path, if_exists(self.lock(path, Lock::Shared)))
+        opened(path, if_exists(self.lock_shared(path)))
     }
 }
 
@@ -117,7 +93,8 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
     /// Also creates the parents of the directory itself.
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
 
-    /// Like [`Fs::lock`] with [`Lock::Exclusive`].
+    /// Open the file and lock it to read and write it, waiting for other processes that
+    /// hold the lock. It is created if it doesn't exist.
     fn lock(&self, path: &Path) -> io::Result<FileLock>;
 
     /// Create a file right in the directory, which only the user can read and write. It
@@ -125,6 +102,11 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
     fn create_temp_file(&self) -> io::Result<NamedTempFile>;
 
     fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
+
+    /// Both have to be in the directory.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     /// Install the file `from`, which can be anywhere, as `to`, both the same file if
     /// possible, or else a copy. It fails if `to` exists, unless `overwrite`.
