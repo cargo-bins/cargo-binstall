@@ -392,7 +392,6 @@ dependencies = [
 name = "binstalk-bins"
 version = "0.11.0"
 dependencies = [
- "atomic-file-install",
  "binstalk",
  "binstalk-types",
  "compact_str",
@@ -804,7 +803,6 @@ dependencies = [
 name = "cargo-binstall"
 version = "1.31.0"
 dependencies = [
- "atomic-file-install",
  "binstalk",
  "binstalk-manifests",
  "binstalk-types",

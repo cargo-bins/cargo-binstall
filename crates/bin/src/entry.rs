@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use atomic_file_install::atomic_install;
 use binstalk::{
     TARGET,
     errors::{
@@ -36,7 +35,7 @@ use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::fs::Fs;
+use binstalk_types::fs::{Fs, WriteDir};
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
@@ -131,6 +130,7 @@ pub fn install_crates(
         )
         .or_raise_io()
         .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let install_dir = fs.write_dir(&install_path);
 
     // Launch target detection
     let desired_targets = get_desired_targets(settings.targets);
@@ -452,6 +452,7 @@ pub fn install_crates(
             resolution_fetches,
             manifests_root.as_deref(),
             &binstall_opts,
+            &install_dir,
             continue_on_failure,
             &mut errors,
         ) {
@@ -623,6 +624,7 @@ fn do_install_fetches(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
     manifests_root: Option<&Path>,
     binstall_opts: &Options,
+    install_dir: &dyn WriteDir,
     continue_on_failure: bool,
     errors: &mut Vec<Exn>,
 ) -> Result<()> {
@@ -630,7 +632,7 @@ fn do_install_fetches(
         return Ok(());
     }
 
-    let Some(install_root) = InstallRoot::new(binstall_opts) else {
+    let Some(install_root) = InstallRoot::new(binstall_opts, install_dir) else {
         info!("Dry-run: Not proceeding to install fetched binaries");
         return Ok(());
     };
@@ -700,7 +702,9 @@ pub fn self_install(mut args: Args) -> Result<()> {
     let dest = install_path.join(bin_file_name);
 
     let current_exe = env::current_exe().or_raise_io()?;
-    atomic_install(&current_exe, &dest).or_raise_io()?;
+    fs.write_dir(install_path)
+        .move_file(&current_exe, &dest)
+        .or_raise_io()?;
 
     if let Some(manifests) = manifests {
         manifests.update(vec![CrateInfo {

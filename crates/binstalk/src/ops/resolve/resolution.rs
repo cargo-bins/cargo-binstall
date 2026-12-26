@@ -1,10 +1,8 @@
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
-
 use std::{
     borrow::Cow,
     env,
     ffi::OsStr,
-    fmt, fs, io, iter,
+    fmt, io, iter,
     mem::DropGuard,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,7 +10,7 @@ use std::{
 };
 
 use binstalk_bins::BinFile;
-use binstalk_types::redact_url;
+use binstalk_types::{fs::Fs, redact_url};
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
@@ -78,28 +76,26 @@ impl ResolutionFetch {
     /// `root` is made from the [`Options`] it was resolved with.
     pub fn install(self, root: InstallRoot<'_>) -> Result<CrateInfo> {
         let crate_name = self.name.clone();
-        self.install_inner(root.0)
+        self.install_inner(root)
             .map_err(|err| crate_context(err, crate_name))
     }
 
-    fn install_inner(self, opts: &Options) -> Result<CrateInfo> {
-        type InstallFp = fn(&bins::BinFile) -> Result<()>;
-
-        let (install_bin, install_link): (InstallFp, InstallFp) = match (opts.no_track, opts.force)
-        {
-            (true, true) | (false, _) => (bins::BinFile::install_bin, bins::BinFile::install_link),
-            (true, false) => (
-                bins::BinFile::install_bin_noclobber,
-                bins::BinFile::install_link_noclobber,
-            ),
-        };
+    fn install_inner(
+        self,
+        InstallRoot { opts, install_dir }: InstallRoot<'_>,
+    ) -> Result<CrateInfo> {
+        // Not cancelled halfway through a crate: some of its bins would be new and some
+        // old, which no record has.
+        let fs = &*opts.fs.uncancellable().or_raise_io()?;
+        let install_dir = &*install_dir.uncancellable().or_raise_io()?;
+        let overwrite = opts.force || !opts.no_track;
 
         // No record would have these if a later one fails, so they are removed
         // then. A bin that replaces a file is kept: the file is likely of an
         // older version, whose record has it, and may be a link to the bin.
         let mut new_files = DropGuard::new(Vec::new(), |files: Vec<&BinFile>| {
             for path in files.into_iter().flat_map(installed_paths) {
-                match fs::remove_file(path) {
+                match install_dir.remove_file(path) {
                     Ok(()) => debug!("Removed '{}'", path.display()),
                     // An alias that was not made yet.
                     Err(err) if err.kind() == io::ErrorKind::NotFound => (),
@@ -111,8 +107,9 @@ impl ResolutionFetch {
         info!("Installing binaries...");
         // Bins that are links to another in the package are installed with it.
         for file in &self.bin_files {
-            let is_new = installed_paths(file).all(is_not_found);
-            install_bin(file).or_raise_err(Exit::BinFile)?;
+            let is_new = installed_paths(file).all(|path| is_not_found(fs, path));
+            file.install_bin(install_dir, overwrite)
+                .or_raise_err(Exit::BinFile)?;
             // Only once installed: with `--no-track` nothing is locked, so
             // what made this fail may be another process installing it.
             if is_new {
@@ -123,7 +120,8 @@ impl ResolutionFetch {
         // Generate symlinks: `link` is only set without `--no-symlinks`, but
         // the aliases are always created.
         for file in &self.bin_files {
-            install_link(file).or_raise_err(Exit::BinFile)?;
+            file.install_link(install_dir, overwrite)
+                .or_raise_err(Exit::BinFile)?;
         }
         DropGuard::dismiss(new_files);
 
@@ -207,8 +205,13 @@ impl ResolutionFetch {
         };
         let pathext = opts.pathext_env.as_deref().unwrap_or(DEFAULT_PATHEXT);
         for file in bin_files() {
-            let Some(other) = shadowing_file(path, pathext, &opts.install_path, &file.base_name)
-            else {
+            let Some(other) = shadowing_file(
+                &*opts.fs,
+                path,
+                pathext,
+                &opts.install_path,
+                &file.base_name,
+            ) else {
                 continue;
             };
             warn!(
@@ -230,34 +233,35 @@ const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 ///
 /// If `install_path` is not in `path` at all, any such executable runs instead.
 fn shadowing_file(
+    fs: &dyn Fs,
     path: &OsStr,
     pathext: &str,
     install_path: &Path,
     file_name: &str,
 ) -> Option<PathBuf> {
     // A closure can't tie the returned `Cow` to its argument's lifetime.
-    fn canonicalize(dir: &Path) -> Cow<'_, Path> {
-        fs::canonicalize(dir).map(Cow::Owned).unwrap_or(dir.into())
+    fn canonicalize<'a>(fs: &dyn Fs, dir: &'a Path) -> Cow<'a, Path> {
+        fs.canonicalize(dir).map(Cow::Owned).unwrap_or(dir.into())
     }
 
-    let canonical_install_path = canonicalize(install_path);
+    let canonical_install_path = canonicalize(fs, install_path);
 
     env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
         // Compare as is first, to skip `canonicalize` in the common case.
-        .take_while(|dir| dir != install_path && canonicalize(dir) != canonical_install_path)
-        .find_map(|dir| find_executable(dir, file_name, pathext))
+        .take_while(|dir| dir != install_path && canonicalize(fs, dir) != canonical_install_path)
+        .find_map(|dir| find_executable(fs, dir, file_name, pathext))
 }
 
 /// The file in `dir` that running `file_name` from `PATH` would pick, if any.
 ///
 /// Each candidate is tried in the `dir` buffer itself, so it needs no other.
-fn find_executable(dir: PathBuf, file_name: &str, pathext: &str) -> Option<PathBuf> {
+fn find_executable(fs: &dyn Fs, dir: PathBuf, file_name: &str, pathext: &str) -> Option<PathBuf> {
     let mut path = dir;
     path.push(file_name);
 
     if !cfg!(windows) {
-        return is_executable(&path).then_some(path);
+        return is_executable(fs, &path).then_some(path);
     }
 
     // On Windows only a file with an extension listed in `PATHEXT` runs from
@@ -279,7 +283,7 @@ fn find_executable(dir: PathBuf, file_name: &str, pathext: &str) -> Option<PathB
 
     for ext in exts() {
         path.set_extension(ext);
-        if is_executable(&path) {
+        if is_executable(fs, &path) {
             return Some(path);
         }
     }
@@ -289,8 +293,8 @@ fn find_executable(dir: PathBuf, file_name: &str, pathext: &str) -> Option<PathB
 
 /// `path` is a file (following symlinks) that can be run: on unix one with an
 /// execute bit set, on Windows any file, since it is picked by its extension.
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
+fn is_executable(fs: &dyn Fs, path: &Path) -> bool {
+    let Ok(metadata) = fs.metadata(path) else {
         return false;
     };
 
@@ -309,8 +313,9 @@ fn installed_paths(file: &BinFile) -> impl Iterator<Item = &Path> {
         .map(PathBuf::as_path)
 }
 
-fn is_not_found(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+fn is_not_found(fs: &dyn Fs, path: &Path) -> bool {
+    fs.symlink_metadata(path)
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 impl ResolutionSource {
@@ -713,6 +718,10 @@ mod tests {
 
 #[cfg(test)]
 mod shadowing_tests {
+    use std::fs;
+
+    use crate::fs::NativeFs;
+
     use super::*;
 
     #[test]
@@ -736,30 +745,39 @@ mod shadowing_tests {
 
         // Nothing earlier in PATH has it, and later ones don't matter.
         let p = path(&[&early, &install, &late]);
-        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
+        assert_eq!(
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
+            None
+        );
 
         // An earlier dir has it.
         write_exe(early.join("fnm"));
         assert_eq!(
-            shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"),
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
             Some(early.join("fnm"))
         );
 
         // The install path comes first.
         let p = path(&[&install, &early]);
-        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
+        assert_eq!(
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
+            None
+        );
 
         // The install path is not in PATH, so any match runs instead.
         let p = path(&[&late]);
         assert_eq!(
-            shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"),
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
             Some(late.join("fnm"))
         );
 
         // A dir with that name is not a file that runs.
         fs::create_dir(early.join("dir")).unwrap();
         let p = path(&[&early, &install]);
-        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "dir"), None);
+        assert_eq!(
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "dir"),
+            None
+        );
     }
 
     /// A file without an execute bit can't run, so it doesn't shadow anything.
@@ -780,7 +798,10 @@ mod shadowing_tests {
         .unwrap();
 
         let p = env::join_paths([&early, &install]).unwrap();
-        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
+        assert_eq!(
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
+            None
+        );
     }
 
     #[cfg(windows)]
@@ -795,7 +816,14 @@ mod shadowing_tests {
         fs::write(early.join("fnm.cmd"), b"").unwrap();
 
         let p = env::join_paths([&early, &install]).unwrap();
-        let found = shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm.exe").unwrap();
+        let found = shadowing_file(
+            &NativeFs::default(),
+            &p,
+            DEFAULT_PATHEXT,
+            &install,
+            "fnm.exe",
+        )
+        .unwrap();
         assert!(
             found.file_name().unwrap().eq_ignore_ascii_case("fnm.cmd"),
             "{found:?}"
@@ -803,6 +831,9 @@ mod shadowing_tests {
 
         // A file without an extension listed in `PATHEXT` doesn't run.
         fs::write(early.join("fnm"), b"").unwrap();
-        assert_eq!(shadowing_file(&p, DEFAULT_PATHEXT, &install, "fnm"), None);
+        assert_eq!(
+            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
+            None
+        );
     }
 }
