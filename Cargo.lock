@@ -519,7 +519,6 @@ dependencies = [
  "binstalk-types",
  "compact_str",
  "detect-targets",
- "fs-lock",
  "home",
  "normalize-path",
  "semver",

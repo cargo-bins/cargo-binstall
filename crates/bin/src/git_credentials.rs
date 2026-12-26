@@ -1,15 +1,18 @@
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
-use std::{env, ffi::OsString, fs, path::PathBuf};
-
+use binstalk_types::fs::Fs;
 use percent_encoding::percent_decode_str;
 use zeroize::Zeroizing;
 
-pub fn try_from_home() -> Option<Zeroizing<Box<str>>> {
+pub fn try_from_home(fs: &dyn Fs) -> Option<Zeroizing<Box<str>>> {
     credential_files(env::home_dir(), env::var_os("XDG_CONFIG_HOME"))
         .into_iter()
         .flatten()
-        .find_map(from_file)
+        .find_map(|path| from_file(fs, &path))
 }
 
 /// The files `git credential-store` reads by default, in the same order.
@@ -27,8 +30,10 @@ fn credential_files(
     ]
 }
 
-fn from_file(path: PathBuf) -> Option<Zeroizing<Box<str>>> {
-    Zeroizing::new(fs::read_to_string(path).ok()?)
+fn from_file(fs: &dyn Fs, path: &Path) -> Option<Zeroizing<Box<str>>> {
+    let credentials = Zeroizing::new(fs.read(path).ok()?);
+    str::from_utf8(&credentials)
+        .ok()?
         .lines()
         .find_map(from_line)
 }

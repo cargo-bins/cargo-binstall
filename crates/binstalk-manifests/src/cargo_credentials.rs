@@ -2,15 +2,13 @@
 //!
 //! Cargo stores plaintext registry tokens in `$CARGO_HOME/credentials.toml`
 //! or the legacy `$CARGO_HOME/credentials` path.
-#![expect(clippy::disallowed_methods, reason = "not moved to `Fs` yet")]
 
-use std::{fs::File, io, path::Path};
+use std::{io, path::Path};
 
-use binstalk_types::SecretString;
-use binstalk_types::errors::Result;
+use binstalk_types::{SecretString, errors::Result, fs::Fs};
 use compact_str::CompactString;
-use fs_lock::FileLock;
 use serde::{Deserialize, Deserializer};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RegistryCredential {
@@ -25,39 +23,16 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    pub fn load_from_reader<R: io::Read>(reader: R) -> Result<Self> {
-        let mut reader = reader;
-        let mut contents = Vec::new();
-        reader.read_to_end(&mut contents)?;
-        let credentials: Credentials = toml::from_slice(&contents)?;
-        Ok(credentials)
-    }
-
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
-        match File::open(path.as_ref()) {
-            Ok(file) => {
-                let file = FileLock::new_shared(file)?.set_file_path(path.as_ref());
-                Self::load_from_reader(file)
+    /// Empty if there is no credentials file.
+    pub fn load_from_home(fs: &dyn Fs, cargo_home: impl AsRef<Path>) -> Result<Self> {
+        for name in ["credentials.toml", "credentials"] {
+            match fs.read(&cargo_home.as_ref().join(name)) {
+                Ok(contents) => return Ok(toml::from_slice(&Zeroizing::new(contents))?),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.into()),
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(err) => Err(err.into()),
         }
-    }
-
-    pub fn load_from_home(cargo_home: impl AsRef<Path>) -> Result<Self> {
-        let cargo_home = cargo_home.as_ref();
-        let toml_path = cargo_home.join("credentials.toml");
-
-        match File::open(&toml_path) {
-            Ok(file) => {
-                let file = FileLock::new_shared(file)?.set_file_path(toml_path.as_path());
-                Self::load_from_reader(file)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                Self::load_from_path(cargo_home.join("credentials"))
-            }
-            Err(err) => Err(err.into()),
-        }
+        Ok(Self::default())
     }
 
     pub fn get_registry_token(&self, name: &str) -> Option<&SecretString> {
@@ -75,7 +50,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Cursor};
+    use binstalk::fs::NativeFs;
+    use std::fs;
 
     use tempfile::TempDir;
 
@@ -91,7 +67,7 @@ token = "crates-io-token"
 token = "private-token"
         "#;
 
-        let credentials = Credentials::load_from_reader(Cursor::new(CREDENTIALS)).unwrap();
+        let credentials = toml::from_str::<Credentials>(CREDENTIALS).unwrap();
 
         assert_eq!(
             credentials
@@ -117,7 +93,7 @@ token = "private-token"
         )
         .unwrap();
 
-        let credentials = Credentials::load_from_home(home).unwrap();
+        let credentials = Credentials::load_from_home(&NativeFs::default(), home).unwrap();
 
         assert_eq!(
             credentials
