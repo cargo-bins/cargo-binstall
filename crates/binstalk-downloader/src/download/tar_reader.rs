@@ -27,8 +27,7 @@ use tar_framing::{
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::{
-    CompressionFmt, TarBasedFmt,
-    archive::{ArchiveEntry, ArchiveVisitor, EntryKind, path_from_bytes},
+    ArchiveEntry, ArchiveVisitor, CompressionFmt, EntryKind, TarBasedFmt, archive::path_from_bytes,
     decompress,
 };
 

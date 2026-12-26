@@ -179,6 +179,12 @@ impl ExtractedFiles {
 }
 
 impl PackageFiles for ExtractedFiles {
+    fn sole_root_dir(&self) -> Option<&OsStr> {
+        let mut names = self.get_dir(Path::new("."))?;
+        let name = names.next()?;
+        (names.next().is_none() && self.has_dir(Path::new(name))).then_some(name)
+    }
+
     fn has_dir(&self, path: &Path) -> bool {
         matches!(
             self.get_entry(path, true),
@@ -420,6 +426,14 @@ mod tests {
         add(&mut files, "d", ExtractedFilesEntry::Dir).unwrap();
         assert!(files.has_file(Path::new("d/f")));
         assert_eq!(files.get_dir(Path::new(".")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sole_root_dir_is_a_dir() {
+        let one = files(&[("d/f", None)]);
+        assert_eq!(one.sole_root_dir(), Some(OsStr::new("d")));
+        assert_eq!(files(&[("d/f", None), ("e/f", None)]).sole_root_dir(), None);
+        assert_eq!(files(&[("foo", None)]).sole_root_dir(), None);
     }
 
     #[test]

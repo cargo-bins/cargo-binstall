@@ -7,7 +7,7 @@ use std::{
 };
 
 use binstalk_types::{
-    errors::{Exn, FrameExt, Result, ResultExt},
+    errors::{Exn, FrameExt, Result},
     message, redact_url,
 };
 use bytes::Bytes;
@@ -21,8 +21,8 @@ use thiserror::Error as ThisError;
 use tokio::time::sleep;
 use tracing::{debug, info, instrument};
 
+pub use binstalk_types::downloader::{MAX_RETRY_DURATION, Url, parse_url};
 pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
-pub use url::Url;
 
 pub use crate::download::UnpackLimit;
 
@@ -54,6 +54,8 @@ mod proxy;
 mod request_builder;
 pub use request_builder::{Body, GetResponse, RequestBuilder, Response, sensitive_header_value};
 
+mod traits;
+
 mod tls_version;
 pub use tls_version::TLSVersion;
 
@@ -70,9 +72,6 @@ use windows_resolver::WindowsResolver;
 #[cfg(feature = "json")]
 pub use request_builder::JsonError;
 
-/// Longest rate limit [`Client`] waits for before it retries a request. The
-/// response to a longer one is returned right away.
-pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a request waits before its third and further retries. Not longer:
@@ -80,13 +79,6 @@ const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 const BACKOFF: Duration = Duration::from_secs(1);
 #[allow(dead_code)]
 const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
-
-/// Parse `url`, with `url` in the error message on failure, without any
-/// credentials, query or fragment, see [`redact_url`].
-#[track_caller]
-pub fn parse_url(url: &str) -> Result<Url> {
-    Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
-}
 
 /// Inspect the [`HttpError`] in an error tree.
 pub trait HttpErrorExt: FrameExt {
@@ -105,11 +97,26 @@ pub(crate) trait ReqwestErrorExt {
     /// mirrored url when a mirror is used, and `None` for an error reading
     /// the body.
     fn raise_http(self, method: &Method, url: &Url) -> Exn;
+
+    /// Without the secrets in its url.
+    fn into_redacted(self) -> Exn;
 }
 
 impl ReqwestErrorExt for ReqwestError {
     #[track_caller]
-    fn raise_http(mut self, method: &Method, url: &Url) -> Exn {
+    fn raise_http(self, method: &Method, url: &Url) -> Exn {
+        self.into_redacted()
+            .raise(HttpError {
+                method: method.clone(),
+                url: url.clone(),
+                status: None,
+                retry_after: None,
+            })
+            .into()
+    }
+
+    #[track_caller]
+    fn into_redacted(mut self) -> Exn {
         // Kept for the host of a mirror, but a redirect, which the server
         // chooses, can have secrets in its url.
         if let Some(url) = self.url_mut() {
@@ -118,7 +125,6 @@ impl ReqwestErrorExt for ReqwestError {
             url.set_query(None);
             url.set_fragment(None);
         }
-        let status = self.status();
         // The source of a refused redirect to plain http has the url again,
         // which can't be changed there, so only its cause is kept.
         let refused = self
@@ -126,16 +132,10 @@ impl ReqwestErrorExt for ReqwestError {
             .and_then(|source| source.downcast_ref::<Self>())
             .filter(|source| source.url().is_some())
             .and_then(StdError::source);
-        let err: Exn = match refused {
+        match refused {
             Some(cause) => Exn::new(message!("{self}: {cause}")).into(),
             None => Exn::new(self).into(),
-        };
-        err.raise(HttpError {
-            method: method.clone(),
-            url: url.clone(),
-            status,
-        })
-        .into()
+        }
     }
 }
 
@@ -150,6 +150,8 @@ pub struct HttpError {
     method: reqwest::Method,
     url: url::Url,
     status: Option<StatusCode>,
+    /// How long to wait before the next request, if `status` is from a rate limit.
+    retry_after: Option<Duration>,
 }
 
 impl HttpError {
@@ -175,21 +177,22 @@ impl HttpError {
         url: &Url,
         response: &reqwest::Response,
     ) -> Result<()> {
-        if let Err(err) = response.error_for_status_ref() {
-            return Err(err.raise_http(method, url));
-        }
         let status = response.status();
         if status.is_success() {
-            Ok(())
-        } else {
-            Err(Exn::new(message!("HTTP status error ({status})"))
-                .raise(HttpError {
-                    method: method.clone(),
-                    url: url.clone(),
-                    status: Some(status),
-                })
-                .into())
+            return Ok(());
         }
+        let err: Exn = match response.error_for_status_ref() {
+            Err(err) => err.into_redacted(),
+            Ok(_) => Exn::new(message!("HTTP status error ({status})")).into(),
+        };
+        Err(err
+            .raise(HttpError {
+                method: method.clone(),
+                url: url.clone(),
+                status: Some(status),
+                retry_after: rate_limit_retry_after(response.headers()),
+            })
+            .into())
     }
 }
 

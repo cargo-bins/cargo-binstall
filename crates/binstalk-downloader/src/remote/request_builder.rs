@@ -1,23 +1,27 @@
 use std::{
     fmt, mem,
     ops::{Deref, DerefMut},
+    time::{Duration, SystemTime},
 };
 
 #[cfg(feature = "json")]
 use binstalk_types::errors::ResultExt;
 use binstalk_types::{
     SecretString,
+    downloader::{self, BoxFuture},
     errors::{Exn, Result},
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryFutureExt};
+use httpdate::parse_http_date;
 use reqwest::{
     Method,
     header::{HeaderValue, InvalidHeaderValue},
 };
 use zeroize::Zeroizing;
 
-use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
+use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header, rate_limit_retry_after};
+use crate::download::resumable::Resumable;
 
 pub use reqwest::Body;
 
@@ -154,6 +158,20 @@ impl Response {
             .map(move |res| res.map_err(|err| err.raise_http(&method, &url)))
     }
 
+    /// As the response of a [`Remote`](binstalk_types::downloader::Remote).
+    ///
+    /// Its body is continued with `Range` requests if it breaks partway, if
+    /// `repeat` has the client and url of the plain `GET` it is the response to.
+    pub(crate) fn into_remote(
+        self,
+        repeat: Option<(Client, Url)>,
+    ) -> Box<dyn downloader::Response> {
+        match repeat {
+            Some((client, url)) => Box::new(Resumable::new(client, url, self)),
+            None => Box::new(self),
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
         self.inner.status()
     }
@@ -201,6 +219,21 @@ impl Response {
             serde_json::from_slice(&bytes?)
                 .or_raise_simple_msg("Failed to parse http response body as Json")
         })
+    }
+}
+
+impl downloader::Response for Response {
+    fn last_modified(&self) -> Option<SystemTime> {
+        let value = self.headers().get(header::LAST_MODIFIED)?;
+        parse_http_date(value.to_str().ok()?).ok()
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        rate_limit_retry_after(self.headers())
+    }
+
+    fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+        Box::pin(self.chunk())
     }
 }
 

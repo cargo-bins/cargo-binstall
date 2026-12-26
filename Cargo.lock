@@ -567,11 +567,14 @@ dependencies = [
 name = "binstalk-types"
 version = "0.14.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "cargo-platform",
  "castaway",
  "compact_str",
  "exn",
  "fs-lock",
+ "futures-core",
  "indexmap",
  "maybe-owned",
  "semver",

@@ -234,7 +234,7 @@ fn basic_auth(url: &Url) -> Option<HeaderValue> {
     ))
 }
 
-fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
+pub(super) fn basic_auth_header(user: &[u8], password: Option<&[u8]>) -> HeaderValue {
     let mut credentials = Zeroizing::new(Vec::with_capacity(
         user.len() + 1 + password.map_or(0, <[u8]>::len),
     ));

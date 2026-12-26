@@ -1,20 +1,21 @@
-use std::{
-    fmt,
-    pin::{Pin, pin},
-    time::SystemTime,
-};
+use std::{fmt, pin::Pin};
 
 use async_compression::tokio::bufread;
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
 use binstalk_types::errors::{FrameExt, Result, bail};
-use binstalk_types::message;
-use bytes::{Bytes, BytesMut};
-use futures_util::{Stream, StreamExt, TryFutureExt, future::Either, stream::FusedStream};
+use binstalk_types::{downloader, message};
+use bytes::Bytes;
+use futures_util::{
+    Stream, StreamExt, TryFutureExt,
+    future::Either,
+    stream::{FusedStream, try_unfold},
+};
 use thiserror::Error as ThisError;
 use tokio::io::AsyncRead;
 use tracing::{Instrument, error, info_span};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
+pub use binstalk_types::downloader::{ArchiveEntry, ArchiveVisitor, DataVerifier, EntryKind};
 
 use crate::remote::{Client, GetResponse, Response, Url};
 use crate::utils::stream_reader;
@@ -23,8 +24,7 @@ use crate::utils::stream_reader;
 type DynStream<'a> = dyn Stream<Item = Result<Bytes>> + Send + Unpin + 'a;
 
 mod archive;
-use archive::visit;
-pub use archive::{ArchiveEntry, ArchiveVisitor, EntryKind};
+use archive::{extract_archive, visit};
 
 mod bin;
 use bin::extract_bin;
@@ -37,13 +37,12 @@ pub use extracted_files::ExtractedFiles;
 mod zip_reader;
 
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
 
-mod resumable;
-use resumable::resumable_stream;
+pub(crate) mod resumable;
 
 mod unpack_limit;
 use unpack_limit::UnpackBudget;
@@ -70,27 +69,6 @@ pub struct TooManyFiles {
     pub limit: u32,
 }
 
-/// Sees the data of a [`Download`] as it arrives, e.g. to hash it.
-///
-/// It only takes the data in: its owner checks the result once the download
-/// is done, and reports why the data is invalid, if it is.
-pub trait DataVerifier: Send {
-    /// When the data was last modified, e.g. uploaded, as its server says in
-    /// the `Last-Modified` header of its response. Called before
-    /// [`DataVerifier::update`], and not at all if the response doesn't say.
-    fn last_modified(&mut self, _time: SystemTime) {}
-
-    /// Digest input data.
-    ///
-    /// This method can be called repeatedly for use with streaming messages,
-    /// it will be called in the order of the message received.
-    fn update(&mut self, data: &Bytes);
-}
-
-impl DataVerifier for () {
-    fn update(&mut self, _: &Bytes) {}
-}
-
 #[derive(Debug)]
 enum DownloadContent {
     ToIssue {
@@ -100,41 +78,20 @@ enum DownloadContent {
     /// Continued like the response [`DownloadContent::ToIssue`] gets.
     Got(GetResponse),
     Response(Response),
+    /// Of any [`Remote`](downloader::Remote), which continues it if it can.
+    Remote(Box<dyn downloader::Response>),
 }
 
-/// A response body, see [`DownloadContent::into_byte_stream`].
-type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + Sync>>;
-
 impl DownloadContent {
-    /// The body to read, continuing it with `Range` requests if it breaks
-    /// partway.
+    /// The response to read, whose body is continued with `Range` requests if
+    /// it breaks partway.
     ///
     /// Only a download of a plain `GET` can be continued: a caller-supplied
     /// [`Response`] came from a request that isn't ours to repeat, since its
     /// headers and its authorisation are not recorded here, so its body is read
     /// as-is.
-    ///
-    /// Also returns the response's `Last-Modified` time, if any.
-    fn into_byte_stream(
-        self,
-        resume: bool,
-    ) -> impl Future<Output = Result<(Option<SystemTime>, ByteStream)>> {
-        self.into_response().map_ok(move |response| {
-            let last_modified = last_modified(&response.1);
-            let stream: ByteStream = match response {
-                (Some((client, url)), response) if resume => {
-                    Box::pin(resumable_stream(client, url, response))
-                }
-                (_, response) => Box::pin(response.bytes_stream()),
-            };
-            (last_modified, stream)
-        })
-    }
-
-    /// The response to read the body of, with what to continue it with if it
-    /// is the response to a plain `GET`.
-    async fn into_response(self) -> Result<(Option<(Client, Url)>, Response)> {
-        Ok(match self {
+    async fn into_response(self, resume: bool) -> Result<Box<dyn downloader::Response>> {
+        let (repeat, response) = match self {
             DownloadContent::ToIssue { client, url } => {
                 let response = client.get(url.clone()).send(true).await?;
                 (Some((client, url)), response)
@@ -145,58 +102,10 @@ impl DownloadContent {
                 response,
             }) => (Some((client, url)), response),
             DownloadContent::Response(response) => (None, response),
-        })
+            DownloadContent::Remote(response) => return Ok(response),
+        };
+        Ok(response.into_remote(repeat.filter(|_| resume)))
     }
-
-    /// The whole body in memory, continuing it with `Range` requests if it
-    /// breaks partway, as [`Self::into_byte_stream`] does, with its
-    /// `Last-Modified` time.
-    async fn into_bytes(self, resume: bool) -> Result<(Option<SystemTime>, Bytes)> {
-        let response = self.into_response().await?;
-        let last_modified = last_modified(&response.1);
-        let bytes = match response {
-            (Some((client, url)), response) if resume => {
-                collect_bytes(pin!(resumable_stream(client, url, response))).await
-            }
-            (_, response) => response.bytes().await,
-        }?;
-        Ok((last_modified, bytes))
-    }
-}
-
-/// The time in the `Last-Modified` header of `response`, if it has a valid
-/// one.
-fn last_modified(response: &Response) -> Option<SystemTime> {
-    let value = response.headers().get(reqwest::header::LAST_MODIFIED)?;
-    httpdate::parse_http_date(value.to_str().ok()?).ok()
-}
-
-/// Join a body's chunks into one buffer, copying each byte at most once.
-///
-/// A body that arrived in a single chunk is returned as-is, and one that arrived
-/// in several is copied once into a buffer allocated to fit all of them, rather
-/// than into one that grows (and reallocates) as each chunk comes in.
-///
-/// `stream` is pinned by the caller, where it is created, since it is large:
-/// taken by value it would have to be moved here to be pinned.
-async fn collect_bytes(mut stream: Pin<&mut impl Stream<Item = Result<Bytes>>>) -> Result<Bytes> {
-    let Some(first) = stream.next().await.transpose()? else {
-        return Ok(Bytes::new());
-    };
-    let Some(second) = stream.next().await.transpose()? else {
-        return Ok(first);
-    };
-
-    let mut chunks = vec![first, second];
-    while let Some(chunk) = stream.next().await.transpose()? {
-        chunks.push(chunk);
-    }
-
-    let mut bytes = BytesMut::with_capacity(chunks.iter().map(Bytes::len).sum());
-    for chunk in chunks {
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes.freeze())
 }
 
 pub struct Download<'a> {
@@ -245,6 +154,19 @@ impl From<GetResponse> for Download<'static> {
 }
 
 impl<'a> Download<'a> {
+    /// Download the body of the response of any
+    /// [`Remote`](binstalk_types::downloader::Remote).
+    pub fn from_remote(
+        response: Box<dyn downloader::Response>,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
+    ) -> Self {
+        Self {
+            content: DownloadContent::Remote(response),
+            data_verifier,
+            resume: true,
+        }
+    }
+
     pub fn new_with_data_verifier(
         client: Client,
         url: Url,
@@ -288,6 +210,8 @@ impl<'a> Download<'a> {
     ///
     /// A download from [`Download::from_response`] is never continued
     /// regardless, since the request behind it isn't ours to repeat.
+    /// One from [`Download::from_remote`] still is, if its body is one
+    /// that continues itself.
     pub fn without_resume(self) -> Self {
         Self {
             resume: false,
@@ -301,12 +225,14 @@ impl<'a> Download<'a> {
     {
         let mut data_verifier = self.data_verifier;
         self.content
-            .into_byte_stream(self.resume)
-            .map_ok(move |(last_modified, stream)| {
-                if let (Some(data_verifier), Some(time)) = (&mut data_verifier, last_modified) {
+            .into_response(self.resume)
+            .map_ok(move |response| {
+                if let (Some(data_verifier), Some(time)) =
+                    (&mut data_verifier, response.last_modified())
+                {
                     data_verifier.last_modified(time);
                 }
-                stream
+                body(response)
                     .map(move |res| {
                         let bytes = res?;
 
@@ -321,6 +247,15 @@ impl<'a> Download<'a> {
                     .fuse()
             })
     }
+}
+
+/// The body of `response`, which ends after its first error.
+fn body(
+    response: Box<dyn downloader::Response>,
+) -> impl Stream<Item = Result<Bytes>> + Send + Unpin {
+    Box::pin(try_unfold(response, async |mut response| {
+        Ok(response.chunk().await?.map(|chunk| (chunk, response)))
+    }))
 }
 
 /// Make sure `stream` is an alias instead of taking the value to avoid
@@ -348,7 +283,9 @@ fn extract<'a>(
     match fmt.decompose() {
         PkgFmtDecomposed::Bin => Either::Left(extract_bin(stream, fs, None)),
         PkgFmtDecomposed::CompressedBin(fmt) => Either::Left(extract_bin(stream, fs, Some(fmt))),
-        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => Either::Right(visit(stream, fmt, fs)),
+        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => {
+            Either::Right(extract_archive(stream, fmt, fs))
+        }
     }
 }
 
@@ -442,19 +379,19 @@ impl Download<'_> {
     }
 
     pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
-        let data_verifier = self.data_verifier;
-        self.content
-            .into_bytes(self.resume)
-            .map_ok(|(last_modified, bytes)| {
-                if let Some(verifier) = data_verifier {
-                    if let Some(time) = last_modified {
-                        verifier.last_modified(time);
-                    }
-                    verifier.update(&bytes);
+        async move {
+            let response = self.content.into_response(self.resume).await?;
+            let last_modified = response.last_modified();
+            let bytes = response.bytes().await?;
+            if let Some(verifier) = self.data_verifier {
+                if let Some(time) = last_modified {
+                    verifier.last_modified(time);
                 }
-                bytes
-            })
-            .instrument(info_span!("into_bytes"))
+                verifier.update(&bytes);
+            }
+            Ok(bytes)
+        }
+        .instrument(info_span!("into_bytes"))
     }
 }
 

@@ -1,6 +1,6 @@
 //! The files of an extracted package, as its bins are looked up in it.
 
-use std::{path::Path, sync::Arc};
+use std::{ffi::OsStr, fmt, path::Path, sync::Arc};
 
 use crate::fs::NamedTempFile;
 
@@ -26,7 +26,10 @@ pub struct PackageFile {
 }
 
 /// The files of an extracted package, by their paths in it.
-pub trait PackageFiles {
+pub trait PackageFiles: fmt::Debug + Send + Sync {
+    /// The dir that all files are in, if it is the only thing at the root.
+    fn sole_root_dir(&self) -> Option<&OsStr>;
+
     /// Whether `path` is a dir, following symlinks.
     fn has_dir(&self, path: &Path) -> bool;
 
