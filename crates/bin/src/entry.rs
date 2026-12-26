@@ -384,7 +384,7 @@ pub fn install_crates(
         path_env: env::var_os("PATH"),
         pathext_env: env::var("PATHEXT").ok(),
 
-        client: (*client).clone(),
+        client,
         gh_api_client,
         jobserver_client: jobserver_client.with_jobs(jobs),
         registry: resolved_registry,

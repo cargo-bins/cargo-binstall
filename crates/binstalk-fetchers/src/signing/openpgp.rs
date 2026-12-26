@@ -19,7 +19,7 @@ use std::{
 };
 
 use aws_lc_rs::signature::{self as aws, UnparsedPublicKey};
-use binstalk_downloader::download::DataVerifier;
+use binstalk_types::downloader::DataVerifier;
 use bytes::Bytes;
 use httpdate::HttpDate;
 use itertools::Itertools;

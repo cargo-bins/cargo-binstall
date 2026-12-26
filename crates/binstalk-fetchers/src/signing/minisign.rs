@@ -1,14 +1,12 @@
 //! [Minisign](https://jedisct1.github.io/minisign/) signatures, made with
 //! `minisign` or `rsign2`.
 
-use binstalk_downloader::download::DataVerifier;
-use binstalk_types::cargo_toml_binstall::PkgSigning;
+use binstalk_types::{cargo_toml_binstall::PkgSigning, downloader::DataVerifier, errors::Result};
 use bytes::Bytes;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use tracing::trace;
 
 use super::Verified;
-use binstalk_types::errors::Result;
 
 pub struct MinisignVerifier {
     pubkey: PublicKey,

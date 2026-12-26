@@ -1,18 +1,15 @@
 #![allow(unused)]
 
-use std::{fmt, future::Future, sync::Once};
+use std::{fmt, sync::Once};
 
-pub(super) use binstalk_downloader::{
-    download::{Download, ExtractDir, ExtractedFiles},
-    remote::{Client, GetResponse, Url, parse_url},
-};
 pub(super) use binstalk_git_repo_api::gh_api_client::GhApiClient;
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRelease, ReleaseArtifacts,
 };
 pub(super) use binstalk_types::{
-    AutoAbortJoinHandle,
+    AutoAbortJoinHandle, PackageFiles,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
+    downloader::{Downloader, ErrorKind, Remote, Request, Response, Url, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
     message, redact_url,
 };
@@ -88,20 +85,4 @@ Please consider supplying a token to cargo-binstall to speedup resolution."
             None => return GhReleaseAssets::Unknown,
         }
     }
-}
-
-/// Check if the URL exists, with a GET: HEAD gives false negatives on some
-/// hosts, e.g. GitHub's release asset storage answers it with 401.
-///
-/// It costs no API quota, unlike asking the GitHub API.
-///
-/// The response is returned with its body unread, to be converted into a
-/// [`Download`] instead of asking again.
-///
-/// The returned future is a single [`Box`], so it is pointer-sized.
-pub(super) fn get_if_exists<'a>(
-    client: &'a Client,
-    url: &Url,
-) -> impl Future<Output = Result<Option<GetResponse>>> + use<'a> {
-    Box::pin(client.get_if_exists(url.clone()))
 }
