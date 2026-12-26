@@ -2,11 +2,13 @@
 //!
 //! Cargo stores plaintext registry tokens in `$CARGO_HOME/credentials.toml`
 //! or the legacy `$CARGO_HOME/credentials` path.
+
 use std::{io, path::Path};
 
 use binstalk_types::{SecretString, errors::Result, fs::Fs};
 use compact_str::CompactString;
 use serde::{Deserialize, Deserializer};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RegistryCredential {
@@ -21,26 +23,16 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    pub fn load_from_reader<R: io::Read>(reader: R) -> Result<Self> {
-        let mut reader = reader;
-        let mut contents = Vec::new();
-        reader.read_to_end(&mut contents)?;
-        let credentials: Credentials = toml::from_slice(&contents)?;
-        Ok(credentials)
-    }
-
-    pub fn load_from_path(fs: &dyn Fs, path: impl AsRef<Path>) -> Result<Self> {
-        fs.open_if_exists(path.as_ref())?
-            .map_or_else(|| Ok(Self::default()), Self::load_from_reader)
-    }
-
+    /// Empty if there is no credentials file.
     pub fn load_from_home(fs: &dyn Fs, cargo_home: impl AsRef<Path>) -> Result<Self> {
-        let cargo_home = cargo_home.as_ref();
-
-        match fs.open_if_exists(&cargo_home.join("credentials.toml"))? {
-            Some(file) => Self::load_from_reader(file),
-            None => Self::load_from_path(fs, cargo_home.join("credentials")),
+        for name in ["credentials.toml", "credentials"] {
+            match fs.read(&cargo_home.as_ref().join(name)) {
+                Ok(contents) => return Ok(toml::from_slice(&Zeroizing::new(contents))?),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.into()),
+            }
         }
+        Ok(Self::default())
     }
 
     pub fn get_registry_token(&self, name: &str) -> Option<&SecretString> {
@@ -59,7 +51,7 @@ where
 #[cfg(test)]
 mod tests {
     use binstalk::fs::NativeFs;
-    use std::{fs, io::Cursor};
+    use std::fs;
 
     use tempfile::TempDir;
 
@@ -75,7 +67,7 @@ token = "crates-io-token"
 token = "private-token"
         "#;
 
-        let credentials = Credentials::load_from_reader(Cursor::new(CREDENTIALS)).unwrap();
+        let credentials = toml::from_str::<Credentials>(CREDENTIALS).unwrap();
 
         assert_eq!(
             credentials

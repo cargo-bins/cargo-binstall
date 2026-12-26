@@ -1,5 +1,6 @@
 //! A parser for netrc files (`~/.netrc`), which hold the login and password
 //! of hosts for curl, git and other tools. It follows curl's.
+
 use std::{
     collections::HashMap,
     env, io, iter,

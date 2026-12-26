@@ -3,6 +3,7 @@
 //! This manifest is used by Cargo to load configurations stored by users.
 //!
 //! Binstall reads from them to be compatible with `cargo-install`'s behavior.
+
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry as BTreeMapEntry},
     fs::File,
@@ -11,7 +12,7 @@ use std::{
 };
 
 use binstalk_types::{
-    errors::{Result, bail},
+    errors::{Result, ResultExt, bail},
     fs::Fs,
     message,
 };
@@ -264,14 +265,17 @@ impl IncludedConfig {
     }
 
     /// The file and its canonicalized path.
-    fn open(&self, fs: &dyn Fs) -> io::Result<Option<(File, PathBuf)>> {
+    fn open(&self, fs: &dyn Fs) -> Result<Option<(File, PathBuf)>> {
         let file = fs
             .canonicalize(self.path())
             .and_then(|path| Ok((fs.open(&path)?, path)));
 
         match file {
             Err(err) if err.kind() == io::ErrorKind::NotFound && self.optional() => Ok(None),
-            res => res.map(Some),
+            res => res.map(Some).or_raise_msg(format_args!(
+                "Failed to open the included config {}",
+                self.path().display()
+            )),
         }
     }
 }
@@ -499,6 +503,7 @@ impl Config {
 mod tests {
     use super::*;
     use binstalk::fs::NativeFs;
+    use binstalk_types::errors::FrameExt;
 
     use std::{io::Cursor, path::MAIN_SEPARATOR};
 
@@ -596,7 +601,8 @@ custom = ["cargo-credential-example", "--account", "test"]
         let config = load("{ path = 'missing.toml', optional = true }").unwrap();
         assert_eq!(config.net.unwrap().retry, Some(5));
 
-        load("'missing.toml'").unwrap_err();
+        let err = load("'missing.toml'").unwrap_err();
+        assert!(err.display_chain().to_string().contains("missing.toml"));
     }
 
     #[test]

@@ -159,7 +159,8 @@ mod test {
             "[registries.artifactory]\ntoken = \"Bearer secret\"\n",
         )
         .unwrap();
-        let cargo_config = CargoConfig::load_from_reader(&NativeFs::default(),
+        let cargo_config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             "[registries.artifactory]\nindex = \"sparse+https://artifactory.example.com/artifactory/api/cargo/crates/index/\"\n"
                 .as_bytes(),
             cargo_home.path(),
@@ -202,7 +203,8 @@ mod test {
             env::set_var("CARGO_REGISTRIES_MIRROR_ENV_ONLY_TOKEN", "env-token");
         }
         let cargo_home = tempfile::TempDir::new().unwrap();
-        let cargo_config = CargoConfig::load_from_reader(&NativeFs::default(),
+        let cargo_config = CargoConfig::load_from_reader(
+            &NativeFs::default(),
             "[registries.b]\nindex = \"sparse+https://b.example.com/\"\n[registries.a]\nindex = \"sparse+https://a.example.com/\"\n"
                 .as_bytes(),
             cargo_home.path(),
