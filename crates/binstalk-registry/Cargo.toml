@@ -13,9 +13,6 @@ license = "Apache-2.0 OR MIT"
 [dependencies]
 async-trait = "0.1.88"
 base16 = "0.2.1"
-binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
-    "json",
-] }
 binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 cargo-toml-workspace = { version = "7.0.13", path = "../cargo-toml-workspace" }
 compact_str = { version = "0.10.0", features = ["serde"] }
@@ -30,6 +27,7 @@ serde_json = "1.0.149"
 sha2 = "0.11.0"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
+    "io-util",
     "rt",
     "sync",
 ], default-features = false }
@@ -41,19 +39,14 @@ binstalk = { path = "../binstalk", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml = { version = "1.0.0", default-features = false, features = ["std", "serde", "parse", "display"] }
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
+    "git",
     "rustls",
     "__test-server",
 ] }
 tempfile = "3.5.0"
 
 [features]
-git = [
-    "rustc-stable-hash",
-    "binstalk-downloader/git",
-]
-
-rustls = ["binstalk-downloader/rustls"]
-native-tls = ["binstalk-downloader/native-tls"]
+git = ["rustc-stable-hash"]
 
 crates_io_api = []
 

@@ -3,10 +3,10 @@
 
 use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 
-use binstalk_downloader::remote::Client;
 use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
+    downloader::Downloader,
     errors::{Message, Result},
     fs::{Fs, WriteDir},
     message, redact_url,
@@ -157,7 +157,7 @@ impl Registry {
     pub fn fetch_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Client,
+        client: Arc<dyn Downloader>,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<(Manifest<Meta>, Option<CompactString>)>> {
@@ -167,7 +167,7 @@ impl Registry {
     pub(crate) async fn fetch_crate_matched_with_auth(
         &self,
         fs: Arc<dyn Fs>,
-        client: Client,
+        client: Arc<dyn Downloader>,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,
@@ -193,7 +193,7 @@ impl Registry {
     pub fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Client,
+        client: Arc<dyn Downloader>,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<MatchedCrate>> {
@@ -204,7 +204,7 @@ impl Registry {
     pub(crate) async fn find_crate_matched_with_auth(
         &self,
         fs: Arc<dyn Fs>,
-        client: Client,
+        client: Arc<dyn Downloader>,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,
@@ -287,7 +287,8 @@ mod test {
     use toml::to_string;
 
     use binstalk::fs::NativeFs;
-    use binstalk_types::SecretString;
+    use binstalk_downloader::remote::Client;
+    use binstalk_types::{SecretString, downloader::Request};
 
     use super::*;
 
@@ -298,7 +299,7 @@ mod test {
         let auth =
             RegistryAuth::new(None, SecretString::from_string("fake-secret".into())).unwrap();
         let request = apply_auth(
-            create_client().get(Url::parse("https://example.com/").unwrap()),
+            Request::get(Url::parse("https://example.com/").unwrap()),
             Some(&auth),
         );
         assert!(!format!("{request:?}").contains("fake-secret"));
@@ -307,7 +308,7 @@ mod test {
     #[test]
     fn registry_auth_needs_a_valid_header() {
         let auth = |token: &str| RegistryAuth::new(None, SecretString::from_string(token.into()));
-        assert_eq!(auth("Bearer t").unwrap().header(), "Bearer t");
+        assert_eq!(auth("Bearer t").unwrap().token().as_str(), "Bearer t");
         assert!(auth("").is_none());
         assert!(auth("a\nb").is_none());
     }
@@ -339,8 +340,8 @@ mod test {
         assert!(!err.contains("fake-secret"), "{err}");
     }
 
-    fn create_client() -> Client {
-        Client::new(
+    fn create_client() -> Arc<dyn Downloader> {
+        let client = Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
             false,
@@ -348,8 +349,8 @@ mod test {
             NonZeroU16::new(10).unwrap(),
             1.try_into().unwrap(),
             [],
-        )
-        .unwrap()
+        );
+        Arc::new(client.unwrap())
     }
 
     #[tokio::test]

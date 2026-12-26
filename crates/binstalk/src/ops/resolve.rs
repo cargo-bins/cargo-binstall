@@ -465,7 +465,7 @@ impl PackageInfo {
             None => {
                 let matched = Box::pin(opts.registry.find_crate_matched(
                     opts.fs.clone(),
-                    client,
+                    Arc::new(client),
                     &name,
                     version_req,
                 ))
