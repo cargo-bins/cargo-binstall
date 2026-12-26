@@ -278,7 +278,8 @@ fn is_executable(fs: &dyn Fs, path: &Path) -> bool {
     metadata.is_file() && executable
 }
 
-/// Install all of `bin_files` and the links to them, or none of the new ones.
+/// Install all of `bin_files` and the links to them. If one fails, those installed are
+/// removed, except for bins that replaced a file, and the links to them.
 fn install_bin_files(
     fs: &dyn Fs,
     dir: &dyn WriteDir,
@@ -299,28 +300,32 @@ fn install_bin_files(
             }
         }
     });
-    let is_new: Vec<bool> = bin_files
-        .iter()
-        .map(|file| installed_paths(file).all(|path| is_not_found(fs, path)))
-        .collect();
+    let mut kept_paths = Vec::new();
+    let mut are_new = Vec::with_capacity(bin_files.len());
 
     // Bins that are links to another in the package are installed with it.
-    for (file, &is_new) in bin_files.iter().zip(&is_new) {
-        file.install_bin(dir, overwrite, &mut |path| {
-            if is_new {
-                new_paths.push(path);
-            }
-        })?;
+    for file in bin_files {
+        // Without `overwrite` nothing is replaced. Checked right before, as another
+        // process may have installed it since the last one.
+        let is_new = !overwrite || installed_paths(file).all(|path| is_not_found(fs, path));
+        are_new.push(is_new);
+        let installed = if is_new {
+            &mut *new_paths
+        } else {
+            &mut kept_paths
+        };
+        file.install_bin(dir, overwrite, installed)?;
     }
 
     // Generate symlinks: `link` is only set without `--no-symlinks`, but
     // the aliases are always created.
-    for (file, &is_new) in bin_files.iter().zip(&is_new) {
-        file.install_link(dir, overwrite, &mut |path| {
-            if is_new {
-                new_paths.push(path);
-            }
-        })?;
+    for (file, is_new) in bin_files.iter().zip(are_new) {
+        let installed = if is_new {
+            &mut *new_paths
+        } else {
+            &mut kept_paths
+        };
+        file.install_link(dir, overwrite, installed)?;
     }
     DropGuard::dismiss(new_paths);
     Ok(())
@@ -957,18 +962,9 @@ mod rollback_tests {
         }
     }
 
-    /// Whatever install runs out of space, no new file is left, and none that was there
-    /// is gone.
-    #[test]
-    fn new_files_are_removed_when_the_disk_is_full() {
-        let native = NativeFs::default();
-        let tmp = tempfile::TempDir::new().unwrap();
-        let install_path = tmp.path().join("bin");
-        let package = || {
-            Package(Arc::new(
-                native.write_dir(tmp.path()).create_temp_file().unwrap(),
-            ))
-        };
+    /// A multicall binary with 2 links, and `other` with an alias, for `tmp/bin`.
+    fn bin_files(native: &NativeFs, tmp: &Path) -> Vec<BinFile> {
+        let package = || Package(Arc::new(native.write_dir(tmp).create_temp_file().unwrap()));
         let bin_file = |package: &Package, name, aliases: &[CompactString]| {
             let data = bins::Data {
                 name: "a",
@@ -976,7 +972,7 @@ mod rollback_tests {
                 version: "1.0.0",
                 repo: None,
                 meta: Default::default(),
-                install_path: &install_path,
+                install_path: &tmp.join("bin"),
                 target_related_info: &[("", ""); 0],
             };
             let template = Template::parse("{ bin }").unwrap();
@@ -989,12 +985,24 @@ mod rollback_tests {
                 .into(),
         );
         bin_files.push(bin_file(&package(), "other", &["alias".into()]));
-        let files = || -> BTreeSet<_> {
-            fs::read_dir(&install_path)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect()
-        };
+        bin_files
+    }
+
+    fn file_names(dir: &Path) -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// Whatever install runs out of space, no new file is left, and none that was there
+    /// is gone.
+    #[test]
+    fn new_files_are_removed_when_the_disk_is_full() {
+        let native = NativeFs::default();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let install_path = tmp.path().join("bin");
+        let bin_files = bin_files(&native, tmp.path());
 
         // `other` replaces one of an older version.
         for existing in [&["unrelated"][..], &["unrelated", "other"]] {
@@ -1008,7 +1016,7 @@ mod rollback_tests {
                     installs: installs.into(),
                 };
                 let res = install_bin_files(&native, &dir, &bin_files, true);
-                let mut files = files();
+                let mut files = file_names(&install_path);
                 fs::remove_dir_all(&install_path).unwrap();
 
                 if res.is_ok() {
@@ -1027,6 +1035,32 @@ mod rollback_tests {
                     "{installs}: {files:?}"
                 );
             }
+        }
+    }
+
+    /// Without `overwrite`, only the file that made it fail is left.
+    #[test]
+    fn new_files_are_removed_when_one_exists() {
+        let native = NativeFs::default();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let install_path = tmp.path().join("bin");
+        let bin_files = bin_files(&native, tmp.path());
+
+        for existing in bin_files.iter().flat_map(installed_paths) {
+            fs::create_dir(&install_path).unwrap();
+            fs::write(existing, b"").unwrap();
+
+            install_bin_files(&native, &native.write_dir(&install_path), &bin_files, false)
+                .unwrap_err();
+            let files = file_names(&install_path);
+            fs::remove_dir_all(&install_path).unwrap();
+
+            assert!(
+                files
+                    .iter()
+                    .eq([existing.file_name().unwrap().to_str().unwrap()]),
+                "{existing:?}: {files:?}"
+            );
         }
     }
 }

@@ -435,13 +435,13 @@ impl BinFile {
     /// The source is left where it is, as it may be installed by other
     /// crates in the same package too.
     ///
-    /// `on_installed` gets the path of each once it is installed, also if a later
-    /// one fails.
+    /// The path of each is added to `installed` once it is, also if a later one
+    /// fails.
     pub fn install_bin<'a>(
         &'a self,
         dir: &dyn WriteDir,
         overwrite: bool,
-        on_installed: &mut dyn FnMut(&'a Path),
+        installed: &mut Vec<&'a Path>,
     ) -> Result<()> {
         let source = self.pre_install_bin()?;
 
@@ -454,7 +454,7 @@ impl BinFile {
         );
 
         dir.install_file(source, &self.dest, overwrite)?;
-        on_installed(&self.dest);
+        installed.push(&self.dest);
 
         for bin in &self.links {
             // A bin that is a file in the package is linked to another one
@@ -481,7 +481,7 @@ impl BinFile {
                     dir.install_file(&self.dest, &bin.dest, overwrite)?;
                 }
             }
-            on_installed(&bin.dest);
+            installed.push(&bin.dest);
         }
 
         Ok(())
@@ -493,12 +493,12 @@ impl BinFile {
     ///
     /// A hard link to `dest`, or a copy, is made if creating a symlink fails.
     ///
-    /// `on_installed` is as for [`Self::install_bin`].
+    /// `installed` is as for [`Self::install_bin`].
     pub fn install_link<'a>(
         &'a self,
         dir: &dyn WriteDir,
         overwrite: bool,
-        on_installed: &mut dyn FnMut(&'a Path),
+        installed: &mut Vec<&'a Path>,
     ) -> Result<()> {
         for bin in self.iter() {
             let dest = bin.link_dest();
@@ -511,7 +511,7 @@ impl BinFile {
                     dest.display()
                 );
                 dir.install_symlink(dest, link, overwrite)?;
-                on_installed(link);
+                installed.push(link);
             }
         }
 
@@ -1003,8 +1003,8 @@ mod tests {
                 let bin = new_bin_file(&install, "x86_64-unknown-linux-gnu", no_symlinks, &["mcr"])
                     .unwrap();
                 let dir = &NativeFs::default().write_dir(&install);
-                bin.install_bin(dir, true, &mut |_| ()).unwrap();
-                bin.install_link(dir, true, &mut |_| ()).unwrap();
+                bin.install_bin(dir, true, &mut Vec::new()).unwrap();
+                bin.install_link(dir, true, &mut Vec::new()).unwrap();
 
                 let alias = install.join("mcr");
                 assert_eq!(fs::read_link(&alias).unwrap(), Path::new(target));
@@ -1017,11 +1017,11 @@ mod tests {
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // Installing again over an existing alias is fine.
-                bin.install_link(dir, true, &mut |_| ()).unwrap();
+                bin.install_link(dir, true, &mut Vec::new()).unwrap();
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // But not without clobbering.
-                bin.install_link(dir, false, &mut |_| ()).unwrap_err();
+                bin.install_link(dir, false, &mut Vec::new()).unwrap_err();
             }
         }
     }
@@ -1260,7 +1260,7 @@ mod tests {
                     .install_bin(
                         &NativeFs::default().write_dir(&install),
                         overwrite,
-                        &mut |_| (),
+                        &mut Vec::new(),
                     )
                     .unwrap();
 
@@ -1297,8 +1297,11 @@ mod tests {
             fs::write(install.join("cat"), b"cat").unwrap();
             let mut multi = bin("multi", None);
             multi.add_link(bin("cat", None));
-            let res =
-                multi.install_bin(&NativeFs::default().write_dir(&install), false, &mut |_| ());
+            let res = multi.install_bin(
+                &NativeFs::default().write_dir(&install),
+                false,
+                &mut Vec::new(),
+            );
             assert!(
                 res.as_ref()
                     .err()
