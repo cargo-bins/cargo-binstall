@@ -22,10 +22,10 @@ use crate::{
 };
 
 mod request;
-pub use request::{Auth, Request};
+pub use request::RequestBuilder;
 
 mod response;
-pub use response::{Body, Response};
+pub use response::Response;
 
 /// The longest rate limit a [`Remote`] waits for before it sends a request again. A longer
 /// one is an error right away.
@@ -36,9 +36,11 @@ pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 /// How it connects, such as the certificates it trusts, which mirrors it asks instead and
 /// how often it retries, is up to the implementation.
 pub trait Remote: fmt::Debug + Send + Sync {
-    /// Send `request`, following redirects. Any answer but a success is an error, see
-    /// [`Self::error_kind`].
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response>>;
+    /// A `GET` of `url`, to be [sent](RequestBuilder::send).
+    fn get(&self, url: Url) -> Box<dyn RequestBuilder>;
+
+    /// A `POST` of `body` to `url`, to be [sent](RequestBuilder::send).
+    fn post(&self, url: Url, body: Bytes) -> Box<dyn RequestBuilder>;
 
     /// Why a request failed with `err`, if it is one of these reasons.
     fn error_kind(&self, err: &Error) -> Option<ErrorKind>;
@@ -65,9 +67,9 @@ pub trait Remote: fmt::Debug + Send + Sync {
     ///
     /// The body is left unread: download it instead of asking again, or drop it if only
     /// whether `url` exists matters.
-    fn get_if_exists(&self, url: Url) -> BoxFuture<'_, Result<Option<Response>>> {
+    fn get_if_exists(&self, url: Url) -> BoxFuture<'_, Result<Option<Box<dyn Response>>>> {
         Box::pin(async move {
-            match self.send(Request::get(url)).await {
+            match self.get(url).send().await {
                 Ok(response) => Ok(Some(response)),
                 Err(err) if self.error_kind(&err).is_some_and(ErrorKind::is_answer) => Ok(None),
                 Err(err) => Err(err),
@@ -78,6 +80,7 @@ pub trait Remote: fmt::Debug + Send + Sync {
 
 /// Why a request failed, see [`Remote::error_kind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The server couldn't be connected to.
     Connect,
@@ -113,22 +116,24 @@ impl ErrorKind {
 pub trait Downloader: Remote {
     /// Hand each entry of `response`, a `fmt` archive, to `visitor`. A single file
     /// ([`PkgFmt::is_single_file`]) is an error.
+    ///
+    /// * `data_verifier` - Sees all the data, whatever the visitor leaves unread.
     fn visit<'a>(
         &'a self,
-        response: Response,
+        response: Box<dyn Response>,
         fmt: PkgFmt,
         visitor: &'a mut dyn ArchiveVisitor,
-        data_verifier: &'a mut dyn DataVerifier,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
     ) -> BoxFuture<'a, Result<()>>;
 
     /// Extract `response` to files in `dir`. A single file is extracted as
     /// [`PkgFmt::SINGLE_FILE_NAME`].
     fn extract<'a>(
         &'a self,
-        response: Response,
+        response: Box<dyn Response>,
         fmt: PkgFmt,
         dir: Arc<dyn TempDir>,
-        data_verifier: &'a mut dyn DataVerifier,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
     ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>>;
 }
 
@@ -152,10 +157,6 @@ pub trait DataVerifier: Send {
     /// This method can be called repeatedly for use with streaming messages, it will be
     /// called in the order of the message received.
     fn update(&mut self, data: &Bytes);
-}
-
-impl DataVerifier for () {
-    fn update(&mut self, _: &Bytes) {}
 }
 
 /// What an [`ArchiveEntry`] is.
