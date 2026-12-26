@@ -44,6 +44,7 @@ binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", def
     "rustls",
     "__test-server",
 ] }
+tempfile = "3.5.0"
 
 [features]
 git = [

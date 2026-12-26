@@ -77,7 +77,7 @@ where
 mod tests {
     use std::{fs, io::Cursor};
 
-    use binstalk_types::TempDir;
+    use tempfile::TempDir;
 
     use super::*;
 

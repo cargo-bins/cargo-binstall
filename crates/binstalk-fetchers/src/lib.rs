@@ -158,8 +158,8 @@ pub trait Found: Send + Sync {
     /// it, to be installed to `install_path`. A missing one is an error,
     /// unless it is optional.
     ///
-    /// The package is extracted with the `TempBins` of the [`FetchContext`], unless
-    /// it was for another crate already. When `pkg-url` contains `{ bin }`,
+    /// The package is extracted to the `TempDir` of the [`FetchContext`], unless it
+    /// was for another crate already. When `pkg-url` contains `{ bin }`,
     /// there is one package per binary.
     ///
     /// The bins of the same file in the package, such as a multicall binary

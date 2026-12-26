@@ -22,3 +22,4 @@ tracing = "0.1.43"
 
 [dev-dependencies]
 binstalk = { path = "../binstalk", default-features = false }
+tempfile = "3.5.0"

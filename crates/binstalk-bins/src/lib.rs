@@ -1007,7 +1007,7 @@ mod tests {
             use std::fs;
 
             for (no_symlinks, target) in [(true, "mycrate"), (false, "mycrate-v1.2.3")] {
-                let tmp = binstalk_types::TempDir::new().unwrap();
+                let tmp = tempfile::TempDir::new().unwrap();
                 let pkg = tmp.path().join("pkg");
                 let install = tmp.path().join("install");
                 fs::create_dir(&pkg).unwrap();
@@ -1239,7 +1239,7 @@ mod tests {
         fn links_are_installed_as_links() {
             use std::{fs, os::unix::fs::MetadataExt};
 
-            let tmp = binstalk_types::TempDir::new().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
             let (pkg, install) = (tmp.path().join("pkg"), tmp.path().join("install"));
             fs::create_dir(&pkg).unwrap();
             fs::create_dir(&install).unwrap();

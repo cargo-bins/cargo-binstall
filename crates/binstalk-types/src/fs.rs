@@ -1,17 +1,15 @@
 //! The file system, implemented by `binstalk::fs`.
 
 use std::{
-    error,
-    ffi::OsStr,
-    fmt,
+    error, fmt,
     fs::{File, Metadata, ReadDir},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub use fs_lock::FileLock;
 
-use crate::TempDir;
 #[cfg(feature = "exn")]
 use crate::errors::{Result, ResultExt};
 
@@ -59,12 +57,8 @@ pub trait Fs: fmt::Debug + Send + Sync {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
-    /// Create a directory in `dir` whose name starts with `prefix`.
-    fn create_temp_dir(&self, prefix: &OsStr, dir: &Path) -> io::Result<TempDir>;
-
-    /// Create a directory to clone a git repository to, removed when dropped. Where is up to
-    /// the file system.
-    fn create_temp_git_dir(&self) -> io::Result<TempDir>;
+    /// Create a directory to clone a git repository to. Where is up to the file system.
+    fn create_temp_git_dir(&self) -> io::Result<Arc<dyn TempDir>>;
 
     /// Create a file in `dir`, which only the user can read and write.
     fn create_temp_file(&self, dir: &Path) -> io::Result<NamedTempFile>;
@@ -135,14 +129,22 @@ fn if_exists<T>(res: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// Where packages are extracted to. All it can do is create files to write to.
-pub trait TempBins: fmt::Debug + Send + Sync {
-    /// Create a file, as [`Fs::create_temp_file`] does, for one of a package until it is
-    /// installed. Where, and whether it is kept when dropped, is up to the implementation.
-    fn create_temp_bin(&self) -> io::Result<NamedTempFile>;
+/// A temporary directory, which can only create what is in it, such as what is extracted
+/// of a package.
+///
+/// It is removed once it and everything created by it is dropped, unless the
+/// implementation keeps it. It can be dropped in async code, although removing it blocks.
+pub trait TempDir: fmt::Debug + Send + Sync {
+    fn path(&self) -> &Path;
+
+    /// Create a directory in it whose name starts with `prefix`.
+    fn create_temp_dir(&self, prefix: &str) -> io::Result<Arc<dyn TempDir>>;
+
+    /// Create a file in it, as [`Fs::create_temp_file`] does.
+    fn create_temp_file(&self) -> io::Result<NamedTempFile>;
 }
 
-/// A file made by [`Fs::create_temp_file`] or [`TempBins`], removed when dropped.
+/// A file made by [`Fs::create_temp_file`] or [`TempDir`], removed when dropped.
 pub struct NamedTempFile {
     // Dropped first: Windows can't remove an open file.
     pub file: File,
@@ -159,6 +161,17 @@ impl fmt::Debug for NamedTempFile {
 impl NamedTempFile {
     pub fn path(&self) -> &Path {
         self.path.path()
+    }
+
+    /// Open it again, only to read it.
+    ///
+    /// A program can't be run while it is open for writing (`ETXTBSY`), also under the
+    /// name of another hard link.
+    pub fn reopen_to_read(self) -> io::Result<Self> {
+        let Self { file, path } = self;
+        drop(file);
+        let file = path.open()?;
+        Ok(Self { file, path })
     }
 }
 

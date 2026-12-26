@@ -308,7 +308,7 @@ mod test {
 
     #[test]
     fn load_and_save() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("binstall.toml");
 
         // Created with the defaults.

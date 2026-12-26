@@ -127,12 +127,13 @@ mod tests {
             ExtractDir,
             mem::{MemFs, Node},
         },
-        test_utils::{NAMES, chunked, compress, extract, new_temp_bins, stored, temp_bins_in},
+        test_utils::{NAMES, chunked, compress, extract, stored, temp_dir, temp_dir_in},
     };
 
     use std::io;
 
-    use binstalk_types::{TempDir, errors::FrameExt};
+    use binstalk_types::errors::FrameExt;
+    use tempfile::TempDir;
     use tokio::io::AsyncRead;
 
     #[tokio::test(flavor = "multi_thread")]
@@ -152,17 +153,17 @@ mod tests {
         let tgz = compress(PkgFmt::Tgz, &builder.into_inner().unwrap());
 
         let root = TempDir::new().unwrap();
-        let (temp_bins, path) = temp_bins_in(TempDir::new_in(&root).unwrap(), true);
-        let dir = ExtractDir::new(temp_bins, UnpackLimit::new((1 << 20) + (1 << 19)));
+        let out = temp_dir_in(root.path(), true);
+        let dir = ExtractDir::new(out.clone(), UnpackLimit::new((1 << 20) + (1 << 19)));
         let err = extract(chunked(tgz.clone()), dir, PkgFmt::Tgz)
             .await
             .unwrap_err();
         assert!(err.contains::<UnpackLimitExceeded>(), "{err:?}");
         // `a` whole, and no more of `b` than is left.
-        let written = stored(&path);
+        let written = stored(out.path());
         assert!(written <= (1 << 20) + (1 << 19), "{written}");
 
-        let dir = ExtractDir::new(new_temp_bins(), UnpackLimit::new((2 << 20) + NAMES));
+        let dir = ExtractDir::new(temp_dir(), UnpackLimit::new((2 << 20) + NAMES));
         let extracted = extract(chunked(tgz), dir, PkgFmt::Tgz)
             .await
             .unwrap()
@@ -238,7 +239,7 @@ mod tests {
         }
         let tgz = compress(PkgFmt::Tgz, &builder.into_inner().unwrap());
 
-        let mut dir = ExtractDir::new(new_temp_bins(), UnpackLimit::DEFAULT);
+        let mut dir = ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT);
         dir.max_files = std::num::NonZeroU32::new(2).unwrap();
         let err = extract(chunked(tgz), dir, PkgFmt::Tgz).await.unwrap_err();
         assert!(

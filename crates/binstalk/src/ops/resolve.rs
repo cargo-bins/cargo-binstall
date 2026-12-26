@@ -433,13 +433,15 @@ impl PackageInfo {
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
+                    let fs = opts.fs.clone();
                     move || {
-                        let (dir, commit_hash) = client
-                            .git_shallow_clone(&git_url, &reference, cancellation_token)
+                        let dir = fs.create_temp_git_dir().or_raise_io()?;
+                        let commit_hash = client
+                            .git_shallow_clone(&git_url, &reference, dir.path(), cancellation_token)
                             .or_raise_err(Exit::Git)?;
 
                         Ok((
-                            load_manifest_from_workspace(dir.as_ref(), &name)
+                            load_manifest_from_workspace(dir.path(), &name)
                                 .or_raise_err(Exit::LoadManifestFromWorkspace)?,
                             commit_hash,
                         ))
@@ -678,7 +680,7 @@ mod path_source_tests {
 
     #[test]
     fn path_source_url_is_the_absolute_dir() {
-        let dir = binstalk_types::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let manifest = dir.path().join("foo-Cargo.toml");
         std::fs::write(&manifest, "").unwrap();
         let expected = Url::from_file_path(dir.path()).unwrap();
