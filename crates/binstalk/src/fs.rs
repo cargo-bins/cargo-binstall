@@ -21,6 +21,9 @@ use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::info;
 
+mod rollback;
+pub(crate) use rollback::RollbackDir;
+
 /// The file system of the OS, until it is [cancelled](Self::cancel_on_drop).
 #[derive(Clone, Debug, Default)]
 pub struct NativeFs(CancellationToken);
