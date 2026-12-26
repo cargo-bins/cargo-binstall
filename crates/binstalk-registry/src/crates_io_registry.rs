@@ -1,7 +1,10 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use binstalk_downloader::remote::{Client, HttpErrorExt, Url, parse_url};
-use binstalk_types::{cargo_toml_binstall::Meta, errors::Result};
+use binstalk_types::{
+    cargo_toml_binstall::Meta,
+    downloader::{Downloader, ErrorKind, Remote, Request, Url, parse_url},
+    errors::Result,
+};
 use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString};
 use jiff::Timestamp;
@@ -49,7 +52,7 @@ impl From<Version> for RegistryIndexEntry {
 /// Fetch versions of the crate, or only the requested one if `version_req`
 /// is an exact version.
 async fn fetch_crate_cratesio_versions(
-    client: &Client,
+    client: &dyn Remote,
     mut url: Url,
     version_req: &VersionReq,
 ) -> Result<Vec<Version>> {
@@ -87,11 +90,11 @@ async fn fetch_crate_cratesio_versions(
 
             url.path_segments_mut().unwrap().push(&version);
 
-            let crate_version: CrateVersion = client.get(url).send(true).await?.json().await?;
+            let crate_version: CrateVersion = client.send(Request::get(url)).await?.json().await?;
             Ok(vec![crate_version.version])
         }
         _ => {
-            let crate_info: CrateInfo = client.get(url).send(true).await?.json().await?;
+            let crate_info: CrateInfo = client.send(Request::get(url)).await?.json().await?;
             Ok(crate_info.versions)
         }
     }
@@ -109,17 +112,17 @@ async fn fetch_crate_cratesio_versions(
     )
 )]
 pub async fn fetch_crate_cratesio_api(
-    client: Client,
+    client: Arc<dyn Downloader>,
     name: &str,
     version_req: &VersionReq,
     min_publish_age: Option<Duration>,
 ) -> Result<(Manifest<Meta>, Option<CompactString>)> {
     let url = parse_url(&format!("https://crates.io/api/v1/crates/{name}"))?;
 
-    let versions = fetch_crate_cratesio_versions(&client, url.clone(), version_req)
+    let versions = fetch_crate_cratesio_versions(&*client, url.clone(), version_req)
         .await
         .map_err(|err| {
-            if err.http_status().is_some() {
+            if client.error_kind(&err).is_some_and(ErrorKind::is_answer) {
                 err.raise(not_found(name)).into()
             } else {
                 err

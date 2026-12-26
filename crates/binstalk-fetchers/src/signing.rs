@@ -1,9 +1,11 @@
 use std::time::SystemTime;
 
-use binstalk_downloader::download::DataVerifier;
 use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
-use binstalk_types::cargo_toml_binstall::{PkgSigning, SigningAlgorithm};
-use binstalk_types::errors::Result;
+use binstalk_types::{
+    cargo_toml_binstall::{PkgSigning, SigningAlgorithm},
+    downloader::DataVerifier,
+    errors::Result,
+};
 use bytes::Bytes;
 #[cfg(feature = "sigstore-signing")]
 use futures_util::TryFutureExt;
@@ -131,7 +133,7 @@ impl SignatureVerifier {
         bundle: &[u8],
         identity: String,
         issuer: String,
-        client: &binstalk_downloader::remote::Client,
+        client: std::sync::Arc<dyn binstalk_types::downloader::Remote>,
         context: &FetchContext,
     ) -> impl Future<Output = Result<Self>> {
         SigstoreVerifier::new(bundle, identity, issuer, client, context.trusted_roots())

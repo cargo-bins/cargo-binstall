@@ -1,0 +1,209 @@
+//! Resolves and installs a crate with the real crates.io and GitHub urls,
+//! answered from memory by a [`Remote`].
+
+use std::{collections::HashMap, env::temp_dir, future::ready, sync::Arc, time::Duration};
+
+use binstalk::{
+    fetchers::{FetchContext, Fetcher, GhCrateMeta, SignaturePolicy},
+    fs::NativeFs,
+    get_desired_targets,
+    helpers::{jobserver_client::LazyJobserverClient, lazy_gh_api_client::LazyGhApiClient},
+    ops::{
+        InstallRoot, Options,
+        resolve::{Resolution, resolve},
+    },
+    registry::{Registry, ResolvedRegistry},
+};
+use binstalk_downloader::download::{self, ExtractDir, UnpackLimit};
+use binstalk_types::{
+    PackageFiles,
+    cargo_toml_binstall::PkgFmt,
+    downloader::{
+        ArchiveVisitor, BoxFuture, Bytes, DataVerifier, Downloader, ErrorKind, Git, Remote,
+        Request, Response, Url,
+    },
+    errors::{Error, Exn, Result},
+    fs::{TempDir, WriteDir},
+    message,
+};
+use flate2::{Compression, write::GzEncoder};
+use futures_util::stream;
+use sha2::{Digest, Sha256};
+
+const TARGET: &str = "x86_64-unknown-linux-gnu";
+const BIN: &[u8] = b"#!/bin/sh\necho hi\n";
+
+/// Has a body for each of the urls, and [`ErrorKind::NotFound`] for all others.
+#[derive(Debug)]
+struct Pages(HashMap<String, Bytes>);
+
+impl Remote for Pages {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response>> {
+        let response = match self.0.get(request.url.as_str()) {
+            Some(body) => Ok(Response {
+                last_modified: None,
+                retry_after: None,
+                body: Box::pin(stream::iter([Ok(body.clone())])),
+            }),
+            None => Err(Exn::from(message!("no page for {request:?}"))),
+        };
+        Box::pin(ready(response))
+    }
+
+    fn error_kind(&self, _: &Error) -> Option<ErrorKind> {
+        Some(ErrorKind::NotFound)
+    }
+
+    fn is_mirrored(&self, _: &Url) -> bool {
+        false
+    }
+
+    fn get_redirected_final_url(&self, url: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
+        Box::pin(async {
+            self.send(Request::get(url.clone())).await?;
+            Ok(url)
+        })
+    }
+
+    fn git(&self) -> Option<Arc<dyn Git>> {
+        None
+    }
+}
+
+impl Downloader for Pages {
+    fn visit<'a>(
+        &'a self,
+        response: Response,
+        fmt: PkgFmt,
+        visitor: &'a mut dyn ArchiveVisitor,
+        data_verifier: &'a mut dyn DataVerifier,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(download::visit(response, fmt, visitor, data_verifier))
+    }
+
+    fn extract<'a>(
+        &'a self,
+        response: Response,
+        fmt: PkgFmt,
+        dir: Arc<dyn TempDir>,
+        data_verifier: &'a mut dyn DataVerifier,
+    ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>> {
+        Box::pin(async move {
+            let dir = ExtractDir::new(dir, UnpackLimit::DEFAULT);
+            let dir = download::extract(response, fmt, dir, data_verifier).await?;
+            Ok(Arc::new(dir.into_extracted_files()) as _)
+        })
+    }
+}
+
+/// A `.tar.gz` with the one file `path`.
+fn tgz(path: &str, content: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o755);
+    header.set_size(content.len() as u64);
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    tar.append_data(&mut header, path, content).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+/// The pages of crates.io and GitHub for `demo` 1.2.3 and its release.
+fn pages() -> Pages {
+    let manifest = r#"
+[package]
+name = "demo"
+version = "1.2.3"
+repository = "https://github.com/o/demo"
+
+[[bin]]
+name = "demo"
+path = "src/main.rs"
+"#;
+    let krate = tgz("demo-1.2.3/Cargo.toml", manifest.as_bytes());
+    let checksum: String = Sha256::digest(&krate)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let index = format!(
+        r#"{{"name":"demo","vers":"1.2.3","deps":[],"cksum":"{checksum}","features":{{}},"yanked":false}}"#
+    );
+
+    let asset = format!("/o/demo/releases/download/v1.2.3/demo-{TARGET}-v1.2.3.tgz");
+    let assets = format!(r#"<a href="{asset}">"#);
+
+    Pages(
+        [
+            (
+                "https://index.crates.io/config.json",
+                br#"{"dl":"https://static.crates.io/crates"}"#.to_vec(),
+            ),
+            ("https://index.crates.io/de/mo/demo", index.into_bytes()),
+            ("https://static.crates.io/crates/demo/1.2.3/download", krate),
+            ("https://github.com/o/demo", Vec::new()),
+            (
+                "https://github.com/o/demo/releases/expanded_assets/v1.2.3",
+                assets.into_bytes(),
+            ),
+            (&format!("https://github.com{asset}"), tgz("demo", BIN)),
+        ]
+        .map(|(url, body)| (url.to_owned(), body.into()))
+        .into(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolves_and_installs_without_a_network() {
+    let client = Arc::new(pages());
+    let fs = NativeFs::default();
+    let root = fs.create_temp_dir("test", &temp_dir(), false).unwrap();
+    let install_path = root.path().join("bin");
+    let install_dir = fs.write_dir(&install_path);
+    install_dir.create_dir_all(&install_path).unwrap();
+
+    let opts = Arc::new(Options {
+        fs: Arc::new(fs),
+        no_symlinks: true,
+        dry_run: false,
+        force: false,
+        quiet: false,
+        locked: false,
+        no_track: true,
+        cargo_toml_fetch_override: None,
+        cli_overrides: Default::default(),
+        binstall_version: "1.0.0".parse().unwrap(),
+        desired_targets: get_desired_targets(Some(vec![TARGET.into()])),
+        resolvers: vec![GhCrateMeta::new],
+        cargo_install_fallback: false,
+        bins: None,
+        features: None,
+        no_default_features: false,
+        all_features: false,
+        install_path: install_path.clone(),
+        has_overriden_install_path: true,
+        cargo_root: None,
+        cargo_install_registry: None,
+        cargo_install_index: None,
+        cargo: "cargo".into(),
+        path_env: None,
+        pathext_env: None,
+        gh_api_client: LazyGhApiClient::new(client.clone(), None),
+        jobserver_client: LazyJobserverClient::new(),
+        client,
+        registry: ResolvedRegistry::new(Registry::crates_io_sparse_registry(), None),
+        signature_policy: SignaturePolicy::IfPresent,
+        disable_telemetry: true,
+        maximum_resolution_timeout: Duration::from_secs(10),
+        fetch_context: Arc::new(FetchContext::new(Arc::new(root))),
+    });
+
+    let resolution = resolve(opts.clone(), "demo".parse().unwrap(), None, None)
+        .await
+        .unwrap();
+    let Resolution::Fetch(fetch) = resolution else {
+        panic!("no package to fetch");
+    };
+    fetch
+        .install(InstallRoot::new(&opts, &install_dir).unwrap())
+        .unwrap();
+
+    assert_eq!(opts.fs.read(&install_path.join("demo")).unwrap(), BIN);
+}

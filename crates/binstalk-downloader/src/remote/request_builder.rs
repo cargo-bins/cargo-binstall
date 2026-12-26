@@ -1,7 +1,4 @@
-use std::{
-    fmt, mem,
-    ops::{Deref, DerefMut},
-};
+use std::{fmt, mem};
 
 #[cfg(feature = "json")]
 use binstalk_types::errors::ResultExt;
@@ -201,38 +198,5 @@ impl Response {
             serde_json::from_slice(&bytes?)
                 .or_raise_simple_msg("Failed to parse http response body as Json")
         })
-    }
-}
-
-/// The response to a plain `GET` of a URL, with the [`Client`] that sent it,
-/// so that the request can be repeated.
-///
-/// Converts into a [`Download`](crate::download::Download) of its body,
-/// continued with `Range` requests to the URL if it breaks partway, like
-/// [`Download::new`](crate::download::Download::new).
-#[derive(Debug)]
-pub struct GetResponse {
-    pub(crate) client: Client,
-    pub(crate) url: Url,
-    pub(crate) response: Response,
-}
-
-impl GetResponse {
-    pub fn into_response(self) -> Response {
-        self.response
-    }
-}
-
-impl Deref for GetResponse {
-    type Target = Response;
-
-    fn deref(&self) -> &Response {
-        &self.response
-    }
-}
-
-impl DerefMut for GetResponse {
-    fn deref_mut(&mut self) -> &mut Response {
-        &mut self.response
     }
 }

@@ -1,13 +1,9 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use base16::{decode as decode_base16, encode_lower as encode_base16};
-use binstalk_downloader::{
-    bytes::Bytes,
-    download::{DataVerifier, Download},
-    remote::{Client, RequestBuilder, Url},
-};
 use binstalk_types::{
     cargo_toml_binstall::{Meta, PkgFmt},
+    downloader::{Auth, Bytes, DataVerifier, Downloader, Request, Url},
     errors::{Exn, Result, ResultExt, bail},
     message, redact_url,
 };
@@ -45,7 +41,7 @@ impl DataVerifier for Sha256Digest {
     ),
 )]
 async fn parse_manifest(
-    client: Client,
+    client: Arc<dyn Downloader>,
     crate_name: &str,
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
@@ -62,13 +58,13 @@ async fn parse_manifest(
         .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
-    Download::from_response_with_data_verifier(
-        apply_auth(client.get(crate_url), auth).send(true).await?,
-        &mut digest,
-    )
-    .and_visit(PkgFmt::Tgz, &mut manifest_visitor)
-    .await
-    .or_raise_simple_msg("Failed to download crate")?;
+    let response = client
+        .send(apply_auth(Request::get(crate_url), auth))
+        .await?;
+    client
+        .visit(response, PkgFmt::Tgz, &mut manifest_visitor, &mut digest)
+        .await
+        .or_raise_simple_msg("Failed to download crate")?;
 
     let actual = digest.0.finalize();
     if actual[..] != checksum[..] {
@@ -89,7 +85,7 @@ async fn parse_manifest(
 /// installed without downloading it.
 #[derive(Debug)]
 pub struct MatchedCrate {
-    client: Client,
+    client: Arc<dyn Downloader>,
     name: CompactString,
     crate_url: Url,
     matched_version: MatchedVersion,
@@ -98,7 +94,7 @@ pub struct MatchedCrate {
 
 impl MatchedCrate {
     pub(super) fn new(
-        client: Client,
+        client: Arc<dyn Downloader>,
         name: &str,
         crate_url: Url,
         matched_version: MatchedVersion,
@@ -137,12 +133,8 @@ impl MatchedCrate {
     }
 }
 
-pub(super) fn apply_auth(request: RequestBuilder, auth: Option<&RegistryAuth>) -> RequestBuilder {
-    if let Some(auth) = auth {
-        request.sensitive_header("Authorization", auth.header().clone())
-    } else {
-        request
-    }
+pub(super) fn apply_auth(request: Request, auth: Option<&RegistryAuth>) -> Request {
+    request.auth(auth.map(|auth| Auth::Header(auth.token().clone())))
 }
 
 /// Return components of crate prefix

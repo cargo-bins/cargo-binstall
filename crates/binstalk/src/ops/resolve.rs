@@ -3,6 +3,7 @@ use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
+    downloader::Downloader,
     fs::Fs,
     redact_url,
 };
@@ -17,6 +18,8 @@ use tokio::time::timeout;
 use tracing::{Instrument, debug, info, info_span, warn};
 use url::Url;
 
+#[cfg(feature = "git")]
+use crate::ops::GitReference;
 use crate::{
     DesiredTargets, bins,
     errors::{
@@ -27,7 +30,6 @@ use crate::{
     helpers::{
         cargo_toml::Manifest,
         cargo_toml_workspace::load_manifest_from_workspace,
-        remote::Client,
         target_triple::TargetTriple,
         tasks::{AutoAbortJoinHandle, spawn_blocking},
     },
@@ -35,7 +37,7 @@ use crate::{
     ops::{CargoTomlFetchOverride, Options},
 };
 #[cfg(feature = "git")]
-use crate::{helpers::remote::GitCancellationToken, ops::GitReference};
+use binstalk_types::downloader::CancelGitOnDrop;
 
 mod crate_name;
 #[doc(inline)]
@@ -402,7 +404,7 @@ impl PackageInfo {
         name: CompactString,
         curr_version: Option<Version>,
         version_req: &VersionReq,
-        client: Client,
+        client: Arc<dyn Downloader>,
     ) -> Result<Option<Self>> {
         use CargoTomlFetchOverride::*;
 
@@ -424,9 +426,11 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                let cancellation_token = GitCancellationToken::default();
+                let git = client
+                    .git()
+                    .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?;
                 // Cancel git operation if the future is cancelled (dropped).
-                let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+                let _cancel_on_drop = CancelGitOnDrop(git.clone());
 
                 let (ret, commit_hash) = spawn_blocking({
                     let git_url = git_url.clone();
@@ -435,8 +439,8 @@ impl PackageInfo {
                     let fs = opts.fs.clone();
                     move || {
                         let dir = fs.create_temp_git_dir().or_raise_io()?;
-                        let commit_hash = client
-                            .git_shallow_clone(&git_url, &reference, dir.path(), cancellation_token)
+                        let commit_hash = git
+                            .shallow_clone(&git_url, &reference, dir.path())
                             .or_raise_err(Exit::Git)?;
 
                         Ok((

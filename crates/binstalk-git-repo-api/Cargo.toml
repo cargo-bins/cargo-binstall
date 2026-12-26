@@ -10,12 +10,8 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
-binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
-    "json",
-] }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 compact_str = "0.10.0"
-# Already a dependency of binstalk-downloader.
 futures-util = "0.3.30"
 # Already a dependency of gix, which binstalk uses for git registries.
 gix-packetline = { version = "0.24.1", features = ["blocking-io"] }

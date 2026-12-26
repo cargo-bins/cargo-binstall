@@ -18,7 +18,7 @@ binstalk-fetchers = { version = "0.13.0", path = "../binstalk-fetchers", default
     "quickinstall",
 ] }
 binstalk-registry = { version = "0.16.0", path = "../binstalk-registry" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 cargo-toml-workspace = { version = "7.0.13", path = "../cargo-toml-workspace" }
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
@@ -50,6 +50,15 @@ tokio-util = { version = "0.7.13", default-features = false }
 tracing = "0.1.43"
 url = { version = "2.5.8", features = ["serde"] }
 zeroize = "1.9.1"
+
+[dev-dependencies]
+flate2 = "1.1.8"
+sha2 = "0.11.0"
+tar = { package = "binstall-tar", version = "0.4.39" }
+tokio = { version = "1.52.3", features = [
+    "macros",
+    "rt-multi-thread",
+], default-features = false }
 
 [features]
 default = [
@@ -83,8 +92,8 @@ pkg-config = ["binstalk-downloader/pkg-config"]
 zlib-ng = ["binstalk-downloader/zlib-ng"]
 zlib-rs = ["binstalk-downloader/zlib-rs"]
 
-rustls = ["binstalk-downloader/rustls", "binstalk-registry/rustls"]
-native-tls = ["binstalk-downloader/native-tls", "binstalk-registry/native-tls"]
+rustls = ["binstalk-downloader/rustls"]
+native-tls = ["binstalk-downloader/native-tls"]
 
 trust-dns = ["binstalk-downloader/trust-dns"]
 

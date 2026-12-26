@@ -10,15 +10,19 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
+async-trait = { version = "0.1.88", optional = true }
+bytes = { version = "1.11.1", optional = true }
 cargo-platform = "0.3.2"
 castaway = { version = "0.2.4", optional = true }
 compact_str = { version = "0.10.0", features = ["serde"] }
 exn = { version = "0.4.0", optional = true }
+futures-core = { version = "0.3.30", optional = true }
 fs-lock = { version = "0.1.17", path = "../fs-lock", features = ["tracing"] }
 indexmap = { version = "2.13.0", features = ["serde"] }
 maybe-owned = { version = "0.3.4", features = ["serde"] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.163", features = ["derive"] }
+serde_json = { version = "1.0.149", optional = true }
 strum = "0.28.0"
 strum_macros = "0.28.0"
 target-lexicon = { version = "0.13.0", features = ["std"] }
@@ -29,6 +33,14 @@ zeroize = "1.9.1"
 [features]
 # Error handling helpers built on `exn`, see `binstalk_types::errors`.
 exn = ["dep:exn", "dep:castaway"]
+# The interface to download, see `binstalk_types::downloader`.
+downloader = [
+    "exn",
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-core",
+    "dep:serde_json",
+]
 
 [dev-dependencies]
 serde_json = "1"

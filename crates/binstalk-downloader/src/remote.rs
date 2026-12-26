@@ -7,11 +7,10 @@ use std::{
 };
 
 use binstalk_types::{
-    errors::{Exn, FrameExt, Result, ResultExt},
+    errors::{Exn, FrameExt, Result},
     message, redact_url,
 };
-use bytes::Bytes;
-use futures_util::{FutureExt, Stream, TryFutureExt};
+use futures_util::{FutureExt, TryFutureExt};
 use httpdate::parse_http_date;
 use reqwest::{
     Request,
@@ -21,8 +20,8 @@ use thiserror::Error as ThisError;
 use tokio::time::sleep;
 use tracing::{debug, info, instrument};
 
+pub use binstalk_types::downloader::{MAX_RETRY_DURATION, Url, parse_url};
 pub use reqwest::{Error as ReqwestError, Method, StatusCode, header};
-pub use url::Url;
 
 pub use crate::download::UnpackLimit;
 
@@ -40,10 +39,6 @@ pub use client_builder::ClientBuilder;
 
 #[cfg(feature = "git")]
 mod git;
-#[cfg(feature = "git")]
-pub use git::{GitReference, GitRepository};
-#[cfg(feature = "git")]
-pub use simple_git::GitCancellationToken;
 
 mod mirror;
 use mirror::Mirrors;
@@ -52,7 +47,11 @@ pub use mirror::{Mirror, MirrorError};
 mod proxy;
 
 mod request_builder;
-pub use request_builder::{Body, GetResponse, RequestBuilder, Response, sensitive_header_value};
+pub use request_builder::{Body, RequestBuilder, Response, sensitive_header_value};
+
+mod traits;
+
+mod resumable;
 
 mod tls_version;
 pub use tls_version::TLSVersion;
@@ -70,9 +69,6 @@ use windows_resolver::WindowsResolver;
 #[cfg(feature = "json")]
 pub use request_builder::JsonError;
 
-/// Longest rate limit [`Client`] waits for before it retries a request. The
-/// response to a longer one is returned right away.
-pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 const DEFAULT_RETRY_DURATION_FOR_RATE_LIMIT: Duration = Duration::from_millis(200);
 const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a request waits before its third and further retries. Not longer:
@@ -80,13 +76,6 @@ const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 const BACKOFF: Duration = Duration::from_secs(1);
 #[allow(dead_code)]
 const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
-
-/// Parse `url`, with `url` in the error message on failure, without any
-/// credentials, query or fragment, see [`redact_url`].
-#[track_caller]
-pub fn parse_url(url: &str) -> Result<Url> {
-    Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
-}
 
 /// Inspect the [`HttpError`] in an error tree.
 pub trait HttpErrorExt: FrameExt {
@@ -105,11 +94,26 @@ pub(crate) trait ReqwestErrorExt {
     /// mirrored url when a mirror is used, and `None` for an error reading
     /// the body.
     fn raise_http(self, method: &Method, url: &Url) -> Exn;
+
+    /// Without the secrets in its url.
+    fn into_redacted(self) -> Exn;
 }
 
 impl ReqwestErrorExt for ReqwestError {
     #[track_caller]
-    fn raise_http(mut self, method: &Method, url: &Url) -> Exn {
+    fn raise_http(self, method: &Method, url: &Url) -> Exn {
+        self.into_redacted()
+            .raise(HttpError {
+                method: method.clone(),
+                url: url.clone(),
+                status: None,
+                retry_after: None,
+            })
+            .into()
+    }
+
+    #[track_caller]
+    fn into_redacted(mut self) -> Exn {
         // Kept for the host of a mirror, but a redirect, which the server
         // chooses, can have secrets in its url.
         if let Some(url) = self.url_mut() {
@@ -118,7 +122,6 @@ impl ReqwestErrorExt for ReqwestError {
             url.set_query(None);
             url.set_fragment(None);
         }
-        let status = self.status();
         // The source of a refused redirect to plain http has the url again,
         // which can't be changed there, so only its cause is kept.
         let refused = self
@@ -126,16 +129,10 @@ impl ReqwestErrorExt for ReqwestError {
             .and_then(|source| source.downcast_ref::<Self>())
             .filter(|source| source.url().is_some())
             .and_then(StdError::source);
-        let err: Exn = match refused {
+        match refused {
             Some(cause) => Exn::new(message!("{self}: {cause}")).into(),
             None => Exn::new(self).into(),
-        };
-        err.raise(HttpError {
-            method: method.clone(),
-            url: url.clone(),
-            status,
-        })
-        .into()
+        }
     }
 }
 
@@ -150,6 +147,8 @@ pub struct HttpError {
     method: reqwest::Method,
     url: url::Url,
     status: Option<StatusCode>,
+    /// How long to wait before the next request, if `status` is from a rate limit.
+    retry_after: Option<Duration>,
 }
 
 impl HttpError {
@@ -175,21 +174,22 @@ impl HttpError {
         url: &Url,
         response: &reqwest::Response,
     ) -> Result<()> {
-        if let Err(err) = response.error_for_status_ref() {
-            return Err(err.raise_http(method, url));
-        }
         let status = response.status();
         if status.is_success() {
-            Ok(())
-        } else {
-            Err(Exn::new(message!("HTTP status error ({status})"))
-                .raise(HttpError {
-                    method: method.clone(),
-                    url: url.clone(),
-                    status: Some(status),
-                })
-                .into())
+            return Ok(());
         }
+        let err: Exn = match response.error_for_status_ref() {
+            Err(err) => err.into_redacted(),
+            Ok(_) => Exn::new(message!("HTTP status error ({status})")).into(),
+        };
+        Err(err
+            .raise(HttpError {
+                method: method.clone(),
+                url: url.clone(),
+                status: Some(status),
+                retry_after: rate_limit_retry_after(response.headers()),
+            })
+            .into())
     }
 }
 
@@ -568,65 +568,6 @@ impl Client {
         self.0.send_request(&request, true, error_for_status).await
     }
 
-    /// Check if remote exists using `Method::GET`.
-    pub fn remote_gettable(&self, url: Url) -> impl Future<Output = Result<bool>> {
-        self.get_if_exists(url)
-            .map_ok(|response| response.is_some())
-    }
-
-    /// `GET` `url`, returning the response if it is a success, `None` if
-    /// the server answered with any other status.
-    ///
-    /// Its body is left unread: convert it into a
-    /// [`Download`](crate::download::Download) to download it without asking
-    /// again, or drop it if only whether `url` exists matters.
-    pub fn get_if_exists(&self, url: Url) -> impl Future<Output = Result<Option<GetResponse>>> {
-        self.get(url.clone()).send(false).map_ok(|response| {
-            response.status().is_success().then(|| GetResponse {
-                client: self.clone(),
-                url,
-                response,
-            })
-        })
-    }
-
-    /// Like [`Client::get_if_exists`], but an unsuccessful status is an error,
-    /// see [`HttpErrorExt::http_status`].
-    pub fn get_response(&self, url: Url) -> impl Future<Output = Result<GetResponse>> {
-        self.get(url.clone())
-            .send(true)
-            .map_ok(|response| GetResponse {
-                client: self.clone(),
-                url,
-                response,
-            })
-    }
-
-    /// Attempt to get final redirected url using `Method::HEAD` or fallback
-    /// to `Method::GET`.
-    ///
-    /// * `get_after_404` - Whether a 404 to the `HEAD` is asked again with
-    ///   `GET`. Pass `false` for servers known to answer `HEAD` like `GET`,
-    ///   such as github.com. Other failing statuses always fall back to
-    ///   `GET`, since a proxy in between may be the one rejecting `HEAD`.
-    pub fn get_redirected_final_url(
-        &self,
-        url: Url,
-        get_after_404: bool,
-    ) -> impl Future<Output = Result<Url>> {
-        self.head_or_fallback_to_get(url, true, get_after_404)
-            .map_ok(|response| response.url().clone())
-    }
-
-    /// Create `GET` request to `url` and return a stream of the response data.
-    /// On status code other than 200, it will return an error.
-    pub fn get_stream(
-        &self,
-        url: Url,
-    ) -> impl Future<Output = Result<impl Stream<Item = Result<Bytes>> + use<>>> {
-        self.get(url).send(true).map_ok(Response::bytes_stream)
-    }
-
     /// Create a new request.
     pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
         RequestBuilder {
@@ -740,7 +681,7 @@ mod tests {
 
     use std::time::Instant;
 
-    use binstalk_types::SecretString;
+    use binstalk_types::{SecretString, downloader::Remote};
 
     use crate::test_server::{TestServer, empty_response};
 

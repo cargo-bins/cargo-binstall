@@ -22,9 +22,8 @@ aws-lc-rs = { version = "=1.20.0", optional = true, default-features = false, fe
     "unstable",
 ] }
 binstalk-bins = { version = "0.11.0", path = "../binstalk-bins" }
-binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false }
 binstalk-git-repo-api = { version = "0.7.0", path = "../binstalk-git-repo-api" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
 # The version sigstore-verify uses, to build it once.
@@ -40,7 +39,7 @@ leon-macros = "1.0.1"
 minisign-verify = "0.3.2"
 pgp = { version = "0.22.1", optional = true, default-features = false, features = ["pqc"] }
 serde_json = { version = "1.0.149", optional = true, features = ["raw_value"] }
-# To update the trusted roots through `remote::Client`, or from the TUF caches
+# To update the trusted roots through `Remote`, or from the TUF caches
 # of cosign and `gh`: bump together with sigstore-verify.
 sigstore-tuf = { version = "0.18.0", default-features = false, optional = true }
 # Its `tuf` feature has the url and the TUF root of each instance.
@@ -57,8 +56,10 @@ ssh-key = { version = "0.7.0", optional = true, default-features = false, featur
 strum = "0.28.0"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
-    "rt",
+    "macros",
+    "rt-multi-thread",
     "sync",
+    "time",
 ], default-features = false }
 tracing = "0.1.43"
 url = "2.5.8"

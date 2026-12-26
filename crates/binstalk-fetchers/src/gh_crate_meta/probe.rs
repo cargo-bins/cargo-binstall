@@ -20,7 +20,6 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_downloader::remote::{HttpErrorExt, StatusCode};
 use binstalk_git_repo_api::{
     gh_api_client::{
         GhApiErrorExt, GhRelease, GhReleaseArtifact, GhReleaseArtifactUrl, GhRepo, ReleaseAssets,
@@ -34,7 +33,7 @@ use futures_util::TryFutureExt;
 use itertools::Itertools;
 use url::Url;
 
-use binstalk_types::crate_info::PkgUrlHint;
+use binstalk_types::{crate_info::PkgUrlHint, downloader::ErrorKind};
 
 use super::{Resolved, hosting::RepositoryHost};
 use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver};
@@ -156,12 +155,13 @@ impl CandidateRepo {
     }
 }
 
-/// Whether github.com refused to answer, e.g. a rate limit: it answers 404
+/// Whether the candidates left would be refused too: by a mirror that wants
+/// credentials, or by github.com, e.g. due to a rate limit, as it answers 404
 /// for a release asset that doesn't exist.
-fn is_refused(err: &Exn) -> bool {
+fn is_refused(client: &dyn Downloader, err: &Exn) -> bool {
     matches!(
-        err.http_status(),
-        Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
+        client.error_kind(err),
+        Some(ErrorKind::MirrorUnauthorized | ErrorKind::Forbidden | ErrorKind::RateLimit { .. })
     )
 }
 
@@ -182,7 +182,7 @@ pub(super) struct Probe {
 /// What checking a candidate needs, shared by the checks running at once.
 struct Shared {
     data: Arc<Data>,
-    client: Client,
+    client: Arc<dyn Downloader>,
     gh_api_client: GhApiClient,
     repo: Option<CompactString>,
     subcrate: Option<CompactString>,
@@ -194,7 +194,7 @@ impl Probe {
     /// treated as any other.
     pub(super) async fn new(
         data: Arc<Data>,
-        client: Client,
+        client: Arc<dyn Downloader>,
         gh_api_client: GhApiClient,
         repo: Option<&str>,
         subcrate: Option<&str>,
@@ -366,10 +366,8 @@ impl Probe {
             let shared = Arc::clone(&shared);
             async move { shared.check(candidate).await }
         }));
-        // A mirror that answers 401, or github.com refusing a release asset,
-        // refuses the rest too: stop at the first.
         resolver
-            .resolve(|err| crate::is_mirror_unauthorized(err) || is_refused(err))
+            .resolve(|err| is_refused(&*shared.client, err))
             .await
     }
 
@@ -441,7 +439,7 @@ impl Probe {
                             .list_private_repo_tags(&gh_repo, unasked)
                             .await
                     }
-                    _ => git_refs::list_tags(&shared.client, repo, unasked, None).await,
+                    _ => git_refs::list_tags(&*shared.client, repo, unasked, None).await,
                 };
                 known.add(
                     listed
@@ -504,7 +502,7 @@ impl Probe {
             });
             let page = self.shared.data.context.release_assets_page(&release);
             let page = page
-                .get_or_init(|| ReleaseAssetsPage::fetch(&self.shared.client, &release))
+                .get_or_init(|| ReleaseAssetsPage::fetch(&*self.shared.client, &release))
                 .await;
             match page.lists(names) {
                 ReleaseAssets::NotFound | ReleaseAssets::NoAssets => (),
@@ -553,7 +551,7 @@ impl Probe {
 
             let list = self.shared.data.context.asset_list(&listing);
             let list = list
-                .get_or_init(|| AssetList::fetch(&self.shared.client, &listing))
+                .get_or_init(|| AssetList::fetch(&*self.shared.client, &listing))
                 .await;
 
             let mut listed = Vec::new();
@@ -692,11 +690,18 @@ impl Shared {
             GhAsset::Missing => Ok(None),
             // github.com answers 404 for it.
             GhAsset::Unknown if candidate.is_private => Ok(None),
-            GhAsset::Unknown => match self.client.get_response(candidate.url.clone()).await {
-                Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
-                Err(err) if err.http_status().is_some() && !is_refused(&err) => Ok(None),
-                Err(err) => Err(err),
-            },
+            GhAsset::Unknown => {
+                let request = Request::get(candidate.url.clone());
+                match self.client.send(request).await {
+                    Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
+                    Err(err) => match self.client.error_kind(&err) {
+                        Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Other) => {
+                            Ok(None)
+                        }
+                        _ => Err(err),
+                    },
+                }
+            }
         }
     }
 
@@ -708,7 +713,8 @@ impl Shared {
             "Checking for package at: '{}'",
             redact_url(candidate.url.as_str())
         );
-        get_if_exists(&self.client, &candidate.url).map_ok(|response| {
+        let url = candidate.url.clone();
+        self.client.get_if_exists(url).map_ok(|response| {
             response.map(|response| self.resolved(candidate, None, Some(response)))
         })
     }
@@ -719,7 +725,7 @@ impl Shared {
         &self,
         candidate: Candidate,
         gh_release_artifact_url: Option<GhReleaseArtifactUrl>,
-        response: Option<GetResponse>,
+        response: Option<Response>,
     ) -> Resolved {
         Resolved {
             url: candidate.url,
@@ -766,7 +772,10 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
-    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+    use binstalk_downloader::{
+        remote::Client,
+        test_server::{TestServer, client_with_mirror, empty_response},
+    };
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -776,17 +785,19 @@ pub(super) mod test {
     const QUICKINSTALL: &str = "https://github.com/cargo-bins/cargo-quickinstall";
     const PRIVATE: &str = "https://github.com/cargo-bins/private-repo-for-testing";
 
-    pub(in crate::gh_crate_meta) fn client() -> Client {
-        Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(300).unwrap(),
-            NonZeroU64::new(1).unwrap(),
-            [],
+    pub(in crate::gh_crate_meta) fn client() -> Arc<dyn Downloader> {
+        Arc::new(
+            Client::new(
+                concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
+                None,
+                false,
+                Default::default(),
+                NonZeroU16::new(300).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+                [],
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 
     const TEMPLATE: &str =
@@ -1314,7 +1325,7 @@ pub(super) mod test {
 
             match shared.check(candidate).await {
                 Ok(found) => assert!(!is_error && found.is_none()),
-                Err(err) => assert!(is_error && is_refused(&err)),
+                Err(err) => assert!(is_error && is_refused(&*shared.client, &err)),
             }
             assert_eq!(served.requests().await.len(), 2);
         }

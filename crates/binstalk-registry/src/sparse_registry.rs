@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use binstalk_downloader::remote::{Client, StatusCode, parse_url};
 use binstalk_types::{
+    downloader::{Downloader, ErrorKind, Remote, Request, parse_url},
     errors::{Result, bail},
     redact_url,
 };
@@ -39,7 +39,7 @@ impl SparseRegistry {
 
     async fn get_config(
         &self,
-        client: &Client,
+        client: &dyn Remote,
         auth: Option<&RegistryAuth>,
     ) -> Result<&RegistryConfig> {
         self.config
@@ -48,19 +48,18 @@ impl SparseRegistry {
                     let mut url = self.url.clone();
                     url.path_segments_mut().unwrap().push("config.json");
 
-                    let response = client.get(url.clone()).send(false).await?;
-                    let response = match response.status() {
-                        StatusCode::UNAUTHORIZED => {
+                    let response = match client.send(Request::get(url.clone())).await {
+                        Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
                             let Some(auth) = auth else {
                                 bail!(auth_required(&url));
                             };
 
-                            apply_auth(client.get(url), Some(auth)).send(true).await?
+                            client.send(apply_auth(Request::get(url), Some(auth))).await
                         }
-                        _ => response.error_for_status()?,
+                        response => response,
                     };
 
-                    response.json().await
+                    response?.json().await
                 })
             })
             .await
@@ -68,7 +67,7 @@ impl SparseRegistry {
 
     /// `url` must be a valid http(s) url.
     async fn find_crate_matched_ver(
-        client: &Client,
+        client: &dyn Remote,
         mut url: Url,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
@@ -87,21 +86,16 @@ impl SparseRegistry {
             path.push(&crate_name.to_lowercase());
         }
 
-        let response = apply_auth(client.get(url.clone()), auth)
-            .send(false)
-            .await?;
-        let body = match response.status() {
-            StatusCode::OK => response.bytes().await?,
-            StatusCode::NOT_FOUND
-            | StatusCode::GONE
-            | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
-                bail!(not_found(crate_name));
-            }
-            StatusCode::UNAUTHORIZED => {
-                bail!(auth_required(&url));
-            }
-            _ => response.error_for_status()?.bytes().await?,
+        let request = apply_auth(Request::get(url.clone()), auth);
+        let response = match client.send(request).await {
+            Ok(response) => response,
+            Err(err) => bail!(match client.error_kind(&err) {
+                Some(ErrorKind::NotFound) => not_found(crate_name),
+                Some(ErrorKind::Unauthorized) => auth_required(&url),
+                _ => return Err(err),
+            }),
         };
+        let body = response.bytes().await?;
         MatchedVersion::find(
             &mut JsonDeserializer::from_slice(&body).into_iter(),
             crate_name,
@@ -119,7 +113,7 @@ impl SparseRegistry {
     )]
     pub async fn find_crate_matched(
         &self,
-        client: Client,
+        client: Arc<dyn Downloader>,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,
@@ -127,7 +121,7 @@ impl SparseRegistry {
     ) -> Result<MatchedCrate> {
         let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(crate_name)?;
-        let registry_config = self.get_config(&client, auth).await?;
+        let registry_config = self.get_config(&*client, auth).await?;
         let auth = if registry_config.auth_required {
             let Some(auth) = auth else {
                 bail!(auth_required(&self.url));
@@ -138,7 +132,7 @@ impl SparseRegistry {
             None
         };
         let matched_version = Self::find_crate_matched_ver(
-            &client,
+            &*client,
             self.url.clone(),
             auth,
             crate_name,

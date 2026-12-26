@@ -1,7 +1,7 @@
 //! A local HTTP server answering with canned responses, for the tests of this
 //! crate and of the crates using it (feature `__test-server`).
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -106,7 +106,7 @@ async fn read_request(stream: &mut TcpStream) -> String {
 
 /// A client sending the urls under each of `froms` to a local mirror that
 /// 404s everything, as one that doesn't serve the website's pages.
-pub async fn client_with_404_mirror(froms: &[&str]) -> crate::remote::Client {
+pub async fn client_with_404_mirror(froms: &[&str]) -> Arc<crate::remote::Client> {
     let server = TestServer::bind().await;
     let client = client_with_mirror(server.addr(), froms);
     server.serve_forever(empty_response("404 Not Found"));
@@ -114,7 +114,7 @@ pub async fn client_with_404_mirror(froms: &[&str]) -> crate::remote::Client {
 }
 
 /// A client sending the urls under each of `froms` to the server at `addr`.
-pub fn client_with_mirror(addr: SocketAddr, froms: &[&str]) -> crate::remote::Client {
+pub fn client_with_mirror(addr: SocketAddr, froms: &[&str]) -> Arc<crate::remote::Client> {
     use std::num::{NonZeroU16, NonZeroU64};
 
     use crate::remote::Client;
@@ -131,10 +131,10 @@ pub fn client_with_mirror(addr: SocketAddr, froms: &[&str]) -> crate::remote::Cl
             .iter()
             .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
     );
-    Client::from_builder(
+    let client = Client::from_builder(
         builder,
         NonZeroU16::new(1000).unwrap(),
         NonZeroU64::new(1000).unwrap(),
-    )
-    .unwrap()
+    );
+    Arc::new(client.unwrap())
 }

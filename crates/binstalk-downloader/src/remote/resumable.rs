@@ -10,7 +10,7 @@
 //! a download that resumed reads the same as one that never broke: every byte
 //! yielded once, in order. That is what lets it stay invisible to the
 //! extractors, which decode the octet stream as it arrives and cannot be
-//! rewound, and to [`DataVerifier`](super::DataVerifier), which digests
+//! rewound, and to [`DataVerifier`](crate::download::DataVerifier), which digests
 //! whatever it is handed.
 //!
 //! A server that answers with anything other than a `206` continuing from the
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use binstalk_types::{
     errors::{Error, Exn, FrameExt, Result},
-    message,
+    message, redact_url,
 };
 use bytes::Bytes;
 use futures_util::{Stream, stream::try_unfold};
@@ -85,7 +85,7 @@ pub(super) fn resumable_stream(
                 Err(err) => {
                     warn!(
                         err = %err.display_chain(),
-                        url = %state.url,
+                        url = %redact_url(state.url.as_str()),
                         offset = state.read,
                         "download broke; trying to continue it",
                     );
@@ -97,7 +97,7 @@ pub(super) fn resumable_stream(
                 // promised length gives us away to notice.
                 Ok(None) if state.is_short() => {
                     warn!(
-                        url = %state.url,
+                        url = %redact_url(state.url.as_str()),
                         read = state.read,
                         expected = ?state.len,
                         "download ended early; trying to continue it",
@@ -138,7 +138,7 @@ impl Resumable {
         let made_progress = self.read > self.spent_at;
         self.spent_at = self.read;
         if !spend(&mut self.budget, made_progress) {
-            error!(url = %self.url, "download cannot be continued; out of attempts");
+            error!(url = %redact_url(self.url.as_str()), "download cannot be continued; out of attempts");
             return false;
         }
 
@@ -153,7 +153,7 @@ impl Resumable {
         let response = match request.send(true).await {
             Ok(response) => response,
             Err(err) => {
-                error!(err = %err.display_chain(), url = %self.url, "download cannot be continued");
+                error!(err = %err.display_chain(), url = %redact_url(self.url.as_str()), "download cannot be continued");
                 return false;
             }
         };
@@ -161,7 +161,7 @@ impl Resumable {
         let status = response.status();
         if !continues_from(status, response.headers().get(CONTENT_RANGE), self.read) {
             error!(
-                url = %self.url,
+                url = %redact_url(self.url.as_str()),
                 %status,
                 offset = self.read,
                 "download cannot be continued; the answer is not the rest of it",
@@ -169,7 +169,7 @@ impl Resumable {
             return false;
         }
 
-        debug!(url = %self.url, offset = self.read, "continuing download");
+        debug!(url = %redact_url(self.url.as_str()), offset = self.read, "continuing download");
         self.inner = response;
         true
     }
@@ -183,7 +183,7 @@ impl Resumable {
     fn truncated(&self) -> Error {
         Exn::from(message!(
             "{} ended after {} of {} bytes",
-            self.url,
+            redact_url(self.url.as_str()),
             self.read,
             self.len.unwrap_or(self.read)
         ))
@@ -253,7 +253,9 @@ mod tests {
 
     use std::num::NonZeroU16;
 
-    use crate::{download::Download, test_server::TestServer};
+    use binstalk_types::downloader::{Remote, Request};
+
+    use crate::test_server::TestServer;
 
     fn header(value: &str) -> HeaderValue {
         HeaderValue::from_str(value).unwrap()
@@ -270,6 +272,10 @@ mod tests {
             [],
         )
         .unwrap()
+    }
+
+    async fn read(url: Url) -> Result<Bytes> {
+        test_client().send(Request::get(url)).await?.bytes().await
     }
 
     /// Twenty bytes promised, ten delivered, then the connection goes away.
@@ -300,10 +306,7 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([CUT_SHORT, THE_REST]);
 
-        let bytes = Download::new(test_client(), url)
-            .into_bytes()
-            .await
-            .unwrap();
+        let bytes = read(url).await.unwrap();
 
         // The caller sees one unbroken body, and each byte once.
         assert_eq!(&bytes[..], b"0123456789abcdefghij");
@@ -332,39 +335,22 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([CUT_SHORT, THE_WHOLE_THING_AGAIN]);
 
-        let res = Download::new(test_client(), url).into_bytes().await;
+        let res = read(url).await;
 
         assert!(res.is_err(), "expected a failure, got {res:?}");
         server.requests().await;
     }
 
     #[tokio::test]
-    async fn without_resume_the_body_is_read_in_one_request() {
-        // The same server that completes the download above: the difference is
-        // that nothing asks it for the rest.
-        let server = TestServer::bind().await;
-        let url = server.url("/");
-        let server = server.serve([CUT_SHORT, THE_REST]);
-
-        let res = Download::new(test_client(), url)
-            .without_resume()
-            .into_bytes()
-            .await;
-
-        assert!(res.is_err(), "expected a failure, got {res:?}");
-        assert_eq!(server.requests().await.len(), 1);
-    }
-
-    #[tokio::test]
     async fn a_found_response_is_downloaded_without_asking_again() {
-        // The check's GET is the download, and it is continued like one
-        // `Download::new` issues: the only other request is for the rest.
+        // The check's GET is the download, and it is continued like any other:
+        // the only other request is for the rest.
         let server = TestServer::bind().await;
         let url = server.url("/");
         let server = server.serve([CUT_SHORT, THE_REST]);
 
         let response = test_client().get_if_exists(url).await.unwrap().unwrap();
-        let bytes = Download::from(response).into_bytes().await.unwrap();
+        let bytes = response.bytes().await.unwrap();
 
         assert_eq!(&bytes[..], b"0123456789abcdefghij");
         let requests = server.requests().await;

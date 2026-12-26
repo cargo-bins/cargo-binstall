@@ -4,7 +4,6 @@
 use std::{borrow::Cow, collections::BTreeSet, path::Path, sync::Arc};
 
 use binstalk_bins::{BinFile, PackageFiles};
-use binstalk_downloader::download::ExtractedFiles;
 use binstalk_types::{
     cargo_toml_binstall::PkgMeta,
     errors::{FrameExt, Result, bail},
@@ -31,7 +30,7 @@ pub struct Fetched {
     /// [`Found::target_meta`](crate::Found::target_meta).
     pub meta: PkgMeta,
     /// Shared with other crates in the same package.
-    pub files: Arc<ExtractedFiles>,
+    pub files: Arc<dyn PackageFiles>,
 }
 
 /// The bin files of `packages`, fetched for `data` and `target_data`, see
@@ -98,8 +97,8 @@ fn package_bin_files(
         .map(Cow::Borrowed)
         .unwrap_or_else(|| {
             let sole_root_dir = files
-                .get_dir(Path::new("."))
-                .and_then(|names| names.exactly_one().ok())
+                .dir_names(Path::new("."))
+                .and_then(|names| names.into_iter().exactly_one().ok())
                 .filter(|name| files.has_dir(Path::new(name)))
                 .and_then(|name| name.to_str());
             binstalk_bins::infer_bin_dir_template(&bin_data, files, sole_root_dir)

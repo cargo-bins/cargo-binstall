@@ -570,7 +570,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
         )
         .unwrap();
 
-        assert!(!auth.header().is_empty());
+        assert!(!auth.token().is_empty());
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
@@ -611,7 +611,7 @@ token = "secret-token"
         )
         .unwrap();
 
-        assert_eq!(auth.header(), "secret-token");
+        assert_eq!(auth.token().as_str(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
     }
 
@@ -648,7 +648,7 @@ credential-provider = "cargo:token"
         )
         .unwrap();
 
-        assert_eq!(auth.header(), "secret-token");
+        assert_eq!(auth.token().as_str(), "secret-token");
         assert_eq!(auth.registry_name(), Some("private-registry"));
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other

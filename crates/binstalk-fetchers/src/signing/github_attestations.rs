@@ -127,7 +127,7 @@ impl GithubAttestationsVerifier {
         for bundle in bundles {
             let attested_by = async {
                 let bundle = parse_bundle(&bundle)?;
-                let root = self.roots.get(&bundle, client).await?;
+                let root = self.roots.get(&bundle, client.clone()).await?;
                 self.attested_by(&bundle, digest, &root)
             };
             match attested_by.await {
@@ -307,7 +307,7 @@ mod tests {
                 tag: tag.into(),
             },
             false,
-            &GhApiClient::new(client, None),
+            &GhApiClient::new(Arc::new(client), None),
             Default::default(),
             true,
         )

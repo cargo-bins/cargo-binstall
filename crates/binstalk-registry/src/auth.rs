@@ -1,7 +1,6 @@
 use std::{fmt, sync::Arc, time::Duration};
 
-use binstalk_downloader::remote::{header::HeaderValue, sensitive_header_value};
-use binstalk_types::{SecretString, fs::Fs};
+use binstalk_types::{SecretString, downloader::Downloader, fs::Fs};
 use compact_str::CompactString;
 use tracing::warn;
 
@@ -10,9 +9,7 @@ use crate::Registry;
 #[derive(Clone, Debug)]
 pub struct RegistryAuth {
     registry_name: Option<CompactString>,
-    /// The token as the `Authorization` header, built once: each request
-    /// shares it rather than copying the token.
-    header: HeaderValue,
+    token: SecretString,
 }
 
 impl RegistryAuth {
@@ -21,31 +18,28 @@ impl RegistryAuth {
         if token.is_empty() {
             return None;
         }
-        match sensitive_header_value(token) {
-            Ok(header) => Some(Self {
-                registry_name,
-                header,
-            }),
-            Err(_) => {
-                // Without the token, which is a secret.
-                warn!(
-                    registry = registry_name.as_deref(),
-                    "Not using the token of the registry: it isn't a valid header value"
-                );
-                None
-            }
+        if token.contains(|c: char| c.is_control()) {
+            // Without the token, which is a secret.
+            warn!(
+                registry = registry_name.as_deref(),
+                "Not using the token of the registry: it isn't a valid header value"
+            );
+            return None;
         }
+        Some(Self {
+            registry_name,
+            token,
+        })
     }
 
-    /// The token as the `Authorization` header, which is
-    /// [sensitive](HeaderValue::is_sensitive).
-    pub fn header(&self) -> &HeaderValue {
-        &self.header
+    /// The token, which is the whole `Authorization` header.
+    pub fn token(&self) -> &SecretString {
+        &self.token
     }
 
-    /// [`RegistryAuth::header`], without cloning it.
-    pub fn into_header(self) -> HeaderValue {
-        self.header
+    /// [`RegistryAuth::token`], without cloning it.
+    pub fn into_token(self) -> SecretString {
+        self.token
     }
 
     pub fn registry_name(&self) -> Option<&str> {
@@ -83,7 +77,7 @@ impl ResolvedRegistry {
     pub fn fetch_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: binstalk_downloader::remote::Client,
+        client: Arc<dyn Downloader>,
         crate_name: &str,
         version_req: &semver::VersionReq,
     ) -> impl Future<
@@ -107,7 +101,7 @@ impl ResolvedRegistry {
     pub fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: binstalk_downloader::remote::Client,
+        client: Arc<dyn Downloader>,
         crate_name: &str,
         version_req: &semver::VersionReq,
     ) -> impl Future<Output = binstalk_types::errors::Result<crate::MatchedCrate>> {

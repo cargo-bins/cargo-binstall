@@ -2,7 +2,10 @@
 
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
-use binstalk_types::fs::{Fs, WriteDir};
+use binstalk_types::{
+    downloader::Downloader,
+    fs::{Fs, WriteDir},
+};
 use compact_str::CompactString;
 use semver::Version;
 
@@ -11,7 +14,7 @@ use crate::{
     fetchers::{Data, FetchContext, Fetcher, SignaturePolicy, TargetDataErased},
     helpers::{
         gh_api_client::GhApiClient, jobserver_client::LazyJobserverClient,
-        lazy_gh_api_client::LazyGhApiClient, remote::Client,
+        lazy_gh_api_client::LazyGhApiClient,
     },
     manifests::cargo_toml_binstall::PkgOverride,
     registry::ResolvedRegistry,
@@ -20,11 +23,11 @@ use crate::{
 pub mod resolve;
 
 #[cfg(feature = "git")]
-pub use crate::helpers::remote::GitReference;
+pub use binstalk_types::downloader::GitReference;
 
 /// [`Fetcher::new`]
 pub type Resolver = fn(
-    Client,
+    Arc<dyn Downloader>,
     GhApiClient,
     Arc<Data>,
     Arc<TargetDataErased>,
@@ -91,7 +94,7 @@ pub struct Options {
     /// `PATHEXT`, only used on Windows, where it has a default.
     pub pathext_env: Option<String>,
 
-    pub client: Client,
+    pub client: Arc<dyn Downloader>,
     pub gh_api_client: LazyGhApiClient,
     pub jobserver_client: LazyJobserverClient,
     pub registry: ResolvedRegistry,

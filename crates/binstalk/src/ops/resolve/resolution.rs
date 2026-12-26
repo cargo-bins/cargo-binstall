@@ -831,6 +831,7 @@ mod shadowing_tests {
 mod rollback_tests {
     use std::{
         collections::BTreeSet,
+        ffi::OsStr,
         fs, io,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -906,9 +907,14 @@ mod rollback_tests {
     }
 
     /// The same file under any name.
+    #[derive(Debug)]
     struct Package(Arc<NamedTempFile>);
 
     impl PackageFiles for Package {
+        fn dir_names(&self, _: &Path) -> Option<Vec<&OsStr>> {
+            None
+        }
+
         fn has_dir(&self, _: &Path) -> bool {
             false
         }

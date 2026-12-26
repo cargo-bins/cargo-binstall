@@ -6,13 +6,13 @@
 use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
 use binstalk_bins::BinFile;
-use binstalk_downloader::remote::{HttpErrorExt, MirrorUnauthorized, StatusCode, parse_url};
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
 };
 use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
+    downloader::{Downloader, ErrorKind},
     errors::{Exn, FrameExt, Result},
     message, redact_url,
 };
@@ -112,11 +112,6 @@ fn unknown_github_attestations() -> Exn {
     ))
 }
 
-/// Whether a mirror answered 401, as it then does for every other request.
-fn is_mirror_unauthorized(err: &Exn) -> bool {
-    err.contains::<MirrorUnauthorized>()
-}
-
 #[async_trait::async_trait]
 pub trait Fetcher: Send + Sync {
     /// Create a new fetcher from some data.
@@ -125,7 +120,7 @@ pub trait Fetcher: Send + Sync {
     /// finding and installing the package went (only QuickInstall does).
     #[allow(clippy::new_ret_no_self)]
     fn new(
-        client: Client,
+        client: Arc<dyn Downloader>,
         gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
@@ -446,7 +441,7 @@ impl RepoInfo {
             let is_page_missing = is_github_com(&repo)
                 && matches!(
                     &redirected,
-                    Err(err) if err.http_status() == Some(StatusCode::NOT_FOUND)
+                    Err(err) if client.remote_client().error_kind(err) == Some(ErrorKind::NotFound)
                 );
             let is_hidden = is_page_missing && !client.has_gh_token();
             let mut repo = redirected.unwrap_or(repo);
@@ -638,8 +633,9 @@ pub type TargetDataErased = TargetData<dyn leon::Values + Send + Sync + 'static>
 mod test {
     use std::num::{NonZeroU16, NonZeroU64};
 
-    use binstalk_downloader::test_server::{
-        TestServer, client_with_404_mirror, client_with_mirror, empty_response,
+    use binstalk_downloader::{
+        remote::Client,
+        test_server::{TestServer, client_with_404_mirror, client_with_mirror, empty_response},
     };
 
     use super::*;
@@ -722,16 +718,18 @@ mod test {
         );
 
         let gh_client = GhApiClient::new(
-            Client::new(
-                "user-agent",
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(1000).unwrap(),
-                NonZeroU64::new(1000).unwrap(),
-                [],
-            )
-            .unwrap(),
+            Arc::new(
+                Client::new(
+                    "user-agent",
+                    None,
+                    false,
+                    Default::default(),
+                    NonZeroU16::new(1000).unwrap(),
+                    NonZeroU64::new(1000).unwrap(),
+                    [],
+                )
+                .unwrap(),
+            ),
             None,
         );
 
@@ -823,16 +821,18 @@ mod test {
         );
 
         let gh_client = GhApiClient::new(
-            Client::new(
-                "user-agent",
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(1000).unwrap(),
-                NonZeroU64::new(1000).unwrap(),
-                [],
-            )
-            .unwrap(),
+            Arc::new(
+                Client::new(
+                    "user-agent",
+                    None,
+                    false,
+                    Default::default(),
+                    NonZeroU16::new(1000).unwrap(),
+                    NonZeroU64::new(1000).unwrap(),
+                    [],
+                )
+                .unwrap(),
+            ),
             None,
         );
         for (data, subcrate) in [
@@ -854,16 +854,18 @@ mod test {
     #[tokio::test]
     async fn test_private_repo_hidden_without_token() {
         let gh_client = GhApiClient::new(
-            Client::new(
-                "user-agent",
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(1000).unwrap(),
-                NonZeroU64::new(1000).unwrap(),
-                [],
-            )
-            .unwrap(),
+            Arc::new(
+                Client::new(
+                    "user-agent",
+                    None,
+                    false,
+                    Default::default(),
+                    NonZeroU16::new(1000).unwrap(),
+                    NonZeroU64::new(1000).unwrap(),
+                    [],
+                )
+                .unwrap(),
+            ),
             None,
         );
         let data = Data::new(
