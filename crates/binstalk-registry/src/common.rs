@@ -141,7 +141,7 @@ pub(super) fn apply_auth(
     auth: Option<&RegistryAuth>,
 ) -> Box<dyn RequestBuilder> {
     match auth {
-        Some(auth) => request.sensitive_header("authorization", auth.token()),
+        Some(auth) => request.header("authorization", auth.token()),
         None => request,
     }
 }
