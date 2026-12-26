@@ -142,7 +142,8 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
 pub trait TempDir: fmt::Debug + Send + Sync {
     fn path(&self) -> &Path;
 
-    /// Create a directory in it whose name starts with `prefix`.
+    /// Create a directory in it whose name starts with `prefix`, which is an error of the
+    /// kind [`io::ErrorKind::InvalidInput`] if it is no file name.
     fn create_temp_dir(&self, prefix: &str) -> io::Result<Arc<dyn TempDir>>;
 
     /// Create a file in it, as [`Fs::create_temp_file`] does.
