@@ -1,0 +1,19 @@
+name: Temporary Windows test
+on:
+  push:
+    branches: [claude/tmp-windows-fs-test]
+permissions:
+  contents: read
+jobs:
+  binstalk-windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --lib --no-default-features
+        working-directory: crates/binstalk
+      - run: cargo test --lib -p binstalk-manifests
+        if: always()
+      - run: cargo test --lib -p binstalk-registry --features git
+        if: always()
