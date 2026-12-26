@@ -3,7 +3,7 @@ use std::{borrow::Cow, sync::Arc};
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     cargo_toml_binstall::{Meta, PkgFmt},
-    downloader::{Auth, Bytes, DataVerifier, Downloader, Request, Url},
+    downloader::{Bytes, DataVerifier, Downloader, RequestBuilder, Url},
     errors::{Exn, Result, ResultExt, bail},
     message, redact_url,
 };
@@ -58,11 +58,14 @@ async fn parse_manifest(
         .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
-    let response = client
-        .send(apply_auth(Request::get(crate_url), auth))
-        .await?;
+    let response = apply_auth(client.get(crate_url), auth).send().await?;
     client
-        .visit(response, PkgFmt::Tgz, &mut manifest_visitor, &mut digest)
+        .visit(
+            response,
+            PkgFmt::Tgz,
+            &mut manifest_visitor,
+            Some(&mut digest),
+        )
         .await
         .or_raise_simple_msg("Failed to download crate")?;
 
@@ -133,8 +136,14 @@ impl MatchedCrate {
     }
 }
 
-pub(super) fn apply_auth(request: Request, auth: Option<&RegistryAuth>) -> Request {
-    request.auth(auth.map(|auth| Auth::Header(auth.token().clone())))
+pub(super) fn apply_auth(
+    request: Box<dyn RequestBuilder>,
+    auth: Option<&RegistryAuth>,
+) -> Box<dyn RequestBuilder> {
+    match auth {
+        Some(auth) => request.sensitive_header("authorization", auth.token()),
+        None => request,
+    }
 }
 
 /// Return components of crate prefix

@@ -5,7 +5,11 @@ use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
 use binstalk_types::errors::{FrameExt, Result, bail};
 use binstalk_types::{downloader, message};
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, TryFutureExt, future::Either, stream::FusedStream};
+use futures_util::{
+    Stream, StreamExt, TryFutureExt,
+    future::Either,
+    stream::{FusedStream, try_unfold},
+};
 use thiserror::Error as ThisError;
 use tokio::io::AsyncRead;
 use tracing::{Instrument, error, info_span};
@@ -75,7 +79,7 @@ enum DownloadContent {
     Got(GetResponse),
     Response(Response),
     /// Of any [`Remote`](downloader::Remote), which continues it if it can.
-    Remote(downloader::Response),
+    Remote(Box<dyn downloader::Response>),
 }
 
 impl DownloadContent {
@@ -86,7 +90,7 @@ impl DownloadContent {
     /// [`Response`] came from a request that isn't ours to repeat, since its
     /// headers and its authorisation are not recorded here, so its body is read
     /// as-is.
-    async fn into_response(self, resume: bool) -> Result<downloader::Response> {
+    async fn into_response(self, resume: bool) -> Result<Box<dyn downloader::Response>> {
         let (repeat, response) = match self {
             DownloadContent::ToIssue { client, url } => {
                 let response = client.get(url.clone()).send(true).await?;
@@ -134,18 +138,6 @@ impl Download<'static> {
     }
 }
 
-/// Download the body of the response of any
-/// [`Remote`](binstalk_types::downloader::Remote).
-impl From<downloader::Response> for Download<'static> {
-    fn from(response: downloader::Response) -> Self {
-        Self {
-            content: DownloadContent::Remote(response),
-            data_verifier: None,
-            resume: true,
-        }
-    }
-}
-
 /// Download the body of a response, for instance from
 /// [`Client::get_if_exists`], instead of asking for it again.
 ///
@@ -162,6 +154,19 @@ impl From<GetResponse> for Download<'static> {
 }
 
 impl<'a> Download<'a> {
+    /// Download the body of the response of any
+    /// [`Remote`](binstalk_types::downloader::Remote).
+    pub fn from_remote(
+        response: Box<dyn downloader::Response>,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
+    ) -> Self {
+        Self {
+            content: DownloadContent::Remote(response),
+            data_verifier,
+            resume: true,
+        }
+    }
+
     pub fn new_with_data_verifier(
         client: Client,
         url: Url,
@@ -205,7 +210,7 @@ impl<'a> Download<'a> {
     ///
     /// A download from [`Download::from_response`] is never continued
     /// regardless, since the request behind it isn't ours to repeat.
-    /// One made from a [`downloader::Response`] still is, if its body is one
+    /// One from [`Download::from_remote`] still is, if its body is one
     /// that continues itself.
     pub fn without_resume(self) -> Self {
         Self {
@@ -223,12 +228,11 @@ impl<'a> Download<'a> {
             .into_response(self.resume)
             .map_ok(move |response| {
                 if let (Some(data_verifier), Some(time)) =
-                    (&mut data_verifier, response.last_modified)
+                    (&mut data_verifier, response.last_modified())
                 {
                     data_verifier.last_modified(time);
                 }
-                response
-                    .body
+                body(response)
                     .map(move |res| {
                         let bytes = res?;
 
@@ -243,6 +247,15 @@ impl<'a> Download<'a> {
                     .fuse()
             })
     }
+}
+
+/// The body of `response`, which ends after its first error.
+fn body(
+    response: Box<dyn downloader::Response>,
+) -> impl Stream<Item = Result<Bytes>> + Send + Unpin {
+    Box::pin(try_unfold(response, async |mut response| {
+        Ok(response.chunk().await?.map(|chunk| (chunk, response)))
+    }))
 }
 
 /// Make sure `stream` is an alias instead of taking the value to avoid
@@ -368,7 +381,7 @@ impl Download<'_> {
     pub fn into_bytes(self) -> impl Future<Output = Result<Bytes>> {
         async move {
             let response = self.content.into_response(self.resume).await?;
-            let last_modified = response.last_modified;
+            let last_modified = response.last_modified();
             let bytes = response.bytes().await?;
             if let Some(verifier) = self.data_verifier {
                 if let Some(time) = last_modified {

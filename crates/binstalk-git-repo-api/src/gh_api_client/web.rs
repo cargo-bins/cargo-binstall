@@ -7,10 +7,7 @@
 
 use std::fmt;
 
-use binstalk_types::{
-    downloader::{Remote, Request},
-    errors::FrameExt,
-};
+use binstalk_types::{downloader::Remote, errors::FrameExt};
 use futures_util::FutureExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tracing::debug;
@@ -195,7 +192,7 @@ async fn fetch_release_assets(client: &dyn Remote, release: &GhRelease) -> Page 
 
     debug!("Getting release assets from: '{url}'");
 
-    let html = match send(client, Request::get(url.clone())).await {
+    let html = match send(client, client.get(url.clone())).await {
         Ok(response) => response.bytes().await,
         // A mirror may 404 a page it doesn't serve.
         Err(err) if err.is_not_found() && !client.is_mirrored(&url) => return Page::NotFound,

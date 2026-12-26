@@ -12,8 +12,7 @@ use std::{
 };
 
 use binstalk_types::{
-    SecretString,
-    downloader::{Auth, Remote, Request},
+    downloader::Remote,
     errors::{OptionExt, Result},
     redact_url,
 };
@@ -194,14 +193,13 @@ pub async fn list_tags(
     debug!("Listing tags at: '{}'", redact_url(url.as_str()));
 
     let body = ls_refs_request(tags.iter().map(|tag| tag.as_str()))?;
-    let secret = |s: &str| SecretString::from_string(s.into());
-    let request = Request::post(url, body)
+    let mut request = client
+        .post(url, body.into())
         .header("git-protocol", "version=2")
-        .header("content-type", "application/x-git-upload-pack-request")
-        .auth(credentials.map(|(user, password)| Auth::Basic {
-            user: secret(user),
-            password: secret(password),
-        }));
+        .header("content-type", "application/x-git-upload-pack-request");
+    if let Some((user, password)) = credentials {
+        request = request.basic_auth(user, password);
+    }
     let response = send(client, request).await?.bytes().await?;
 
     let existing = parse_ls_refs(&response).ok_or_raise_simple_msg("not an ls-refs response")?;

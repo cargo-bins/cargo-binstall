@@ -1,7 +1,13 @@
 //! Resolves and installs a crate with the real crates.io and GitHub urls,
 //! answered from memory by a [`Remote`].
 
-use std::{collections::HashMap, env::temp_dir, future::ready, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    env::temp_dir,
+    future::ready,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use binstalk::{
     fetchers::{FetchContext, Fetcher, GhCrateMeta, SignaturePolicy},
@@ -20,14 +26,13 @@ use binstalk_types::{
     cargo_toml_binstall::PkgFmt,
     downloader::{
         ArchiveVisitor, BoxFuture, Bytes, DataVerifier, Downloader, ErrorKind, Git, Remote,
-        Request, Response, Url,
+        RequestBuilder, Response, Url,
     },
     errors::{Error, Exn, Result},
     fs::{TempDir, WriteDir},
     message,
 };
 use flate2::{Compression, write::GzEncoder};
-use futures_util::stream;
 use sha2::{Digest, Sha256};
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -37,17 +42,58 @@ const BIN: &[u8] = b"#!/bin/sh\necho hi\n";
 #[derive(Debug)]
 struct Pages(HashMap<String, Bytes>);
 
+/// A request, which already knows its answer.
+struct PageRequest(Result<Page>);
+
+/// The body, until it is read.
+struct Page(Option<Bytes>);
+
+impl RequestBuilder for PageRequest {
+    fn header(self: Box<Self>, _: &str, _: &str) -> Box<dyn RequestBuilder> {
+        self
+    }
+
+    fn sensitive_header(self: Box<Self>, _: &str, _: &str) -> Box<dyn RequestBuilder> {
+        self
+    }
+
+    fn basic_auth(self: Box<Self>, _: &str, _: &str) -> Box<dyn RequestBuilder> {
+        self
+    }
+
+    fn bearer_auth(self: Box<Self>, _: &str) -> Box<dyn RequestBuilder> {
+        self
+    }
+
+    fn send(self: Box<Self>) -> BoxFuture<'static, Result<Box<dyn Response>>> {
+        Box::pin(ready(self.0.map(|page| Box::new(page) as _)))
+    }
+}
+
+impl Response for Page {
+    fn last_modified(&self) -> Option<SystemTime> {
+        None
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        None
+    }
+
+    fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+        Box::pin(ready(Ok(self.0.take())))
+    }
+}
+
 impl Remote for Pages {
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response>> {
-        let response = match self.0.get(request.url.as_str()) {
-            Some(body) => Ok(Response {
-                last_modified: None,
-                retry_after: None,
-                body: Box::pin(stream::iter([Ok(body.clone())])),
-            }),
-            None => Err(Exn::from(message!("no page for {request:?}"))),
-        };
-        Box::pin(ready(response))
+    fn get(&self, url: Url) -> Box<dyn RequestBuilder> {
+        Box::new(PageRequest(match self.0.get(url.as_str()) {
+            Some(body) => Ok(Page(Some(body.clone()))),
+            None => Err(Exn::from(message!("no page for {url}"))),
+        }))
+    }
+
+    fn post(&self, url: Url, _: Bytes) -> Box<dyn RequestBuilder> {
+        Box::new(PageRequest(Err(Exn::from(message!("can't post to {url}")))))
     }
 
     fn error_kind(&self, _: &Error) -> Option<ErrorKind> {
@@ -60,7 +106,7 @@ impl Remote for Pages {
 
     fn get_redirected_final_url(&self, url: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
         Box::pin(async {
-            self.send(Request::get(url.clone())).await?;
+            self.get(url.clone()).send().await?;
             Ok(url)
         })
     }
@@ -73,29 +119,24 @@ impl Remote for Pages {
 impl Downloader for Pages {
     fn visit<'a>(
         &'a self,
-        response: Response,
+        response: Box<dyn Response>,
         fmt: PkgFmt,
         visitor: &'a mut dyn ArchiveVisitor,
-        data_verifier: &'a mut dyn DataVerifier,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(
-            Download::from(response)
-                .with_data_verifier(data_verifier)
-                .and_visit(fmt, visitor),
-        )
+        Box::pin(Download::from_remote(response, data_verifier).and_visit(fmt, visitor))
     }
 
     fn extract<'a>(
         &'a self,
-        response: Response,
+        response: Box<dyn Response>,
         fmt: PkgFmt,
         dir: Arc<dyn TempDir>,
-        data_verifier: &'a mut dyn DataVerifier,
+        data_verifier: Option<&'a mut dyn DataVerifier>,
     ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>> {
         Box::pin(async move {
             let dir = ExtractDir::new(dir, UnpackLimit::DEFAULT);
-            let dir = Download::from(response)
-                .with_data_verifier(data_verifier)
+            let dir = Download::from_remote(response, data_verifier)
                 .and_extract(fmt, dir)
                 .await?;
             Ok(Arc::new(dir.into_extracted_files()) as _)

@@ -15,7 +15,7 @@ use std::{
 
 use aws_lc_rs::digest;
 use binstalk_types::{
-    downloader::{ErrorKind, Remote, Request, Url},
+    downloader::{ErrorKind, Remote, Url},
     errors::{Exn, FrameExt, bail},
     fs::{Fs, WriteDir},
     message,
@@ -269,7 +269,7 @@ impl HttpRepository {
     /// The file at `path`, if there is one, of at most `max_length` bytes.
     async fn get(&self, path: &str, max_length: u64) -> Result<Option<Vec<u8>>, Exn> {
         let url = self.url.join(path)?;
-        let mut response = match self.client.send(Request::get(url)).await {
+        let mut response = match self.client.get(url).send().await {
             Ok(response) => response,
             Err(err) => match self.client.error_kind(&err) {
                 // Object stores, which Sigstore repositories are commonly
