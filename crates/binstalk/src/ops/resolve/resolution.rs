@@ -719,12 +719,8 @@ mod shadowing_tests {
             fs::create_dir(&dir).unwrap();
             dir
         });
-        // As in `DEFAULT_PATHEXT`: without an extension nothing runs there.
-        let [fnm, dir] = if cfg!(windows) {
-            ["fnm.EXE", "dir.EXE"]
-        } else {
-            ["fnm", "dir"]
-        };
+        // Windows only runs files with an extension, as in `DEFAULT_PATHEXT`.
+        let [fnm, dir] = ["fnm.EXE", "dir.EXE"];
         let write_exe = |path: PathBuf| {
             fs::write(&path, b"").unwrap();
             #[cfg(unix)]

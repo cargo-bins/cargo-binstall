@@ -83,8 +83,8 @@ jobs:
           has_fs_lock_changed="$(echo "$crates_changed" | grep -q fs-lock && echo true || echo false)"
           has_atomic_file_install_changed="$(echo "$crates_changed" | grep -q atomic-file-install && echo true || echo false)"
           has_binstalk_downloader_changed="$(echo "$crates_changed" | grep -q binstalk-downloader && echo true || echo false)"
-          # `NativeFs` is in binstalk, and uses the others.
-          has_native_fs_changed="$(echo "$crates_changed" | grep -qxE 'binstalk|binstalk-bins|binstalk-types|atomic-file-install|fs-lock' && echo true || echo false)"
+          # What the file operations that binstalk's tests cover are made of.
+          has_native_fs_changed="$(echo "$crates_changed" | grep -qxE 'binstalk|binstalk-bins|binstalk-types|atomic-file-install|fs-lock|normalize-path' && echo true || echo false)"
           echo "crates_changed=${crates_changed//$'\n'/ }" | tee -a "$GITHUB_OUTPUT"
           echo "has_detect_target_changed=$has_detect_target_changed" | tee -a "$GITHUB_OUTPUT"
           echo "has_fs_lock_changed=$has_fs_lock_changed" | tee -a "$GITHUB_OUTPUT"
@@ -721,7 +721,8 @@ jobs:
         working-directory: crates/binstalk-downloader
 
   # The unit-tests job runs on Linux only; this runs binstalk's tests on Windows,
-  # where files are locked, replaced and linked to in other ways.
+  # where files are locked, replaced and linked to in other ways. The default
+  # features have no such code, and more than double the crates to build.
   binstalk-windows-test:
     needs: changed-files
     if: needs.changed-files.outputs.has_native_fs_changed == 'true'
