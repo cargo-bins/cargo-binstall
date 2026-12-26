@@ -29,12 +29,16 @@ use tokio::{
 };
 use url::Url;
 
+#[cfg(feature = "sigstore-signing")]
+use binstalk_types::fs::{Fs, WriteDir};
 use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
     errors::Result,
     fs::TempDir,
 };
 
+#[cfg(feature = "sigstore-signing")]
+use crate::signing::TrustedRoots;
 use crate::{Fetcher, RepoInfo, common::GhReleaseAssets};
 
 /// Shared by the fetchers of all crates resolved together, through
@@ -57,6 +61,8 @@ pub struct FetchContext {
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
     packages: Cells<PackageId, OnceCell<Arc<ExtractedFiles>>>,
+    #[cfg(feature = "sigstore-signing")]
+    trusted_roots: Arc<TrustedRoots>,
 }
 
 #[cfg(test)]
@@ -92,7 +98,22 @@ impl FetchContext {
             release_artifacts: Default::default(),
             asset_lists: Default::default(),
             packages: Default::default(),
+            #[cfg(feature = "sigstore-signing")]
+            trusted_roots: Default::default(),
         }
+    }
+
+    /// Keep the trusted roots of Sigstore, also those of GitHub attestations, in `dir`
+    /// between runs. They are updated by each run otherwise.
+    #[cfg(feature = "sigstore-signing")]
+    pub fn sigstore_cache(mut self, fs: Arc<dyn Fs>, dir: Arc<dyn WriteDir>) -> Self {
+        self.trusted_roots = Arc::new(TrustedRoots::cached_in(fs, dir));
+        self
+    }
+
+    #[cfg(feature = "sigstore-signing")]
+    pub(crate) fn trusted_roots(&self) -> &Arc<TrustedRoots> {
+        &self.trusted_roots
     }
 
     /// Where to extract the package that `fetcher` found of the crate `name`: which one

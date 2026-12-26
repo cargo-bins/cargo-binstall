@@ -25,6 +25,8 @@ pub use minisign::{MinisignDataVerifier, MinisignVerifier};
 use sigstore::SigstoreDataVerifier;
 #[cfg(feature = "sigstore-signing")]
 pub use sigstore::SigstoreVerifier;
+#[cfg(feature = "sigstore-signing")]
+pub(crate) use sigstore_common::TrustedRoots;
 #[cfg(feature = "ssh-signing")]
 mod ssh;
 #[cfg(feature = "ssh-signing")]
@@ -37,6 +39,8 @@ use openpgp::{OpenPgpDataVerifier, OpenPgpVerifier};
 mod hashing;
 #[cfg(any(feature = "ssh-signing", feature = "openpgp-signing"))]
 mod weak_key;
+
+use crate::FetchContext;
 
 pub enum SignatureVerifier {
     Noop,
@@ -92,6 +96,7 @@ impl SignatureVerifier {
         url: &url::Url,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
+        context: &FetchContext,
         required: bool,
     ) -> Option<Self> {
         let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
@@ -100,6 +105,7 @@ impl SignatureVerifier {
                 artifact.release,
                 is_repo_private,
                 gh_api_client,
+                context.trusted_roots().clone(),
                 required,
             ),
         )))
@@ -112,21 +118,23 @@ impl SignatureVerifier {
         _url: &url::Url,
         _is_repo_private: bool,
         _gh_api_client: &GhApiClient,
+        _context: &FetchContext,
         _required: bool,
     ) -> Option<Self> {
         None
     }
 
     /// A verifier of the Sigstore `bundle` of a package, made by `identity`
-    /// as issued by `issuer`, fetching its trusted root through `client`.
+    /// as issued by `issuer`, updating its trusted root through `client`.
     #[cfg(feature = "sigstore-signing")]
     pub fn sigstore(
         bundle: &[u8],
         identity: String,
         issuer: String,
         client: &binstalk_downloader::remote::Client,
+        context: &FetchContext,
     ) -> impl Future<Output = Result<Self>> {
-        SigstoreVerifier::new(bundle, identity, issuer, client)
+        SigstoreVerifier::new(bundle, identity, issuer, client, context.trusted_roots())
             .map_ok(|verifier| Self::Sigstore(Box::new(verifier)))
     }
 
