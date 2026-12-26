@@ -1,12 +1,14 @@
 use std::{
     fmt, mem,
     ops::{Deref, DerefMut},
+    time::{Duration, SystemTime},
 };
 
 #[cfg(feature = "json")]
 use binstalk_types::errors::ResultExt;
 use binstalk_types::{
-    SecretString, downloader,
+    SecretString,
+    downloader::{self, BoxFuture},
     errors::{Exn, Result},
 };
 use bytes::Bytes;
@@ -19,7 +21,7 @@ use reqwest::{
 use zeroize::Zeroizing;
 
 use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header, rate_limit_retry_after};
-use crate::download::resumable::resumable_stream;
+use crate::download::resumable::Resumable;
 
 pub use reqwest::Body;
 
@@ -160,17 +162,13 @@ impl Response {
     ///
     /// Its body is continued with `Range` requests if it breaks partway, if
     /// `repeat` has the client and url of the plain `GET` it is the response to.
-    pub(crate) fn into_remote(self, repeat: Option<(Client, Url)>) -> downloader::Response {
-        let headers = self.headers();
-        downloader::Response {
-            last_modified: headers
-                .get(header::LAST_MODIFIED)
-                .and_then(|value| parse_http_date(value.to_str().ok()?).ok()),
-            retry_after: rate_limit_retry_after(headers),
-            body: match repeat {
-                Some((client, url)) => Box::pin(resumable_stream(client, url, self)),
-                None => Box::pin(self.bytes_stream()),
-            },
+    pub(crate) fn into_remote(
+        self,
+        repeat: Option<(Client, Url)>,
+    ) -> Box<dyn downloader::Response> {
+        match repeat {
+            Some((client, url)) => Box::new(Resumable::new(client, url, self)),
+            None => Box::new(self),
         }
     }
 
@@ -221,6 +219,21 @@ impl Response {
             serde_json::from_slice(&bytes?)
                 .or_raise_simple_msg("Failed to parse http response body as Json")
         })
+    }
+}
+
+impl downloader::Response for Response {
+    fn last_modified(&self) -> Option<SystemTime> {
+        let value = self.headers().get(header::LAST_MODIFIED)?;
+        parse_http_date(value.to_str().ok()?).ok()
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        rate_limit_retry_after(self.headers())
+    }
+
+    fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+        Box::pin(self.chunk())
     }
 }
 
