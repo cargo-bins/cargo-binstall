@@ -33,18 +33,11 @@ impl<'a> RollbackDir<'a> {
 
     /// Only recorded once installed: what makes it fail may be that another process
     /// has installed it.
-    fn install(
-        &self,
-        path: &Path,
-        overwrite: bool,
-        install: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
-        // Without `overwrite` nothing is replaced.
-        let is_new = !overwrite
-            || self
-                .fs
-                .symlink_metadata(path)
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
+    fn install(&self, path: &Path, install: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let is_new = self
+            .fs
+            .symlink_metadata(path)
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
         install()?;
         if !is_new {
             self.keep();
@@ -96,13 +89,11 @@ impl WriteDir for RollbackDir<'_> {
     }
 
     fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
-        self.install(to, overwrite, || self.dir.install_file(from, to, overwrite))
+        self.install(to, || self.dir.install_file(from, to, overwrite))
     }
 
     fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()> {
-        self.install(link, overwrite, || {
-            self.dir.install_symlink(target, link, overwrite)
-        })
+        self.install(link, || self.dir.install_symlink(target, link, overwrite))
     }
 
     fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>> {
