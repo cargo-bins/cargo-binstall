@@ -5,7 +5,7 @@ use std::{
     env,
     fs::{self, File, Metadata, ReadDir},
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
     thread,
 };
@@ -18,6 +18,7 @@ use binstalk_types::fs::{
     Cancelled, FileLock, Fs, Lock, NamedTempFile, TempDir, TempPath, WriteDir,
 };
 use futures_executor::block_on;
+use normalize_path::NormalizePath;
 use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::info;
@@ -227,10 +228,10 @@ pub struct NativeWriteDir {
 impl NativeWriteDir {
     /// Fails unless `path` is in the directory, which it isn't itself.
     fn check(&self, path: &Path) -> io::Result<()> {
-        let in_dir = path != self.dir
-            && path.strip_prefix(&self.dir).is_ok_and(|path| {
-                (path.components()).all(|component| matches!(component, Component::Normal(_)))
-            });
+        // Also only what is normalized already, as `a/..` is elsewhere if `a` is a symlink.
+        let in_dir = path
+            .strip_prefix(&self.dir)
+            .is_ok_and(|path| path.try_normalize().is_some_and(|normal| normal == path));
         if in_dir {
             Ok(())
         } else {
@@ -567,6 +568,7 @@ mod tests {
             root.path().join("dir2"),
             path.join("../from"),
             path.join("a/../../from"),
+            path.join("a/../to"),
             PathBuf::from("from"),
         ] {
             for res in [
