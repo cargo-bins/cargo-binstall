@@ -208,6 +208,7 @@ impl GhApiClient {
         self.0.client.check_rate_limit()?;
 
         if self.can_batch() {
+            self.0.client.graphql_rate_limit().check()?;
             match graphql_func(&self.0.client, data).await {
                 // The Restful API answers without the token too.
                 Err(err) if err.is_unauthorized() => (),
@@ -296,6 +297,7 @@ impl GhApiClient {
         tags: &[CompactString],
     ) -> Result<Vec<Result<Option<ReleaseArtifacts>>>> {
         self.0.client.check_rate_limit()?;
+        self.0.client.graphql_rate_limit().check()?;
         self.0.client.require_token()?;
 
         let releases = release_artifacts::fetch_releases_artifacts_graphql_api(

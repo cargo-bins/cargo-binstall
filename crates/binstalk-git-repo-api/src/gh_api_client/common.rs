@@ -6,7 +6,7 @@ use std::{
 
 use binstalk_types::{
     downloader::{ErrorKind, Remote, Url},
-    errors::{Exn, Result, ResultExt},
+    errors::{Exn, OptionExt, Result, ResultExt},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::to_string as to_json_string;
@@ -75,7 +75,8 @@ where
 
 #[derive(Debug, Deserialize)]
 struct GraphQLResponse<T> {
-    data: T,
+    /// Missing if the rate limit is exceeded.
+    data: Option<T>,
     errors: Option<GhGraphQLErrors>,
 }
 
@@ -127,11 +128,13 @@ where
             // reset time from the headers.
             let err = error.classify(retry_after);
             if let Some(retry_after) = err.rate_limit() {
-                client.note_rate_limit(retry_after);
+                client.graphql_rate_limit().note(retry_after);
             }
             Err(err)
         } else {
-            Ok(response.data)
+            response
+                .data
+                .ok_or_raise_simple_msg("the GraphQL answer has no data")
         }
     }
 }
@@ -161,7 +164,7 @@ mod test {
     /// GitHub answers an exceeded GraphQL rate limit with a success.
     #[tokio::test]
     async fn graphql_rate_limit_has_the_reset_time_of_the_headers() {
-        let body = r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"exceeded"}]}"#;
+        let body = r#"{"errors":[{"type":"RATE_LIMITED","message":"exceeded"}]}"#;
         let server = TestServer::bind().await;
         let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
         server.serve([format!(
@@ -171,10 +174,12 @@ mod test {
         )]);
 
         let client = Arc::new(GhRemote::new(client, None));
-        let err = issue_graphql_query::<Option<()>>(&client, String::new())
+        let err = issue_graphql_query::<()>(&client, String::new())
             .await
             .unwrap_err();
         assert_eq!(err.rate_limit(), Some(Some(Duration::from_secs(3600))));
-        assert!(client.check_rate_limit().is_err());
+        assert!(client.graphql_rate_limit().check().is_err());
+        // The REST API has a limit of its own.
+        client.check_rate_limit().unwrap();
     }
 }

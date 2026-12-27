@@ -34,7 +34,37 @@ pub(super) struct GhRemote {
     token: Option<Redacted<Zeroizing<Box<str>>>>,
     is_token_valid: AtomicBool,
 
-    limited_until: Mutex<Option<Instant>>,
+    rate_limit: RateLimit,
+    graphql_rate_limit: RateLimit,
+}
+
+/// Until when the rate is limited, if it is.
+#[derive(Debug, Default)]
+pub(super) struct RateLimit(Mutex<Option<Instant>>);
+
+impl RateLimit {
+    /// Fails with [`GhApiError::RateLimit`] until it is over.
+    pub(super) fn check(&self) -> Result<()> {
+        let mut guard = self.0.lock().unwrap();
+
+        if let Some(limited_until) = *guard {
+            let now = Instant::now();
+            if now < limited_until {
+                bail!(GhApiError::RateLimit {
+                    retry_after: Some(limited_until - now),
+                });
+            }
+            *guard = None;
+        }
+
+        Ok(())
+    }
+
+    /// * `retry_after` - How long it lasts, if GitHub says.
+    pub(super) fn note(&self, retry_after: Option<Duration>) {
+        *self.0.lock().unwrap() =
+            Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
+    }
 }
 
 /// Trim surrounding whitespace (e.g. a trailing `\n` from a CI secret), and drop
@@ -68,7 +98,8 @@ impl GhRemote {
             client,
             token: token.and_then(sanitize_token).map(Redacted::new),
             is_token_valid: AtomicBool::new(true),
-            limited_until: Default::default(),
+            rate_limit: Default::default(),
+            graphql_rate_limit: Default::default(),
         }
     }
 
@@ -99,25 +130,12 @@ impl GhRemote {
     /// Requests are sent anyway, as the client waits for a short limit itself: check it
     /// first if there is something better to do than to wait.
     pub(super) fn check_rate_limit(&self) -> Result<()> {
-        let mut guard = self.limited_until.lock().unwrap();
-
-        if let Some(limited_until) = *guard {
-            let now = Instant::now();
-            if now < limited_until {
-                bail!(GhApiError::RateLimit {
-                    retry_after: Some(limited_until - now),
-                });
-            }
-            *guard = None;
-        }
-
-        Ok(())
+        self.rate_limit.check()
     }
 
-    /// * `retry_after` - How long the limit lasts, if GitHub says.
-    pub(super) fn note_rate_limit(&self, retry_after: Option<Duration>) {
-        *self.limited_until.lock().unwrap() =
-            Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
+    /// The limit of the GraphQL API alone, which the REST API can still be asked after.
+    pub(super) fn graphql_rate_limit(&self) -> &RateLimit {
+        &self.graphql_rate_limit
     }
 
     /// `send` a request to `url` with `headers` and the token.
@@ -152,7 +170,7 @@ impl GhRemote {
                 }
                 Some(ErrorKind::RateLimit {
                     retry_after: retry_after @ Some(_),
-                }) if is_api => self.note_rate_limit(retry_after),
+                }) if is_api => self.rate_limit.note(retry_after),
                 _ => (),
             }
             res
