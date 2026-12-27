@@ -503,14 +503,14 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
-        // Cancel git operation if the future is cancelled (dropped).
         let git = client
             .git()
-            .ok_or_raise_simple_msg("Built without support for git registries")?
-            .cancel_on_drop();
+            .ok_or_raise_simple_msg("Built without support for git registries")?;
+        // Cancel git operation if the future is cancelled (dropped).
+        let _cancel = git.clone().cancel_on_drop();
         let remote = Remote {
             url: this.0.url.clone(),
-            git: git.clone(),
+            git,
             fs,
         };
 
@@ -566,14 +566,20 @@ mod tests {
     use std::{
         fs,
         num::{NonZeroU16, NonZeroU64},
+        sync::atomic::{AtomicBool, Ordering},
     };
 
     use binstalk_downloader::{
         remote::{Client, ClientBuilder, HttpErrorExt, StatusCode},
         test_server::{TestServer, empty_response},
     };
-    use binstalk_types::downloader::Remote as _;
+    use binstalk_types::{
+        downloader::{BoxFuture, Download, ErrorKind, GitReference, Headers, Remote as _},
+        errors::Error,
+        message,
+    };
     use tempfile::TempDir;
+    use tokio::sync::Notify;
 
     use binstalk::fs::NativeFs;
 
@@ -618,6 +624,83 @@ mod tests {
             .unwrap_err();
         // The error of the client comes back through gix as it was.
         assert_eq!(err.http_status(), Some(StatusCode::NOT_FOUND), "{err:?}");
+    }
+
+    /// Its fetch goes on for as long as `running` is locked.
+    #[derive(Clone, Debug, Default)]
+    struct SlowRemote {
+        started: Arc<Notify>,
+        running: Arc<tokio::sync::Mutex<()>>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl downloader::Remote for SlowRemote {
+        fn get(&self, _: Url, _: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            unimplemented!()
+        }
+
+        fn error_kind(&self, _: &Error) -> Option<ErrorKind> {
+            unimplemented!()
+        }
+
+        fn is_mirrored(&self, _: &Url) -> bool {
+            unimplemented!()
+        }
+
+        fn get_redirected_final_url(&self, _: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
+            unimplemented!()
+        }
+
+        fn git(&self) -> Option<Arc<dyn Git>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    impl Git for SlowRemote {
+        fn shallow_clone(&self, _: &Url, _: &GitReference, _: &Path) -> Result<CompactString> {
+            unimplemented!()
+        }
+
+        fn fetch_head(&self, _: &Url, _: &Path, _: bool) -> Result<(Box<dyn GitRepository>, bool)> {
+            self.started.notify_one();
+            drop(self.running.blocking_lock());
+            bail!(message!("Fetched nothing"))
+        }
+
+        fn open(&self, _: &Path) -> Result<Box<dyn GitRepository>> {
+            unimplemented!()
+        }
+
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_future_cancels_the_fetch() {
+        let remote = SlowRemote::default();
+        let _running = remote.running.lock().await;
+        let registry = GitRegistry::new("https://index.invalid/git".parse().unwrap());
+
+        let version_req = VersionReq::STAR;
+        let find = registry.find_crate_matched(
+            Arc::new(NativeFs::default()),
+            Arc::new(remote.clone()),
+            None,
+            "foo",
+            &version_req,
+            None,
+        );
+
+        tokio::select! {
+            res = find => panic!("{res:?}"),
+            () = async {
+                remote.started.notified().await;
+                assert!(!remote.cancelled.load(Ordering::Relaxed));
+            } => (),
+        }
+
+        assert!(remote.cancelled.load(Ordering::Relaxed));
     }
 
     #[tokio::test(flavor = "multi_thread")]
