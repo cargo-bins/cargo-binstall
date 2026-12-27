@@ -990,12 +990,10 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([OK]);
 
-        let body = test_client(true)
-            .get(url)
-            .send(true)
+        let body = Remote::get(&test_client(true), url, &[])
             .await
             .unwrap()
-            .bytes()
+            .bytes(None)
             .await
             .unwrap();
         assert_eq!(&body[..], b"ok");
@@ -1022,7 +1020,7 @@ mod tests {
                 .unwrap()]);
         assert!(client.is_mirrored(&Url::parse("https://github.com/o/r").unwrap()));
         assert!(!client.is_mirrored(&Url::parse("https://gitlab.com/o/r").unwrap()));
-        let response = client
+        let mut response = client
             .get(Url::parse("https://github.com/old/repo?x=1").unwrap())
             .header("authorization", "Bearer gh-token")
             .send(true)
@@ -1030,7 +1028,7 @@ mod tests {
             .unwrap();
         // The url asked for, not where the mirror redirected to.
         assert_eq!(response.url().as_str(), "https://github.com/old/repo?x=1");
-        assert_eq!(&response.bytes().await.unwrap()[..], b"ok");
+        assert_eq!(&response.chunk().await.unwrap().unwrap()[..], b"ok");
 
         let heads = server
             .requests()
@@ -1167,12 +1165,10 @@ mod tests {
             let url = server.url("/");
             let server = server.serve([empty_response(status), OK.to_vec()]);
 
-            let body = test_client(true)
-                .get(url)
-                .send(true)
+            let body = Remote::get(&test_client(true), url, &[])
                 .await
                 .unwrap()
-                .bytes()
+                .bytes(None)
                 .await
                 .unwrap();
             assert_eq!(&body[..], b"ok", "after a {status}");
@@ -1218,12 +1214,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok".to_vec();
 
         // `None` is redirected again until the client gives up.
-        for (answer, whole) in [
-            (Some(not_found), true),
-            (Some(cut_short.clone()), true),
-            (Some(cut_short), false),
-            (None, true),
-        ] {
+        for answer in [Some(not_found), Some(cut_short), None] {
             let server = TestServer::bind().await;
             let url = server.url("/");
             let target = format!("{}/to", server.addr());
@@ -1240,11 +1231,7 @@ mod tests {
 
             let err = async {
                 let mut response = test_client(true).get(url).send(true).await?;
-                if whole {
-                    response.bytes().await?;
-                } else {
-                    while response.chunk().await?.is_some() {}
-                }
+                while response.chunk().await?.is_some() {}
                 Ok::<_, Exn>(())
             }
             .await
@@ -1313,12 +1300,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ]);
 
-        let body = test_client(true)
-            .get(url)
-            .send(true)
+        let body = Remote::get(&test_client(true), url, &[])
             .await
             .unwrap()
-            .bytes()
+            .bytes(None)
             .await
             .unwrap();
         assert_eq!(&body[..], b"ok");
@@ -1402,12 +1387,10 @@ mod tests {
             OK,
         ]);
 
-        let body = test_client(true)
-            .get(url)
-            .send(true)
+        let body = Remote::get(&test_client(true), url, &[])
             .await
             .unwrap()
-            .bytes()
+            .bytes(None)
             .await
             .unwrap();
         assert_eq!(&body[..], b"ok");

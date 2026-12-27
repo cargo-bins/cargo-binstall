@@ -1,4 +1,8 @@
-use std::{pin::Pin, sync::Arc, time::SystemTime};
+use std::{
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use async_compression::tokio::bufread;
 use binstalk_types::cargo_toml_binstall::PkgFmtDecomposed;
@@ -72,23 +76,39 @@ pub struct TooManyFiles {
 /// The content of a url, for any [`Remote`](downloader::Remote) to give.
 pub struct Download {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + Sync>>,
-    last_modified: Option<SystemTime>,
     unpack_limit: UnpackLimit,
+    last_modified: Option<SystemTime>,
+    retry_after: Option<Duration>,
 }
 
 impl Download {
-    /// * `last_modified` - When the content was last modified, if its server
-    ///   says, for [`DataVerifier::last_modified`].
     /// * `unpack_limit` - Of [`downloader::Download::extract`].
     pub fn new(
         stream: impl Stream<Item = Result<Bytes>> + Send + Sync + 'static,
-        last_modified: Option<SystemTime>,
         unpack_limit: UnpackLimit,
     ) -> Self {
         Self {
             stream: Box::pin(stream),
-            last_modified,
             unpack_limit,
+            last_modified: None,
+            retry_after: None,
+        }
+    }
+
+    /// When the content was last modified, if its server says, for
+    /// [`DataVerifier::last_modified`].
+    pub fn with_last_modified(self, last_modified: Option<SystemTime>) -> Self {
+        Self {
+            last_modified,
+            ..self
+        }
+    }
+
+    /// See [`downloader::Download::retry_after`].
+    pub fn with_retry_after(self, retry_after: Option<Duration>) -> Self {
+        Self {
+            retry_after,
+            ..self
         }
     }
 
@@ -241,6 +261,10 @@ fn decompress<'r>(
 }
 
 impl downloader::Download for Download {
+    fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+
     fn bytes(self: Box<Self>, max_len: Option<u64>) -> BoxFuture<'static, Result<Bytes>> {
         Box::pin(collect_bytes(self.stream, max_len).instrument(info_span!("bytes")))
     }
@@ -324,7 +348,7 @@ mod test {
         for last_modified in [Some(SystemTime::UNIX_EPOCH), None] {
             let mut recorder = Recorder::default();
             let body = stream::iter([Ok("body".into())]);
-            Box::new(Download::new(body, last_modified, UnpackLimit::DEFAULT))
+            Box::new(Download::new(body, UnpackLimit::DEFAULT).with_last_modified(last_modified))
                 .extract(PkgFmt::Bin, temp_dir(), Some(&mut recorder))
                 .await
                 .unwrap();
@@ -344,7 +368,7 @@ mod test {
             (&["b", "o", "dy"], Some(3), None),
         ] {
             let body = stream::iter(chunks.iter().map(|&chunk| Ok(chunk.into())));
-            let download = Box::new(Download::new(body, None, UnpackLimit::DEFAULT));
+            let download = Box::new(Download::new(body, UnpackLimit::DEFAULT));
             let bytes = download.bytes(max_len).await.ok();
             assert_eq!(bytes, expected.map(Bytes::from), "{chunks:?} {max_len:?}");
         }
@@ -370,7 +394,7 @@ mod test {
             PkgFmt::Zst,
         ] {
             let body = stream::poll_fn(|_| unreachable!());
-            let err = Box::new(Download::new(body, None, UnpackLimit::DEFAULT))
+            let err = Box::new(Download::new(body, UnpackLimit::DEFAULT))
                 .visit(fmt, &mut Unused, None)
                 .await
                 .unwrap_err();
@@ -384,7 +408,7 @@ mod test {
     async fn get_and_extract(client: &Client, url: &str, fmt: PkgFmt) -> ExtractedFiles {
         let download = client.get(Url::parse(url).unwrap(), &[]).await.unwrap();
         let body = stream::iter([download.bytes(None).await]);
-        Download::new(body, None, UnpackLimit::DEFAULT)
+        Download::new(body, UnpackLimit::DEFAULT)
             .extract_to(fmt, ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT), None)
             .await
             .unwrap()

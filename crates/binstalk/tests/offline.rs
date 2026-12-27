@@ -41,13 +41,18 @@ impl Remote for Pages {
         Box::pin(ready(match self.0.get(url.as_str()) {
             Some(body) => {
                 let body = stream::iter([Ok(body.clone())]);
-                Ok(Box::new(Download::new(body, None, UnpackLimit::DEFAULT)) as _)
+                Ok(Box::new(Download::new(body, UnpackLimit::DEFAULT)) as _)
             }
             None => Err(Exn::from(message!("no page for {url}"))),
         }))
     }
 
-    fn post(&self, url: Url, _: Headers<'_>, _: Bytes) -> BoxFuture<'_, Result<Bytes>> {
+    fn post(
+        &self,
+        url: Url,
+        _: Headers<'_>,
+        _: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
         Box::pin(ready(Err(Exn::from(message!("can't post to {url}")))))
     }
 

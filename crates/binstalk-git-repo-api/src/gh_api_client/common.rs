@@ -125,17 +125,20 @@ where
         debug!("Sending graphql query to {url}: '{query}'");
 
         let headers = [("accept", GITHUB_JSON), ("authorization", &authorization)];
-        let body = client
+        let download = client
             .post(url, &headers, query.into())
             .await
             .map_err(|err| classify(&*client, err))?;
+        let retry_after = download.retry_after();
 
-        let mut response: GraphQLResponse<T> = from_json(&body)?;
+        let mut response: GraphQLResponse<T> = from_json(&download.bytes(None).await?)?;
 
         debug!("response = {response:?}");
 
         if let Some(error) = response.errors.take() {
-            Err(error.classify())
+            // GraphQL reports an exceeded rate limit in the body, keep the
+            // reset time from the headers.
+            Err(error.classify(retry_after))
         } else {
             Ok(response.data)
         }
@@ -144,6 +147,8 @@ where
 
 #[cfg(test)]
 mod test {
+    use std::time::Duration;
+
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
 
     use super::*;
@@ -161,5 +166,24 @@ mod test {
             let err = classify(&*client, err);
             assert_eq!(err.rate_limit().is_some(), is_rate_limit, "{err:?}");
         }
+    }
+
+    /// GitHub answers an exceeded GraphQL rate limit with a success.
+    #[tokio::test]
+    async fn graphql_rate_limit_has_the_reset_time_of_the_headers() {
+        let body = r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"exceeded"}]}"#;
+        let server = TestServer::bind().await;
+        let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+        server.serve([format!(
+            "HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )]);
+
+        let client: Arc<dyn Remote> = client;
+        let err = issue_graphql_query::<Option<()>>(&client, String::new(), "token")
+            .await
+            .unwrap_err();
+        assert_eq!(err.rate_limit(), Some(Some(Duration::from_secs(3600))));
     }
 }

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::{
     Client, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, Response, StatusCode, Url,
-    header, request_builder::sensitive_header, resumable::resumable_stream,
+    header, rate_limit_retry_after, request_builder::sensitive_header, resumable::resumable_stream,
 };
 use crate::download::Download;
 
@@ -30,6 +30,33 @@ fn last_modified(response: &Response) -> Option<SystemTime> {
     parse_http_date(value.to_str().ok()?).ok()
 }
 
+impl Client {
+    /// * `resume_url` - The url if `request` is a plain `GET`: only that is continued if its
+    ///   body breaks partway.
+    fn send_for_download(
+        &self,
+        request: Result<RequestBuilder>,
+        resume_url: Option<Url>,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        Box::pin(async move {
+            let response = request?.send(true).await?;
+            let last_modified = last_modified(&response);
+            let retry_after = rate_limit_retry_after(response.headers());
+            let unpack_limit = self.unpack_limit();
+            let download = match resume_url {
+                Some(url) => {
+                    Download::new(resumable_stream(self.clone(), url, response), unpack_limit)
+                }
+                None => Download::new(response.bytes_stream(), unpack_limit),
+            };
+            let download = download
+                .with_last_modified(last_modified)
+                .with_retry_after(retry_after);
+            Ok(Box::new(download) as _)
+        })
+    }
+}
+
 impl Remote for Client {
     fn get(
         &self,
@@ -38,26 +65,16 @@ impl Remote for Client {
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
         let request = with_headers(self.get(url.clone()), headers);
         let resume_url = headers.is_empty().then_some(url);
-        Box::pin(async move {
-            let response = request?.send(true).await?;
-            let last_modified = last_modified(&response);
-            let unpack_limit = self.unpack_limit();
-            // Only a plain `GET` is continued if its body breaks partway.
-            let download = match resume_url {
-                Some(url) => Download::new(
-                    resumable_stream(self.clone(), url, response),
-                    last_modified,
-                    unpack_limit,
-                ),
-                None => Download::new(response.bytes_stream(), last_modified, unpack_limit),
-            };
-            Ok(Box::new(download) as _)
-        })
+        self.send_for_download(request, resume_url)
     }
 
-    fn post(&self, url: Url, headers: Headers<'_>, body: Bytes) -> BoxFuture<'_, Result<Bytes>> {
-        let request = with_headers(self.post(url, body), headers);
-        Box::pin(async move { request?.send(true).await?.bytes().await })
+    fn post(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+        body: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        self.send_for_download(with_headers(self.post(url, body), headers), None)
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
@@ -224,9 +241,10 @@ mod tests {
         let server = TestServer::bind().await;
         let url = server.url("/");
         serve_broken_body(server);
-        Remote::post(&client(), url, &[], Bytes::new())
+        let download = Remote::post(&client(), url, &[], Bytes::new())
             .await
-            .unwrap_err();
+            .unwrap();
+        download.bytes(None).await.unwrap_err();
     }
 
     #[tokio::test]
@@ -297,6 +315,25 @@ mod tests {
                 let header = format!("{name}: {value}\r\n");
                 assert!(request.contains(&header), "{request}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_of_a_success() {
+        for (headers, expected) in [
+            ("", None),
+            (
+                "\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600",
+                Some(Duration::from_secs(3600)),
+            ),
+        ] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            server.serve([empty_response(&format!("200 OK{headers}"))]);
+            let download = Remote::post(&client(), url, &[], Bytes::new())
+                .await
+                .unwrap();
+            assert_eq!(download.retry_after(), expected);
         }
     }
 

@@ -5,7 +5,7 @@ use binstalk_types::{
     errors::{Exn, Result},
 };
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, TryFutureExt};
+use futures_util::{Stream, StreamExt};
 use reqwest::{
     Method,
     header::{HeaderValue, InvalidHeaderValue},
@@ -101,15 +101,6 @@ impl Response {
             method,
             asked_url: asked_url.map(Box::new),
         }
-    }
-
-    pub fn bytes(self) -> impl Future<Output = Result<Bytes>> {
-        let url = Box::new(self.url().clone());
-        let method = self.method;
-
-        self.inner
-            .bytes()
-            .map_err(move |err| err.raise_http(&method, &url))
     }
 
     /// The next chunk of the body, or `None` once it has all been read.
