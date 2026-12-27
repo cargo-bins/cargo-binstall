@@ -40,10 +40,6 @@ pub use client_builder::ClientBuilder;
 
 #[cfg(feature = "git")]
 mod git;
-#[cfg(feature = "git")]
-pub use git::{GitReference, GitRepository};
-#[cfg(feature = "git")]
-pub use simple_git::GitCancellationToken;
 
 mod mirror;
 use mirror::Mirrors;
@@ -942,9 +938,9 @@ mod tests {
             let err = tokio::task::spawn_blocking(move || {
                 let _guard = tracing::dispatcher::set_default(&dispatch);
                 let dir = tempfile::tempdir().unwrap();
-                client
-                    .git_fetch_head(&git_url, dir.path(), true, Default::default())
-                    .map(|_| ())
+                binstalk_types::downloader::Remote::git(&client)
+                    .unwrap()
+                    .fetch_head(&git_url, dir.path(), true)
                     .unwrap_err()
             })
             .await

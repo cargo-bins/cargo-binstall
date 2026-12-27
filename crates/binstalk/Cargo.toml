@@ -18,7 +18,7 @@ binstalk-fetchers = { version = "0.13.0", path = "../binstalk-fetchers", default
     "quickinstall",
 ] }
 binstalk-registry = { version = "0.16.0", path = "../binstalk-registry" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 cargo-toml-workspace = { version = "7.0.13", path = "../cargo-toml-workspace" }
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
