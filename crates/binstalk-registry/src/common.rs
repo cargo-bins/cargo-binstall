@@ -137,7 +137,7 @@ pub(super) async fn get(
     url: Url,
     auth: Option<&RegistryAuth>,
 ) -> Result<Box<dyn Download>> {
-    let authorization = auth.map(|auth| -> (_, &str) { ("authorization", auth.token()) });
+    let authorization = auth.map(|auth| -> (_, &str) { ("Authorization", auth.token()) });
     client.get(url, authorization.as_slice()).await
 }
 
