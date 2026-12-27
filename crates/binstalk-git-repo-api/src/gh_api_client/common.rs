@@ -5,7 +5,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{ErrorKind, Remote, Url},
+    downloader::{ErrorKind, PostRemote, Remote, Url},
     errors::{Exn, Result, ResultExt},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -50,7 +50,7 @@ fn get_api_endpoint() -> &'static Url {
 }
 
 pub(super) fn issue_restful_api<T>(
-    client: &Arc<dyn Remote>,
+    client: &Arc<dyn PostRemote>,
     path: &[&str],
     auth_token: Option<&str>,
 ) -> impl Future<Output = Result<T>> + Send + 'static + use<T>
@@ -107,7 +107,7 @@ fn get_graphql_endpoint() -> Url {
 }
 
 pub(super) fn issue_graphql_query<T>(
-    client: &Arc<dyn Remote>,
+    client: &Arc<dyn PostRemote>,
     query: String,
     auth_token: &str,
 ) -> impl Future<Output = Result<T>> + Send + 'static + use<T>
@@ -180,7 +180,7 @@ mod test {
             body.len()
         )]);
 
-        let client: Arc<dyn Remote> = client;
+        let client: Arc<dyn PostRemote> = client;
         let err = issue_graphql_query::<Option<()>>(&client, String::new(), "token")
             .await
             .unwrap_err();
