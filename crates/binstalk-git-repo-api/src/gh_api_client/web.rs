@@ -13,7 +13,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tracing::debug;
 use url::Url;
 
-use super::{GhApiErrorExt, GhRelease, GhRepo, send};
+use super::{GhApiErrorExt, GhRelease, GhRepo, classify};
 
 fn release_url(
     GhRelease {
@@ -192,8 +192,12 @@ async fn fetch_release_assets(client: &dyn Remote, release: &GhRelease) -> Page 
 
     debug!("Getting release assets from: '{url}'");
 
-    let html = match send(client, client.get(url.clone())).await {
-        Ok(response) => response.bytes().await,
+    let html = match client
+        .get(url.clone(), &[])
+        .await
+        .map_err(|err| classify(client, err))
+    {
+        Ok(download) => download.bytes(None).await,
         // A mirror may 404 a page it doesn't serve.
         Err(err) if err.is_not_found() && !client.is_mirrored(&url) => return Page::NotFound,
         Err(err) => {

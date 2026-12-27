@@ -18,7 +18,7 @@ use tracing::debug;
 use url::Url;
 
 use crate::{
-    gh_api_client::{GhApiErrorExt, send},
+    gh_api_client::{GhApiErrorExt, classify},
     percent_decode,
 };
 
@@ -225,8 +225,12 @@ impl AssetList {
         let redacted_url = redact_url(url.as_str());
         debug!("Getting release assets from: '{redacted_url}'");
 
-        let body = match send(client, client.get(url.clone())).await {
-            Ok(response) => response.bytes().await,
+        let body = match client
+            .get(url.clone(), &[])
+            .await
+            .map_err(|err| classify(client, err))
+        {
+            Ok(download) => download.bytes(None).await,
             // A mirror may 404 a page it doesn't serve.
             Err(err) if err.is_not_found() && !client.is_mirrored(url) => {
                 return Self(match kind {
