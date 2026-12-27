@@ -15,6 +15,7 @@ use tokio::io::AsyncRead;
 use tracing::{Instrument, error, info_span};
 
 pub use binstalk_types::cargo_toml_binstall::{CompressionFmt, PkgFmt, TarBasedFmt};
+pub use binstalk_types::downloader::{ArchiveEntry, ArchiveVisitor, DataVerifier, EntryKind};
 
 use crate::remote::{Client, GetResponse, Response, Url};
 use crate::utils::stream_reader;
@@ -23,8 +24,7 @@ use crate::utils::stream_reader;
 type DynStream<'a> = dyn Stream<Item = Result<Bytes>> + Send + Unpin + 'a;
 
 mod archive;
-use archive::visit;
-pub use archive::{ArchiveEntry, ArchiveVisitor, EntryKind};
+use archive::{extract_archive, visit};
 
 mod bin;
 use bin::extract_bin;
@@ -37,7 +37,7 @@ pub use extracted_files::ExtractedFiles;
 mod zip_reader;
 
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
@@ -68,27 +68,6 @@ pub struct UnpackLimitExceeded {
 )]
 pub struct TooManyFiles {
     pub limit: u32,
-}
-
-/// Sees the data of a [`Download`] as it arrives, e.g. to hash it.
-///
-/// It only takes the data in: its owner checks the result once the download
-/// is done, and reports why the data is invalid, if it is.
-pub trait DataVerifier: Send {
-    /// When the data was last modified, e.g. uploaded, as its server says in
-    /// the `Last-Modified` header of its response. Called before
-    /// [`DataVerifier::update`], and not at all if the response doesn't say.
-    fn last_modified(&mut self, _time: SystemTime) {}
-
-    /// Digest input data.
-    ///
-    /// This method can be called repeatedly for use with streaming messages,
-    /// it will be called in the order of the message received.
-    fn update(&mut self, data: &Bytes);
-}
-
-impl DataVerifier for () {
-    fn update(&mut self, _: &Bytes) {}
 }
 
 #[derive(Debug)]
@@ -276,6 +255,14 @@ impl<'a> Download<'a> {
         }
     }
 
+    pub(crate) fn verified_by(self, data_verifier: Option<&mut dyn DataVerifier>) -> Download<'_> {
+        Download {
+            content: self.content,
+            data_verifier,
+            resume: self.resume,
+        }
+    }
+
     /// Read the body in a single request, without continuing it if it stops
     /// early.
     ///
@@ -348,7 +335,9 @@ fn extract<'a>(
     match fmt.decompose() {
         PkgFmtDecomposed::Bin => Either::Left(extract_bin(stream, fs, None)),
         PkgFmtDecomposed::CompressedBin(fmt) => Either::Left(extract_bin(stream, fs, Some(fmt))),
-        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => Either::Right(visit(stream, fmt, fs)),
+        PkgFmtDecomposed::Tar(_) | PkgFmtDecomposed::Zip => {
+            Either::Right(extract_archive(stream, fmt, fs))
+        }
     }
 }
 
@@ -455,6 +444,21 @@ impl Download<'_> {
                 bytes
             })
             .instrument(info_span!("into_bytes"))
+    }
+
+    /// [`Self::into_bytes`], or an error if there are more than `max_len`.
+    pub(crate) async fn into_bytes_up_to(self, max_len: u64) -> Result<Bytes> {
+        let (_, stream) = self.content.into_byte_stream(self.resume).await?;
+        let mut left = max_len;
+        let stream = stream.map(|chunk| {
+            let chunk = chunk?;
+            match left.checked_sub(chunk.len() as u64) {
+                Some(rest) => left = rest,
+                None => bail!(message!("longer than {max_len} bytes")),
+            }
+            Ok(chunk)
+        });
+        collect_bytes(pin!(stream)).await
     }
 }
 

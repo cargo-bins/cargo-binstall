@@ -1,76 +1,48 @@
-//! The one API tar and zip archives are both read through: an
+//! Tar and zip archives are both read through one API: an
 //! [`ArchiveVisitor`] is handed each [`ArchiveEntry`].
 
 use std::{path::Path, pin::Pin};
 
 use binstalk_types::errors::{IntoExn, IntoIo, Result};
 use futures_util::TryStreamExt;
-use tokio::io::AsyncRead;
 use tracing::{debug, warn};
 
 use super::{
-    DynStream, PkgFmt, PkgFmtDecomposed,
+    ArchiveEntry, ArchiveVisitor, DynStream, EntryKind, PkgFmt, PkgFmtDecomposed,
     extract_fs::{EntryName, ExtractFs},
     tar_reader::read_tar,
     zip_reader::read_zip,
 };
 
-/// What an [`ArchiveEntry`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EntryKind<'a> {
-    Regular,
-    Directory,
-    /// A symlink to its target.
-    Symlink(&'a Path),
-    /// A hard link to its target, which is relative to the root of the
-    /// archive. Only tar archives have them.
-    HardLink(&'a Path),
-    /// A device or a FIFO, which has no content.
-    Other,
-}
-
-/// One entry of an archive.
-pub struct ArchiveEntry<'a> {
-    /// Its path in the archive, as the archive has it: it may be absolute or
-    /// lead outside, see [`EntryName`].
-    pub path: &'a Path,
-    pub kind: EntryKind<'a>,
-    /// Its content. What the visitor leaves unread is skipped.
-    pub content: &'a mut (dyn AsyncRead + Unpin + Send),
-}
-
-/// What to do with each entry of an archive, whatever its format: tar and
-/// zip archives are both read as `&mut dyn ArchiveVisitor`.
-///
-/// Implement it with `#[async_trait::async_trait]` too. Every [`ExtractFs`]
-/// already is one, so a type implements only one of the two.
-#[async_trait::async_trait]
-pub trait ArchiveVisitor: Send {
-    /// Called once per entry, not always in the archive's order. The content
-    /// it leaves unread is skipped.
-    async fn visit(&mut self, entry: &mut ArchiveEntry<'_>) -> Result<()>;
-}
-
-/// An [`ExtractFs`] visits an archive by writing its regular files,
+/// Extract the `fmt` archive `stream` holds to `fs`: its regular files,
 /// directories, symlinks and hard links.
+pub(super) async fn extract_archive(
+    stream: &mut DynStream<'_>,
+    fmt: PkgFmt,
+    fs: &mut impl ExtractFs,
+) -> Result<()> {
+    visit(stream, fmt, &mut Extract(fs)).await
+}
+
+struct Extract<'a, F>(&'a mut F);
+
 #[async_trait::async_trait]
-impl<F: ExtractFs> ArchiveVisitor for F {
+impl<F: ExtractFs> ArchiveVisitor for Extract<'_, F> {
     async fn visit(&mut self, entry: &mut ArchiveEntry<'_>) -> Result<()> {
         let Some(name) = EntryName::new(entry.path) else {
             return Ok(());
         };
 
         match entry.kind {
-            EntryKind::Regular => self.write_file(&name, entry.content).await,
-            EntryKind::Directory => self.create_dir(&name),
+            EntryKind::Regular => self.0.write_file(&name, entry.content).await,
+            EntryKind::Directory => self.0.create_dir(&name),
             EntryKind::Symlink(target) => match name.resolve(target) {
-                Some(target) => self.symlink(&name, &target),
+                Some(target) => self.0.symlink(&name, &target),
                 None => Ok(()),
             },
             // Its target, unlike a symlink's, is relative to the root.
             EntryKind::HardLink(target) => match EntryName::normalize(target) {
-                Some(target) => self.hard_link(&name, &target),
+                Some(target) => self.0.hard_link(&name, &target),
                 None => {
                     warn!(
                         "Skip archive hard link {} to {:?}, which is empty, too long, absolute or points outside, report to packager please",
