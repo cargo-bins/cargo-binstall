@@ -112,6 +112,8 @@ where
 
         debug!("Sending graphql query to {url}: '{query}'");
 
+        // GraphQL needs a token, which may have been rejected since the caller checked.
+        client.require_token()?;
         let headers = [("accept", GITHUB_JSON)];
         let download = client
             .post(url, &headers, query.into())
@@ -128,7 +130,7 @@ where
             // reset time from the headers.
             let err = error.classify(retry_after);
             if let Some(retry_after) = err.rate_limit() {
-                client.graphql_rate_limit().note(retry_after);
+                client.graphql_rate_limit.note(retry_after);
             }
             Err(err)
         } else {
@@ -144,6 +146,7 @@ mod test {
     use std::time::Duration;
 
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+    use zeroize::Zeroizing;
 
     use super::*;
 
@@ -173,13 +176,13 @@ mod test {
             body.len()
         )]);
 
-        let client = Arc::new(GhRemote::new(client, None));
+        let client = Arc::new(GhRemote::new(client, Some(Zeroizing::new("token".into()))));
         let err = issue_graphql_query::<()>(&client, String::new())
             .await
             .unwrap_err();
         assert_eq!(err.rate_limit(), Some(Some(Duration::from_secs(3600))));
-        assert!(client.graphql_rate_limit().check().is_err());
+        assert!(client.graphql_rate_limit.check().is_err());
         // The REST API has a limit of its own.
-        client.check_rate_limit().unwrap();
+        client.rate_limit.check().unwrap();
     }
 }

@@ -164,7 +164,7 @@ impl GhApiClient {
     }
 
     pub fn remote_client(&self) -> &Arc<dyn Remote> {
-        self.0.client.client()
+        self.0.client.inner()
     }
 }
 
@@ -205,10 +205,10 @@ impl GhApiClient {
         GraphQLFut: Future<Output = Result<U>> + Send + 'static,
         RestfulFut: Future<Output = Result<U>> + Send + 'static,
     {
-        self.0.client.check_rate_limit()?;
+        self.0.client.rate_limit.check()?;
 
         if self.can_batch() {
-            self.0.client.graphql_rate_limit().check()?;
+            self.0.client.graphql_rate_limit.check()?;
             match graphql_func(&self.0.client, data).await {
                 // The Restful API answers without the token too.
                 Err(err) if err.is_unauthorized() => (),
@@ -296,9 +296,8 @@ impl GhApiClient {
         repo: &GhRepo,
         tags: &[CompactString],
     ) -> Result<Vec<Result<Option<ReleaseArtifacts>>>> {
-        self.0.client.check_rate_limit()?;
-        self.0.client.graphql_rate_limit().check()?;
-        self.0.client.require_token()?;
+        self.0.client.rate_limit.check()?;
+        self.0.client.graphql_rate_limit.check()?;
 
         let releases = release_artifacts::fetch_releases_artifacts_graphql_api(
             &self.0.client,
@@ -347,7 +346,7 @@ impl GhApiClient {
         is_private: bool,
     ) -> Result<Vec<T>> {
         // The HTTP client waits for a shorter limit itself.
-        if let Err(err) = self.0.client.check_rate_limit()
+        if let Err(err) = self.0.client.rate_limit.check()
             && err.rate_limit().flatten() > Some(MAX_RETRY_DURATION)
         {
             return Err(err);
@@ -373,7 +372,7 @@ impl GhApiClient {
         &self,
         artifact_url: GhReleaseArtifactUrl,
     ) -> Result<Box<dyn Download>> {
-        self.0.client.check_rate_limit()?;
+        self.0.client.rate_limit.check()?;
         self.0.client.require_token()?;
 
         let client = &*self.0.client;
@@ -1195,5 +1194,66 @@ mod test {
             remote.authorizations(),
             [BEARER, BEARER, BEARER, BASIC].map(|value| Some(value.to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn asks_again_without_a_rejected_token() {
+        let release = &cargo_binstall_v0_20_1::RELEASE;
+        let bearer = || Some("Bearer token".to_owned());
+        let failing = || {
+            let remote = Failing::new(ErrorKind::Unauthorized);
+            let client = GhApiClient::new(remote.clone(), Some(Zeroizing::new("token".into())));
+            (remote, client)
+        };
+
+        let (remote, client) = failing();
+        client.get_release_artifacts(release).await.unwrap_err();
+        assert_eq!(remote.authorizations(), [bearer(), None]);
+        // GraphQL needs one.
+        let res = common::issue_graphql_query::<()>(&client.0.client, String::new()).await;
+        assert!(res.unwrap_err().is_unauthorized());
+        assert_eq!(remote.authorizations(), []);
+
+        for (is_private, expected) in [(false, vec![bearer(), None]), (true, vec![bearer()])] {
+            let (remote, client) = failing();
+            client
+                .get_attestations::<()>(&release.repo, "00", is_private)
+                .await
+                .unwrap_err();
+            assert_eq!(remote.authorizations(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn is_not_asked_again_while_it_limits_the_rate() {
+        let retry_after = Some(Duration::from_secs(3600));
+        let remote = Failing::new(ErrorKind::RateLimit { retry_after });
+        let client = GhApiClient::new(remote.clone(), None);
+        for _ in 0..2 {
+            let release = &cargo_binstall_v0_20_1::RELEASE;
+            let err = client.get_release_artifacts(release).await.unwrap_err();
+            assert!(err.rate_limit().is_some(), "{err:?}");
+        }
+        assert_eq!(remote.authorizations().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn graphql_limits_only_graphql() {
+        let remote = Failing::new(ErrorKind::NotFound);
+        let client = GhApiClient::new(remote.clone(), Some(Zeroizing::new("token".into())));
+        let release = &cargo_binstall_v0_20_1::RELEASE;
+        let hour = Some(Duration::from_secs(3600));
+        client.0.client.graphql_rate_limit.note(hour);
+
+        let err = client.get_release_artifacts(release).await.unwrap_err();
+        assert!(err.rate_limit().is_some(), "{err:?}");
+        let tags = [release.tag.clone()];
+        let res = client.get_releases_artifacts(&release.repo, &tags).await;
+        assert!(res.unwrap_err().rate_limit().is_some());
+        assert_eq!(remote.authorizations(), []);
+
+        let attestations = client.get_attestations::<()>(&release.repo, "00", false);
+        assert!(attestations.await.unwrap().is_empty());
+        assert_eq!(remote.authorizations().len(), 1);
     }
 }

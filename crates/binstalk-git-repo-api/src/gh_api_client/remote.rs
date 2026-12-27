@@ -26,7 +26,7 @@ const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
 ///
 /// - Requests to anything but github.com and its API fail, without being sent.
 /// - The token is sent with every request, until GitHub rejects it.
-/// - It remembers until when the API limits the rate, see [`GhRemote::check_rate_limit`].
+/// - It remembers until when the API limits the rate, see [`RateLimit`].
 #[derive(Debug)]
 pub(super) struct GhRemote {
     client: Arc<dyn Remote>,
@@ -34,11 +34,15 @@ pub(super) struct GhRemote {
     token: Option<Redacted<Zeroizing<Box<str>>>>,
     is_token_valid: AtomicBool,
 
-    rate_limit: RateLimit,
-    graphql_rate_limit: RateLimit,
+    pub(super) rate_limit: RateLimit,
+    /// The limit of the GraphQL API alone: the REST API can still be asked after it.
+    pub(super) graphql_rate_limit: RateLimit,
 }
 
-/// Until when the rate is limited, if it is.
+/// Until when the API limits the rate, if it does.
+///
+/// Requests are sent anyway, as the client waits for a short limit itself: check it first
+/// if there is something better to do than to wait.
 #[derive(Debug, Default)]
 pub(super) struct RateLimit(Mutex<Option<Instant>>);
 
@@ -104,7 +108,7 @@ impl GhRemote {
     }
 
     /// The one it sends with, without the token and for any url.
-    pub(super) fn client(&self) -> &Arc<dyn Remote> {
+    pub(super) fn inner(&self) -> &Arc<dyn Remote> {
         &self.client
     }
 
@@ -123,19 +127,6 @@ impl GhRemote {
         self.has_token()
             .then_some(())
             .ok_or_raise_else(|| GhApiError::Unauthorized)
-    }
-
-    /// Fails with [`GhApiError::RateLimit`] while the API limits the rate.
-    ///
-    /// Requests are sent anyway, as the client waits for a short limit itself: check it
-    /// first if there is something better to do than to wait.
-    pub(super) fn check_rate_limit(&self) -> Result<()> {
-        self.rate_limit.check()
-    }
-
-    /// The limit of the GraphQL API alone, which the REST API can still be asked after.
-    pub(super) fn graphql_rate_limit(&self) -> &RateLimit {
-        &self.graphql_rate_limit
     }
 
     /// `send` a request to `url` with `headers` and the token.
@@ -340,9 +331,9 @@ mod test {
             [(API, HOUR, true), (API, None, false), (PAGE, HOUR, false)]
         {
             let (_, remote) = failing(ErrorKind::RateLimit { retry_after });
-            remote.check_rate_limit().unwrap();
+            remote.rate_limit.check().unwrap();
             remote.get(url(page), &[]).await.unwrap_err();
-            assert_eq!(remote.check_rate_limit().is_err(), is_limited, "{page}");
+            assert_eq!(remote.rate_limit.check().is_err(), is_limited, "{page}");
         }
     }
 }
