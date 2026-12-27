@@ -73,7 +73,7 @@ impl GhRemote {
     }
 
     /// The one it sends with, without the token and for any url.
-    pub(super) fn client(&self) -> &Arc<dyn Remote> {
+    pub(super) fn inner(&self) -> &Arc<dyn Remote> {
         &self.client
     }
 

@@ -164,7 +164,7 @@ impl GhApiClient {
     }
 
     pub fn remote_client(&self) -> &Arc<dyn Remote> {
-        self.0.client.client()
+        self.0.client.inner()
     }
 }
 
@@ -296,7 +296,6 @@ impl GhApiClient {
         tags: &[CompactString],
     ) -> Result<Vec<Result<Option<ReleaseArtifacts>>>> {
         self.0.client.check_rate_limit()?;
-        self.0.client.require_token()?;
 
         let releases = release_artifacts::fetch_releases_artifacts_graphql_api(
             &self.0.client,
@@ -1193,5 +1192,46 @@ mod test {
             remote.authorizations(),
             [BEARER, BEARER, BEARER, BASIC].map(|value| Some(value.to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn asks_again_without_a_rejected_token() {
+        let release = &cargo_binstall_v0_20_1::RELEASE;
+        let bearer = || Some("Bearer token".to_owned());
+        let failing = || {
+            let remote = Failing::new(ErrorKind::Unauthorized);
+            let client = GhApiClient::new(remote.clone(), Some(Zeroizing::new("token".into())));
+            (remote, client)
+        };
+
+        let (remote, client) = failing();
+        client.get_release_artifacts(release).await.unwrap_err();
+        assert_eq!(remote.authorizations(), [bearer(), None]);
+        // GraphQL needs one.
+        let res = common::issue_graphql_query::<()>(&client.0.client, String::new()).await;
+        assert!(res.unwrap_err().is_unauthorized());
+        assert_eq!(remote.authorizations(), []);
+
+        for (is_private, expected) in [(false, vec![bearer(), None]), (true, vec![bearer()])] {
+            let (remote, client) = failing();
+            client
+                .get_attestations::<()>(&release.repo, "00", is_private)
+                .await
+                .unwrap_err();
+            assert_eq!(remote.authorizations(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn is_not_asked_again_while_it_limits_the_rate() {
+        let retry_after = Some(Duration::from_secs(3600));
+        let remote = Failing::new(ErrorKind::RateLimit { retry_after });
+        let client = GhApiClient::new(remote.clone(), None);
+        for _ in 0..2 {
+            let release = &cargo_binstall_v0_20_1::RELEASE;
+            let err = client.get_release_artifacts(release).await.unwrap_err();
+            assert!(err.rate_limit().is_some(), "{err:?}");
+        }
+        assert_eq!(remote.authorizations().len(), 1);
     }
 }

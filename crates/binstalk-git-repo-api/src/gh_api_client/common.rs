@@ -111,6 +111,8 @@ where
 
         debug!("Sending graphql query to {url}: '{query}'");
 
+        // GraphQL needs a token, which may have been rejected since the caller checked.
+        client.require_token()?;
         let headers = [("accept", GITHUB_JSON)];
         let download = client
             .post(url, &headers, query.into())
@@ -141,6 +143,7 @@ mod test {
     use std::time::Duration;
 
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+    use zeroize::Zeroizing;
 
     use super::*;
 
@@ -170,7 +173,7 @@ mod test {
             body.len()
         )]);
 
-        let client = Arc::new(GhRemote::new(client, None));
+        let client = Arc::new(GhRemote::new(client, Some(Zeroizing::new("token".into()))));
         let err = issue_graphql_query::<Option<()>>(&client, String::new())
             .await
             .unwrap_err();
