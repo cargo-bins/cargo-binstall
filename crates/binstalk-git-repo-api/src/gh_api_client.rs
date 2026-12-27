@@ -9,7 +9,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{Download, MAX_RETRY_DURATION, Remote},
+    downloader::{Download, MAX_RETRY_DURATION, PostRemote, Remote},
     errors::{Result, ResultExt},
 };
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -151,7 +151,7 @@ struct Inner {
 pub struct GhApiClient(Arc<Inner>);
 
 impl GhApiClient {
-    pub fn new(client: Arc<dyn Remote>, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
+    pub fn new(client: Arc<dyn PostRemote>, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
         Self(Arc::new(Inner {
             client: Arc::new(GhRemote::new(client, auth_token)),
             only_use_restful_api: AtomicBool::new(false),
@@ -163,7 +163,7 @@ impl GhApiClient {
         self.0.only_use_restful_api.store(true, Relaxed);
     }
 
-    pub fn remote_client(&self) -> &Arc<dyn Remote> {
+    pub fn remote_client(&self) -> &Arc<dyn PostRemote> {
         self.0.client.inner()
     }
 }
@@ -591,7 +591,7 @@ mod test {
         let _ = set_global_default(subscriber);
     }
 
-    fn create_remote_client() -> Arc<dyn Remote> {
+    fn create_remote_client() -> Arc<dyn PostRemote> {
         let client = binstalk_downloader::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
@@ -1143,15 +1143,6 @@ mod test {
             self.fail(headers)
         }
 
-        fn post(
-            &self,
-            _: Url,
-            headers: Headers<'_>,
-            _: Bytes,
-        ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-            self.fail(headers)
-        }
-
         fn error_kind(&self, _: &Exn) -> Option<ErrorKind> {
             Some(self.kind)
         }
@@ -1166,6 +1157,17 @@ mod test {
 
         fn git(&self) -> Option<Arc<dyn Git>> {
             None
+        }
+    }
+
+    impl PostRemote for Failing {
+        fn post(
+            &self,
+            _: Url,
+            headers: Headers<'_>,
+            _: Bytes,
+        ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            self.fail(headers)
         }
     }
 

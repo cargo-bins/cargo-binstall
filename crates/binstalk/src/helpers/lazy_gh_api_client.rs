@@ -1,7 +1,7 @@
 use std::{future::Future, sync::Arc};
 
 use binstalk_git_repo_api::gh_api_client::GhApiClient;
-use binstalk_types::downloader::Remote;
+use binstalk_types::downloader::PostRemote;
 use futures_util::{
     FutureExt, TryFutureExt,
     future::{MapErr, Shared},
@@ -22,13 +22,13 @@ type TokenTask = Shared<MapErr<AutoAbortJoinHandle<GitHubToken>, fn(JoinError) -
 
 #[derive(Debug)]
 pub struct LazyGhApiClient {
-    client: Arc<dyn Remote>,
+    client: Arc<dyn PostRemote>,
     inner: OnceCell<GhApiClient>,
     token_task: Option<TokenTask>,
 }
 
 impl LazyGhApiClient {
-    pub fn new(client: Arc<dyn Remote>, auth_token: GitHubToken) -> Self {
+    pub fn new(client: Arc<dyn PostRemote>, auth_token: GitHubToken) -> Self {
         Self {
             inner: OnceCell::new_with(Some(GhApiClient::new(client.clone(), auth_token))),
             client,
@@ -37,7 +37,7 @@ impl LazyGhApiClient {
     }
 
     pub fn with_get_gh_token_future<Fut>(
-        client: Arc<dyn Remote>,
+        client: Arc<dyn PostRemote>,
         get_auth_token_future: Fut,
     ) -> Self
     where

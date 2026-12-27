@@ -10,7 +10,7 @@ use std::{
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use binstalk_types::{
     Redacted,
-    downloader::{BoxFuture, Bytes, Download, ErrorKind, Git, Headers, Remote, Url},
+    downloader::{BoxFuture, Bytes, Download, ErrorKind, Git, Headers, PostRemote, Remote, Url},
     errors::{Error, OptionExt, Result, bail},
     message, redact_url,
 };
@@ -29,7 +29,7 @@ const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
 /// - It remembers until when the API limits the rate, see [`RateLimit`].
 #[derive(Debug)]
 pub(super) struct GhRemote {
-    client: Arc<dyn Remote>,
+    client: Arc<dyn PostRemote>,
 
     token: Option<Redacted<Zeroizing<Box<str>>>>,
     is_token_valid: AtomicBool,
@@ -97,7 +97,7 @@ fn git_auth(token: &str) -> Zeroizing<String> {
 }
 
 impl GhRemote {
-    pub(super) fn new(client: Arc<dyn Remote>, token: Option<Zeroizing<Box<str>>>) -> Self {
+    pub(super) fn new(client: Arc<dyn PostRemote>, token: Option<Zeroizing<Box<str>>>) -> Self {
         Self {
             client,
             token: token.and_then(sanitize_token).map(Redacted::new),
@@ -108,7 +108,7 @@ impl GhRemote {
     }
 
     /// The one it sends with, without the token and for any url.
-    pub(super) fn inner(&self) -> &Arc<dyn Remote> {
+    pub(super) fn inner(&self) -> &Arc<dyn PostRemote> {
         &self.client
     }
 
@@ -187,17 +187,6 @@ impl Remote for GhRemote {
         self.send(url, headers, |url, headers| self.client.get(url, headers))
     }
 
-    fn post(
-        &self,
-        url: Url,
-        headers: Headers<'_>,
-        body: Bytes,
-    ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-        self.send(url, headers, |url, headers| {
-            self.client.post(url, headers, body)
-        })
-    }
-
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
         self.client.error_kind(err)
     }
@@ -223,6 +212,19 @@ impl Remote for GhRemote {
     /// There is none, as git could clone from anywhere.
     fn git(&self) -> Option<Arc<dyn Git>> {
         None
+    }
+}
+
+impl PostRemote for GhRemote {
+    fn post(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+        body: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+        self.send(url, headers, |url, headers| {
+            self.client.post(url, headers, body)
+        })
     }
 }
 
