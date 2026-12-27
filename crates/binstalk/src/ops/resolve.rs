@@ -3,6 +3,7 @@ use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
+    downloader::Remote,
     fs::Fs,
     redact_url,
 };
@@ -17,6 +18,8 @@ use tokio::time::timeout;
 use tracing::{Instrument, debug, info, info_span, warn};
 use url::Url;
 
+#[cfg(feature = "git")]
+use crate::ops::GitReference;
 use crate::{
     DesiredTargets, bins,
     errors::{
@@ -27,15 +30,12 @@ use crate::{
     helpers::{
         cargo_toml::Manifest,
         cargo_toml_workspace::load_manifest_from_workspace,
-        remote::Client,
         target_triple::TargetTriple,
         tasks::{AutoAbortJoinHandle, spawn_blocking},
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
 };
-#[cfg(feature = "git")]
-use {crate::ops::GitReference, binstalk_types::downloader::Remote as _};
 
 mod crate_name;
 #[doc(inline)]
@@ -402,7 +402,7 @@ impl PackageInfo {
         name: CompactString,
         curr_version: Option<Version>,
         version_req: &VersionReq,
-        client: Client,
+        client: Arc<dyn Remote>,
     ) -> Result<Option<Self>> {
         use CargoTomlFetchOverride::*;
 
@@ -462,7 +462,7 @@ impl PackageInfo {
             None => {
                 let matched = Box::pin(opts.registry.find_crate_matched(
                     opts.fs.clone(),
-                    Arc::new(client),
+                    client,
                     &name,
                     version_req,
                 ))

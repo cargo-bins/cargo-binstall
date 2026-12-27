@@ -305,7 +305,7 @@ mod tests {
         sync::LazyLock,
     };
 
-    use binstalk_downloader::download::DataVerifier;
+    use binstalk_types::downloader::DataVerifier;
     use bytes::Bytes;
     use ssh_key::{
         Algorithm, LineEnding,

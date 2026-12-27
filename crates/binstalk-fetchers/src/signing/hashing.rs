@@ -2,7 +2,7 @@
 //! only need its digest.
 
 use aws_lc_rs::digest::{Algorithm, Context, Digest};
-use binstalk_downloader::download::DataVerifier;
+use binstalk_types::downloader::DataVerifier;
 use bytes::Bytes;
 
 /// Hashes a package as it downloads, for `verifier` to check its digest
