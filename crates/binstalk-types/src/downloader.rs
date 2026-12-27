@@ -29,7 +29,7 @@ pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 /// and is left out of any logs.
 pub type Headers<'a> = &'a [(&'a str, &'a str)];
 
-/// Sends requests, following redirects. Any answer but a success is an error, see
+/// Gets what is at a url, following redirects. Any answer but a success is an error, see
 /// [`Remote::error_kind`].
 ///
 /// How it connects, such as the certificates it trusts, which mirrors it asks instead and
@@ -37,14 +37,6 @@ pub type Headers<'a> = &'a [(&'a str, &'a str)];
 pub trait Remote: fmt::Debug + Send + Sync {
     /// Get `url`, whose content is left to be read.
     fn get(&self, url: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>>;
-
-    /// Post `body` to `url`. The content is that of the answer.
-    fn post(
-        &self,
-        url: Url,
-        headers: Headers<'_>,
-        body: Bytes,
-    ) -> BoxFuture<'_, Result<Box<dyn Download>>>;
 
     /// Why a request failed with `err`, if it is one of these reasons.
     fn error_kind(&self, err: &Error) -> Option<ErrorKind>;
@@ -80,6 +72,17 @@ pub trait Remote: fmt::Debug + Send + Sync {
             }
         })
     }
+}
+
+/// A [`Remote`] that can also post, which few need: most only get what is there.
+pub trait PostRemote: Remote {
+    /// Post `body` to `url`. The content is that of the answer.
+    fn post(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+        body: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn Download>>>;
 }
 
 /// Why a request failed, see [`Remote::error_kind`].

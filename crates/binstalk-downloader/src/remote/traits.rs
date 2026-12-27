@@ -1,4 +1,4 @@
-//! [`Client`] as the [`Remote`] of the other crates.
+//! [`Client`] as the [`Remote`] and [`PostRemote`] of the other crates.
 
 use std::{sync::Arc, time::Duration};
 
@@ -6,7 +6,8 @@ use binstalk_types::{
     PackageFiles,
     cargo_toml_binstall::PkgFmt,
     downloader::{
-        self, ArchiveVisitor, BoxFuture, Bytes, DataVerifier, ErrorKind, Headers, Remote,
+        self, ArchiveVisitor, BoxFuture, Bytes, DataVerifier, ErrorKind, Headers, PostRemote,
+        Remote,
     },
     errors::{Error, FrameExt, Result},
     fs::TempDir,
@@ -124,15 +125,6 @@ impl Remote for Client {
         self.send_for_download(request, resume_url)
     }
 
-    fn post(
-        &self,
-        url: Url,
-        headers: Headers<'_>,
-        body: Bytes,
-    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        self.send_for_download(with_headers(self.post(url, body), headers), None)
-    }
-
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
         if err.contains::<MirrorUnauthorized>() {
             return Some(ErrorKind::MirrorUnauthorized);
@@ -179,6 +171,17 @@ impl Remote for Client {
             self.head_or_fallback_to_get(url, true, get_after_not_found)
                 .map_ok(|response| response.url().clone()),
         )
+    }
+}
+
+impl PostRemote for Client {
+    fn post(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+        body: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        self.send_for_download(with_headers(self.post(url, body), headers), None)
     }
 }
 
@@ -288,7 +291,7 @@ mod tests {
         let server = TestServer::bind().await;
         let url = server.url("/");
         serve_broken_body(server);
-        let download = Remote::post(&client(), url, &[], Bytes::new())
+        let download = PostRemote::post(&client(), url, &[], Bytes::new())
             .await
             .unwrap();
         download.bytes(None).await.unwrap_err();
@@ -346,7 +349,7 @@ mod tests {
         let url = server.url("/");
         let server = server.serve(vec![empty_response("200 OK"); 2]);
         Remote::get(&client(), url.clone(), &headers).await.unwrap();
-        Remote::post(&client(), url, &headers, "data".into())
+        PostRemote::post(&client(), url, &headers, "data".into())
             .await
             .unwrap();
 
@@ -377,7 +380,7 @@ mod tests {
             let server = TestServer::bind().await;
             let url = server.url("/");
             server.serve([empty_response(&format!("200 OK{headers}"))]);
-            let download = Remote::post(&client(), url, &[], Bytes::new())
+            let download = PostRemote::post(&client(), url, &[], Bytes::new())
                 .await
                 .unwrap();
             assert_eq!(download.retry_after(), expected);
