@@ -35,7 +35,7 @@ async fn get_quickinstall_supported_targets(
     SUPPORTED_TARGETS
         .get_or_try_init(|| async {
             let url = parse_url(QUICKINSTALL_SUPPORTED_TARGETS_URL)?;
-            let bytes = client.get(url).send().await?.bytes().await?;
+            let bytes = client.get(url, &[]).await?.bytes(None).await?;
 
             let mut v: Vec<CompactString> = String::from_utf8_lossy(&bytes)
                 .split_whitespace()
@@ -50,7 +50,7 @@ async fn get_quickinstall_supported_targets(
 }
 
 pub struct QuickInstall {
-    client: Arc<dyn Downloader>,
+    client: Arc<dyn Remote>,
     is_supported_v: OnceCell<bool>,
 
     data: Arc<Data>,
@@ -105,8 +105,12 @@ impl QuickInstall {
                 Ok(SignatureVerifier::Noop)
             } else {
                 debug!(url=%self.signature_url, "Downloading signature");
-                let request = self.client.get(self.signature_url.clone());
-                match request.send().and_then(<dyn Response>::bytes).await {
+                let signature = self
+                    .client
+                    .get(self.signature_url.clone(), &[])
+                    .and_then(|download| download.bytes(None))
+                    .await;
+                match signature {
                     Ok(signature) => {
                         trace!(?signature, "got signature contents");
                         let config = PkgSigning {
@@ -167,7 +171,7 @@ impl QuickInstall {
         let download_signature_task = self.clone().download_signature();
 
         debug!("Checking for package at: '{}'", self.package_url);
-        let Some(response) = self.client.get_if_exists(self.package_url.clone()).await? else {
+        let Some(download) = self.client.get_if_exists(self.package_url.clone()).await? else {
             return Ok(None);
         };
         let verifier = download_signature_task.await??;
@@ -175,7 +179,7 @@ impl QuickInstall {
         Ok(Some(Box::new(QuickInstallFound {
             fetcher: self,
             verifier,
-            response: Some(response),
+            download: Some(download),
         }) as Box<dyn Found>))
     }
 
@@ -211,7 +215,7 @@ by rust officially."#,
 #[async_trait::async_trait]
 impl super::Fetcher for QuickInstall {
     fn new(
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         _gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
@@ -273,38 +277,31 @@ impl super::Fetcher for QuickInstall {
 struct QuickInstallFound {
     fetcher: Arc<QuickInstall>,
     verifier: SignatureVerifier,
-    /// The response to the GET that found the package, its body unread,
+    /// The package from the GET that found it, not read yet,
     /// which `fetch_bins` takes and downloads instead of asking again.
-    response: Option<Box<dyn Response>>,
+    download: Option<Box<dyn Download>>,
 }
 
 impl QuickInstallFound {
     async fn download_and_extract(
         &self,
-        response: Option<Box<dyn Response>>,
+        download: Option<Box<dyn Download>>,
     ) -> Result<Arc<dyn PackageFiles>> {
         let fetcher = &self.fetcher;
 
         debug!(url=%fetcher.package_url, "Downloading package");
         let mut data_verifier = self.verifier.data_verifier();
-        let response = match response {
-            Some(response) => response,
-            None => {
-                fetcher
-                    .client
-                    .get(fetcher.package_url.clone())
-                    .send()
-                    .await?
-            }
+        let download = match download {
+            Some(download) => download,
+            None => fetcher.client.get(fetcher.package_url.clone(), &[]).await?,
         };
         let dir = fetcher
             .data
             .context
             .extract_dir(&**fetcher, &fetcher.data.name, &fetcher.target_data.target)
             .await?;
-        let files = fetcher
-            .client
-            .extract(response, PkgFmt::Tgz, dir, Some(&mut data_verifier))
+        let files = download
+            .extract(PkgFmt::Tgz, dir, Some(&mut data_verifier))
             .await?;
         trace!("validating signature (if any)");
         if let Some(Verified { info, .. }) = data_verifier.finish().await? {
@@ -320,10 +317,10 @@ impl QuickInstallFound {
 impl QuickInstallFound {
     fn fetch_and_extract(
         &self,
-        response: Option<Box<dyn Response>>,
+        download: Option<Box<dyn Download>>,
     ) -> impl Future<Output = Result<Vec<Fetched>>> {
         // Its URLs are per crate, so it is not kept in `FetchContext`.
-        self.download_and_extract(response).map(|ret| {
+        self.download_and_extract(download).map(|ret| {
             self.fetcher.clone().send_report(match &ret {
                 Ok(_) => Status::InstalledFromTarball,
                 Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
@@ -346,9 +343,9 @@ impl Found for QuickInstallFound {
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
-        let response = self.response.take();
+        let download = self.download.take();
         let this = &*self;
-        this.fetch_and_extract(response)
+        this.fetch_and_extract(download)
             .map(move |packages| {
                 let fetcher = &this.fetcher;
                 // Its URL has no `{ target-arch }` alias.
@@ -408,7 +405,7 @@ impl QuickInstall {
             .append_pair("status", status.as_str());
         debug!("Sending installation report to quickinstall ({url})");
 
-        self.client.post(url, "".into()).send().await?;
+        self.client.post(url, &[], Bytes::new()).await?;
 
         Ok(())
     }

@@ -29,7 +29,7 @@ mod probe;
 use probe::{Candidate, Probe};
 
 pub struct GhCrateMeta {
-    client: Arc<dyn Downloader>,
+    client: Arc<dyn Remote>,
     gh_api_client: GhApiClient,
     data: Arc<Data>,
     target_data: Arc<TargetDataErased>,
@@ -50,9 +50,9 @@ struct Resolved {
     /// The `pkg-url` that `url` was rendered from, see
     /// [`PkgUrlHint::pkg_url`].
     pkg_url: Arc<str>,
-    /// The response to the GET that found `url`, its body unread, which
+    /// The package from the GET that found `url`, not read yet, which
     /// `fetch_bins` takes and downloads instead of asking again.
-    response: Option<Box<dyn Response>>,
+    download: Option<Box<dyn Download>>,
     /// The binary it is the package of, if each binary is in its own
     /// package, see [`Fetched::bin`].
     bin: Option<CompactString>,
@@ -167,7 +167,7 @@ fn candidate_urls(
 #[async_trait::async_trait]
 impl super::Fetcher for GhCrateMeta {
     fn new(
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
@@ -602,7 +602,7 @@ fn download_signature<'a>(
     debug!(url = %redact_url(sign_url.as_str()), "Downloading signature");
     let client = fetcher.client.clone();
     Ok(async move {
-        let signature = client.get(sign_url).send().await?.bytes().await?;
+        let signature = client.get(sign_url, &[]).await?.bytes(None).await?;
         trace!(?signature, "got signature contents");
         Ok(signature)
     })
@@ -689,7 +689,7 @@ impl GhCrateMetaFound {
 
     async fn download_and_extract(
         &self,
-        response: Option<Box<dyn Response>>,
+        download: Option<Box<dyn Download>>,
     ) -> Result<Arc<dyn PackageFiles>> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
@@ -801,24 +801,23 @@ impl GhCrateMetaFound {
             "Downloading package",
         );
         let mut data_verifier = verifier.data_verifier();
-        let response = match (&resolved.gh_release_artifact_url, response) {
+        let download = match (&resolved.gh_release_artifact_url, download) {
             (Some(artifact_url), _) if resolved.is_repo_private => {
                 fetcher
                     .gh_api_client
                     .download_artifact(artifact_url.clone())
                     .await?
             }
-            (_, Some(response)) => response,
-            (_, None) => fetcher.client.get(resolved.url.clone()).send().await?,
+            (_, Some(download)) => download,
+            (_, None) => fetcher.client.get(resolved.url.clone(), &[]).await?,
         };
         let dir = fetcher
             .data
             .context
             .extract_dir(&**fetcher, &fetcher.data.name, &fetcher.target_data.target)
             .await?;
-        let files = fetcher
-            .client
-            .extract(response, resolved.pkg_fmt, dir, Some(&mut data_verifier))
+        let files = download
+            .extract(resolved.pkg_fmt, dir, Some(&mut data_verifier))
             .await?;
         trace!("validating signature (if any)");
         let verified = data_verifier.finish().await?;
@@ -850,15 +849,15 @@ impl GhCrateMetaFound {
 }
 
 impl GhCrateMetaFound {
-    /// Fetch and extract it, unless it was for another crate, with `response`
+    /// Fetch and extract it, unless it was for another crate, with `download`
     /// if any.
-    async fn extract(&self, response: Option<Box<dyn Response>>) -> Result<Arc<dyn PackageFiles>> {
+    async fn extract(&self, download: Option<Box<dyn Download>>) -> Result<Arc<dyn PackageFiles>> {
         let id = self.package_id()?;
         self.fetcher
             .data
             .context
             .package(&id)
-            .get_or_try_init(|| self.download_and_extract(response))
+            .get_or_try_init(|| self.download_and_extract(download))
             .await
             .cloned()
     }
@@ -867,10 +866,10 @@ impl GhCrateMetaFound {
 impl GhCrateMetaFound {
     fn fetch_and_extract(
         &self,
-        response: Option<Box<dyn Response>>,
+        download: Option<Box<dyn Download>>,
     ) -> impl Future<Output = Result<Vec<Fetched>>> {
         let (bin, meta) = (self.resolved.bin.clone(), self.target_meta());
-        self.extract(response)
+        self.extract(download)
             .map_ok(|files| vec![Fetched { bin, meta, files }])
     }
 
@@ -898,9 +897,9 @@ impl Found for GhCrateMetaFound {
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
-        let response = self.resolved.response.take();
+        let download = self.resolved.download.take();
         let this = &*self;
-        this.fetch_and_extract(response)
+        this.fetch_and_extract(download)
             .map(move |packages| this.bin_files(packages?, install_path, no_symlinks))
             .boxed()
     }
@@ -986,14 +985,14 @@ impl PerBinFound {
 }
 
 impl PerBinFound {
-    /// Fetch and extract each package, with its response in `responses`.
+    /// Fetch and extract each package, with its download in `downloads`.
     async fn fetch_and_extract(
         &self,
-        responses: Vec<Option<Box<dyn Response>>>,
+        downloads: Vec<Option<Box<dyn Download>>>,
     ) -> Result<Vec<Fetched>> {
         let mut packages = Vec::with_capacity(self.0.len());
-        for (found, response) in self.0.iter().zip(responses) {
-            packages.extend(found.fetch_and_extract(response).await?);
+        for (found, download) in self.0.iter().zip(downloads) {
+            packages.extend(found.fetch_and_extract(download).await?);
         }
         Ok(packages)
     }
@@ -1005,11 +1004,11 @@ impl Found for PerBinFound {
         install_path: &'a Path,
         no_symlinks: bool,
     ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
-        let responses = (self.0.iter_mut())
-            .map(|found| found.resolved.response.take())
+        let downloads = (self.0.iter_mut())
+            .map(|found| found.resolved.download.take())
             .collect();
         let this = &*self;
-        this.fetch_and_extract(responses)
+        this.fetch_and_extract(downloads)
             .map(move |packages| this.first().bin_files(packages?, install_path, no_symlinks))
             .boxed()
     }
@@ -1599,7 +1598,7 @@ mod test {
                 is_repo_private: false,
                 target_arch: None,
                 pkg_url: "".into(),
-                response: None,
+                download: None,
                 bin: None,
                 name: None,
             };

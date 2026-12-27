@@ -368,7 +368,6 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "either",
- "flate2",
  "futures-executor",
  "futures-util",
  "itertools",
@@ -378,10 +377,8 @@ dependencies = [
  "normalize-path",
  "once_cell",
  "semver",
- "sha2 0.11.3",
  "strum",
  "strum_macros",
- "tar",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -497,6 +494,7 @@ dependencies = [
 name = "binstalk-git-repo-api"
 version = "0.7.0"
 dependencies = [
+ "base64 0.23.1",
  "binstalk-downloader",
  "binstalk-types",
  "compact_str",

@@ -158,7 +158,7 @@ impl CandidateRepo {
 /// Whether the candidates left would be refused too: by a mirror that wants
 /// credentials, or by github.com, e.g. due to a rate limit, as it answers 404
 /// for a release asset that doesn't exist.
-fn is_refused(client: &dyn Downloader, err: &Exn) -> bool {
+fn is_refused(client: &dyn Remote, err: &Exn) -> bool {
     matches!(
         client.error_kind(err),
         Some(ErrorKind::MirrorUnauthorized | ErrorKind::Forbidden | ErrorKind::RateLimit { .. })
@@ -182,7 +182,7 @@ pub(super) struct Probe {
 /// What checking a candidate needs, shared by the checks running at once.
 struct Shared {
     data: Arc<Data>,
-    client: Arc<dyn Downloader>,
+    client: Arc<dyn Remote>,
     gh_api_client: GhApiClient,
     repo: Option<CompactString>,
     subcrate: Option<CompactString>,
@@ -194,7 +194,7 @@ impl Probe {
     /// treated as any other.
     pub(super) async fn new(
         data: Arc<Data>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         gh_api_client: GhApiClient,
         repo: Option<&str>,
         subcrate: Option<&str>,
@@ -690,8 +690,8 @@ impl Shared {
             GhAsset::Missing => Ok(None),
             // github.com answers 404 for it.
             GhAsset::Unknown if candidate.is_private => Ok(None),
-            GhAsset::Unknown => match self.client.get(candidate.url.clone()).send().await {
-                Ok(response) => Ok(Some(self.resolved(candidate, None, Some(response)))),
+            GhAsset::Unknown => match self.client.get(candidate.url.clone(), &[]).await {
+                Ok(download) => Ok(Some(self.resolved(candidate, None, Some(download)))),
                 Err(err) => match self.client.error_kind(&err) {
                     Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Other) => {
                         Ok(None)
@@ -715,18 +715,18 @@ impl Shared {
             redact_url(candidate.url.as_str())
         );
         let url = candidate.url.clone();
-        self.client.get_if_exists(url).map_ok(|response| {
-            response.map(|response| self.resolved(candidate, None, Some(response)))
+        self.client.get_if_exists(url).map_ok(|download| {
+            download.map(|download| self.resolved(candidate, None, Some(download)))
         })
     }
 
-    /// * `response` - The response to the GET that found `candidate`, to
+    /// * `download` - The package from the GET that found `candidate`, to
     ///   download it from.
     fn resolved(
         &self,
         candidate: Candidate,
         gh_release_artifact_url: Option<GhReleaseArtifactUrl>,
-        response: Option<Box<dyn Response>>,
+        download: Option<Box<dyn Download>>,
     ) -> Resolved {
         Resolved {
             url: candidate.url,
@@ -738,7 +738,7 @@ impl Shared {
             is_repo_private: candidate.is_private,
             target_arch: candidate.target_arch,
             pkg_url: candidate.pkg_url,
-            response,
+            download,
             bin: None,
             name: candidate.name,
         }
@@ -1437,7 +1437,7 @@ pub(super) mod test {
 
         let (found, context) = resolve(&[GNU]).await;
         let found = found.unwrap();
-        assert!(found.response.is_some());
+        assert!(found.download.is_some());
         assert_eq!(asset(Some(found)).as_deref(), Some(GNU));
         assert_eq!(context.release_assets_pages_len(), 0);
         let tags = context.repo_tags(&quickinstall);

@@ -12,7 +12,7 @@ use binstalk_git_repo_api::gh_api_client::{
 use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
-    downloader::{Downloader, ErrorKind},
+    downloader::{ErrorKind, Remote},
     errors::{Exn, FrameExt, Result},
     message, redact_url,
 };
@@ -46,8 +46,6 @@ use bin_files::Fetched;
 
 use gh_crate_meta::hosting::RepositoryHost;
 
-static DEFAULT_GH_API_RETRY_DURATION: Duration = Duration::from_secs(1);
-
 /// Longest GitHub API rate-limit wait worth sleeping through.
 ///
 /// A primary rate limit resets at most hourly, far beyond
@@ -57,10 +55,9 @@ static DEFAULT_GH_API_RETRY_DURATION: Duration = Duration::from_secs(1);
 const MAX_GH_API_RATE_LIMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// How long to sleep before retrying a rate-limited GitHub API call, or `None`
-/// if the wait is too long and the caller should give up on the API instead.
+/// if the wait is unknown or too long and the caller should give up on the API instead.
 fn gh_api_rate_limit_wait(retry_after: Option<Duration>) -> Option<Duration> {
-    let wait = retry_after.unwrap_or(DEFAULT_GH_API_RETRY_DURATION);
-    (wait <= MAX_GH_API_RATE_LIMIT_WAIT).then_some(wait)
+    retry_after.filter(|wait| *wait <= MAX_GH_API_RATE_LIMIT_WAIT)
 }
 
 #[derive(Debug, ThisError)]
@@ -120,7 +117,7 @@ pub trait Fetcher: Send + Sync {
     /// finding and installing the package went (only QuickInstall does).
     #[allow(clippy::new_ret_no_self)]
     fn new(
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
@@ -922,10 +919,8 @@ mod test {
 
     #[test]
     fn test_gh_api_rate_limit_wait() {
-        assert_eq!(
-            gh_api_rate_limit_wait(None),
-            Some(DEFAULT_GH_API_RETRY_DURATION)
-        );
+        // GraphQL's `RATE_LIMITED`, mostly from a primary rate limit.
+        assert_eq!(gh_api_rate_limit_wait(None), None);
         assert_eq!(
             gh_api_rate_limit_wait(Some(Duration::from_secs(2))),
             Some(Duration::from_secs(2))
