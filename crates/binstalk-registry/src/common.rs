@@ -131,7 +131,8 @@ impl MatchedCrate {
     }
 }
 
-/// Get `url` of a registry, with the token of `auth` if any.
+/// Get `url` of a registry, with the token of `auth` if any: as it is, like cargo sends it,
+/// neither as `Bearer` nor as `Basic`.
 pub(super) async fn get(
     client: &dyn Remote,
     url: Url,
