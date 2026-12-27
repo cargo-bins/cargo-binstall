@@ -1121,8 +1121,9 @@ mod test {
             let authorization = headers.iter().find(|(name, _)| *name == "Authorization");
             let authorization = authorization.map(|(_, value)| value.to_string());
             Box::pin(async {
+                let err = message!("failed with {authorization:?}");
                 self.authorizations.lock().unwrap().push(authorization);
-                bail!(message!("failed"))
+                bail!(err)
             })
         }
     }

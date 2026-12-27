@@ -165,7 +165,9 @@ impl GhRemote {
             match res.as_ref().err().and_then(|err| self.error_kind(err)) {
                 // The API may still take a token that the git server rejects.
                 Some(ErrorKind::Unauthorized) if has_token && !is_git => {
-                    self.is_token_valid.store(false, Relaxed);
+                    if self.is_token_valid.swap(false, Relaxed) {
+                        warn!("Ignoring the GitHub token: GitHub rejected it");
+                    }
                 }
                 Some(ErrorKind::RateLimit {
                     retry_after: retry_after @ Some(_),
@@ -201,7 +203,7 @@ impl Remote for GhRemote {
             return get(url, None);
         };
         let answer = get(url.clone(), Some(token));
-        // Only sent once it is awaited.
+        // Made now as `headers` are only borrowed for this call, but not sent until awaited.
         let answer_without_token = get(url, None);
         Box::pin(async move {
             match answer.await {
@@ -342,7 +344,8 @@ mod test {
         assert!(remote.has_token());
 
         // Asked again without it, and only without it from then on.
-        remote.get(url(API), &[]).await.unwrap_err();
+        let err = remote.get(url(API), &[]).await.unwrap_err();
+        assert_eq!(err.to_string(), "failed with None");
         assert!(!remote.has_token());
         remote.require_token().unwrap_err();
 
