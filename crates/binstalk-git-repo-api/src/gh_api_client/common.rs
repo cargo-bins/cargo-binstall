@@ -11,9 +11,8 @@ use binstalk_types::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::to_string as to_json_string;
 use tracing::debug;
-use zeroize::Zeroizing;
 
-use super::{GhApiError, GhGraphQLErrors};
+use super::{GhApiError, GhApiErrorExt, GhGraphQLErrors, remote::GhRemote};
 
 /// `err` of a request sent by `client`, as a [`GhApiError`] if it is a failure GitHub is known
 /// for.
@@ -28,11 +27,6 @@ pub(crate) fn classify(client: &dyn Remote, err: Exn) -> Exn {
         }) => Exn::from(GhApiError::RateLimit { retry_after }),
         _ => err,
     }
-}
-
-/// The value of the `authorization` header with `token`.
-pub(super) fn bearer(token: &str) -> Zeroizing<String> {
-    Zeroizing::new(["Bearer ", token].concat())
 }
 
 fn from_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
@@ -50,9 +44,8 @@ fn get_api_endpoint() -> &'static Url {
 }
 
 pub(super) fn issue_restful_api<T>(
-    client: &Arc<dyn Remote>,
+    client: &Arc<GhRemote>,
     path: &[&str],
-    auth_token: Option<&str>,
 ) -> impl Future<Output = Result<T>> + Send + 'static + use<T>
 where
     T: DeserializeOwned,
@@ -65,17 +58,13 @@ where
 
     debug!("Getting restful API: {url}");
 
-    let authorization = auth_token.map(bearer);
     let client = client.clone();
 
     async move {
-        let mut headers = vec![
+        let headers = [
             ("accept", GITHUB_JSON),
             ("x-github-api-version", "2022-11-28"),
         ];
-        if let Some(authorization) = &authorization {
-            headers.push(("authorization", authorization));
-        }
         let download = client
             .get(url, &headers)
             .await
@@ -107,15 +96,13 @@ fn get_graphql_endpoint() -> Url {
 }
 
 pub(super) fn issue_graphql_query<T>(
-    client: &Arc<dyn Remote>,
+    client: &Arc<GhRemote>,
     query: String,
-    auth_token: &str,
 ) -> impl Future<Output = Result<T>> + Send + 'static + use<T>
 where
     T: DeserializeOwned + Debug,
 {
     let query = to_json_string(&GraphQLQuery { query });
-    let authorization = bearer(auth_token);
     let client = client.clone();
 
     async move {
@@ -124,7 +111,7 @@ where
 
         debug!("Sending graphql query to {url}: '{query}'");
 
-        let headers = [("accept", GITHUB_JSON), ("authorization", &authorization)];
+        let headers = [("accept", GITHUB_JSON)];
         let download = client
             .post(url, &headers, query.into())
             .await
@@ -138,7 +125,11 @@ where
         if let Some(error) = response.errors.take() {
             // GraphQL reports an exceeded rate limit in the body, keep the
             // reset time from the headers.
-            Err(error.classify(retry_after))
+            let err = error.classify(retry_after);
+            if let Some(retry_after) = err.rate_limit() {
+                client.note_rate_limit(retry_after);
+            }
+            Err(err)
         } else {
             Ok(response.data)
         }
@@ -152,7 +143,6 @@ mod test {
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
 
     use super::*;
-    use crate::gh_api_client::GhApiErrorExt;
 
     #[tokio::test]
     async fn only_a_429_with_a_wait_is_a_rate_limit() {
@@ -180,10 +170,11 @@ mod test {
             body.len()
         )]);
 
-        let client: Arc<dyn Remote> = client;
-        let err = issue_graphql_query::<Option<()>>(&client, String::new(), "token")
+        let client = Arc::new(GhRemote::new(client, None));
+        let err = issue_graphql_query::<Option<()>>(&client, String::new())
             .await
             .unwrap_err();
         assert_eq!(err.rate_limit(), Some(Some(Duration::from_secs(3600))));
+        assert!(client.check_rate_limit().is_err());
     }
 }

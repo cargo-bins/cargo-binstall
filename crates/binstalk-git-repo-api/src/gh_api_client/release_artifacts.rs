@@ -7,11 +7,8 @@ use std::{
     sync::Arc,
 };
 
-use binstalk_types::{
-    downloader::Remote,
-    errors::{Result, bail},
-};
-use compact_str::{CompactString, ToCompactString};
+use binstalk_types::errors::{Result, bail};
+use compact_str::CompactString;
 use futures_util::FutureExt;
 use serde::Deserialize;
 use url::Url;
@@ -20,6 +17,7 @@ use super::{
     GhApiError, GhRelease, GhRepo,
     common::{issue_graphql_query, issue_restful_api},
     graphql::GraphQLString,
+    remote::GhRemote,
 };
 
 // Only include fields we do care about
@@ -75,18 +73,13 @@ impl Artifacts {
 }
 
 pub(super) fn fetch_release_artifacts_restful_api(
-    client: &Arc<dyn Remote>,
+    client: &Arc<GhRemote>,
     GhRelease {
         repo: GhRepo { owner, repo },
         tag,
     }: &GhRelease,
-    auth_token: Option<&str>,
 ) -> impl Future<Output = Result<Artifacts>> + Send + 'static + use<> {
-    issue_restful_api(
-        client,
-        &["repos", owner, repo, "releases", "tags", tag],
-        auth_token,
-    )
+    issue_restful_api(client, &["repos", owner, repo, "releases", "tags", tag])
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,21 +166,18 @@ pub(super) fn first_release_query(release: &GhRelease) -> String {
 }
 
 pub(super) fn fetch_release_artifacts_graphql_api(
-    client: &Arc<dyn Remote>,
+    client: &Arc<GhRemote>,
     release: &GhRelease,
-    auth_token: &str,
 ) -> impl Future<Output = Result<Artifacts>> + Send + 'static + use<> {
     // `GhApiClient::do_fetch` needs a future that owns its data.
     let client = client.clone();
     let release = release.clone();
-    let auth_token = auth_token.to_compact_string();
 
     async move {
         fetch_remaining_release_artifacts(
             &client,
             &release.repo,
             &release.tag,
-            &auth_token,
             Artifacts::default(),
             FilterCondition::Init,
         )
@@ -198,17 +188,16 @@ pub(super) fn fetch_release_artifacts_graphql_api(
 /// Fetch the assets of the release `tag` of `repo` from `cond` on, adding
 /// them to `artifacts`.
 async fn fetch_remaining_release_artifacts(
-    client: &Arc<dyn Remote>,
+    client: &Arc<GhRemote>,
     repo: &GhRepo,
     tag: &str,
-    auth_token: &str,
     mut artifacts: Artifacts,
     mut cond: FilterCondition,
 ) -> Result<Artifacts> {
     loop {
         let query = release_query(repo, tag, &cond);
 
-        let data: GraphQLData = issue_graphql_query(client, query, auth_token).await?;
+        let data: GraphQLData = issue_graphql_query(client, query).await?;
 
         let Some(assets) = data
             .repository
@@ -279,10 +268,9 @@ pub(super) enum BatchedRelease {
 /// [`fetch_releases_artifacts_graphql_api`] returned as
 /// [`BatchedRelease::Incomplete`].
 pub(super) fn fetch_rest_of_release_artifacts(
-    client: &Arc<dyn Remote>,
+    client: &Arc<GhRemote>,
     repo: &GhRepo,
     tag: &str,
-    auth_token: &str,
     artifacts: Artifacts,
     end_cursor: CompactString,
 ) -> impl Future<Output = Result<Artifacts>> {
@@ -290,7 +278,6 @@ pub(super) fn fetch_rest_of_release_artifacts(
         client,
         repo,
         tag,
-        auth_token,
         artifacts,
         FilterCondition::After(end_cursor),
     )
@@ -329,14 +316,12 @@ fn parse_batch(data: GraphQLBatchData, count: usize) -> Result<Vec<BatchedReleas
 ///
 /// Returns one entry per tag, in the same order.
 pub(super) fn fetch_releases_artifacts_graphql_api<'a>(
-    client: &Arc<dyn Remote>,
+    client: &Arc<GhRemote>,
     repo: &GhRepo,
     tags: impl ExactSizeIterator<Item = &'a str>,
-    auth_token: &str,
 ) -> impl Future<Output = Result<Vec<BatchedRelease>>> {
     let count = tags.len();
-    issue_graphql_query(client, batch_query(repo, tags), auth_token)
-        .map(move |data| parse_batch(data?, count))
+    issue_graphql_query(client, batch_query(repo, tags)).map(move |data| parse_batch(data?, count))
 }
 
 #[cfg(test)]

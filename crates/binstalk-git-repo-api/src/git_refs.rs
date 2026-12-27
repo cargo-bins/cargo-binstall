@@ -11,7 +11,6 @@ use std::{
     io::{self, Write},
 };
 
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use binstalk_types::{
     downloader::Remote,
     errors::{OptionExt, Result},
@@ -25,7 +24,6 @@ use gix_packetline::{
 };
 use tracing::debug;
 use url::Url;
-use zeroize::Zeroizing;
 
 use crate::{gh_api_client::classify, percent_decode};
 
@@ -178,38 +176,25 @@ fn parse_ls_refs(mut response: &[u8]) -> Option<HashSet<CompactString>> {
     }
 }
 
-/// The value of the `authorization` header with `user` and `password`.
-fn basic_auth(user: &str, password: &str) -> Zeroizing<String> {
-    let credentials = Zeroizing::new([user, ":", password].concat());
-    let encoded = Zeroizing::new(BASE64_STANDARD.encode(&*credentials));
-    Zeroizing::new(["Basic ", &encoded].concat())
-}
-
-/// Which of `tags` exist in the git repository `repo`, with one request,
-/// authenticated with `credentials` (username, password) if any.
+/// Which of `tags` exist in the git repository `repo`, with one request.
 ///
-/// Fails if the request failed, e.g. for a private repository without
-/// credentials or a server without protocol v2: then check each release some
+/// Fails if the request failed, e.g. for a private repository that `client`
+/// has no credentials for, or a server without protocol v2: then check each release some
 /// other way.
 pub async fn list_tags(
     client: &dyn Remote,
     repo: &Url,
     tags: HashSet<CompactString>,
-    credentials: Option<(&str, &str)>,
 ) -> Result<RepoTags> {
     let url = upload_pack_url(repo);
 
     debug!("Listing tags at: '{}'", redact_url(url.as_str()));
 
     let body = ls_refs_request(tags.iter().map(|tag| tag.as_str()))?;
-    let authorization = credentials.map(|(user, password)| basic_auth(user, password));
-    let mut headers = vec![
+    let headers = [
         ("git-protocol", "version=2"),
         ("content-type", "application/x-git-upload-pack-request"),
     ];
-    if let Some(authorization) = &authorization {
-        headers.push(("authorization", authorization));
-    }
     let response = client
         .post(url, &headers, body.into())
         .await
@@ -288,11 +273,6 @@ mod test {
     }
 
     #[test]
-    fn test_basic_auth() {
-        assert_eq!(*basic_auth("user", "pass"), "Basic dXNlcjpwYXNz");
-    }
-
-    #[test]
     fn test_upload_pack_url() {
         let url = |repo| upload_pack_url(&Url::parse(repo).unwrap()).to_string();
 
@@ -366,7 +346,7 @@ mod test {
             let repo = Url::parse(repo).unwrap();
             let tags = tags.iter().copied().map(CompactString::from).collect();
             let client = &client;
-            async move { list_tags(client, &repo, tags, None).await }
+            async move { list_tags(client, &repo, tags).await }
         };
 
         let tags = list_tags(
