@@ -35,10 +35,7 @@ use crate::{
     ops::{CargoTomlFetchOverride, Options},
 };
 #[cfg(feature = "git")]
-use {
-    crate::ops::GitReference,
-    binstalk_types::downloader::{CancelGitOnDrop, Remote as _},
-};
+use {crate::ops::GitReference, binstalk_types::downloader::Remote as _};
 
 mod crate_name;
 #[doc(inline)]
@@ -427,13 +424,14 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
+                // Cancel git operation if the future is cancelled (dropped).
                 let git = client
                     .git()
-                    .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?;
-                // Cancel git operation if the future is cancelled (dropped).
-                let _cancel_on_drop = CancelGitOnDrop(git.clone());
+                    .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?
+                    .cancel_on_drop();
 
                 let (ret, commit_hash) = spawn_blocking({
+                    let git = git.clone();
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
