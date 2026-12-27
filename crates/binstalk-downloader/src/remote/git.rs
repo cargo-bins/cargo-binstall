@@ -180,7 +180,7 @@ mod tests {
     };
 
     use binstalk_types::{
-        downloader::{CancelGitOnDrop, FETCHED_HEAD, Remote as _},
+        downloader::{FETCHED_HEAD, Remote as _},
         errors::FrameExt,
     };
 
@@ -229,7 +229,7 @@ mod tests {
 
         let client = client();
         let (cancelled, other) = (client.git().unwrap(), client.git().unwrap());
-        drop(CancelGitOnDrop(cancelled.clone()));
+        drop(cancelled.clone().cancel_on_drop());
         for (git, ok) in [(cancelled, false), (other, true)] {
             let dir = tempfile::tempdir().unwrap();
             let clone = git.shallow_clone(&url, &GitReference::DefaultBranch, dir.path());
