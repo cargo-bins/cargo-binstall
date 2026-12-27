@@ -9,7 +9,7 @@ use std::{
 
 use binstalk_downloader::remote::Client;
 use binstalk_types::{
-    downloader::{CancelGitOnDrop, FETCHED_HEAD, Git, GitRepository, Remote as _, parse_url},
+    downloader::{FETCHED_HEAD, Git, GitRepository, Remote as _, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
@@ -504,18 +504,18 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
+        // Cancel git operation if the future is cancelled (dropped).
         let git = client
             .git()
-            .ok_or_raise_simple_msg("Built without support for git registries")?;
-        // Cancel git operation if the future is cancelled (dropped).
-        let _cancel_on_drop = CancelGitOnDrop(git.clone());
+            .ok_or_raise_simple_msg("Built without support for git registries")?
+            .cancel_on_drop();
+        let remote = Remote {
+            url: this.0.url.clone(),
+            git: git.clone(),
+            fs,
+        };
 
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
-            let remote = Remote {
-                url: this.0.url.clone(),
-                git,
-                fs,
-            };
             let GitIndex { dir, repo, config } = this
                 .0
                 .git_index

@@ -1,4 +1,4 @@
-use std::{fmt, path::Path, sync::Arc};
+use std::{fmt, ops::Deref, path::Path, sync::Arc};
 
 use compact_str::CompactString;
 
@@ -35,14 +35,30 @@ pub trait Git: fmt::Debug + Send + Sync {
     /// Open the repository at `path`.
     fn open(&self, path: &Path) -> Result<Box<dyn GitRepository>>;
 
-    /// Cancel the operation that is running and all later ones, see [`CancelGitOnDrop`].
+    /// Cancel the operation that is running and all later ones.
     fn cancel(&self);
 }
 
-/// Cancels a [`Git`] when dropped, such as with the future that waits for it.
+impl dyn Git {
+    /// Cancel it when the returned guard is dropped, such as with the future that waits for
+    /// an operation. The task that runs the operation needs a clone of the `Arc` in it.
+    pub fn cancel_on_drop(self: Arc<Self>) -> CancelGitOnDrop {
+        CancelGitOnDrop(self)
+    }
+}
+
+/// See [`cancel_on_drop`](trait.Git.html#method.cancel_on_drop).
 #[derive(Debug)]
 #[must_use = "it is cancelled at once if this is dropped"]
-pub struct CancelGitOnDrop(pub Arc<dyn Git>);
+pub struct CancelGitOnDrop(Arc<dyn Git>);
+
+impl Deref for CancelGitOnDrop {
+    type Target = Arc<dyn Git>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl Drop for CancelGitOnDrop {
     fn drop(&mut self) {
