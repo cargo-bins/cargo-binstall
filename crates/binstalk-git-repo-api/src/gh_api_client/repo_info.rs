@@ -1,6 +1,6 @@
 use std::{fmt, future::Future, sync::Arc};
 
-use binstalk_types::{downloader::Remote, errors::Result};
+use binstalk_types::{downloader::PostRemote, errors::Result};
 use compact_str::CompactString;
 use futures_util::TryFutureExt;
 use serde::Deserialize;
@@ -54,7 +54,7 @@ impl RepoInfo {
 }
 
 pub(super) fn fetch_repo_info_restful_api(
-    client: &Arc<dyn Remote>,
+    client: &Arc<dyn PostRemote>,
     GhRepo { owner, repo }: &GhRepo,
     auth_token: Option<&str>,
 ) -> impl Future<Output = Result<Option<RepoInfo>>> + Send + 'static + use<> {
@@ -67,7 +67,7 @@ struct GraphQLData {
 }
 
 pub(super) fn fetch_repo_info_graphql_api(
-    client: &Arc<dyn Remote>,
+    client: &Arc<dyn PostRemote>,
     GhRepo { owner, repo }: &GhRepo,
     auth_token: &str,
 ) -> impl Future<Output = Result<Option<RepoInfo>>> + Send + 'static + use<> {
