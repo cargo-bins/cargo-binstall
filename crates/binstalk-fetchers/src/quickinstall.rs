@@ -50,7 +50,7 @@ async fn get_quickinstall_supported_targets(
 }
 
 pub struct QuickInstall {
-    client: Arc<dyn Remote>,
+    client: Arc<dyn PostRemote>,
     is_supported_v: OnceCell<bool>,
 
     data: Arc<Data>,
@@ -215,7 +215,7 @@ by rust officially."#,
 #[async_trait::async_trait]
 impl super::Fetcher for QuickInstall {
     fn new(
-        client: Arc<dyn Remote>,
+        client: Arc<dyn PostRemote>,
         _gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,

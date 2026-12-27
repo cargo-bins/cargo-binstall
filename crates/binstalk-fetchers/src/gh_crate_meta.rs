@@ -29,7 +29,7 @@ mod probe;
 use probe::{Candidate, Probe};
 
 pub struct GhCrateMeta {
-    client: Arc<dyn Remote>,
+    client: Arc<dyn PostRemote>,
     gh_api_client: GhApiClient,
     data: Arc<Data>,
     target_data: Arc<TargetDataErased>,
@@ -167,7 +167,7 @@ fn candidate_urls(
 #[async_trait::async_trait]
 impl super::Fetcher for GhCrateMeta {
     fn new(
-        client: Arc<dyn Remote>,
+        client: Arc<dyn PostRemote>,
         gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,

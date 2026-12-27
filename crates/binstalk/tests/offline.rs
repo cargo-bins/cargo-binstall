@@ -16,7 +16,7 @@ use binstalk::{
 };
 use binstalk_downloader::download::{Download, UnpackLimit};
 use binstalk_types::{
-    downloader::{self, BoxFuture, Bytes, ErrorKind, Git, Headers, Remote, Url},
+    downloader::{self, BoxFuture, Bytes, ErrorKind, Git, Headers, PostRemote, Remote, Url},
     errors::{Error, Exn, Result},
     fs::{TempDir, WriteDir},
     message,
@@ -47,15 +47,6 @@ impl Remote for Pages {
         }))
     }
 
-    fn post(
-        &self,
-        url: Url,
-        _: Headers<'_>,
-        _: Bytes,
-    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        Box::pin(ready(Err(Exn::from(message!("can't post to {url}")))))
-    }
-
     fn error_kind(&self, _: &Error) -> Option<ErrorKind> {
         Some(ErrorKind::NotFound)
     }
@@ -73,6 +64,17 @@ impl Remote for Pages {
 
     fn git(&self) -> Option<Arc<dyn Git>> {
         None
+    }
+}
+
+impl PostRemote for Pages {
+    fn post(
+        &self,
+        url: Url,
+        _: Headers<'_>,
+        _: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        Box::pin(ready(Err(Exn::from(message!("can't post to {url}")))))
     }
 }
 
