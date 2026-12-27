@@ -10,13 +10,13 @@ use futures_util::{Stream, stream};
 use super::{ExtractFs, PkgFmt};
 
 /// Extract the `fmt` download `stream` holds to `fs`, as
-/// [`extract`](super::extract) does.
+/// `Download::extract_to` does.
 pub(super) async fn extract<F: ExtractFs>(
     mut stream: impl Stream<Item = Result<Bytes>> + Send + Unpin,
     mut fs: F,
     fmt: PkgFmt,
 ) -> Result<F> {
-    super::extract_stream(&mut stream, &mut fs, fmt).await?;
+    super::extract(&mut stream, &mut fs, fmt).await?;
     Ok(fs)
 }
 

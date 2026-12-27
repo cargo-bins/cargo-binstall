@@ -3,7 +3,7 @@
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use binstalk_types::{
-    downloader::Downloader,
+    downloader::Remote,
     fs::{Fs, WriteDir},
 };
 use compact_str::CompactString;
@@ -27,7 +27,7 @@ pub use binstalk_types::downloader::GitReference;
 
 /// [`Fetcher::new`]
 pub type Resolver = fn(
-    Arc<dyn Downloader>,
+    Arc<dyn Remote>,
     GhApiClient,
     Arc<Data>,
     Arc<TargetDataErased>,
@@ -94,7 +94,7 @@ pub struct Options {
     /// `PATHEXT`, only used on Windows, where it has a default.
     pub pathext_env: Option<String>,
 
-    pub client: Arc<dyn Downloader>,
+    pub client: Arc<dyn Remote>,
     pub gh_api_client: LazyGhApiClient,
     pub jobserver_client: LazyJobserverClient,
     pub registry: ResolvedRegistry,

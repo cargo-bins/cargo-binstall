@@ -1,6 +1,6 @@
 use std::{fmt, sync::Arc, time::Duration};
 
-use binstalk_types::{SecretString, downloader::Downloader, fs::Fs};
+use binstalk_types::{SecretString, downloader::Remote, fs::Fs};
 use compact_str::CompactString;
 use tracing::warn;
 
@@ -77,7 +77,7 @@ impl ResolvedRegistry {
     pub fn fetch_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         crate_name: &str,
         version_req: &semver::VersionReq,
     ) -> impl Future<
@@ -101,7 +101,7 @@ impl ResolvedRegistry {
     pub fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         crate_name: &str,
         version_req: &semver::VersionReq,
     ) -> impl Future<Output = binstalk_types::errors::Result<crate::MatchedCrate>> {

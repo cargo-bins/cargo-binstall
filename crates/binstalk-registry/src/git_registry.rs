@@ -8,7 +8,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{CancelGitOnDrop, Downloader, FETCHED_HEAD, Git, GitRepository, parse_url},
+    downloader::{self, CancelGitOnDrop, FETCHED_HEAD, Git, GitRepository, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
@@ -491,7 +491,7 @@ impl GitRegistry {
     pub async fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn downloader::Remote>,
         auth: Option<&RegistryAuth>,
         name: &str,
         version_req: &VersionReq,

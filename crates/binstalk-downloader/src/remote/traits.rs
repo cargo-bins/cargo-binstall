@@ -1,103 +1,63 @@
-//! [`Client`] as the [`Remote`] and [`Downloader`] of the other crates.
+//! [`Client`] as the [`Remote`] of the other crates.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 use binstalk_types::{
-    PackageFiles,
-    cargo_toml_binstall::PkgFmt,
-    downloader::{
-        self, ArchiveVisitor, BoxFuture, Bytes, DataVerifier, Downloader, ErrorKind, Git, Remote,
-        Response,
-    },
+    downloader::{self, BoxFuture, Bytes, ErrorKind, Git, Headers, Remote},
     errors::{Error, FrameExt, Result},
-    fs::TempDir,
 };
 use futures_util::TryFutureExt;
-use reqwest::header::{AUTHORIZATION, HeaderValue, InvalidHeaderValue};
+use httpdate::parse_http_date;
 use zeroize::Zeroizing;
 
 use super::{
-    Client, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, StatusCode, Url,
-    mirror::basic_auth_header, request_builder::sensitive_header, resumable::Resumable,
+    Client, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, Response, StatusCode, Url,
+    header, request_builder::sensitive_header, resumable::resumable_stream,
 };
-use crate::download::{ExtractDir, extract, visit};
+use crate::download::Download;
 
-/// The value of a sensitive header, for [`RequestBuilder`] to make it of.
-struct Secret(Zeroizing<Vec<u8>>);
-
-impl TryFrom<Secret> for HeaderValue {
-    type Error = InvalidHeaderValue;
-
-    fn try_from(Secret(value): Secret) -> Result<Self, InvalidHeaderValue> {
-        sensitive_header(value)
+fn with_headers(mut request: RequestBuilder, headers: Headers<'_>) -> Result<RequestBuilder> {
+    for (name, value) in headers {
+        let value = sensitive_header(Zeroizing::new(value.as_bytes().into()))?;
+        request = request.sensitive_header(name, value);
     }
+    Ok(request)
 }
 
-/// [`downloader::RequestBuilder`], sent by a [`Client`].
-struct ClientRequest {
-    builder: RequestBuilder,
-    /// The url if it is still a plain `GET`: only that is continued if its body
-    /// breaks partway.
-    resume_url: Option<Url>,
-}
-
-impl ClientRequest {
-    fn map(
-        self,
-        change: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
-    ) -> Box<dyn downloader::RequestBuilder> {
-        let RequestBuilder { client, inner } = self.builder;
-        Box::new(Self {
-            builder: RequestBuilder {
-                client,
-                inner: change(inner),
-            },
-            resume_url: None,
-        })
-    }
-}
-
-impl downloader::RequestBuilder for ClientRequest {
-    fn header(self: Box<Self>, name: &str, value: &str) -> Box<dyn downloader::RequestBuilder> {
-        let value = Secret(Zeroizing::new(value.into()));
-        self.map(|request| request.header(name, value))
-    }
-
-    fn basic_auth(
-        self: Box<Self>,
-        user: &str,
-        password: &str,
-    ) -> Box<dyn downloader::RequestBuilder> {
-        let value = basic_auth_header(user.as_bytes(), Some(password.as_bytes()));
-        self.map(|request| request.header(AUTHORIZATION, value))
-    }
-
-    fn send(self: Box<Self>) -> BoxFuture<'static, Result<Box<dyn Response>>> {
-        let Self {
-            builder,
-            resume_url,
-        } = *self;
-        let repeat = resume_url.map(|url| (builder.client.clone(), url));
-        Box::pin(builder.send(true).map_ok(|response| match repeat {
-            Some((client, url)) => Box::new(Resumable::new(client, url, response)) as _,
-            None => Box::new(response) as _,
-        }))
-    }
+/// When the content of `response` was last modified, if it says.
+fn last_modified(response: &Response) -> Option<SystemTime> {
+    let value = response.headers().get(header::LAST_MODIFIED)?;
+    parse_http_date(value.to_str().ok()?).ok()
 }
 
 impl Remote for Client {
-    fn get(&self, url: Url) -> Box<dyn downloader::RequestBuilder> {
-        Box::new(ClientRequest {
-            builder: self.get(url.clone()),
-            resume_url: Some(url),
+    fn get(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        let request = with_headers(self.get(url.clone()), headers);
+        let resume_url = headers.is_empty().then_some(url);
+        Box::pin(async move {
+            let response = request?.send(true).await?;
+            let last_modified = last_modified(&response);
+            let unpack_limit = self.unpack_limit();
+            // Only a plain `GET` is continued if its body breaks partway.
+            let download = match resume_url {
+                Some(url) => Download::new(
+                    resumable_stream(self.clone(), url, response),
+                    last_modified,
+                    unpack_limit,
+                ),
+                None => Download::new(response.bytes_stream(), last_modified, unpack_limit),
+            };
+            Ok(Box::new(download) as _)
         })
     }
 
-    fn post(&self, url: Url, body: Bytes) -> Box<dyn downloader::RequestBuilder> {
-        Box::new(ClientRequest {
-            builder: self.post(url, body),
-            resume_url: None,
-        })
+    fn post(&self, url: Url, headers: Headers<'_>, body: Bytes) -> BoxFuture<'_, Result<Bytes>> {
+        let request = with_headers(self.post(url, body), headers);
+        Box::pin(async move { request?.send(true).await?.bytes().await })
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
@@ -156,40 +116,16 @@ impl Remote for Client {
     }
 }
 
-impl Downloader for Client {
-    fn visit<'a>(
-        &'a self,
-        response: Box<dyn Response>,
-        fmt: PkgFmt,
-        visitor: &'a mut dyn ArchiveVisitor,
-        data_verifier: Option<&'a mut dyn DataVerifier>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(visit(response, fmt, visitor, data_verifier))
-    }
-
-    fn extract<'a>(
-        &'a self,
-        response: Box<dyn Response>,
-        fmt: PkgFmt,
-        dir: Arc<dyn TempDir>,
-        data_verifier: Option<&'a mut dyn DataVerifier>,
-    ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>> {
-        Box::pin(async move {
-            let dir = ExtractDir::new(dir, self.unpack_limit());
-            let dir = extract(response, fmt, dir, data_verifier).await?;
-            Ok(Arc::new(dir.into_extracted_files()) as _)
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use binstalk_types::{cargo_toml_binstall::PkgFmt, downloader::DataVerifier};
+
     use super::*;
 
     use std::{
         num::{NonZeroU16, NonZeroU64},
         path::Path,
-        time::{Duration, SystemTime},
+        time::Duration,
     };
 
     use crate::{
@@ -233,12 +169,14 @@ mod tests {
             let url = server.url("/");
             let server = server.serve(vec![empty_response(status); 2]);
 
-            let err = Remote::get(&client(), url.clone())
-                .send()
-                .await
-                .unwrap_err();
+            let err = Remote::get(&client(), url.clone(), &[]).await.unwrap_err();
             assert_eq!(client().error_kind(&err), Some(kind), "{err:?}");
-            assert!(client().get_if_exists(url).await.unwrap().is_none());
+            assert!(
+                Remote::get_if_exists(&client(), url)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             server.requests().await;
         }
 
@@ -247,7 +185,9 @@ mod tests {
         let client_with_mirror = client_with_mirror(server.addr(), &["https://example.com/"]);
         server.serve_forever(empty_response("401 Unauthorized"));
         let url = Url::parse("https://example.com/").unwrap();
-        let err = client_with_mirror.get_if_exists(url).await.unwrap_err();
+        let err = Remote::get_if_exists(&*client_with_mirror, url)
+            .await
+            .unwrap_err();
         assert_eq!(
             client().error_kind(&err),
             Some(ErrorKind::MirrorUnauthorized)
@@ -255,57 +195,53 @@ mod tests {
 
         // Nothing listens there.
         let url = Url::parse("http://127.0.0.1:1/").unwrap();
-        let err = client().get_if_exists(url).await.unwrap_err();
+        let err = Remote::get_if_exists(&client(), url).await.unwrap_err();
         assert_eq!(client().error_kind(&err), Some(ErrorKind::Connect));
+    }
+
+    /// Answers with "body" in two parts, the second one only to a request for the rest.
+    fn serve_broken_body(server: TestServer) {
+        server.serve([
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbo",
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\
+             Content-Range: bytes 2-3/4\r\nConnection: close\r\n\r\ndy",
+        ]);
     }
 
     #[tokio::test]
     async fn only_a_plain_get_is_continued() {
-        type MakeRequest = fn(Url) -> Box<dyn downloader::RequestBuilder>;
-
-        let cases: [(MakeRequest, Option<&str>); 3] = [
-            (|url| Remote::get(&client(), url), Some("body")),
-            (
-                |url| Remote::get(&client(), url).header("accept", "*/*"),
-                None,
-            ),
-            (|url| Remote::post(&client(), url, Bytes::new()), None),
-        ];
-        for (make_request, expected) in cases {
+        for (headers, expected) in [
+            (&[][..], Some(Bytes::from("body"))),
+            (&[("accept", "*/*")], None),
+        ] {
             let server = TestServer::bind().await;
-            let request = make_request(server.url("/"));
-            server.serve([
-                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbo",
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\
-                 Content-Range: bytes 2-3/4\r\nConnection: close\r\n\r\ndy",
-            ]);
-            let response = request.send().await.unwrap();
-            assert_eq!(
-                response.bytes().await.ok().as_deref(),
-                expected.map(str::as_bytes)
-            );
+            let url = server.url("/");
+            serve_broken_body(server);
+            let download = Remote::get(&client(), url, headers).await.unwrap();
+            assert_eq!(download.bytes(None).await.ok(), expected);
+        }
+
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        serve_broken_body(server);
+        Remote::post(&client(), url, &[], Bytes::new())
+            .await
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn bytes_up_to_a_length() {
+        for (max_len, expected) in [(3, None), (4, Some(Bytes::from("body")))] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            serve_broken_body(server);
+            let download = Remote::get(&client(), url, &[]).await.unwrap();
+            assert_eq!(download.bytes(Some(max_len)).await.ok(), expected);
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn extracts_a_response() {
-        struct Chunks(SystemTime, Vec<&'static str>);
-
-        impl Response for Chunks {
-            fn last_modified(&self) -> Option<SystemTime> {
-                Some(self.0)
-            }
-
-            fn retry_after(&self) -> Option<Duration> {
-                None
-            }
-
-            fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
-                let chunk = self.1.pop().map(Bytes::from);
-                Box::pin(async { Ok(chunk) })
-            }
-        }
-
+    async fn extracts_a_download() {
         #[derive(Default)]
         struct Recorder(Option<SystemTime>, Vec<u8>);
 
@@ -319,13 +255,18 @@ mod tests {
             }
         }
 
-        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
-        let response = Box::new(Chunks(time, vec!["dy", "bo"]));
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        server.serve(["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
+             Last-Modified: Thu, 01 Jan 1970 01:00:00 GMT\r\nConnection: close\r\n\r\nbody"]);
         let mut recorder = Recorder::default();
-        let files = client()
-            .extract(response, PkgFmt::Bin, temp_dir(), Some(&mut recorder))
+        let files = Remote::get(&client(), url, &[])
+            .await
+            .unwrap()
+            .extract(PkgFmt::Bin, temp_dir(), Some(&mut recorder))
             .await
             .unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         assert_eq!((recorder.0, &*recorder.1), (Some(time), &b"body"[..]));
         let file = files
             .package_file(Path::new(PkgFmt::SINGLE_FILE_NAME))
@@ -335,72 +276,42 @@ mod tests {
 
     #[tokio::test]
     async fn sends_all_of_a_request() {
-        type AddAuth =
-            fn(Box<dyn downloader::RequestBuilder>) -> Box<dyn downloader::RequestBuilder>;
-
-        let cases: [(AddAuth, &str); 3] = [
-            (
-                |request| request.basic_auth("user", "pass"),
-                "authorization: Basic dXNlcjpwYXNz\r\n",
-            ),
-            (
-                |request| request.bearer_auth("token"),
-                "authorization: Bearer token\r\n",
-            ),
-            (
-                |request| request.header("authorization", "token"),
-                "authorization: token\r\n",
-            ),
-        ];
-        for (auth, header) in cases {
-            let server = TestServer::bind().await;
-            let request = Remote::post(&client(), server.url("/"), "data".into());
-            let server = server.serve([empty_response("200 OK")]);
-
-            auth(request.header("accept", "text/plain"))
-                .send()
-                .await
-                .unwrap();
-
-            let request = server.requests().await.remove(0);
-            assert!(request.starts_with("POST / "), "{request}");
-            assert!(request.contains("accept: text/plain\r\n"), "{request}");
-            assert!(request.contains("content-length: 4\r\n"), "{request}");
-            assert!(request.contains(header), "{request}");
-        }
-
-        let url = Url::parse("http://127.0.0.1:1/").unwrap();
-        let err = Remote::get(&client(), url)
-            .bearer_auth("a\nb")
-            .send()
+        let headers = [("accept", "text/plain"), ("authorization", "Bearer token")];
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = server.serve(vec![empty_response("200 OK"); 2]);
+        Remote::get(&client(), url.clone(), &headers).await.unwrap();
+        Remote::post(&client(), url, &headers, "data".into())
             .await
-            .unwrap_err();
-        assert_eq!(client().error_kind(&err), None);
-        assert!(!format!("{err:?}").contains("a\\nb"), "{err:?}");
+            .unwrap();
+
+        let requests = server.requests().await;
+        assert!(requests[0].starts_with("GET / "), "{requests:?}");
+        assert!(requests[1].starts_with("POST / "), "{requests:?}");
+        assert!(
+            requests[1].contains("content-length: 4\r\n"),
+            "{requests:?}"
+        );
+        for request in &requests {
+            for (name, value) in headers {
+                let header = format!("{name}: {value}\r\n");
+                assert!(request.contains(&header), "{request}");
+            }
+        }
     }
 
     #[tokio::test]
-    async fn retry_after_of_a_success() {
-        for header in [None, Some(("accept", "*/*"))] {
-            let server = TestServer::bind().await;
-            let mut request = Remote::get(&client(), server.url("/"));
-            if let Some((name, value)) = header {
-                request = request.header(name, value);
-            }
-            server.serve([empty_response(
-                "200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600",
-            )]);
-            let response = request.send().await.unwrap();
-            assert_eq!(response.retry_after(), Some(Duration::from_secs(3600)));
-        }
-    }
+    async fn header_values_are_secrets() {
+        let url = Url::parse("http://127.0.0.1:1/").unwrap();
+        let request = with_headers(client().get(url.clone()), &[("x-token", "secret")]).unwrap();
+        let debug = format!("{request:?}");
+        assert!(debug.contains("x-token"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
 
-    #[test]
-    fn secrets_are_sensitive() {
-        assert!(
-            HeaderValue::try_from(Secret(Zeroizing::new(b"token".to_vec())))
-                .unwrap()
-                .is_sensitive()
-        );
+        let err = Remote::get(&client(), url, &[("x-token", "secret\n")])
+            .await
+            .unwrap_err();
+        assert_eq!(client().error_kind(&err), None);
+        assert!(!format!("{err:?}").contains("secret"), "{err:?}");
     }
 }

@@ -495,6 +495,7 @@ dependencies = [
 name = "binstalk-git-repo-api"
 version = "0.7.0"
 dependencies = [
+ "base64 0.23.1",
  "binstalk-downloader",
  "binstalk-types",
  "compact_str",

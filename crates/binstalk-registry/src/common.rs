@@ -3,7 +3,7 @@ use std::{borrow::Cow, sync::Arc};
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     cargo_toml_binstall::{Meta, PkgFmt},
-    downloader::{Bytes, DataVerifier, Downloader, RequestBuilder, Url},
+    downloader::{Bytes, DataVerifier, Download, Remote, Url},
     errors::{Exn, Result, ResultExt, bail},
     message, redact_url,
 };
@@ -12,7 +12,7 @@ use compact_str::{CompactString, ToCompactString, format_compact};
 use jiff::Timestamp;
 use leon::{Template, Values};
 use semver::{Version, VersionReq};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Error as JsonError;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, instrument};
@@ -41,7 +41,7 @@ impl DataVerifier for Sha256Digest {
     ),
 )]
 async fn parse_manifest(
-    client: Arc<dyn Downloader>,
+    client: Arc<dyn Remote>,
     crate_name: &str,
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
@@ -58,14 +58,9 @@ async fn parse_manifest(
         .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
-    let response = apply_auth(client.get(crate_url), auth).send().await?;
-    client
-        .visit(
-            response,
-            PkgFmt::Tgz,
-            &mut manifest_visitor,
-            Some(&mut digest),
-        )
+    get(&*client, crate_url, auth)
+        .await?
+        .visit(PkgFmt::Tgz, &mut manifest_visitor, Some(&mut digest))
         .await
         .or_raise_simple_msg("Failed to download crate")?;
 
@@ -88,7 +83,7 @@ async fn parse_manifest(
 /// installed without downloading it.
 #[derive(Debug)]
 pub struct MatchedCrate {
-    client: Arc<dyn Downloader>,
+    client: Arc<dyn Remote>,
     name: CompactString,
     crate_url: Url,
     matched_version: MatchedVersion,
@@ -97,7 +92,7 @@ pub struct MatchedCrate {
 
 impl MatchedCrate {
     pub(super) fn new(
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         name: &str,
         crate_url: Url,
         matched_version: MatchedVersion,
@@ -136,14 +131,18 @@ impl MatchedCrate {
     }
 }
 
-pub(super) fn apply_auth(
-    request: Box<dyn RequestBuilder>,
+/// Get `url` of a registry, with the token of `auth` if any.
+pub(super) async fn get(
+    client: &dyn Remote,
+    url: Url,
     auth: Option<&RegistryAuth>,
-) -> Box<dyn RequestBuilder> {
-    match auth {
-        Some(auth) => request.header("authorization", auth.token()),
-        None => request,
-    }
+) -> Result<Box<dyn Download>> {
+    let authorization = auth.map(|auth| -> (_, &str) { ("authorization", auth.token()) });
+    client.get(url, authorization.as_slice()).await
+}
+
+pub(super) fn from_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+    serde_json::from_slice(body).or_raise_simple_msg("Failed to parse http response body as Json")
 }
 
 /// Return components of crate prefix

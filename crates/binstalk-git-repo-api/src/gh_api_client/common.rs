@@ -5,33 +5,38 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{ErrorKind, Remote, RequestBuilder, Response, Url},
-    errors::{Exn, Result},
+    downloader::{ErrorKind, Remote, Url},
+    errors::{Exn, Result, ResultExt},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::to_string as to_json_string;
 use tracing::debug;
+use zeroize::Zeroizing;
 
 use super::{GhApiError, GhGraphQLErrors};
 
-/// Send `request` of `client`, with the failures GitHub is known for as a [`GhApiError`].
-pub(crate) async fn send(
-    client: &dyn Remote,
-    request: Box<dyn RequestBuilder>,
-) -> Result<Box<dyn Response>> {
-    request
-        .send()
-        .await
-        .map_err(|err| match client.error_kind(&err) {
-            Some(ErrorKind::Unauthorized) => Exn::from(GhApiError::Unauthorized),
-            Some(ErrorKind::NotFound) => Exn::from(GhApiError::NotFound),
-            // GitHub says how long to wait: a 429 that doesn't isn't its rate
-            // limit, and would be waited for again and again.
-            Some(ErrorKind::RateLimit {
-                retry_after: retry_after @ Some(_),
-            }) => Exn::from(GhApiError::RateLimit { retry_after }),
-            _ => err,
-        })
+/// `err` of a request sent by `client`, as a [`GhApiError`] if it is a failure GitHub is known
+/// for.
+pub(crate) fn classify(client: &dyn Remote, err: Exn) -> Exn {
+    match client.error_kind(&err) {
+        Some(ErrorKind::Unauthorized) => Exn::from(GhApiError::Unauthorized),
+        Some(ErrorKind::NotFound) => Exn::from(GhApiError::NotFound),
+        // GitHub says how long to wait: a 429 that doesn't isn't its rate
+        // limit, and would be waited for again and again.
+        Some(ErrorKind::RateLimit {
+            retry_after: retry_after @ Some(_),
+        }) => Exn::from(GhApiError::RateLimit { retry_after }),
+        _ => err,
+    }
+}
+
+/// The value of the `authorization` header with `token`.
+pub(super) fn bearer(token: &str) -> Zeroizing<String> {
+    Zeroizing::new(["Bearer ", token].concat())
+}
+
+fn from_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+    serde_json::from_slice(body).or_raise_simple_msg("Failed to parse http response body as Json")
 }
 
 const GITHUB_JSON: &str = "application/vnd.github+json";
@@ -60,18 +65,23 @@ where
 
     debug!("Getting restful API: {url}");
 
-    let mut request = client
-        .get(url)
-        .header("accept", GITHUB_JSON)
-        .header("x-github-api-version", "2022-11-28");
-    if let Some(auth_token) = auth_token {
-        request = request.bearer_auth(auth_token);
-    }
+    let authorization = auth_token.map(bearer);
     let client = client.clone();
 
-    // The request is sent from inside of the future: a future made here
-    // would be kept twice, once captured and once being awaited.
-    async move { send(&*client, request).await?.json().await }
+    async move {
+        let mut headers = vec![
+            ("accept", GITHUB_JSON),
+            ("x-github-api-version", "2022-11-28"),
+        ];
+        if let Some(authorization) = &authorization {
+            headers.push(("authorization", authorization));
+        }
+        let download = client
+            .get(url, &headers)
+            .await
+            .map_err(|err| classify(&*client, err))?;
+        from_json(&download.bytes(None).await?)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,32 +114,28 @@ pub(super) fn issue_graphql_query<T>(
 where
     T: DeserializeOwned + Debug,
 {
-    let request = to_json_string(&GraphQLQuery { query }).map(|graphql_query| {
-        let graphql_endpoint = get_graphql_endpoint();
-
-        debug!("Sending graphql query to {graphql_endpoint}: '{graphql_query}'");
-
-        client
-            .post(graphql_endpoint, graphql_query.into())
-            .header("accept", GITHUB_JSON)
-            .bearer_auth(auth_token)
-    });
+    let query = to_json_string(&GraphQLQuery { query });
+    let authorization = bearer(auth_token);
     let client = client.clone();
 
-    // The request is sent from inside of the future: a future made here
-    // would be kept twice, once captured and once being awaited.
     async move {
-        let response = send(&*client, request?).await?;
-        let retry_after = response.retry_after();
+        let query = query?;
+        let url = get_graphql_endpoint();
 
-        let mut response: GraphQLResponse<T> = response.json().await?;
+        debug!("Sending graphql query to {url}: '{query}'");
+
+        let headers = [("accept", GITHUB_JSON), ("authorization", &authorization)];
+        let body = client
+            .post(url, &headers, query.into())
+            .await
+            .map_err(|err| classify(&*client, err))?;
+
+        let mut response: GraphQLResponse<T> = from_json(&body)?;
 
         debug!("response = {response:?}");
 
         if let Some(error) = response.errors.take() {
-            // GraphQL reports an exceeded rate limit in the body, keep the
-            // reset time from the headers.
-            Err(error.classify(retry_after))
+            Err(error.classify())
         } else {
             Ok(response.data)
         }
@@ -151,9 +157,8 @@ mod test {
             server.serve_forever(empty_response(&format!("429 Too Many Requests{headers}")));
 
             let url = Url::parse("https://api.github.com/repos/o/r").unwrap();
-            let err = send(&*client, Remote::get(&*client, url))
-                .await
-                .unwrap_err();
+            let err = Remote::get(&*client, url, &[]).await.unwrap_err();
+            let err = classify(&*client, err);
             assert_eq!(err.rate_limit().is_some(), is_rate_limit, "{err:?}");
         }
     }

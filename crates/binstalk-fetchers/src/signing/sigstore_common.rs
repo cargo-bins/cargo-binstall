@@ -16,9 +16,8 @@ use std::{
 use aws_lc_rs::digest;
 use binstalk_types::{
     downloader::{ErrorKind, Remote, Url},
-    errors::{Exn, FrameExt, bail},
+    errors::{FrameExt, Result, ResultExt},
     fs::{Fs, WriteDir},
-    message,
 };
 use futures_util::TryFutureExt;
 use sigstore_tuf::{MetadataStore, Repository, StoreRepository, Updater, transport::FetchFuture};
@@ -267,25 +266,21 @@ struct HttpRepository {
 
 impl HttpRepository {
     /// The file at `path`, if there is one, of at most `max_length` bytes.
-    async fn get(&self, path: &str, max_length: u64) -> Result<Option<Vec<u8>>, Exn> {
+    async fn get(&self, path: &str, max_length: u64) -> Result<Option<Vec<u8>>> {
         let url = self.url.join(path)?;
-        let mut response = match self.client.get(url).send().await {
-            Ok(response) => response,
+        match self.client.get(url, &[]).await {
+            Ok(download) => {
+                let bytes = download.bytes(Some(max_length)).await;
+                let bytes = bytes.or_raise_msg(format_args!("Failed to read {path}"))?;
+                Ok(Some(bytes.into()))
+            }
             Err(err) => match self.client.error_kind(&err) {
                 // Object stores, which Sigstore repositories are commonly
                 // hosted on, answer 403 for a missing file.
-                Some(ErrorKind::NotFound | ErrorKind::Forbidden) => return Ok(None),
-                _ => return Err(err),
+                Some(ErrorKind::NotFound | ErrorKind::Forbidden) => Ok(None),
+                _ => Err(err),
             },
-        };
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if (bytes.len() + chunk.len()) as u64 > max_length {
-                bail!(message!("{path} is longer than {max_length} bytes"));
-            }
-            bytes.extend_from_slice(&chunk);
         }
-        Ok(Some(bytes))
     }
 
     fn fetch<'a>(&'a self, path: String, max_length: u64) -> FetchFuture<'a> {

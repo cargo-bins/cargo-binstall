@@ -717,16 +717,11 @@ mod tests {
     /// Every log line of a request shows what `Debug` prints for it.
     #[test]
     fn sensitive_header_is_not_in_debug_output() {
-        let token = SecretString::from_string("secret-token".into());
-        let ptr = token.as_ptr();
-        let value = sensitive_header_value(token).unwrap();
-        assert!(value.is_sensitive());
-        // Moved, not copied.
-        assert_eq!(value.as_bytes().as_ptr(), ptr);
-
         let url = Url::parse("https://example.com").unwrap();
-        let mut request = test_client(false).get(url).header("Accept", "text/plain");
-        request.inner = request.inner.header("Authorization", value);
+        let request = test_client(false)
+            .get(url)
+            .header("Accept", "text/plain")
+            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -735,6 +730,13 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
+
+        let token = SecretString::from_string("secret-token".into());
+        let ptr = token.as_ptr();
+        let value = sensitive_header_value(token).unwrap();
+        assert!(value.is_sensitive());
+        // Moved, not copied.
+        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     /// Credentials in a url, such as a registry's
@@ -814,8 +816,10 @@ mod tests {
         errors.push(client.get(url(addr)).send(true).await.unwrap_err());
         errors.push(client.get(url(addr)).send(true).await.unwrap_err());
         let download = async || {
-            let request = Remote::get(&client, url(addr));
-            request.send().await?.bytes().await
+            Remote::get(&client, url(addr), &[])
+                .await?
+                .bytes(None)
+                .await
         };
         assert_eq!(&download().await.unwrap()[..], b"okok");
         errors.push(download().await.unwrap_err());
@@ -866,8 +870,7 @@ mod tests {
             let err = tokio::task::spawn_blocking(move || {
                 let _guard = tracing::dispatcher::set_default(&dispatch);
                 let dir = tempfile::tempdir().unwrap();
-                client
-                    .git()
+                binstalk_types::downloader::Remote::git(&client)
                     .unwrap()
                     .fetch_head(&git_url, dir.path(), true)
                     .unwrap_err()
@@ -987,8 +990,9 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([OK]);
 
-        let body = Remote::get(&test_client(true), url)
-            .send()
+        let body = test_client(true)
+            .get(url)
+            .send(true)
             .await
             .unwrap()
             .bytes()
@@ -1018,7 +1022,7 @@ mod tests {
                 .unwrap()]);
         assert!(client.is_mirrored(&Url::parse("https://github.com/o/r").unwrap()));
         assert!(!client.is_mirrored(&Url::parse("https://gitlab.com/o/r").unwrap()));
-        let mut response = client
+        let response = client
             .get(Url::parse("https://github.com/old/repo?x=1").unwrap())
             .header("authorization", "Bearer gh-token")
             .send(true)
@@ -1026,7 +1030,7 @@ mod tests {
             .unwrap();
         // The url asked for, not where the mirror redirected to.
         assert_eq!(response.url().as_str(), "https://github.com/old/repo?x=1");
-        assert_eq!(&response.chunk().await.unwrap().unwrap()[..], b"ok");
+        assert_eq!(&response.bytes().await.unwrap()[..], b"ok");
 
         let heads = server
             .requests()
@@ -1163,8 +1167,9 @@ mod tests {
             let url = server.url("/");
             let server = server.serve([empty_response(status), OK.to_vec()]);
 
-            let body = Remote::get(&test_client(true), url)
-                .send()
+            let body = test_client(true)
+                .get(url)
+                .send(true)
                 .await
                 .unwrap()
                 .bytes()
@@ -1213,7 +1218,12 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok".to_vec();
 
         // `None` is redirected again until the client gives up.
-        for answer in [Some(not_found), Some(cut_short), None] {
+        for (answer, whole) in [
+            (Some(not_found), true),
+            (Some(cut_short.clone()), true),
+            (Some(cut_short), false),
+            (None, true),
+        ] {
             let server = TestServer::bind().await;
             let url = server.url("/");
             let target = format!("{}/to", server.addr());
@@ -1230,7 +1240,11 @@ mod tests {
 
             let err = async {
                 let mut response = test_client(true).get(url).send(true).await?;
-                while response.chunk().await?.is_some() {}
+                if whole {
+                    response.bytes().await?;
+                } else {
+                    while response.chunk().await?.is_some() {}
+                }
                 Ok::<_, Exn>(())
             }
             .await
@@ -1299,8 +1313,9 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ]);
 
-        let body = Remote::get(&test_client(true), url)
-            .send()
+        let body = test_client(true)
+            .get(url)
+            .send(true)
             .await
             .unwrap()
             .bytes()
@@ -1387,8 +1402,9 @@ mod tests {
             OK,
         ]);
 
-        let body = Remote::get(&test_client(true), url)
-            .send()
+        let body = test_client(true)
+            .get(url)
+            .send(true)
             .await
             .unwrap()
             .bytes()

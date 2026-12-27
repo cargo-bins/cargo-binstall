@@ -6,11 +6,11 @@
 //! stops before the end is continued with a `Range` request from the byte the
 //! caller has already been given, rather than restarted.
 //!
-//! The continuation is spliced into the body the caller is already reading, so
+//! The continuation is spliced into the stream the caller is already reading, so
 //! a download that resumed reads the same as one that never broke: every byte
 //! yielded once, in order. That is what lets it stay invisible to the
 //! extractors, which decode the octet stream as it arrives and cannot be
-//! rewound, and to [`DataVerifier`](crate::download::DataVerifier), which digests
+//! rewound, and to [`DataVerifier`](binstalk_types::downloader::DataVerifier), which digests
 //! whatever it is handed.
 //!
 //! A server that answers with anything other than a `206` continuing from the
@@ -18,17 +18,17 @@
 //! told it the artefact has changed since we started reading. Then the error
 //! that broke the transfer stands.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use binstalk_types::{
-    downloader::{self, BoxFuture},
     errors::{Error, Exn, FrameExt, Result},
     message, redact_url,
 };
 use bytes::Bytes;
+use futures_util::{Stream, stream::try_unfold};
 use tracing::{debug, error, warn};
 
-use crate::remote::{
+use super::{
     Client, Response, StatusCode, Url,
     header::{
         ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE,
@@ -47,9 +47,72 @@ const MAX_RESUMES: u8 = 5;
 /// connection isn't immediately asked for another.
 const RESUME_DELAY: Duration = Duration::from_millis(500);
 
-/// A response whose body is continued with `Range` requests to `url` when it
+/// Read `response`'s body, continuing it with `Range` requests to `url` when it
 /// stops before the end.
-pub(super) struct Resumable {
+///
+/// The stream ends after yielding its first error.
+pub(super) fn resumable_stream(
+    client: Client,
+    url: Url,
+    response: Response,
+) -> impl Stream<Item = Result<Bytes>> + Send + Sync {
+    let headers = response.headers();
+    let len = content_length(headers);
+    let validator = headers
+        .get(ETAG)
+        .or_else(|| headers.get(LAST_MODIFIED))
+        .cloned();
+    let budget = budget_for(headers);
+
+    let state = Resumable {
+        client,
+        url,
+        inner: response,
+        read: 0,
+        len,
+        validator,
+        budget,
+        spent_at: 0,
+    };
+
+    try_unfold(state, |mut state| async move {
+        loop {
+            match state.inner.chunk().await {
+                Ok(Some(bytes)) => {
+                    state.read += bytes.len() as u64;
+                    return Ok(Some((bytes, state)));
+                }
+                Err(err) => {
+                    warn!(
+                        err = %err.display_chain(),
+                        url = %redact_url(state.url.as_str()),
+                        offset = state.read,
+                        "download broke; trying to continue it",
+                    );
+                    if !state.resume().await {
+                        return Err(err);
+                    }
+                }
+                // A body can also stop early without erroring, which the
+                // promised length gives us away to notice.
+                Ok(None) if state.is_short() => {
+                    warn!(
+                        url = %redact_url(state.url.as_str()),
+                        read = state.read,
+                        expected = ?state.len,
+                        "download ended early; trying to continue it",
+                    );
+                    if !state.resume().await {
+                        return Err(state.truncated());
+                    }
+                }
+                Ok(None) => return Ok(None),
+            }
+        }
+    })
+}
+
+struct Resumable {
     client: Client,
     url: Url,
     /// The response whose body is currently being read.
@@ -69,59 +132,6 @@ pub(super) struct Resumable {
 }
 
 impl Resumable {
-    pub(super) fn new(client: Client, url: Url, response: Response) -> Self {
-        let headers = response.headers();
-        Self {
-            client,
-            url,
-            read: 0,
-            len: content_length(headers),
-            validator: headers
-                .get(ETAG)
-                .or_else(|| headers.get(LAST_MODIFIED))
-                .cloned(),
-            budget: budget_for(headers),
-            spent_at: 0,
-            inner: response,
-        }
-    }
-
-    async fn chunk(&mut self) -> Result<Option<Bytes>> {
-        loop {
-            match self.inner.chunk().await {
-                Ok(Some(bytes)) => {
-                    self.read += bytes.len() as u64;
-                    return Ok(Some(bytes));
-                }
-                Err(err) => {
-                    warn!(
-                        err = %err.display_chain(),
-                        url = %redact_url(self.url.as_str()),
-                        offset = self.read,
-                        "download broke; trying to continue it",
-                    );
-                    if !self.resume().await {
-                        return Err(err);
-                    }
-                }
-                // A body can also stop early without erroring, which the
-                // promised length gives us away to notice.
-                Ok(None) if self.is_short() => {
-                    warn!(
-                        url = %redact_url(self.url.as_str()),
-                        read = self.read,
-                        expected = ?self.len,
-                        "download ended early; trying to continue it",
-                    );
-                    if !self.resume().await {
-                        return Err(self.truncated());
-                    }
-                }
-                Ok(None) => return Ok(None),
-            }
-        }
-    }
-
     /// Continue the transfer from [`Self::read`], reporting whether it can go
     /// on. When it can't, the error that broke the body stands.
     async fn resume(&mut self) -> bool {
@@ -188,20 +198,6 @@ impl Resumable {
             self.read,
             self.len.unwrap_or(self.read)
         ))
-    }
-}
-
-impl downloader::Response for Resumable {
-    fn last_modified(&self) -> Option<SystemTime> {
-        self.inner.last_modified()
-    }
-
-    fn retry_after(&self) -> Option<Duration> {
-        self.inner.retry_after()
-    }
-
-    fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
-        Box::pin(self.chunk())
     }
 }
 
@@ -290,7 +286,10 @@ mod tests {
     }
 
     async fn read(url: Url) -> Result<Bytes> {
-        Remote::get(&test_client(), url).send().await?.bytes().await
+        Remote::get(&test_client(), url, &[])
+            .await?
+            .bytes(None)
+            .await
     }
 
     /// Twenty bytes promised, ten delivered, then the connection goes away.
@@ -357,15 +356,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_found_response_is_downloaded_without_asking_again() {
-        // The check's GET is the download, and it is continued like any other:
-        // the only other request is for the rest.
+    async fn a_found_download_is_read_without_asking_again() {
+        // The check's GET is the download, and it is continued like any
+        // other: the only other request is for the rest.
         let server = TestServer::bind().await;
         let url = server.url("/");
         let server = server.serve([CUT_SHORT, THE_REST]);
 
-        let response = test_client().get_if_exists(url).await.unwrap().unwrap();
-        let bytes = response.bytes().await.unwrap();
+        let download = test_client().get_if_exists(url).await.unwrap().unwrap();
+        let bytes = download.bytes(None).await.unwrap();
 
         assert_eq!(&bytes[..], b"0123456789abcdefghij");
         let requests = server.requests().await;
@@ -380,7 +379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_url_has_no_response() {
+    async fn a_missing_url_has_no_download() {
         const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\n\
             Content-Length: 0\r\n\
             Connection: close\r\n\r\n";
@@ -389,9 +388,9 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([NOT_FOUND]);
 
-        let response = test_client().get_if_exists(url).await.unwrap();
+        let download = test_client().get_if_exists(url).await.unwrap();
 
-        assert!(response.is_none(), "expected none, got {response:?}");
+        assert!(download.is_none(), "expected none, got {download:?}");
         assert_eq!(server.requests().await.len(), 1);
     }
 

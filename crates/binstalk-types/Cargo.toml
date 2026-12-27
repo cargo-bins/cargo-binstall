@@ -22,7 +22,6 @@ indexmap = { version = "2.13.0", features = ["serde"] }
 maybe-owned = { version = "0.3.4", features = ["serde"] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.163", features = ["derive"] }
-serde_json = { version = "1.0.149", optional = true }
 strum = "0.28.0"
 strum_macros = "0.28.0"
 target-lexicon = { version = "0.13.0", features = ["std"] }
@@ -39,7 +38,6 @@ downloader = [
     "dep:async-trait",
     "dep:bytes",
     "dep:futures-core",
-    "dep:serde_json",
 ]
 
 [dev-dependencies]
