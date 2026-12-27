@@ -1,6 +1,6 @@
 //! [`Client`] as the [`Remote`] of the other crates.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use binstalk_types::{
     PackageFiles,
@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::{
     Client, GetResponse, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, Response,
-    StatusCode, Url, request_builder::sensitive_header,
+    StatusCode, Url, rate_limit_retry_after, request_builder::sensitive_header,
 };
 use crate::download::{Download, ExtractDir};
 
@@ -56,6 +56,10 @@ impl ClientDownload {
 }
 
 impl downloader::Download for ClientDownload {
+    fn retry_after(&self) -> Option<Duration> {
+        rate_limit_retry_after(self.response.headers())
+    }
+
     fn bytes(self: Box<Self>, max_len: Option<u64>) -> BoxFuture<'static, Result<Bytes>> {
         match max_len {
             Some(max_len) => Box::pin(self.into_download().into_bytes_up_to(max_len)),
@@ -92,14 +96,13 @@ impl downloader::Download for ClientDownload {
     }
 }
 
-impl Remote for Client {
-    fn get(
+impl Client {
+    /// * `resume_url` - See [`ClientDownload::resume_url`].
+    fn send_for_download(
         &self,
-        url: Url,
-        headers: Headers<'_>,
+        request: Result<RequestBuilder>,
+        resume_url: Option<Url>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        let request = with_headers(self.get(url.clone()), headers);
-        let resume_url = headers.is_empty().then_some(url);
         Box::pin(async move {
             Ok(Box::new(ClientDownload {
                 client: self.clone(),
@@ -108,10 +111,26 @@ impl Remote for Client {
             }) as _)
         })
     }
+}
 
-    fn post(&self, url: Url, headers: Headers<'_>, body: Bytes) -> BoxFuture<'_, Result<Bytes>> {
-        let request = with_headers(self.post(url, body), headers);
-        Box::pin(async move { request?.send(true).await?.bytes().await })
+impl Remote for Client {
+    fn get(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        let request = with_headers(self.get(url.clone()), headers);
+        let resume_url = headers.is_empty().then_some(url);
+        self.send_for_download(request, resume_url)
+    }
+
+    fn post(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+        body: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        self.send_for_download(with_headers(self.post(url, body), headers), None)
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
@@ -177,7 +196,7 @@ mod tests {
     use std::{
         num::{NonZeroU16, NonZeroU64},
         path::Path,
-        time::{Duration, SystemTime},
+        time::SystemTime,
     };
 
     use crate::{
@@ -276,9 +295,10 @@ mod tests {
         let server = TestServer::bind().await;
         let url = server.url("/");
         serve_broken_body(server);
-        Remote::post(&client(), url, &[], Bytes::new())
+        let download = Remote::post(&client(), url, &[], Bytes::new())
             .await
-            .unwrap_err();
+            .unwrap();
+        download.bytes(None).await.unwrap_err();
     }
 
     #[tokio::test]
@@ -349,6 +369,25 @@ mod tests {
                 let header = format!("{name}: {value}\r\n");
                 assert!(request.contains(&header), "{request}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_of_a_success() {
+        for (headers, expected) in [
+            ("", None),
+            (
+                "\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600",
+                Some(Duration::from_secs(3600)),
+            ),
+        ] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            server.serve([empty_response(&format!("200 OK{headers}"))]);
+            let download = Remote::post(&client(), url, &[], Bytes::new())
+                .await
+                .unwrap();
+            assert_eq!(download.retry_after(), expected);
         }
     }
 
