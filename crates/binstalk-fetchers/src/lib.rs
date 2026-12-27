@@ -12,7 +12,7 @@ use binstalk_git_repo_api::gh_api_client::{
 use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
-    downloader::{ErrorKind, Remote},
+    downloader::{ErrorKind, PostRemote},
     errors::{Exn, FrameExt, Result},
     message, redact_url,
 };
@@ -120,7 +120,7 @@ pub trait Fetcher: Send + Sync {
     /// finding and installing the package went (only QuickInstall does).
     #[allow(clippy::new_ret_no_self)]
     fn new(
-        client: Arc<dyn Remote>,
+        client: Arc<dyn PostRemote>,
         gh_api_client: GhApiClient,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,

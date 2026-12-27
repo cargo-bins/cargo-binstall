@@ -5,7 +5,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{ErrorKind, Remote, Url},
+    downloader::{ErrorKind, PostRemote, Remote, Url},
     errors::{Exn, Result, ResultExt},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
