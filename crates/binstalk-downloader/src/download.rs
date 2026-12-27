@@ -448,15 +448,17 @@ impl Download<'_> {
 
     /// [`Self::into_bytes`], or an error if there are more than `max_len`.
     pub(crate) async fn into_bytes_up_to(self, max_len: u64) -> Result<Bytes> {
-        let (_, mut stream) = self.content.into_byte_stream(self.resume).await?;
-        let mut bytes = BytesMut::new();
-        while let Some(chunk) = stream.next().await.transpose()? {
-            if (bytes.len() + chunk.len()) as u64 > max_len {
-                bail!(message!("longer than {max_len} bytes"));
+        let (_, stream) = self.content.into_byte_stream(self.resume).await?;
+        let mut left = max_len;
+        let stream = stream.map(|chunk| {
+            let chunk = chunk?;
+            match left.checked_sub(chunk.len() as u64) {
+                Some(rest) => left = rest,
+                None => bail!(message!("longer than {max_len} bytes")),
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes.freeze())
+            Ok(chunk)
+        });
+        collect_bytes(pin!(stream)).await
     }
 }
 
