@@ -213,7 +213,9 @@ pub async fn list_tags(
     let response = client
         .post(url, &headers, body.into())
         .await
-        .map_err(|err| classify(client, err))?;
+        .map_err(|err| classify(client, err))?
+        .bytes(None)
+        .await?;
 
     let existing = parse_ls_refs(&response).ok_or_raise_simple_msg("not an ls-refs response")?;
 
