@@ -16,7 +16,6 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use binstalk_downloader::download::{ExtractDir, ExtractedFiles, UnpackLimit};
 use binstalk_git_repo_api::{
     gh_api_client::{GhRelease, ReleaseAssetsPage},
     git_refs::RepoTags,
@@ -32,6 +31,7 @@ use url::Url;
 #[cfg(feature = "sigstore-signing")]
 use binstalk_types::fs::{Fs, WriteDir};
 use binstalk_types::{
+    PackageFiles,
     cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
     errors::Result,
     fs::TempDir,
@@ -60,7 +60,7 @@ pub struct FetchContext {
     asset_lists: Cells<AssetListing, OnceCell<AssetList>>,
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
-    packages: Cells<PackageId, OnceCell<Arc<ExtractedFiles>>>,
+    packages: Cells<PackageId, OnceCell<Arc<dyn PackageFiles>>>,
     #[cfg(feature = "sigstore-signing")]
     trusted_roots: Arc<TrustedRoots>,
 }
@@ -124,13 +124,12 @@ impl FetchContext {
         fetcher: &dyn Fetcher,
         name: &str,
         target: &str,
-        limit: UnpackLimit,
-    ) -> Result<ExtractDir> {
+    ) -> Result<Arc<dyn TempDir>> {
         let prefix = format!("{name}-{target}-{}-", fetcher.fetcher_name());
         let dir = block_in_place(|| self.temp_dir.create_temp_dir(&prefix));
-        // Ends the task if it was cancelled in the meantime, as `ExtractDir` does.
+        // Ends the task if it was cancelled in the meantime.
         yield_now().await;
-        Ok(ExtractDir::new(dir?, limit))
+        Ok(dir?)
     }
 
     /// Where what is known about the repository `repo` is kept, `None` if
@@ -167,7 +166,7 @@ impl FetchContext {
     /// extracted once for every crate in it: the first to get here extracts
     /// it, and the others wait for that one.
     /// If extracting it for one crate fails, the next tries again.
-    pub(crate) fn package(&self, id: &PackageId) -> Arc<OnceCell<Arc<ExtractedFiles>>> {
+    pub(crate) fn package(&self, id: &PackageId) -> Arc<OnceCell<Arc<dyn PackageFiles>>> {
         self.packages.get(id)
     }
 

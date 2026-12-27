@@ -9,8 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use binstalk_downloader::{download::Download, remote};
-use binstalk_types::errors::{Exn, OptionExt, Result, ResultExt, bail};
+use binstalk_types::{
+    downloader::{Download, MAX_RETRY_DURATION, PostRemote, Remote},
+    errors::{Exn, OptionExt, Result, ResultExt, bail},
+};
 use compact_str::{CompactString, ToCompactString, format_compact};
 use futures_util::FutureExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
@@ -27,7 +29,8 @@ mod release_artifacts;
 mod repo_info;
 mod web;
 
-pub(crate) use common::check_http_status_and_header;
+use common::bearer;
+pub(crate) use common::classify;
 pub use error::{GhApiError, GhApiErrorExt, GhGraphQLErrors};
 pub use release_artifacts::Artifacts as ReleaseArtifacts;
 pub use repo_info::RepoInfo;
@@ -105,7 +108,7 @@ pub struct GhReleaseArtifact {
 
 impl GhReleaseArtifact {
     /// Create [`GhReleaseArtifact`] from url.
-    pub fn try_extract_from_url(url: &remote::Url) -> Option<Self> {
+    pub fn try_extract_from_url(url: &Url) -> Option<Self> {
         if url.domain() != Some("github.com") {
             return None;
         }
@@ -141,7 +144,7 @@ impl GhReleaseArtifact {
 
 #[derive(Debug)]
 struct Inner {
-    client: remote::Client,
+    client: Arc<dyn PostRemote>,
     retry_after: Mutex<Option<Instant>>,
 
     auth_token: Option<Zeroizing<Box<str>>>,
@@ -168,7 +171,7 @@ fn sanitize_auth_token(token: Zeroizing<Box<str>>) -> Option<Zeroizing<Box<str>>
 pub struct GhApiClient(Arc<Inner>);
 
 impl GhApiClient {
-    pub fn new(client: remote::Client, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
+    pub fn new(client: Arc<dyn PostRemote>, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
         Self(Arc::new(Inner {
             client,
             retry_after: Default::default(),
@@ -185,8 +188,8 @@ impl GhApiClient {
         self.0.only_use_restful_api.store(true, Relaxed);
     }
 
-    pub fn remote_client(&self) -> &remote::Client {
-        &self.0.client
+    pub fn remote_client(&self) -> Arc<dyn Remote> {
+        self.0.client.clone()
     }
 }
 
@@ -241,7 +244,7 @@ impl GhApiClient {
             .expect("https url can be a base")
             .extend([owner, repo]);
 
-        git_refs::list_tags(&self.0.client, &url, tags, Some(("x-access-token", token))).await
+        git_refs::list_tags(&*self.0.client, &url, tags, Some(("x-access-token", token))).await
     }
 
     pub fn has_gh_token(&self) -> bool {
@@ -255,8 +258,8 @@ impl GhApiClient {
         data: &T,
     ) -> Result<U>
     where
-        GraphQLFn: Fn(&remote::Client, &T, &str) -> GraphQLFut,
-        RestfulFn: Fn(&remote::Client, &T, Option<&str>) -> RestfulFut,
+        GraphQLFn: Fn(&Arc<dyn PostRemote>, &T, &str) -> GraphQLFut,
+        RestfulFn: Fn(&Arc<dyn PostRemote>, &T, Option<&str>) -> RestfulFut,
         GraphQLFut: Future<Output = Result<U>> + Send + 'static,
         RestfulFut: Future<Output = Result<U>> + Send + 'static,
     {
@@ -411,7 +414,7 @@ impl GhApiClient {
     ) -> Result<Vec<T>> {
         // The HTTP client waits for a shorter limit itself.
         if let Err(err) = self.check_retry_after()
-            && err.rate_limit().flatten() > Some(remote::MAX_RETRY_DURATION)
+            && err.rate_limit().flatten() > Some(MAX_RETRY_DURATION)
         {
             return Err(err);
         }
@@ -453,38 +456,40 @@ impl GhApiClient {
         }
     }
 
+    /// The artifact, left to be read.
     pub async fn download_artifact(
         &self,
         artifact_url: GhReleaseArtifactUrl,
-    ) -> Result<Download<'static>> {
+    ) -> Result<Box<dyn Download>> {
         self.check_retry_after()?;
 
         let auth_token = self.require_auth_token()?;
 
-        let response = self
-            .0
-            .client
-            .get(artifact_url.0)
-            .header("Accept", "application/octet-stream")
-            .bearer_auth(&auth_token)
-            .send(false)
-            .await?;
-
-        match check_http_status_and_header(response) {
-            Err(err) if err.is_unauthorized() => {
+        let authorization = bearer(auth_token);
+        let headers = [
+            ("Accept", "application/octet-stream"),
+            ("Authorization", &authorization),
+        ];
+        let client = &*self.0.client;
+        client.get(artifact_url.0, &headers).await.map_err(|err| {
+            let err = classify(client, err);
+            if err.is_unauthorized() {
                 self.0.is_auth_token_valid.store(false, Relaxed);
-                Err(err)
             }
-            res => res.map(Download::from_response),
-        }
+            err
+        })
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use binstalk_types::{
+        downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
+        message,
+    };
     use compact_str::{CompactString, ToCompactString};
-    use std::{env, num::NonZeroU16, time::Duration};
+    use std::{env, mem, num::NonZeroU16, time::Duration};
     use tokio::time::sleep;
     use tracing::subscriber::set_global_default;
     use tracing_subscriber::{filter::LevelFilter, fmt::fmt};
@@ -692,8 +697,8 @@ mod test {
         let _ = set_global_default(subscriber);
     }
 
-    fn create_remote_client() -> remote::Client {
-        remote::Client::new(
+    fn create_remote_client() -> Arc<dyn PostRemote> {
+        let client = binstalk_downloader::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
             false,
@@ -701,8 +706,8 @@ mod test {
             NonZeroU16::new(300).unwrap(),
             1.try_into().unwrap(),
             [],
-        )
-        .unwrap()
+        );
+        Arc::new(client.unwrap())
     }
 
     /// Mark this as an async fn so that you won't accidentally use it in
@@ -931,7 +936,7 @@ mod test {
         // Without the token, the git server asks for credentials as if the
         // repository did not exist.
         let url = Url::parse("https://github.com/cargo-bins/private-repo-for-testing").unwrap();
-        let err = git_refs::list_tags(&create_remote_client(), &url, tags(), None)
+        let err = git_refs::list_tags(&*create_remote_client(), &url, tags(), None)
             .await
             .unwrap_err();
         assert!(err.is_unauthorized(), "{err:?}");
@@ -951,7 +956,7 @@ mod test {
 
         let client = create_remote_client();
         let lists = async |release: &GhRelease, names: &[&str]| {
-            ReleaseAssetsPage::fetch(&client, release)
+            ReleaseAssetsPage::fetch(&*client, release)
                 .await
                 .lists(names.iter().copied())
         };
@@ -1120,19 +1125,17 @@ mod test {
                         };
 
                         let browser_download_task = client.get_auth_token().map(|_| {
+                            let url = Url::parse(&format!(
+                                "https://github.com/{}/{}/releases/download/{}/{}",
+                                artifact.release.repo.owner,
+                                artifact.release.repo.repo,
+                                artifact.release.tag,
+                                artifact.artifact_name,
+                            ))
+                            .unwrap();
+                            let client = client.remote_client();
                             tokio::spawn(
-                                Download::new(
-                                    client.remote_client().clone(),
-                                    Url::parse(&format!(
-                                        "https://github.com/{}/{}/releases/download/{}/{}",
-                                        artifact.release.repo.owner,
-                                        artifact.release.repo.repo,
-                                        artifact.release.tag,
-                                        artifact.artifact_name,
-                                    ))
-                                    .unwrap(),
-                                )
-                                .into_bytes(),
+                                async move { client.get(url, &[]).await?.bytes(None).await },
                             )
                         });
                         let artifact_url = has_release_artifact(&client, &artifact)
@@ -1154,7 +1157,7 @@ mod test {
                                     res => break res.unwrap(),
                                 }
                             }
-                            .into_bytes()
+                            .bytes(None)
                             .await
                             .unwrap();
 
@@ -1206,5 +1209,95 @@ mod test {
         for task in tasks {
             task.await.unwrap();
         }
+    }
+
+    /// Fails every request with `kind`, and keeps the `authorization` of each.
+    #[derive(Debug)]
+    pub(super) struct Failing {
+        kind: ErrorKind,
+        authorizations: Mutex<Vec<Option<String>>>,
+    }
+
+    impl Failing {
+        pub(super) fn new(kind: ErrorKind) -> Arc<Self> {
+            Arc::new(Self {
+                kind,
+                authorizations: Default::default(),
+            })
+        }
+
+        /// The `authorization` of each request since the last call.
+        pub(super) fn authorizations(&self) -> Vec<Option<String>> {
+            mem::take(&mut self.authorizations.lock().unwrap())
+        }
+
+        fn fail<T: Send + 'static>(&self, headers: Headers<'_>) -> BoxFuture<'_, Result<T>> {
+            let authorization = headers.iter().find(|(name, _)| *name == "Authorization");
+            self.authorizations
+                .lock()
+                .unwrap()
+                .push(authorization.map(|(_, value)| value.to_string()));
+            Box::pin(async { bail!(message!("failed")) })
+        }
+    }
+
+    impl Remote for Failing {
+        fn get(&self, _: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            self.fail(headers)
+        }
+
+        fn error_kind(&self, _: &Exn) -> Option<ErrorKind> {
+            Some(self.kind)
+        }
+
+        fn is_mirrored(&self, _: &Url) -> bool {
+            false
+        }
+
+        fn get_redirected_final_url(&self, _: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
+            self.fail(&[])
+        }
+
+        fn git(&self) -> Option<Arc<dyn Git>> {
+            None
+        }
+    }
+
+    impl PostRemote for Failing {
+        fn post(
+            &self,
+            _: Url,
+            headers: Headers<'_>,
+            _: Bytes,
+        ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            self.fail(headers)
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_the_token() {
+        const BEARER: &str = "Bearer token";
+        // base64("x-access-token:token")
+        const BASIC: &str = "Basic eC1hY2Nlc3MtdG9rZW46dG9rZW4=";
+
+        let remote = Failing::new(ErrorKind::NotFound);
+        let client = GhApiClient::new(remote.clone(), Some(Zeroizing::new("token".into())));
+        let repo = cargo_binstall_v0_20_1::RELEASE.repo;
+
+        client.get_repo_info(&repo).await.unwrap();
+        client.set_only_use_restful_api();
+        client.get_repo_info(&repo).await.unwrap();
+        let url = GhReleaseArtifactUrl(Url::parse("https://api.github.com/asset").unwrap());
+        client.download_artifact(url).await.unwrap_err();
+        let tags = HashSet::from(["v1".into()]);
+        client
+            .list_private_repo_tags(&repo, tags)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            remote.authorizations(),
+            [BEARER, BEARER, BEARER, BASIC].map(|value| Some(value.to_owned()))
+        );
     }
 }

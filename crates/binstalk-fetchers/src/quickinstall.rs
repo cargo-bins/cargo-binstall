@@ -287,27 +287,23 @@ impl QuickInstallFound {
     async fn download_and_extract(
         &self,
         response: Option<Box<GetResponse>>,
-    ) -> Result<ExtractedFiles> {
+    ) -> Result<Arc<dyn PackageFiles>> {
         let fetcher = &self.fetcher;
 
         debug!(url=%fetcher.package_url, "Downloading package");
         let mut data_verifier = self.verifier.data_verifier();
+        let dir = fetcher
+            .data
+            .context
+            .extract_dir(&**fetcher, &fetcher.data.name, &fetcher.target_data.target)
+            .await?;
         let files = response
             .map(|response| Download::from(*response))
             .unwrap_or_else(|| Download::new(fetcher.client.clone(), fetcher.package_url.clone()))
             .with_data_verifier(&mut data_verifier)
             .and_extract(
                 PkgFmt::Tgz,
-                fetcher
-                    .data
-                    .context
-                    .extract_dir(
-                        &**fetcher,
-                        &fetcher.data.name,
-                        &fetcher.target_data.target,
-                        fetcher.client.unpack_limit(),
-                    )
-                    .await?,
+                ExtractDir::new(dir, fetcher.client.unpack_limit()),
             )
             .await?
             .into_extracted_files();
@@ -318,7 +314,7 @@ impl QuickInstallFound {
                 fetcher.package
             );
         }
-        Ok(files)
+        Ok(Arc::new(files))
     }
 }
 
@@ -338,7 +334,7 @@ impl QuickInstallFound {
                 vec![Fetched {
                     bin: None,
                     meta: self.target_meta(),
-                    files: Arc::new(files),
+                    files,
                 }]
             })
         })

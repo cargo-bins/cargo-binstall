@@ -216,6 +216,7 @@ pub fn install_crates(
         rate_limit.request_count,
     )
     .or_raise_err(Exit::Fetch)?;
+    let client = Arc::new(client);
 
     let gh_api_client = args
         .github_token
@@ -383,7 +384,7 @@ pub fn install_crates(
         path_env: env::var_os("PATH"),
         pathext_env: env::var("PATHEXT").ok(),
 
-        client,
+        client: (*client).clone(),
         gh_api_client,
         jobserver_client: jobserver_client.with_jobs(jobs),
         registry: resolved_registry,

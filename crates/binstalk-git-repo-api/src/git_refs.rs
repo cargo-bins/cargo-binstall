@@ -11,8 +11,9 @@ use std::{
     io::{self, Write},
 };
 
-use binstalk_downloader::remote;
+use base64::{encoded_len, prelude::BASE64_STANDARD, write::EncoderStringWriter};
 use binstalk_types::{
+    downloader::PostRemote,
     errors::{OptionExt, Result},
     redact_url,
 };
@@ -24,8 +25,9 @@ use gix_packetline::{
 };
 use tracing::debug;
 use url::Url;
+use zeroize::Zeroizing;
 
-use crate::{gh_api_client::check_http_status_and_header, percent_decode};
+use crate::{gh_api_client::classify, percent_decode};
 
 /// A release tag of a git repository.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -176,6 +178,19 @@ fn parse_ls_refs(mut response: &[u8]) -> Option<HashSet<CompactString>> {
     }
 }
 
+/// The value of the `authorization` header with `user` and `password`.
+fn basic_auth(user: &str, password: &str) -> Zeroizing<String> {
+    const BASIC: &str = "Basic ";
+    let len = encoded_len(user.len() + 1 + password.len(), true).expect("not too long");
+    // Large enough not to grow, which would leave a copy behind.
+    let mut header = Zeroizing::new(String::with_capacity(BASIC.len() + len));
+    header.push_str(BASIC);
+    let mut encoder = EncoderStringWriter::from_consumer(&mut *header, &BASE64_STANDARD);
+    write!(encoder, "{user}:{password}").expect("a String takes any text");
+    encoder.into_inner();
+    header
+}
+
 /// Which of `tags` exist in the git repository `repo`, with one request,
 /// authenticated with `credentials` (username, password) if any.
 ///
@@ -183,7 +198,7 @@ fn parse_ls_refs(mut response: &[u8]) -> Option<HashSet<CompactString>> {
 /// credentials or a server without protocol v2: then check each release some
 /// other way.
 pub async fn list_tags(
-    client: &remote::Client,
+    client: &dyn PostRemote,
     repo: &Url,
     tags: HashSet<CompactString>,
     credentials: Option<(&str, &str)>,
@@ -192,16 +207,21 @@ pub async fn list_tags(
 
     debug!("Listing tags at: '{}'", redact_url(url.as_str()));
 
-    let mut request = client.post(url, ls_refs_request(tags.iter().map(|tag| tag.as_str()))?);
-    if let Some((username, password)) = credentials {
-        request = request.basic_auth(&username, &password);
+    let body = ls_refs_request(tags.iter().map(|tag| tag.as_str()))?;
+    let authorization = credentials.map(|(user, password)| basic_auth(user, password));
+    let mut headers = vec![
+        ("Git-Protocol", "version=2"),
+        ("Content-Type", "application/x-git-upload-pack-request"),
+    ];
+    if let Some(authorization) = &authorization {
+        headers.push(("Authorization", authorization));
     }
-    let response = request
-        .header("Git-Protocol", "version=2")
-        .header("Content-Type", "application/x-git-upload-pack-request")
-        .send(false)
+    let response = client
+        .post(url, &headers, body.into())
+        .await
+        .map_err(|err| classify(client, err))?
+        .bytes(None)
         .await?;
-    let response = check_http_status_and_header(response)?.bytes().await?;
 
     let existing = parse_ls_refs(&response).ok_or_raise_simple_msg("not an ls-refs response")?;
 
@@ -274,6 +294,11 @@ mod test {
     }
 
     #[test]
+    fn test_basic_auth() {
+        assert_eq!(*basic_auth("user", "pass"), "Basic dXNlcjpwYXNz");
+    }
+
+    #[test]
     fn test_upload_pack_url() {
         let url = |repo| upload_pack_url(&Url::parse(repo).unwrap()).to_string();
 
@@ -333,7 +358,7 @@ mod test {
 
     #[tokio::test]
     async fn test_list_tags() {
-        let client = remote::Client::new(
+        let client = binstalk_downloader::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
             false,
