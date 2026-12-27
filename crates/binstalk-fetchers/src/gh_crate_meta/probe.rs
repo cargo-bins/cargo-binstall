@@ -182,7 +182,7 @@ pub(super) struct Probe {
 /// What checking a candidate needs, shared by the checks running at once.
 struct Shared {
     data: Arc<Data>,
-    client: Arc<dyn Remote>,
+    client: Arc<dyn PostRemote>,
     gh_api_client: GhApiClient,
     repo: Option<CompactString>,
     subcrate: Option<CompactString>,
@@ -194,7 +194,7 @@ impl Probe {
     /// treated as any other.
     pub(super) async fn new(
         data: Arc<Data>,
-        client: Arc<dyn Remote>,
+        client: Arc<dyn PostRemote>,
         gh_api_client: GhApiClient,
         repo: Option<&str>,
         subcrate: Option<&str>,
