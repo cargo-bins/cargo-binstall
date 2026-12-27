@@ -41,8 +41,13 @@ pub trait Remote: fmt::Debug + Send + Sync {
     /// Get `url`, whose content is left to be read.
     fn get(&self, url: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>>;
 
-    /// Post `body` to `url`, and return the content of the answer.
-    fn post(&self, url: Url, headers: Headers<'_>, body: Bytes) -> BoxFuture<'_, Result<Bytes>>;
+    /// Post `body` to `url`. The content is that of the answer.
+    fn post(
+        &self,
+        url: Url,
+        headers: Headers<'_>,
+        body: Bytes,
+    ) -> BoxFuture<'_, Result<Box<dyn Download>>>;
 
     /// Why a request failed with `err`, if it is one of these reasons.
     fn error_kind(&self, err: &Error) -> Option<ErrorKind>;
@@ -125,6 +130,10 @@ impl ErrorKind {
 
 /// The content of a url, read as it arrives.
 pub trait Download: Send + Sync {
+    /// How long to wait before the next request, if this was the last one the rate limit
+    /// of the server allows.
+    fn retry_after(&self) -> Option<Duration>;
+
     /// All of it, or an error if it is longer than `max_len`.
     fn bytes(self: Box<Self>, max_len: Option<u64>) -> BoxFuture<'static, Result<Bytes>>;
 

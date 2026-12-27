@@ -65,11 +65,13 @@ impl GhApiErrorExt for Exn {
 impl GhGraphQLErrors {
     /// Classify the errors, keeping `self` as the cause unless it is a
     /// rate-limit or not-found error.
+    ///
+    /// * `retry_after` - When the rate limit resets, if the headers of the
+    ///   response say.
     #[track_caller]
-    pub(super) fn classify(self) -> Exn {
+    pub(super) fn classify(self, retry_after: Option<Duration>) -> Exn {
         if self.is_rate_limited() {
-            // Only the headers say when it resets.
-            Exn::from(GhApiError::RateLimit { retry_after: None })
+            Exn::from(GhApiError::RateLimit { retry_after })
         } else if self.is_not_found_error() {
             Exn::from(GhApiError::NotFound)
         } else {
