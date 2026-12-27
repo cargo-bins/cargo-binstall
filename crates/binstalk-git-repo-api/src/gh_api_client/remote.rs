@@ -1,6 +1,6 @@
 use std::{
     fmt::Debug,
-    future::{Future, ready},
+    future::Future,
     io::Write,
     sync::{
         Arc, Mutex,
@@ -14,7 +14,6 @@ use binstalk_types::{
     Redacted,
     downloader::{BoxFuture, Bytes, Download, ErrorKind, Git, Headers, PostRemote, Remote, Url},
     errors::{Error, OptionExt, Result, bail},
-    message, redact_url,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::to_string as to_json_string;
@@ -29,11 +28,14 @@ use super::{
 /// default retry duration if x-ratelimit-reset is not found in response header
 const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
 
-/// A [`Remote`] that is only GitHub, and has the token with the rules to use it:
+const API_ORIGIN: &str = "https://api.github.com";
+
+/// A [`Remote`] for GitHub, that has the token with the rules to use it:
 ///
-/// - Requests to anything but github.com and its API fail, without being sent.
-/// - The token is sent with every request, until GitHub rejects it. A `GET` is then sent
-///   again without it, as what is public can be had without.
+/// - The token is sent with every request to github.com and its API, but never to another
+///   host: the url GraphQL has for an asset of a private repository is signed instead.
+/// - Once GitHub rejects the token it isn't sent again. A `GET` is then sent again without
+///   it, as what is public can be had without.
 /// - What GitHub is known to fail with is a [`GhApiError`].
 /// - It remembers until when the API limits the rate, see [`RateLimit`].
 #[derive(Debug)]
@@ -133,6 +135,13 @@ impl GhRemote {
         self.is_token_valid.load(Relaxed).then_some(token)
     }
 
+    /// The token to send to `url`, if any.
+    fn token_for(&self, url: &Url) -> Option<&str> {
+        let origin = url.origin().ascii_serialization();
+        self.token()
+            .filter(|_| matches!(&*origin, API_ORIGIN | "https://github.com"))
+    }
+
     pub(super) fn has_token(&self) -> bool {
         self.token().is_some()
     }
@@ -153,10 +162,7 @@ impl GhRemote {
         token: Option<&str>,
         send: impl FnOnce(Url, Headers<'_>) -> BoxFuture<'a, Result<Box<dyn Download>>>,
     ) -> BoxFuture<'a, Result<Box<dyn Download>>> {
-        let is_api = match check_host(&url) {
-            Ok(is_api) => is_api,
-            Err(err) => return Box::pin(ready(Err(err))),
-        };
+        let is_api = url.origin().ascii_serialization() == API_ORIGIN;
         let is_git = !is_api && url.path().ends_with("/git-upload-pack");
 
         let authorization = token.map(if is_git { basic_auth } else { bearer_auth });
@@ -251,19 +257,6 @@ fn get_graphql_endpoint() -> Url {
     graphql_endpoint
 }
 
-/// Whether `url` is of GitHub's API rather than of github.com. Any other url is an error.
-#[track_caller]
-fn check_host(url: &Url) -> Result<bool> {
-    match &*url.origin().ascii_serialization() {
-        "https://api.github.com" => Ok(true),
-        "https://github.com" => Ok(false),
-        _ => bail!(message!(
-            "not a url of GitHub: {}",
-            redact_url(url.as_str())
-        )),
-    }
-}
-
 impl Remote for GhRemote {
     fn get(&self, url: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
         let get = |url, token| {
@@ -271,7 +264,7 @@ impl Remote for GhRemote {
                 self.client.get(url, headers)
             })
         };
-        let Some(token) = self.token() else {
+        let Some(token) = self.token_for(&url) else {
             return get(url, None);
         };
         let answer = get(url.clone(), Some(token));
@@ -306,12 +299,8 @@ impl Remote for GhRemote {
         url: Url,
         get_after_not_found: bool,
     ) -> BoxFuture<'_, Result<Url>> {
-        match check_host(&url) {
-            Ok(_) => self
-                .client
-                .get_redirected_final_url(url, get_after_not_found),
-            Err(err) => Box::pin(ready(Err(err))),
-        }
+        self.client
+            .get_redirected_final_url(url, get_after_not_found)
     }
 
     /// There is none, as git could clone from anywhere.
@@ -327,7 +316,8 @@ impl PostRemote for GhRemote {
         headers: Headers<'_>,
         body: Bytes,
     ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-        self.send(url, headers, self.token(), |url, headers| {
+        let token = self.token_for(&url);
+        self.send(url, headers, token, |url, headers| {
             self.client.post(url, headers, body)
         })
     }
@@ -388,30 +378,25 @@ mod test {
     }
 
     #[tokio::test]
-    async fn only_github_is_asked() {
+    async fn token_is_only_sent_to_github() {
         let (client, remote) = failing(ErrorKind::NotFound);
         for other in [
+            "https://release-assets.githubusercontent.com/a?sig=b",
             "https://example.com/a",
+            "https://example.com/git-upload-pack",
             "http://api.github.com/a",
             "https://api.github.com:8443/a",
             "https://api.github.com.example.com/a",
             "https://api.github.com@example.com/a",
             "https://uploads.github.com/a",
         ] {
-            let results = [
-                remote.get(url(other), &[]).await.map(drop),
-                remote.post(url(other), &[], Bytes::new()).await.map(drop),
-                remote
-                    .get_redirected_final_url(url(other), false)
-                    .await
-                    .map(drop),
-            ];
-            for res in results {
-                let err = res.unwrap_err().to_string();
-                assert!(err.starts_with("not a url of GitHub: "), "{err}");
-            }
+            remote.get(url(other), &[]).await.unwrap_err();
+            remote
+                .post(url(other), &[], Bytes::new())
+                .await
+                .unwrap_err();
+            assert_eq!(client.authorizations(), [None, None], "{other}");
         }
-        assert!(client.authorizations().is_empty());
     }
 
     #[tokio::test]
