@@ -167,7 +167,7 @@ mod test {
     /// GitHub answers an exceeded GraphQL rate limit with a success.
     #[tokio::test]
     async fn graphql_rate_limit_has_the_reset_time_of_the_headers() {
-        let body = r#"{"errors":[{"type":"RATE_LIMITED","message":"exceeded"}]}"#;
+        let body = r#"{"errors":[{"type":"RATE_LIMIT","code":"graphql_rate_limit","message":"API rate limit already exceeded for user ID 1."}]}"#;
         let server = TestServer::bind().await;
         let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
         server.serve([format!(

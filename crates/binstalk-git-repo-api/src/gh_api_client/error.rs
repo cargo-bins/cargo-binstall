@@ -167,7 +167,8 @@ impl<'de> Deserialize<'de> for GraphQLErrorType {
     {
         let s = CompactString::deserialize(deserializer)?;
         Ok(match &*s {
-            "RATE_LIMITED" => GraphQLErrorType::RateLimited,
+            // `RATE_LIMIT` is what GitHub sends as of 2026, clients knew it as `RATE_LIMITED`.
+            "RATE_LIMIT" | "RATE_LIMITED" => GraphQLErrorType::RateLimited,
             _ => GraphQLErrorType::Other(s),
         })
     }
