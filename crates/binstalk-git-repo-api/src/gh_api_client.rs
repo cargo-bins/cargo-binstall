@@ -388,10 +388,11 @@ mod test {
     use super::*;
     use binstalk_types::{
         downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
+        errors::{Exn, bail},
         message,
     };
     use compact_str::{CompactString, ToCompactString};
-    use std::{env, mem, num::NonZeroU16, time::Duration};
+    use std::{env, mem, num::NonZeroU16, sync::Mutex, time::Duration};
     use tokio::time::sleep;
     use tracing::subscriber::set_global_default;
     use tracing_subscriber::{filter::LevelFilter, fmt::fmt};

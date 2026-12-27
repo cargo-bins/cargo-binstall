@@ -219,66 +219,13 @@ impl Remote for GhRemote {
 
 #[cfg(test)]
 mod test {
-    use binstalk_types::errors::Exn;
-
     use super::*;
+    use crate::gh_api_client::test::Failing;
 
     const TOKEN: &str = "ghp_abc123";
 
-    /// Fails every request with one [`ErrorKind`], and keeps the `authorization` of each.
-    #[derive(Debug)]
-    struct Failing {
-        kind: ErrorKind,
-        authorizations: Mutex<Vec<Option<String>>>,
-    }
-
-    impl Failing {
-        fn fail<T: Send + 'static>(&self, headers: Headers<'_>) -> BoxFuture<'_, Result<T>> {
-            let authorization = headers.iter().find(|(name, _)| *name == "authorization");
-            self.authorizations
-                .lock()
-                .unwrap()
-                .push(authorization.map(|(_, value)| value.to_string()));
-            Box::pin(ready(Err(Exn::from(message!("failed")))))
-        }
-    }
-
-    impl Remote for Failing {
-        fn get(&self, _: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-            self.fail(headers)
-        }
-
-        fn post(
-            &self,
-            _: Url,
-            headers: Headers<'_>,
-            _: Bytes,
-        ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-            self.fail(headers)
-        }
-
-        fn error_kind(&self, _: &Error) -> Option<ErrorKind> {
-            Some(self.kind)
-        }
-
-        fn is_mirrored(&self, _: &Url) -> bool {
-            false
-        }
-
-        fn get_redirected_final_url(&self, _: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
-            self.fail(&[])
-        }
-
-        fn git(&self) -> Option<Arc<dyn Git>> {
-            None
-        }
-    }
-
     fn failing(kind: ErrorKind) -> (Arc<Failing>, GhRemote) {
-        let client = Arc::new(Failing {
-            kind,
-            authorizations: Default::default(),
-        });
+        let client = Failing::new(kind);
         let remote = GhRemote::new(client.clone(), Some(Zeroizing::new(TOKEN.into())));
         (client, remote)
     }
@@ -317,7 +264,7 @@ mod test {
         remote.get(url(PAGE), &[]).await.unwrap_err();
         remote.post(url(GIT), &[], Bytes::new()).await.unwrap_err();
         assert_eq!(
-            *client.authorizations.lock().unwrap(),
+            client.authorizations(),
             [BEARER, BEARER, BASIC].map(|value| Some(value.to_owned()))
         );
     }
@@ -346,7 +293,7 @@ mod test {
                 assert!(err.starts_with("not a url of GitHub: "), "{err}");
             }
         }
-        assert!(client.authorizations.lock().unwrap().is_empty());
+        assert!(client.authorizations().is_empty());
     }
 
     #[tokio::test]
@@ -363,7 +310,7 @@ mod test {
 
         remote.get(url(API), &[]).await.unwrap_err();
         assert_eq!(
-            *client.authorizations.lock().unwrap(),
+            client.authorizations(),
             [Some(BASIC.to_owned()), Some(BEARER.to_owned()), None]
         );
     }
