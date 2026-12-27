@@ -61,7 +61,7 @@ fn git_auth(token: &str) -> Zeroizing<String> {
     const BASIC: &str = "Basic ";
     const USER: &str = "x-access-token:";
     let len = encoded_len(USER.len() + token.len(), true).expect("not too long");
-    // Large enough not to grow, which would leave a copy behind.
+    // Large enough not to grow, which would leave a copy on the heap.
     let mut header = Zeroizing::new(String::with_capacity(BASIC.len() + len));
     header.push_str(BASIC);
     let mut encoder = EncoderStringWriter::from_consumer(&mut *header, &BASE64_STANDARD);
