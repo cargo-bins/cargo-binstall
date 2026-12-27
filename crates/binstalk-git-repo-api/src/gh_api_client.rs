@@ -328,8 +328,6 @@ impl GhApiClient {
 
     /// Get the [sigstore bundles] of the [artifact attestations] that `repo`
     /// has for the artifact with the hex-encoded `sha256` digest.
-    /// `is_private` says whether `repo` is private, so a rejected token isn't
-    /// retried without it when that can't work.
     ///
     /// Bundles GitHub only serves compressed from a separate URL are left
     /// out.
@@ -341,7 +339,6 @@ impl GhApiClient {
         &self,
         repo: &GhRepo,
         sha256: &str,
-        is_private: bool,
     ) -> Result<Vec<T>> {
         // The HTTP client waits for a shorter limit itself.
         if let Err(err) = self.0.client.check_rate_limit()
@@ -350,15 +347,7 @@ impl GhApiClient {
             return Err(err);
         }
 
-        let fetch = || attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256);
-        let has_token = self.has_gh_token();
-        let mut res = fetch().await;
-        // A public repository answers without the token, as in `do_fetch`.
-        if has_token && !is_private && res.as_ref().is_err_and(|err| err.is_unauthorized()) {
-            res = fetch().await;
-        }
-
-        match res {
+        match attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256).await {
             Ok(bundles) => Ok(bundles),
             Err(err) if err.is_not_found() => Ok(Vec::new()),
             Err(err) => Err(err).or_raise_simple_msg("Restful API"),
@@ -1121,18 +1110,18 @@ mod test {
             })
         }
 
-        /// The `authorization` of each request since the last call.
+        /// The `authorization` of each request sent since the last call.
         pub(super) fn authorizations(&self) -> Vec<Option<String>> {
             mem::take(&mut self.authorizations.lock().unwrap())
         }
 
         fn fail<T: Send + 'static>(&self, headers: Headers<'_>) -> BoxFuture<'_, Result<T>> {
             let authorization = headers.iter().find(|(name, _)| *name == "Authorization");
-            self.authorizations
-                .lock()
-                .unwrap()
-                .push(authorization.map(|(_, value)| value.to_string()));
-            Box::pin(async { bail!(message!("failed")) })
+            let authorization = authorization.map(|(_, value)| value.to_string());
+            Box::pin(async {
+                self.authorizations.lock().unwrap().push(authorization);
+                bail!(message!("failed"))
+            })
         }
     }
 
@@ -1214,14 +1203,12 @@ mod test {
         assert!(res.unwrap_err().is_unauthorized());
         assert_eq!(remote.authorizations(), []);
 
-        for (is_private, expected) in [(false, vec![bearer(), None]), (true, vec![bearer()])] {
-            let (remote, client) = failing();
-            client
-                .get_attestations::<()>(&release.repo, "00", is_private)
-                .await
-                .unwrap_err();
-            assert_eq!(remote.authorizations(), expected);
-        }
+        let (remote, client) = failing();
+        client
+            .get_attestations::<()>(&release.repo, "00")
+            .await
+            .unwrap_err();
+        assert_eq!(remote.authorizations(), [bearer(), None]);
     }
 
     #[tokio::test]

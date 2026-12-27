@@ -26,7 +26,8 @@ const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
 /// A [`Remote`] that is only GitHub, and has the token with the rules to use it:
 ///
 /// - Requests to anything but github.com and its API fail, without being sent.
-/// - The token is sent with every request, until GitHub rejects it.
+/// - The token is sent with every request, until GitHub rejects it. A `GET` is then sent
+///   again without it, as what is public can be had without.
 /// - It remembers until when the API limits the rate, see [`GhRemote::check_rate_limit`].
 #[derive(Debug)]
 pub(super) struct GhRemote {
@@ -57,7 +58,7 @@ fn bearer_auth(token: &str) -> Zeroizing<String> {
 
 /// The value of the `authorization` header that GitHub's git server takes `token` in: as
 /// the password of HTTP Basic authentication.
-fn git_auth(token: &str) -> Zeroizing<String> {
+fn basic_auth(token: &str) -> Zeroizing<String> {
     const BASIC: &str = "Basic ";
     const USER: &str = "x-access-token:";
     let len = encoded_len(USER.len() + token.len(), true).expect("not too long");
@@ -128,11 +129,12 @@ impl GhRemote {
             Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
     }
 
-    /// `send` a request to `url` with `headers` and the token.
+    /// `send` a request to `url` with `headers` and `token`.
     fn send<'a>(
         &'a self,
         url: Url,
         headers: Headers<'_>,
+        token: Option<&str>,
         send: impl FnOnce(Url, Headers<'_>) -> BoxFuture<'a, Result<Box<dyn Download>>>,
     ) -> BoxFuture<'a, Result<Box<dyn Download>>> {
         let is_api = match check_host(&url) {
@@ -141,14 +143,12 @@ impl GhRemote {
         };
         let is_git = !is_api && url.path().ends_with("/git-upload-pack");
 
-        let authorization = self
-            .token()
-            .map(if is_git { git_auth } else { bearer_auth });
+        let authorization = token.map(if is_git { basic_auth } else { bearer_auth });
         let mut headers = headers.to_vec();
         if let Some(authorization) = &authorization {
             headers.push(("Authorization", authorization));
         }
-        let has_token = authorization.is_some();
+        let has_token = token.is_some();
         let answer = send(url, &headers);
 
         Box::pin(async move {
@@ -183,7 +183,25 @@ fn check_host(url: &Url) -> Result<bool> {
 
 impl Remote for GhRemote {
     fn get(&self, url: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-        self.send(url, headers, |url, headers| self.client.get(url, headers))
+        let get = |url, token| {
+            self.send(url, headers, token, |url, headers| {
+                self.client.get(url, headers)
+            })
+        };
+        let Some(token) = self.token() else {
+            return get(url, None);
+        };
+        let answer = get(url.clone(), Some(token));
+        // Only sent once it is awaited.
+        let answer_without_token = get(url, None);
+        Box::pin(async move {
+            match answer.await {
+                Err(err) if self.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
+                    answer_without_token.await
+                }
+                res => res,
+            }
+        })
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
@@ -221,7 +239,7 @@ impl PostRemote for GhRemote {
         headers: Headers<'_>,
         body: Bytes,
     ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-        self.send(url, headers, |url, headers| {
+        self.send(url, headers, self.token(), |url, headers| {
             self.client.post(url, headers, body)
         })
     }
@@ -314,6 +332,7 @@ mod test {
         remote.post(url(GIT), &[], Bytes::new()).await.unwrap_err();
         assert!(remote.has_token());
 
+        // Asked again without it, and only without it from then on.
         remote.get(url(API), &[]).await.unwrap_err();
         assert!(!remote.has_token());
         remote.require_token().unwrap_err();
@@ -321,7 +340,7 @@ mod test {
         remote.get(url(API), &[]).await.unwrap_err();
         assert_eq!(
             client.authorizations(),
-            [Some(BASIC.to_owned()), Some(BEARER.to_owned()), None]
+            [Some(BASIC.to_owned()), Some(BEARER.to_owned()), None, None]
         );
     }
 

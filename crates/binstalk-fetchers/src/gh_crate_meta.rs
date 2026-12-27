@@ -618,7 +618,6 @@ fn github_attestations(fetcher: &GhCrateMeta, resolved: &Resolved) -> Result<Sig
     }
     SignatureVerifier::github_attestations(
         &resolved.url,
-        resolved.is_repo_private,
         &fetcher.gh_api_client,
         &fetcher.data.context,
         true,
@@ -697,7 +696,6 @@ impl GhCrateMetaFound {
             GithubAttestations::IfPresent => {
                 let verifier = SignatureVerifier::github_attestations(
                     &self.resolved.url,
-                    self.resolved.is_repo_private,
                     &self.fetcher.gh_api_client,
                     &self.fetcher.data.context,
                     false,
@@ -731,7 +729,6 @@ impl GhCrateMetaFound {
             (SignaturePolicy::Require, None) => {
                 match SignatureVerifier::github_attestations(
                     &resolved.url,
-                    resolved.is_repo_private,
                     &fetcher.gh_api_client,
                     &fetcher.data.context,
                     true,
