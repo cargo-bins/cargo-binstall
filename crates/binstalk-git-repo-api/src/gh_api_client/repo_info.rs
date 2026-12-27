@@ -5,11 +5,7 @@ use compact_str::CompactString;
 use futures_util::TryFutureExt;
 use serde::Deserialize;
 
-use super::{
-    GhRepo,
-    common::{issue_graphql_query, issue_restful_api},
-    remote::GhRemote,
-};
+use super::{GhRepo, common::issue_restful_api, remote::GhRemote};
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug, Deserialize)]
 struct Owner {
@@ -83,5 +79,7 @@ query {{
 }}"#
     );
 
-    issue_graphql_query(client, query).map_ok(|data: GraphQLData| data.repository)
+    client
+        .graphql(query)
+        .map_ok(|data: GraphQLData| data.repository)
 }

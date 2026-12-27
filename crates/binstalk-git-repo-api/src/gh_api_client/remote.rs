@@ -1,5 +1,6 @@
 use std::{
-    future::ready,
+    fmt::Debug,
+    future::{Future, ready},
     io::Write,
     sync::{
         Arc, Mutex,
@@ -15,10 +16,15 @@ use binstalk_types::{
     errors::{Error, OptionExt, Result, bail},
     message, redact_url,
 };
-use tracing::warn;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::to_string as to_json_string;
+use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
-use super::GhApiError;
+use super::{
+    GhApiError, GhApiErrorExt, GhGraphQLErrors,
+    common::{GITHUB_JSON, classify, from_json, get_api_endpoint},
+};
 
 /// default retry duration if x-ratelimit-reset is not found in response header
 const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
@@ -28,6 +34,7 @@ const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
 /// - Requests to anything but github.com and its API fail, without being sent.
 /// - The token is sent with every request, until GitHub rejects it. A `GET` is then sent
 ///   again without it, as what is public can be had without.
+/// - What GitHub is known to fail with is a [`GhApiError`].
 /// - It remembers until when the API limits the rate, see [`GhRemote::check_rate_limit`].
 #[derive(Debug)]
 pub(super) struct GhRemote {
@@ -124,7 +131,7 @@ impl GhRemote {
     }
 
     /// * `retry_after` - How long the limit lasts, if GitHub says.
-    pub(super) fn note_rate_limit(&self, retry_after: Option<Duration>) {
+    fn note_rate_limit(&self, retry_after: Option<Duration>) {
         *self.limited_until.lock().unwrap() =
             Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
     }
@@ -152,22 +159,84 @@ impl GhRemote {
         let answer = send(url, &headers);
 
         Box::pin(async move {
-            let res = answer.await;
-            match res.as_ref().err().and_then(|err| self.error_kind(err)) {
+            let res = answer.await.map_err(|err| classify(&*self.client, err));
+            match res.as_ref().err().and_then(|err| err.gh_api_error()) {
                 // The API may still take a token that the git server rejects.
-                Some(ErrorKind::Unauthorized) if has_token && !is_git => {
+                Some(GhApiError::Unauthorized) if has_token && !is_git => {
                     if self.is_token_valid.swap(false, Relaxed) {
                         warn!("Ignoring the GitHub token: GitHub rejected it");
                     }
                 }
-                Some(ErrorKind::RateLimit {
-                    retry_after: retry_after @ Some(_),
-                }) if is_api => self.note_rate_limit(retry_after),
+                Some(GhApiError::RateLimit { retry_after }) if is_api => {
+                    self.note_rate_limit(*retry_after);
+                }
                 _ => (),
             }
             res
         })
     }
+
+    /// Ask the GraphQL API, which needs a token.
+    pub(super) fn graphql<T>(
+        self: &Arc<Self>,
+        query: String,
+    ) -> impl Future<Output = Result<T>> + Send + 'static + use<T>
+    where
+        T: DeserializeOwned + Debug,
+    {
+        let query = to_json_string(&GraphQLQuery { query });
+        let client = self.clone();
+
+        async move {
+            let query = query?;
+            let url = get_graphql_endpoint();
+
+            debug!("Sending graphql query to {url}: '{query}'");
+
+            // The token may have been rejected since the caller checked.
+            client.require_token()?;
+            let headers = [("Accept", GITHUB_JSON)];
+            let download = client.post(url, &headers, query.into()).await?;
+            let retry_after = download.retry_after();
+
+            let response: GraphQLResponse<T> = from_json(&download.bytes(None).await?)?;
+
+            debug!("response = {response:?}");
+
+            let Some(error) = response.errors else {
+                return Ok(response.data);
+            };
+            // GraphQL reports an exceeded rate limit in the body, keep the
+            // reset time from the headers.
+            let err = error.classify(retry_after);
+            if let Some(retry_after) = err.rate_limit() {
+                client.note_rate_limit(retry_after);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphQLResponse<T> {
+    data: T,
+    errors: Option<GhGraphQLErrors>,
+}
+
+#[derive(Serialize)]
+struct GraphQLQuery {
+    query: String,
+}
+
+fn get_graphql_endpoint() -> Url {
+    let mut graphql_endpoint = get_api_endpoint().clone();
+
+    graphql_endpoint
+        .path_segments_mut()
+        .expect("get_api_endpoint() should return a https url")
+        .push("graphql");
+
+    graphql_endpoint
 }
 
 /// Whether `url` is of GitHub's API rather than of github.com. Any other url is an error.
@@ -198,16 +267,21 @@ impl Remote for GhRemote {
         let answer_without_token = get(url, None);
         Box::pin(async move {
             match answer.await {
-                Err(err) if self.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
-                    answer_without_token.await
-                }
+                Err(err) if err.is_unauthorized() => answer_without_token.await,
                 res => res,
             }
         })
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
-        self.client.error_kind(err)
+        match err.gh_api_error() {
+            Some(GhApiError::NotFound) => Some(ErrorKind::NotFound),
+            Some(GhApiError::Unauthorized) => Some(ErrorKind::Unauthorized),
+            Some(&GhApiError::RateLimit { retry_after }) => {
+                Some(ErrorKind::RateLimit { retry_after })
+            }
+            None => self.client.error_kind(err),
+        }
     }
 
     fn is_mirrored(&self, url: &Url) -> bool {
@@ -249,6 +323,8 @@ impl PostRemote for GhRemote {
 
 #[cfg(test)]
 mod test {
+    use binstalk_downloader::test_server::{TestServer, client_with_mirror};
+
     use super::*;
     use crate::gh_api_client::test::Failing;
 
@@ -336,7 +412,7 @@ mod test {
 
         // Asked again without it, and only without it from then on.
         let err = remote.get(url(API), &[]).await.unwrap_err();
-        assert_eq!(err.to_string(), "failed with None");
+        assert_eq!(remote.error_kind(&err), Some(ErrorKind::NotFound));
         assert!(!remote.has_token());
         remote.require_token().unwrap_err();
 
@@ -358,5 +434,26 @@ mod test {
             remote.get(url(page), &[]).await.unwrap_err();
             assert_eq!(remote.check_rate_limit().is_err(), is_limited, "{page}");
         }
+    }
+
+    /// GitHub answers an exceeded GraphQL rate limit with a success.
+    #[tokio::test]
+    async fn graphql_rate_limit_has_the_reset_time_of_the_headers() {
+        let body = r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"exceeded"}]}"#;
+        let server = TestServer::bind().await;
+        let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
+        server.serve([format!(
+            "HTTP/1.1 200 OK\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 3600\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )]);
+
+        let client = Arc::new(GhRemote::new(client, Some(Zeroizing::new("token".into()))));
+        let err = client
+            .graphql::<Option<()>>(String::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.rate_limit(), Some(Some(Duration::from_secs(3600))));
+        assert!(client.check_rate_limit().is_err());
     }
 }

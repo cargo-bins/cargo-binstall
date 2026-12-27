@@ -43,6 +43,7 @@ const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/"
 
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
+    is_repo_private: bool,
     gh_api_client: GhApiClient,
     roots: Arc<TrustedRoots>,
     /// Whether the package must have an attestation. If not, it is only
@@ -59,12 +60,14 @@ fn parse_bundle(bundle: &RawValue) -> Result<Bundle, String> {
 impl GithubAttestationsVerifier {
     pub fn new(
         release: GhRelease,
+        is_repo_private: bool,
         gh_api_client: &GhApiClient,
         roots: Arc<TrustedRoots>,
         required: bool,
     ) -> Self {
         Self {
             release,
+            is_repo_private,
             gh_api_client: gh_api_client.clone(),
             roots,
             required,
@@ -84,7 +87,7 @@ impl GithubAttestationsVerifier {
         let repo = &self.release.repo;
 
         let bundles = gh_api_client
-            .get_attestations::<Box<RawValue>>(repo, &digest.to_hex())
+            .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
             .await;
         let bundles = match bundles {
             Ok(bundles) => bundles,
@@ -303,6 +306,7 @@ mod tests {
                 },
                 tag: tag.into(),
             },
+            false,
             &GhApiClient::new(Arc::new(client), None),
             Default::default(),
             true,

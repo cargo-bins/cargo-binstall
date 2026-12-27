@@ -14,9 +14,7 @@ use serde::Deserialize;
 use url::Url;
 
 use super::{
-    GhApiError, GhRelease, GhRepo,
-    common::{issue_graphql_query, issue_restful_api},
-    graphql::GraphQLString,
+    GhApiError, GhRelease, GhRepo, common::issue_restful_api, graphql::GraphQLString,
     remote::GhRemote,
 };
 
@@ -197,7 +195,7 @@ async fn fetch_remaining_release_artifacts(
     loop {
         let query = release_query(repo, tag, &cond);
 
-        let data: GraphQLData = issue_graphql_query(client, query).await?;
+        let data: GraphQLData = client.graphql(query).await?;
 
         let Some(assets) = data
             .repository
@@ -321,7 +319,9 @@ pub(super) fn fetch_releases_artifacts_graphql_api<'a>(
     tags: impl ExactSizeIterator<Item = &'a str>,
 ) -> impl Future<Output = Result<Vec<BatchedRelease>>> {
     let count = tags.len();
-    issue_graphql_query(client, batch_query(repo, tags)).map(move |data| parse_batch(data?, count))
+    client
+        .graphql(batch_query(repo, tags))
+        .map(move |data| parse_batch(data?, count))
 }
 
 #[cfg(test)]
