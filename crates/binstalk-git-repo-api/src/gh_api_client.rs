@@ -10,7 +10,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{Download, MAX_RETRY_DURATION, PostRemote},
+    downloader::{Download, MAX_RETRY_DURATION, PostRemote, Remote},
     errors::{Exn, OptionExt, Result, ResultExt, bail},
 };
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -188,8 +188,8 @@ impl GhApiClient {
         self.0.only_use_restful_api.store(true, Relaxed);
     }
 
-    pub fn remote_client(&self) -> &Arc<dyn PostRemote> {
-        &self.0.client
+    pub fn remote_client(&self) -> Arc<dyn Remote> {
+        self.0.client.clone()
     }
 }
 
@@ -485,7 +485,7 @@ impl GhApiClient {
 mod test {
     use super::*;
     use binstalk_types::{
-        downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers, Remote},
+        downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
         message,
     };
     use compact_str::{CompactString, ToCompactString};
@@ -1133,7 +1133,7 @@ mod test {
                                 artifact.artifact_name,
                             ))
                             .unwrap();
-                            let client = client.remote_client().clone();
+                            let client = client.remote_client();
                             tokio::spawn(
                                 async move { client.get(url, &[]).await?.bytes(None).await },
                             )
