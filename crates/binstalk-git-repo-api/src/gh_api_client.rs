@@ -334,6 +334,9 @@ impl GhApiClient {
     /// Bundles GitHub only serves compressed from a separate URL are left
     /// out.
     ///
+    /// Fails with [`GhApiError::Unauthorized`] if `repo` `is_private` and there is no
+    /// valid token: GitHub answers as if there was no such repository.
+    ///
     /// [sigstore bundles]: https://docs.sigstore.dev/about/bundle/
     /// [artifact attestations]: https://docs.github.com/en/rest/repos/attestations
     #[instrument(skip(self))]
@@ -341,6 +344,7 @@ impl GhApiClient {
         &self,
         repo: &GhRepo,
         sha256: &str,
+        is_private: bool,
     ) -> Result<Vec<T>> {
         // The HTTP client waits for a shorter limit itself.
         if let Err(err) = self.0.client.rate_limit.check()
@@ -351,7 +355,13 @@ impl GhApiClient {
 
         match attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256).await {
             Ok(bundles) => Ok(bundles),
-            Err(err) if err.is_not_found() => Ok(Vec::new()),
+            Err(err) if err.is_not_found() => {
+                // Checked after the request, which may be the one GitHub rejects the token of.
+                if is_private {
+                    self.0.client.require_token()?;
+                }
+                Ok(Vec::new())
+            }
             Err(err) => Err(err).or_raise_simple_msg("Restful API"),
         }
     }
@@ -364,12 +374,8 @@ impl GhApiClient {
         self.0.client.rate_limit.check()?;
         self.0.client.require_token()?;
 
-        let client = &*self.0.client;
         let headers = [("Accept", "application/octet-stream")];
-        client
-            .get(artifact_url.0, &headers)
-            .await
-            .map_err(|err| classify(client, err))
+        self.0.client.get(artifact_url.0, &headers).await
     }
 }
 
@@ -378,8 +384,7 @@ mod test {
     use super::*;
     use binstalk_types::{
         downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
-        errors::{Exn, bail},
-        message,
+        errors::{Exn, FrameExt, bail},
     };
     use compact_str::{CompactString, ToCompactString};
     use std::{env, mem, num::NonZeroU16, sync::Mutex, time::Duration};
@@ -749,7 +754,7 @@ mod test {
                 "{} rateLimit {{ cost }} }}",
                 query.trim_end().strip_suffix('}').unwrap()
             );
-            let future = common::issue_graphql_query::<Cost>(&client, query);
+            let future = client.graphql::<Cost>(query);
             async move { future.await.unwrap().rate_limit.cost }
         };
 
@@ -1097,7 +1102,12 @@ mod test {
         }
     }
 
-    /// Fails every request with `kind`, and keeps the `authorization` of each.
+    #[derive(Debug, thiserror::Error)]
+    #[error("failed")]
+    struct Failed(ErrorKind);
+
+    /// Fails every request with `kind`, and keeps the `authorization` of each. Only a
+    /// token can be rejected: without one, nothing is found instead.
     #[derive(Debug)]
     pub(super) struct Failing {
         kind: ErrorKind,
@@ -1120,10 +1130,13 @@ mod test {
         fn fail<T: Send + 'static>(&self, headers: Headers<'_>) -> BoxFuture<'_, Result<T>> {
             let authorization = headers.iter().find(|(name, _)| *name == "Authorization");
             let authorization = authorization.map(|(_, value)| value.to_string());
-            Box::pin(async {
-                let err = message!("failed with {authorization:?}");
+            let kind = match self.kind {
+                ErrorKind::Unauthorized if authorization.is_none() => ErrorKind::NotFound,
+                kind => kind,
+            };
+            Box::pin(async move {
                 self.authorizations.lock().unwrap().push(authorization);
-                bail!(err)
+                bail!(Failed(kind))
             })
         }
     }
@@ -1133,8 +1146,8 @@ mod test {
             self.fail(headers)
         }
 
-        fn error_kind(&self, _: &Exn) -> Option<ErrorKind> {
-            Some(self.kind)
+        fn error_kind(&self, err: &Exn) -> Option<ErrorKind> {
+            err.find::<Failed>().map(|err| err.0)
         }
 
         fn is_mirrored(&self, _: &Url) -> bool {
@@ -1199,19 +1212,35 @@ mod test {
         };
 
         let (remote, client) = failing();
-        client.get_release_artifacts(release).await.unwrap_err();
+        client.get_release_artifacts(release).await.unwrap();
         assert_eq!(remote.authorizations(), [bearer(), None]);
         // GraphQL needs one.
-        let res = common::issue_graphql_query::<()>(&client.0.client, String::new()).await;
+        let res = client.0.client.graphql::<()>(String::new()).await;
         assert!(res.unwrap_err().is_unauthorized());
         assert_eq!(remote.authorizations(), []);
 
         let (remote, client) = failing();
         client
-            .get_attestations::<()>(&release.repo, "00")
+            .get_attestations::<()>(&release.repo, "00", false)
             .await
-            .unwrap_err();
+            .unwrap();
         assert_eq!(remote.authorizations(), [bearer(), None]);
+    }
+
+    #[tokio::test]
+    async fn attestations_of_a_private_repository_need_a_token() {
+        let repo = cargo_binstall_v0_20_1::RELEASE.repo;
+        for (kind, token, is_private, is_unauthorized) in [
+            (ErrorKind::NotFound, None, false, false),
+            (ErrorKind::NotFound, None, true, true),
+            (ErrorKind::NotFound, Some("token"), true, false),
+            (ErrorKind::Unauthorized, Some("token"), true, true),
+        ] {
+            let token = token.map(|token| Zeroizing::new(token.into()));
+            let client = GhApiClient::new(Failing::new(kind), token);
+            let res = client.get_attestations::<()>(&repo, "00", is_private).await;
+            assert_eq!(res.is_err_and(|err| err.is_unauthorized()), is_unauthorized);
+        }
     }
 
     #[tokio::test]
@@ -1242,7 +1271,7 @@ mod test {
         assert!(res.unwrap_err().rate_limit().is_some());
         assert_eq!(remote.authorizations(), []);
 
-        let attestations = client.get_attestations::<()>(&release.repo, "00");
+        let attestations = client.get_attestations::<()>(&release.repo, "00", false);
         assert!(attestations.await.unwrap().is_empty());
         assert_eq!(remote.authorizations().len(), 1);
     }
