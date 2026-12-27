@@ -504,14 +504,14 @@ impl GitRegistry {
         let version_req = version_req.clone();
         let this = self.clone();
 
-        // Cancel git operation if the future is cancelled (dropped).
         let git = client
             .git()
-            .ok_or_raise_simple_msg("Built without support for git registries")?
-            .cancel_on_drop();
+            .ok_or_raise_simple_msg("Built without support for git registries")?;
+        // Cancel git operation if the future is cancelled (dropped).
+        let _cancel = git.clone().cancel_on_drop();
         let remote = Remote {
             url: this.0.url.clone(),
-            git: git.clone(),
+            git,
             fs,
         };
 
