@@ -10,7 +10,7 @@
 //! a download that resumed reads the same as one that never broke: every byte
 //! yielded once, in order. That is what lets it stay invisible to the
 //! extractors, which decode the octet stream as it arrives and cannot be
-//! rewound, and to [`DataVerifier`](super::DataVerifier), which digests
+//! rewound, and to [`DataVerifier`](binstalk_types::downloader::DataVerifier), which digests
 //! whatever it is handed.
 //!
 //! A server that answers with anything other than a `206` continuing from the
@@ -28,7 +28,7 @@ use bytes::Bytes;
 use futures_util::{Stream, stream::try_unfold};
 use tracing::{debug, error, warn};
 
-use crate::remote::{
+use super::{
     Client, Response, StatusCode, Url,
     header::{
         ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE,
@@ -153,7 +153,7 @@ impl Resumable {
             request = request.header(IF_RANGE, validator);
         }
 
-        let response = match request.send(true).await {
+        let response = match request.send().await {
             Ok(response) => response,
             Err(err) => {
                 error!(
@@ -264,7 +264,9 @@ mod tests {
 
     use std::num::NonZeroU16;
 
-    use crate::{download::Download, test_server::TestServer};
+    use binstalk_types::downloader::Remote;
+
+    use crate::test_server::TestServer;
 
     fn header(value: &str) -> HeaderValue {
         HeaderValue::from_str(value).unwrap()
@@ -281,6 +283,13 @@ mod tests {
             [],
         )
         .unwrap()
+    }
+
+    async fn read(url: Url) -> Result<Bytes> {
+        Remote::get(&test_client(), url, &[])
+            .await?
+            .bytes(None)
+            .await
     }
 
     /// Twenty bytes promised, ten delivered, then the connection goes away.
@@ -311,10 +320,7 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([CUT_SHORT, THE_REST]);
 
-        let bytes = Download::new(test_client(), url)
-            .into_bytes()
-            .await
-            .unwrap();
+        let bytes = read(url).await.unwrap();
 
         // The caller sees one unbroken body, and each byte once.
         assert_eq!(&bytes[..], b"0123456789abcdefghij");
@@ -343,39 +349,22 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([CUT_SHORT, THE_WHOLE_THING_AGAIN]);
 
-        let res = Download::new(test_client(), url).into_bytes().await;
+        let res = read(url).await;
 
         assert!(res.is_err(), "expected a failure, got {res:?}");
         server.requests().await;
     }
 
     #[tokio::test]
-    async fn without_resume_the_body_is_read_in_one_request() {
-        // The same server that completes the download above: the difference is
-        // that nothing asks it for the rest.
+    async fn a_found_download_is_read_without_asking_again() {
+        // The check's GET is the download, and it is continued like any
+        // other: the only other request is for the rest.
         let server = TestServer::bind().await;
         let url = server.url("/");
         let server = server.serve([CUT_SHORT, THE_REST]);
 
-        let res = Download::new(test_client(), url)
-            .without_resume()
-            .into_bytes()
-            .await;
-
-        assert!(res.is_err(), "expected a failure, got {res:?}");
-        assert_eq!(server.requests().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_found_response_is_downloaded_without_asking_again() {
-        // The check's GET is the download, and it is continued like one
-        // `Download::new` issues: the only other request is for the rest.
-        let server = TestServer::bind().await;
-        let url = server.url("/");
-        let server = server.serve([CUT_SHORT, THE_REST]);
-
-        let response = test_client().get_if_exists(url).await.unwrap().unwrap();
-        let bytes = Download::from(response).into_bytes().await.unwrap();
+        let download = test_client().get_if_exists(url).await.unwrap().unwrap();
+        let bytes = download.bytes(None).await.unwrap();
 
         assert_eq!(&bytes[..], b"0123456789abcdefghij");
         let requests = server.requests().await;
@@ -390,7 +379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_url_has_no_response() {
+    async fn a_missing_url_has_no_download() {
         const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\n\
             Content-Length: 0\r\n\
             Connection: close\r\n\r\n";
@@ -399,9 +388,9 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([NOT_FOUND]);
 
-        let response = test_client().get_if_exists(url).await.unwrap();
+        let download = test_client().get_if_exists(url).await.unwrap();
 
-        assert!(response.is_none(), "expected none, got {response:?}");
+        assert!(download.is_none(), "expected none, got {download:?}");
         assert_eq!(server.requests().await.len(), 1);
     }
 

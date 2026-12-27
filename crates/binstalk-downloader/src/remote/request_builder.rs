@@ -1,16 +1,11 @@
-use std::{
-    fmt, mem,
-    ops::{Deref, DerefMut},
-};
+use std::mem;
 
-#[cfg(feature = "json")]
-use binstalk_types::errors::ResultExt;
 use binstalk_types::{
     SecretString,
     errors::{Exn, Result},
 };
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, TryFutureExt};
+use futures_util::{Stream, StreamExt};
 use reqwest::{
     Method,
     header::{HeaderValue, InvalidHeaderValue},
@@ -19,13 +14,7 @@ use zeroize::Zeroizing;
 
 use super::{Client, HttpError, ReqwestErrorExt, StatusCode, Url, header};
 
-pub use reqwest::Body;
-
-#[cfg(feature = "json")]
-pub use serde_json::Error as JsonError;
-
-/// A header value for a secret, such as a token, to pass to
-/// [`RequestBuilder::sensitive_header`] for each request.
+/// A header value for a secret, such as a token.
 ///
 /// It isn't copied: its clones share the buffer of `value`, which is zeroed
 /// once the last one is dropped. It is also left out of `Debug` output.
@@ -44,26 +33,12 @@ pub(super) fn sensitive_header(
 }
 
 #[derive(Debug)]
-pub struct RequestBuilder {
+pub(super) struct RequestBuilder {
     pub(super) client: Client,
     pub(super) inner: reqwest::RequestBuilder,
 }
 
 impl RequestBuilder {
-    pub fn bearer_auth(self, token: &dyn fmt::Display) -> Self {
-        Self {
-            client: self.client,
-            inner: self.inner.bearer_auth(token),
-        }
-    }
-
-    pub fn basic_auth(self, username: &dyn fmt::Display, password: &dyn fmt::Display) -> Self {
-        Self {
-            client: self.client,
-            inner: self.inner.basic_auth(username, Some(password)),
-        }
-    }
-
     pub fn header(self, key: impl AsRef<str>, value: &str) -> Self {
         Self {
             client: self.client,
@@ -72,7 +47,7 @@ impl RequestBuilder {
     }
 
     /// Set a header whose value is a secret, such as a token, best made
-    /// with [`sensitive_header_value`].
+    /// with [`sensitive_header`].
     ///
     /// Unlike with [`RequestBuilder::header`], the value is marked
     /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
@@ -86,14 +61,14 @@ impl RequestBuilder {
         }
     }
 
-    pub fn body(self, body: impl Into<Body>) -> Self {
+    pub fn body(self, body: Bytes) -> Self {
         Self {
             client: self.client,
-            inner: self.inner.body(body.into()),
+            inner: self.inner.body(body),
         }
     }
 
-    pub fn send(self, error_for_status: bool) -> impl Future<Output = Result<Response>> {
+    pub fn send(self) -> impl Future<Output = Result<Response>> {
         let Self { client, inner } = self;
         // Built here, so that the future holds the request and nothing of
         // the builder it was built from.
@@ -103,7 +78,7 @@ impl RequestBuilder {
             match request {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
-                Ok(ref request) => client.0.send_request(request, true, error_for_status).await,
+                Ok(ref request) => client.0.send_request(request, true, true).await,
                 Err(err) => Err(Exn::from(err.without_url())),
             }
         }
@@ -111,7 +86,7 @@ impl RequestBuilder {
 }
 
 #[derive(Debug)]
-pub struct Response {
+pub(super) struct Response {
     inner: reqwest::Response,
     method: Method,
     /// The url asked for, if the request was sent to a mirror instead: the
@@ -126,15 +101,6 @@ impl Response {
             method,
             asked_url: asked_url.map(Box::new),
         }
-    }
-
-    pub fn bytes(self) -> impl Future<Output = Result<Bytes>> {
-        let url = Box::new(self.url().clone());
-        let method = self.method;
-
-        self.inner
-            .bytes()
-            .map_err(move |err| err.raise_http(&method, &url))
     }
 
     /// The next chunk of the body, or `None` once it has all been read.
@@ -182,57 +148,5 @@ impl Response {
 
     pub fn headers(&self) -> &header::HeaderMap {
         self.inner.headers()
-    }
-
-    #[cfg(feature = "json")]
-    pub fn json<T>(self) -> impl Future<Output = Result<T>>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        use futures_util::{FutureExt, future};
-
-        /// Not generic, so that reading the body is compiled once for
-        /// every `T`.
-        fn bytes_of_success(response: Response) -> impl Future<Output = Result<Bytes>> {
-            future::ready(response.error_for_status()).and_then(Response::bytes)
-        }
-
-        bytes_of_success(self).map(|bytes| {
-            serde_json::from_slice(&bytes?)
-                .or_raise_simple_msg("Failed to parse http response body as Json")
-        })
-    }
-}
-
-/// The response to a plain `GET` of a URL, with the [`Client`] that sent it,
-/// so that the request can be repeated.
-///
-/// Converts into a [`Download`](crate::download::Download) of its body,
-/// continued with `Range` requests to the URL if it breaks partway, like
-/// [`Download::new`](crate::download::Download::new).
-#[derive(Debug)]
-pub struct GetResponse {
-    pub(crate) client: Client,
-    pub(crate) url: Url,
-    pub(crate) response: Response,
-}
-
-impl GetResponse {
-    pub fn into_response(self) -> Response {
-        self.response
-    }
-}
-
-impl Deref for GetResponse {
-    type Target = Response;
-
-    fn deref(&self) -> &Response {
-        &self.response
-    }
-}
-
-impl DerefMut for GetResponse {
-    fn deref_mut(&mut self) -> &mut Response {
-        &mut self.response
     }
 }

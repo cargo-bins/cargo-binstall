@@ -24,7 +24,7 @@ use super::{
     extracted_files::{ExtractedFiles, ExtractedFilesEntry},
 };
 
-/// The file system [`Download::and_extract`](super::Download::and_extract)
+/// The file system [`Download::extract_to`](super::Download::extract_to)
 /// extracts to, such as [`ExtractDir`].
 ///
 /// Entries, and what symlinks lead to, are named by an [`EntryName`], which

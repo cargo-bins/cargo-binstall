@@ -1,25 +1,20 @@
 //! [`Client`] as the [`Remote`] and [`PostRemote`] of the other crates.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::SystemTime};
 
 use binstalk_types::{
-    PackageFiles,
-    cargo_toml_binstall::PkgFmt,
-    downloader::{
-        self, ArchiveVisitor, BoxFuture, Bytes, DataVerifier, ErrorKind, Git, Headers, PostRemote,
-        Remote,
-    },
+    downloader::{self, BoxFuture, Bytes, ErrorKind, Git, Headers, PostRemote, Remote},
     errors::{Error, FrameExt, Result},
-    fs::TempDir,
 };
 use futures_util::TryFutureExt;
+use httpdate::parse_http_date;
 use zeroize::Zeroizing;
 
 use super::{
-    Client, GetResponse, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, Response,
-    StatusCode, Url, rate_limit_retry_after, request_builder::sensitive_header,
+    Client, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, Response, StatusCode, Url,
+    header, rate_limit_retry_after, request_builder::sensitive_header, resumable::resumable_stream,
 };
-use crate::download::{Download, ExtractDir};
+use crate::download::Download;
 
 fn with_headers(mut request: RequestBuilder, headers: Headers<'_>) -> Result<RequestBuilder> {
     for (name, value) in headers {
@@ -29,87 +24,35 @@ fn with_headers(mut request: RequestBuilder, headers: Headers<'_>) -> Result<Req
     Ok(request)
 }
 
-/// The [`downloader::Download`] of a [`Client`].
-struct ClientDownload {
-    client: Client,
-    /// The url if it is the response to a plain `GET`: only that is continued if its
-    /// body breaks partway.
-    resume_url: Option<Url>,
-    response: Response,
-}
-
-impl ClientDownload {
-    fn into_download(self) -> Download<'static> {
-        let Self {
-            client,
-            resume_url,
-            response,
-        } = self;
-        match resume_url {
-            Some(url) => Download::from(GetResponse {
-                client,
-                url,
-                response,
-            }),
-            None => Download::from_response(response),
-        }
-    }
-}
-
-impl downloader::Download for ClientDownload {
-    fn retry_after(&self) -> Option<Duration> {
-        rate_limit_retry_after(self.response.headers())
-    }
-
-    fn bytes(self: Box<Self>, max_len: Option<u64>) -> BoxFuture<'static, Result<Bytes>> {
-        match max_len {
-            Some(max_len) => Box::pin(self.into_download().into_bytes_up_to(max_len)),
-            None => Box::pin(self.into_download().into_bytes()),
-        }
-    }
-
-    fn visit<'a>(
-        self: Box<Self>,
-        fmt: PkgFmt,
-        visitor: &'a mut dyn ArchiveVisitor,
-        data_verifier: Option<&'a mut dyn DataVerifier>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(
-            self.into_download()
-                .verified_by(data_verifier)
-                .and_visit(fmt, visitor),
-        )
-    }
-
-    fn extract<'a>(
-        self: Box<Self>,
-        fmt: PkgFmt,
-        dir: Arc<dyn TempDir>,
-        data_verifier: Option<&'a mut dyn DataVerifier>,
-    ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>> {
-        let dir = ExtractDir::new(dir, self.client.unpack_limit());
-        Box::pin(
-            self.into_download()
-                .verified_by(data_verifier)
-                .and_extract(fmt, dir)
-                .map_ok(|dir| Arc::new(dir.into_extracted_files()) as _),
-        )
-    }
+/// When the content of `response` was last modified, if it says.
+fn last_modified(response: &Response) -> Option<SystemTime> {
+    let value = response.headers().get(header::LAST_MODIFIED)?;
+    parse_http_date(value.to_str().ok()?).ok()
 }
 
 impl Client {
-    /// * `resume_url` - See [`ClientDownload::resume_url`].
+    /// * `resume_url` - The url if `request` is a plain `GET`: only that is continued if its
+    ///   body breaks partway.
     fn send_for_download(
         &self,
         request: Result<RequestBuilder>,
         resume_url: Option<Url>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
         Box::pin(async move {
-            Ok(Box::new(ClientDownload {
-                client: self.clone(),
-                resume_url,
-                response: request?.send(true).await?,
-            }) as _)
+            let response = request?.send().await?;
+            let last_modified = last_modified(&response);
+            let retry_after = rate_limit_retry_after(response.headers());
+            let unpack_limit = self.unpack_limit();
+            let download = match resume_url {
+                Some(url) => {
+                    Download::new(resumable_stream(self.clone(), url, response), unpack_limit)
+                }
+                None => Download::new(response.bytes_stream(), unpack_limit),
+            };
+            let download = download
+                .with_last_modified(last_modified)
+                .with_retry_after(retry_after);
+            Ok(Box::new(download) as _)
         })
     }
 }
@@ -168,7 +111,7 @@ impl Remote for Client {
         get_after_not_found: bool,
     ) -> BoxFuture<'_, Result<Url>> {
         Box::pin(
-            self.head_or_fallback_to_get(url, true, get_after_not_found)
+            self.head_or_fallback_to_get(url, get_after_not_found)
                 .map_ok(|response| response.url().clone()),
         )
     }
@@ -194,12 +137,14 @@ impl PostRemote for Client {
 
 #[cfg(test)]
 mod tests {
+    use binstalk_types::{cargo_toml_binstall::PkgFmt, downloader::DataVerifier};
+
     use super::*;
 
     use std::{
         num::{NonZeroU16, NonZeroU64},
         path::Path,
-        time::SystemTime,
+        time::Duration,
     };
 
     use crate::{

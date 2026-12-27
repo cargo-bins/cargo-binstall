@@ -467,7 +467,7 @@ check: print-env
     {{cargo-bin}} check -p cargo-binstall --no-default-features --features rustls {{cargo-check-args}} --profile check-only
     {{cargo-env}}cargo-hack hack check -p binstalk-downloader \
         --feature-powerset \
-        --include-features default,json \
+        --include-features default \
         --profile check-only \
         {{cargo-check-args}}
 
