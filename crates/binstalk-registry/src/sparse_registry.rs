@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use binstalk_types::{
-    downloader::{Downloader, ErrorKind, Remote, parse_url},
+    downloader::{ErrorKind, Remote, parse_url},
     errors::{Result, bail},
     redact_url,
 };
@@ -14,8 +14,9 @@ use tracing::instrument;
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, apply_auth, auth_required,
-    crate_prefix_components, not_found, publish_age::publish_cutoff, render_dl_template,
+    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, auth_required,
+    crate_prefix_components, from_json, get, not_found, publish_age::publish_cutoff,
+    render_dl_template,
 };
 
 #[derive(Debug)]
@@ -48,18 +49,18 @@ impl SparseRegistry {
                     let mut url = self.url.clone();
                     url.path_segments_mut().unwrap().push("config.json");
 
-                    let response = match client.get(url.clone()).send().await {
+                    let download = match get(client, url.clone(), None).await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
                             let Some(auth) = auth else {
                                 bail!(auth_required(&url));
                             };
 
-                            apply_auth(client.get(url), Some(auth)).send().await
+                            get(client, url, Some(auth)).await
                         }
-                        response => response,
+                        res => res,
                     };
 
-                    response?.json().await
+                    from_json(&download?.bytes(None).await?)
                 })
             })
             .await
@@ -86,16 +87,15 @@ impl SparseRegistry {
             path.push(&crate_name.to_lowercase());
         }
 
-        let request = apply_auth(client.get(url.clone()), auth);
-        let response = match request.send().await {
-            Ok(response) => response,
+        let download = match get(client, url.clone(), auth).await {
+            Ok(download) => download,
             Err(err) => bail!(match client.error_kind(&err) {
                 Some(ErrorKind::NotFound) => not_found(crate_name),
                 Some(ErrorKind::Unauthorized) => auth_required(&url),
                 _ => return Err(err),
             }),
         };
-        let body = response.bytes().await?;
+        let body = download.bytes(None).await?;
         MatchedVersion::find(
             &mut JsonDeserializer::from_slice(&body).into_iter(),
             crate_name,
@@ -113,7 +113,7 @@ impl SparseRegistry {
     )]
     pub async fn find_crate_matched(
         &self,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,

@@ -6,7 +6,7 @@ use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 use binstalk_types::{
     cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
-    downloader::Downloader,
+    downloader::Remote,
     errors::{Message, Result},
     fs::{Fs, WriteDir},
     message, redact_url,
@@ -157,7 +157,7 @@ impl Registry {
     pub fn fetch_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<(Manifest<Meta>, Option<CompactString>)>> {
@@ -167,7 +167,7 @@ impl Registry {
     pub(crate) async fn fetch_crate_matched_with_auth(
         &self,
         fs: Arc<dyn Fs>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,
@@ -193,7 +193,7 @@ impl Registry {
     pub fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         crate_name: &str,
         version_req: &VersionReq,
     ) -> impl Future<Output = Result<MatchedCrate>> {
@@ -204,7 +204,7 @@ impl Registry {
     pub(crate) async fn find_crate_matched_with_auth(
         &self,
         fs: Arc<dyn Fs>,
-        client: Arc<dyn Downloader>,
+        client: Arc<dyn Remote>,
         auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,
@@ -327,7 +327,7 @@ mod test {
         assert!(!err.contains("fake-secret"), "{err}");
     }
 
-    fn create_client() -> Arc<dyn Downloader> {
+    fn create_client() -> Arc<dyn Remote> {
         let client = Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
