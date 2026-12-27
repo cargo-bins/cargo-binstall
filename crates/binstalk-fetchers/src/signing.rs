@@ -90,13 +90,11 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the GitHub attestations of the package at `url`, if it
-    /// is a GitHub release asset of a repository private or not, which looks
-    /// them up with `gh_api_client`. Unless `required`, they are only checked
-    /// if it has any.
+    /// is a GitHub release asset, which looks them up with `gh_api_client`.
+    /// Unless `required`, they are only checked if it has any.
     #[cfg(feature = "github-attestations")]
     pub fn github_attestations(
         url: &url::Url,
-        is_repo_private: bool,
         gh_api_client: &GhApiClient,
         context: &FetchContext,
         required: bool,
@@ -105,7 +103,6 @@ impl SignatureVerifier {
         Some(Self::GithubAttestations(Box::new(
             GithubAttestationsVerifier::new(
                 artifact.release,
-                is_repo_private,
                 gh_api_client,
                 context.trusted_roots().clone(),
                 required,
@@ -118,7 +115,6 @@ impl SignatureVerifier {
     #[cfg(not(feature = "github-attestations"))]
     pub fn github_attestations(
         _url: &url::Url,
-        _is_repo_private: bool,
         _gh_api_client: &GhApiClient,
         _context: &FetchContext,
         _required: bool,
