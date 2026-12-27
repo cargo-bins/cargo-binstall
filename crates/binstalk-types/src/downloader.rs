@@ -21,26 +21,25 @@ use crate::{
     redact_url,
 };
 
-mod request;
-pub use request::RequestBuilder;
-
-mod response;
-pub use response::Response;
-
 /// The longest rate limit a [`Remote`] waits for before it sends a request again. A longer
 /// one is an error right away.
 pub const MAX_RETRY_DURATION: Duration = Duration::from_secs(120);
 
-/// Sends requests.
+/// The headers of a request, as names and values. A value may be a secret, such as a token,
+/// and is left out of any logs.
+pub type Headers<'a> = &'a [(&'a str, &'a str)];
+
+/// Sends requests, following redirects. Any answer but a success is an error, see
+/// [`Remote::error_kind`].
 ///
 /// How it connects, such as the certificates it trusts, which mirrors it asks instead and
 /// how often it retries, is up to the implementation.
 pub trait Remote: fmt::Debug + Send + Sync {
-    /// A `GET` of `url`, to be [sent](RequestBuilder::send).
-    fn get(&self, url: Url) -> Box<dyn RequestBuilder>;
+    /// Get `url`, whose content is left to be read.
+    fn get(&self, url: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>>;
 
-    /// A `POST` of `body` to `url`, to be [sent](RequestBuilder::send).
-    fn post(&self, url: Url, body: Bytes) -> Box<dyn RequestBuilder>;
+    /// Post `body` to `url`, and return the content of the answer.
+    fn post(&self, url: Url, headers: Headers<'_>, body: Bytes) -> BoxFuture<'_, Result<Bytes>>;
 
     /// Why a request failed with `err`, if it is one of these reasons.
     fn error_kind(&self, err: &Error) -> Option<ErrorKind>;
@@ -65,12 +64,12 @@ pub trait Remote: fmt::Debug + Send + Sync {
 
     /// Get `url`, or `None` if the server answered that it can't be had.
     ///
-    /// The body is left unread: download it instead of asking again, or drop it if only
-    /// whether `url` exists matters.
-    fn get_if_exists(&self, url: Url) -> BoxFuture<'_, Result<Option<Box<dyn Response>>>> {
+    /// Read the content instead of asking again, or drop it if only whether `url` exists
+    /// matters.
+    fn get_if_exists(&self, url: Url) -> BoxFuture<'_, Result<Option<Box<dyn Download>>>> {
         Box::pin(async move {
-            match self.get(url).send().await {
-                Ok(response) => Ok(Some(response)),
+            match self.get(url, &[]).await {
+                Ok(download) => Ok(Some(download)),
                 Err(err) if self.error_kind(&err).is_some_and(ErrorKind::is_answer) => Ok(None),
                 Err(err) => Err(err),
             }
@@ -116,29 +115,37 @@ impl ErrorKind {
     }
 }
 
-/// Extracts what a [`Remote`] answered with.
-pub trait Downloader: Remote {
-    /// Hand each entry of `response`, a `fmt` archive, to `visitor`. A single file
+/// The content of a url, read as it arrives.
+pub trait Download: Send + Sync {
+    /// All of it, or an error if it is longer than `max_len`.
+    fn bytes(self: Box<Self>, max_len: Option<u64>) -> BoxFuture<'static, Result<Bytes>>;
+
+    /// Hand each entry of it, a `fmt` archive, to `visitor`. A single file
     /// ([`PkgFmt::is_single_file`]) is an error.
     ///
     /// * `data_verifier` - Sees all the data, whatever the visitor leaves unread.
     fn visit<'a>(
-        &'a self,
-        response: Box<dyn Response>,
+        self: Box<Self>,
         fmt: PkgFmt,
         visitor: &'a mut dyn ArchiveVisitor,
         data_verifier: Option<&'a mut dyn DataVerifier>,
     ) -> BoxFuture<'a, Result<()>>;
 
-    /// Extract `response` to files in `dir`. A single file is extracted as
+    /// Extract it to files in `dir`. A single file is extracted as
     /// [`PkgFmt::SINGLE_FILE_NAME`].
     fn extract<'a>(
-        &'a self,
-        response: Box<dyn Response>,
+        self: Box<Self>,
         fmt: PkgFmt,
         dir: Arc<dyn TempDir>,
         data_verifier: Option<&'a mut dyn DataVerifier>,
     ) -> BoxFuture<'a, Result<Arc<dyn PackageFiles>>>;
+}
+
+/// Without its url and headers, which may have secrets.
+impl fmt::Debug for dyn Download {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Download").finish_non_exhaustive()
+    }
 }
 
 /// Parse `url`, with `url` in the error message on failure, without any credentials, query
@@ -148,12 +155,13 @@ pub fn parse_url(url: &str) -> Result<Url> {
     Url::parse(url).or_raise_msg(format_args!("Failed to parse url `{}`", redact_url(url)))
 }
 
-/// Sees all the data of a [`Response`] as it arrives, e.g. to hash it.
+/// Sees all the data of a [`Download`] as it arrives, e.g. to hash it.
 ///
 /// It only takes the data in: its owner checks the result once the download is done, and
 /// reports why the data is invalid, if it is.
 pub trait DataVerifier: Send {
-    /// [`Response::last_modified`], if there is one. Called before [`DataVerifier::update`].
+    /// When the data was last modified, e.g. uploaded, if the server says. Called before
+    /// [`DataVerifier::update`].
     fn last_modified(&mut self, _time: SystemTime) {}
 
     /// Digest input data.
