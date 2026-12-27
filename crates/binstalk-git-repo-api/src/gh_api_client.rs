@@ -163,8 +163,8 @@ impl GhApiClient {
         self.0.only_use_restful_api.store(true, Relaxed);
     }
 
-    pub fn remote_client(&self) -> &Arc<dyn PostRemote> {
-        self.0.client.inner()
+    pub fn remote_client(&self) -> Arc<dyn Remote> {
+        self.0.client.inner().clone()
     }
 }
 
@@ -1030,7 +1030,7 @@ mod test {
                                 artifact.artifact_name,
                             ))
                             .unwrap();
-                            let client = client.remote_client().clone();
+                            let client = client.remote_client();
                             tokio::spawn(
                                 async move { client.get(url, &[]).await?.bytes(None).await },
                             )

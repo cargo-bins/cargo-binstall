@@ -3,7 +3,7 @@ use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
-    downloader::PostRemote,
+    downloader::Remote,
     fs::Fs,
     redact_url,
 };
@@ -404,7 +404,7 @@ impl PackageInfo {
         name: CompactString,
         curr_version: Option<Version>,
         version_req: &VersionReq,
-        client: Arc<dyn PostRemote>,
+        client: Arc<dyn Remote>,
     ) -> Result<Option<Self>> {
         use CargoTomlFetchOverride::*;
 
