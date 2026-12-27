@@ -62,8 +62,8 @@ where
 
     async move {
         let headers = [
-            ("accept", GITHUB_JSON),
-            ("x-github-api-version", "2022-11-28"),
+            ("Accept", GITHUB_JSON),
+            ("X-GitHub-Api-Version", "2022-11-28"),
         ];
         let download = client
             .get(url, &headers)
@@ -113,7 +113,7 @@ where
 
         // GraphQL needs a token, which may have been rejected since the caller checked.
         client.require_token()?;
-        let headers = [("accept", GITHUB_JSON)];
+        let headers = [("Accept", GITHUB_JSON)];
         let download = client
             .post(url, &headers, query.into())
             .await

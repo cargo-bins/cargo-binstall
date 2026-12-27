@@ -1,5 +1,6 @@
 use std::{
     future::ready,
+    io::Write,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -7,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::prelude::{BASE64_STANDARD, Engine as _};
+use base64::{encoded_len, prelude::BASE64_STANDARD, write::EncoderStringWriter};
 use binstalk_types::{
     Redacted,
     downloader::{BoxFuture, Bytes, Download, ErrorKind, Git, Headers, PostRemote, Remote, Url},
@@ -57,9 +58,16 @@ fn bearer_auth(token: &str) -> Zeroizing<String> {
 /// The value of the `authorization` header that GitHub's git server takes `token` in: as
 /// the password of HTTP Basic authentication.
 fn git_auth(token: &str) -> Zeroizing<String> {
-    let credentials = Zeroizing::new(["x-access-token:", token].concat());
-    let encoded = Zeroizing::new(BASE64_STANDARD.encode(&*credentials));
-    Zeroizing::new(["Basic ", &encoded].concat())
+    const BASIC: &str = "Basic ";
+    const USER: &str = "x-access-token:";
+    let len = encoded_len(USER.len() + token.len(), true).expect("not too long");
+    // Large enough not to grow, which would leave a copy behind.
+    let mut header = Zeroizing::new(String::with_capacity(BASIC.len() + len));
+    header.push_str(BASIC);
+    let mut encoder = EncoderStringWriter::from_consumer(&mut *header, &BASE64_STANDARD);
+    write!(encoder, "{USER}{token}").expect("a String takes any text");
+    encoder.into_inner();
+    header
 }
 
 impl GhRemote {
@@ -138,7 +146,7 @@ impl GhRemote {
             .map(if is_git { git_auth } else { bearer_auth });
         let mut headers = headers.to_vec();
         if let Some(authorization) = &authorization {
-            headers.push(("authorization", authorization));
+            headers.push(("Authorization", authorization));
         }
         let has_token = authorization.is_some();
         let answer = send(url, &headers);
