@@ -10,6 +10,7 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
+base64 = "0.23.1"
 binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
 compact_str = "0.10.0"
 futures-util = "0.3.30"

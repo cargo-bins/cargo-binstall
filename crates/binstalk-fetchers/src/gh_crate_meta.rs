@@ -687,7 +687,7 @@ impl GhCrateMetaFound {
     async fn download_and_extract(
         &self,
         response: Option<Box<GetResponse>>,
-    ) -> Result<ExtractedFiles> {
+    ) -> Result<Arc<dyn PackageFiles>> {
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
             // Only GitHub release assets can have any.
@@ -798,34 +798,33 @@ impl GhCrateMetaFound {
             "Downloading package",
         );
         let mut data_verifier = verifier.data_verifier();
-        let files = match resolved.gh_release_artifact_url.as_ref() {
-            Some(artifact_url) if resolved.is_repo_private => Download::from_remote(
+        let dir = fetcher
+            .data
+            .context
+            .extract_dir(&**fetcher, &fetcher.data.name, &fetcher.target_data.target)
+            .await?;
+        let files: Arc<dyn PackageFiles> = match &resolved.gh_release_artifact_url {
+            Some(artifact_url) if resolved.is_repo_private => {
                 fetcher
                     .gh_api_client
                     .download_artifact(artifact_url.clone())
-                    .await?,
-                Some(&mut data_verifier),
-            ),
-            _ => response
-                .map(|response| Download::from(*response))
-                .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
-                .with_data_verifier(&mut data_verifier),
-        }
-        .and_extract(
-            resolved.pkg_fmt,
-            fetcher
-                .data
-                .context
-                .extract_dir(
-                    &**fetcher,
-                    &fetcher.data.name,
-                    &fetcher.target_data.target,
-                    fetcher.client.unpack_limit(),
-                )
-                .await?,
-        )
-        .await?
-        .into_extracted_files();
+                    .await?
+                    .extract(resolved.pkg_fmt, dir, Some(&mut data_verifier))
+                    .await?
+            }
+            _ => {
+                let dir = response
+                    .map(|response| Download::from(*response))
+                    .unwrap_or_else(|| Download::new(fetcher.client.clone(), resolved.url.clone()))
+                    .with_data_verifier(&mut data_verifier)
+                    .and_extract(
+                        resolved.pkg_fmt,
+                        ExtractDir::new(dir, fetcher.client.unpack_limit()),
+                    )
+                    .await?;
+                Arc::new(dir.into_extracted_files())
+            }
+        };
         trace!("validating signature (if any)");
         let verified = data_verifier.finish().await?;
 
@@ -858,13 +857,13 @@ impl GhCrateMetaFound {
 impl GhCrateMetaFound {
     /// Fetch and extract it, unless it was for another crate, with `response`
     /// if any.
-    async fn extract(&self, response: Option<Box<GetResponse>>) -> Result<Arc<ExtractedFiles>> {
+    async fn extract(&self, response: Option<Box<GetResponse>>) -> Result<Arc<dyn PackageFiles>> {
         let id = self.package_id()?;
         self.fetcher
             .data
             .context
             .package(&id)
-            .get_or_try_init(|| self.download_and_extract(response).map_ok(Arc::new))
+            .get_or_try_init(|| self.download_and_extract(response))
             .await
             .cloned()
     }

@@ -11,6 +11,7 @@ use std::{
     io::{self, Write},
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use binstalk_types::{
     downloader::Remote,
     errors::{OptionExt, Result},
@@ -24,8 +25,9 @@ use gix_packetline::{
 };
 use tracing::debug;
 use url::Url;
+use zeroize::Zeroizing;
 
-use crate::{gh_api_client::send, percent_decode};
+use crate::{gh_api_client::classify, percent_decode};
 
 /// A release tag of a git repository.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -176,6 +178,13 @@ fn parse_ls_refs(mut response: &[u8]) -> Option<HashSet<CompactString>> {
     }
 }
 
+/// The value of the `authorization` header with `user` and `password`.
+fn basic_auth(user: &str, password: &str) -> Zeroizing<String> {
+    let credentials = Zeroizing::new([user, ":", password].concat());
+    let encoded = Zeroizing::new(BASE64_STANDARD.encode(&*credentials));
+    Zeroizing::new(["Basic ", &encoded].concat())
+}
+
 /// Which of `tags` exist in the git repository `repo`, with one request,
 /// authenticated with `credentials` (username, password) if any.
 ///
@@ -193,14 +202,18 @@ pub async fn list_tags(
     debug!("Listing tags at: '{}'", redact_url(url.as_str()));
 
     let body = ls_refs_request(tags.iter().map(|tag| tag.as_str()))?;
-    let mut request = client
-        .post(url, body.into())
-        .header("git-protocol", "version=2")
-        .header("content-type", "application/x-git-upload-pack-request");
-    if let Some((user, password)) = credentials {
-        request = request.basic_auth(user, password);
+    let authorization = credentials.map(|(user, password)| basic_auth(user, password));
+    let mut headers = vec![
+        ("git-protocol", "version=2"),
+        ("content-type", "application/x-git-upload-pack-request"),
+    ];
+    if let Some(authorization) = &authorization {
+        headers.push(("authorization", authorization));
     }
-    let response = send(client, request).await?.bytes().await?;
+    let response = client
+        .post(url, &headers, body.into())
+        .await
+        .map_err(|err| classify(client, err))?;
 
     let existing = parse_ls_refs(&response).ok_or_raise_simple_msg("not an ls-refs response")?;
 
@@ -270,6 +283,11 @@ mod test {
             tag("https://bitbucket.org/owner/repo/downloads/repo.tgz"),
             None
         );
+    }
+
+    #[test]
+    fn test_basic_auth() {
+        assert_eq!(*basic_auth("user", "pass"), "Basic dXNlcjpwYXNz");
     }
 
     #[test]

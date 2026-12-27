@@ -3,7 +3,7 @@
 use std::{fmt, future::Future, sync::Once};
 
 pub(super) use binstalk_downloader::{
-    download::{Download, ExtractDir, ExtractedFiles},
+    download::{Download, ExtractDir},
     remote::{Client, GetResponse, Url, parse_url},
 };
 pub(super) use binstalk_git_repo_api::gh_api_client::GhApiClient;
@@ -11,7 +11,7 @@ use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRelease, ReleaseArtifacts,
 };
 pub(super) use binstalk_types::{
-    AutoAbortJoinHandle,
+    AutoAbortJoinHandle, PackageFiles,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail},
     message, redact_url,

@@ -10,7 +10,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{MAX_RETRY_DURATION, Remote, Response},
+    downloader::{Download, MAX_RETRY_DURATION, Remote},
     errors::{Exn, OptionExt, Result, ResultExt, bail},
 };
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -29,7 +29,8 @@ mod release_artifacts;
 mod repo_info;
 mod web;
 
-pub(crate) use common::send;
+use common::bearer;
+pub(crate) use common::classify;
 pub use error::{GhApiError, GhApiErrorExt, GhGraphQLErrors};
 pub use release_artifacts::Artifacts as ReleaseArtifacts;
 pub use repo_info::RepoInfo;
@@ -455,29 +456,28 @@ impl GhApiClient {
         }
     }
 
-    /// The response with the artifact.
+    /// The artifact, left to be read.
     pub async fn download_artifact(
         &self,
         artifact_url: GhReleaseArtifactUrl,
-    ) -> Result<Box<dyn Response>> {
+    ) -> Result<Box<dyn Download>> {
         self.check_retry_after()?;
 
         let auth_token = self.require_auth_token()?;
 
-        let request = self
-            .0
-            .client
-            .get(artifact_url.0)
-            .header("accept", "application/octet-stream")
-            .bearer_auth(auth_token);
-
-        match send(&*self.0.client, request).await {
-            Err(err) if err.is_unauthorized() => {
+        let authorization = bearer(auth_token);
+        let headers = [
+            ("accept", "application/octet-stream"),
+            ("authorization", &authorization),
+        ];
+        let client = &*self.0.client;
+        client.get(artifact_url.0, &headers).await.map_err(|err| {
+            let err = classify(client, err);
+            if err.is_unauthorized() {
                 self.0.is_auth_token_valid.store(false, Relaxed);
-                Err(err)
             }
-            res => res,
-        }
+            err
+        })
     }
 }
 
@@ -1130,7 +1130,9 @@ mod test {
                             ))
                             .unwrap();
                             let client = client.remote_client().clone();
-                            tokio::spawn(async move { client.get(url).send().await?.bytes().await })
+                            tokio::spawn(
+                                async move { client.get(url, &[]).await?.bytes(None).await },
+                            )
                         });
                         let artifact_url = has_release_artifact(&client, &artifact)
                             .await
@@ -1151,7 +1153,7 @@ mod test {
                                     res => break res.unwrap(),
                                 }
                             }
-                            .bytes()
+                            .bytes(None)
                             .await
                             .unwrap();
 
