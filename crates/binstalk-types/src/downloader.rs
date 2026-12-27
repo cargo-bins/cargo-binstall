@@ -74,7 +74,7 @@ pub trait Remote: fmt::Debug + Send + Sync {
     }
 }
 
-/// A [`Remote`] that can also post, which few need: most only get what is there.
+/// A [`Remote`] that can also post.
 pub trait PostRemote: Remote {
     /// Post `body` to `url`. The content is that of the answer.
     fn post(
