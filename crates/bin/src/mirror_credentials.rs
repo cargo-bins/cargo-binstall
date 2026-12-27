@@ -16,7 +16,7 @@ use std::{cell::LazyCell, env, path::Path};
 
 use binstalk::{
     errors::FrameExt,
-    helpers::remote::{Mirror, Url, header::HeaderValue},
+    helpers::remote::{Mirror, Url, header::HeaderValue, sensitive_header_value},
     registry::Registry,
 };
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
@@ -136,7 +136,7 @@ fn registry_authorization(
         let registry: Registry = index.parse().ok()?;
         let auth = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
-        Some(auth.into_header())
+        sensitive_header_value(auth.into_token()).ok()
     })
 }
 

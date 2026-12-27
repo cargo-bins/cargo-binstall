@@ -7,9 +7,8 @@ use std::{
     time::Duration,
 };
 
-use binstalk_downloader::remote::Client;
 use binstalk_types::{
-    downloader::{FETCHED_HEAD, Git, GitRepository, Remote as _, parse_url},
+    downloader::{self, FETCHED_HEAD, Git, GitRepository, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
@@ -492,7 +491,7 @@ impl GitRegistry {
     pub async fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
-        client: Client,
+        client: Arc<dyn downloader::Remote>,
         auth: Option<&RegistryAuth>,
         name: &str,
         version_req: &VersionReq,
@@ -567,13 +566,20 @@ mod tests {
     use std::{
         fs,
         num::{NonZeroU16, NonZeroU64},
+        sync::atomic::{AtomicBool, Ordering},
     };
 
     use binstalk_downloader::{
-        remote::{ClientBuilder, HttpErrorExt, StatusCode},
+        remote::{Client, ClientBuilder, HttpErrorExt, StatusCode},
         test_server::{TestServer, empty_response},
     };
+    use binstalk_types::{
+        downloader::{BoxFuture, Download, ErrorKind, GitReference, Headers, Remote as _},
+        errors::Error,
+        message,
+    };
     use tempfile::TempDir;
+    use tokio::sync::Notify;
 
     use binstalk::fs::NativeFs;
 
@@ -608,7 +614,7 @@ mod tests {
         let err = GitRegistry::new(url.parse().unwrap())
             .find_crate_matched(
                 Arc::new(NativeFs::default()),
-                client(configure),
+                Arc::new(client(configure)),
                 None,
                 "foo",
                 &VersionReq::STAR,
@@ -618,6 +624,83 @@ mod tests {
             .unwrap_err();
         // The error of the client comes back through gix as it was.
         assert_eq!(err.http_status(), Some(StatusCode::NOT_FOUND), "{err:?}");
+    }
+
+    /// Its fetch goes on for as long as `running` is locked.
+    #[derive(Clone, Debug, Default)]
+    struct SlowRemote {
+        started: Arc<Notify>,
+        running: Arc<tokio::sync::Mutex<()>>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl downloader::Remote for SlowRemote {
+        fn get(&self, _: Url, _: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            unimplemented!()
+        }
+
+        fn error_kind(&self, _: &Error) -> Option<ErrorKind> {
+            unimplemented!()
+        }
+
+        fn is_mirrored(&self, _: &Url) -> bool {
+            unimplemented!()
+        }
+
+        fn get_redirected_final_url(&self, _: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
+            unimplemented!()
+        }
+
+        fn git(&self) -> Option<Arc<dyn Git>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    impl Git for SlowRemote {
+        fn shallow_clone(&self, _: &Url, _: &GitReference, _: &Path) -> Result<CompactString> {
+            unimplemented!()
+        }
+
+        fn fetch_head(&self, _: &Url, _: &Path, _: bool) -> Result<(Box<dyn GitRepository>, bool)> {
+            self.started.notify_one();
+            drop(self.running.blocking_lock());
+            bail!(message!("Fetched nothing"))
+        }
+
+        fn open(&self, _: &Path) -> Result<Box<dyn GitRepository>> {
+            unimplemented!()
+        }
+
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_future_cancels_the_fetch() {
+        let remote = SlowRemote::default();
+        let _running = remote.running.lock().await;
+        let registry = GitRegistry::new("https://index.invalid/git".parse().unwrap());
+
+        let version_req = VersionReq::STAR;
+        let find = registry.find_crate_matched(
+            Arc::new(NativeFs::default()),
+            Arc::new(remote.clone()),
+            None,
+            "foo",
+            &version_req,
+            None,
+        );
+
+        tokio::select! {
+            res = find => panic!("{res:?}"),
+            () = async {
+                remote.started.notified().await;
+                assert!(!remote.cancelled.load(Ordering::Relaxed));
+            } => (),
+        }
+
+        assert!(remote.cancelled.load(Ordering::Relaxed));
     }
 
     #[tokio::test(flavor = "multi_thread")]
