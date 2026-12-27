@@ -11,7 +11,7 @@ use std::{
     io::{self, Write},
 };
 
-use base64::prelude::{BASE64_STANDARD, Engine as _};
+use base64::{encoded_len, prelude::BASE64_STANDARD, write::EncoderStringWriter};
 use binstalk_types::{
     downloader::PostRemote,
     errors::{OptionExt, Result},
@@ -180,9 +180,15 @@ fn parse_ls_refs(mut response: &[u8]) -> Option<HashSet<CompactString>> {
 
 /// The value of the `authorization` header with `user` and `password`.
 fn basic_auth(user: &str, password: &str) -> Zeroizing<String> {
-    let credentials = Zeroizing::new([user, ":", password].concat());
-    let encoded = Zeroizing::new(BASE64_STANDARD.encode(&*credentials));
-    Zeroizing::new(["Basic ", &encoded].concat())
+    const BASIC: &str = "Basic ";
+    let len = encoded_len(user.len() + 1 + password.len(), true).expect("not too long");
+    // Large enough not to grow, which would leave a copy behind.
+    let mut header = Zeroizing::new(String::with_capacity(BASIC.len() + len));
+    header.push_str(BASIC);
+    let mut encoder = EncoderStringWriter::from_consumer(&mut *header, &BASE64_STANDARD);
+    write!(encoder, "{user}:{password}").expect("a String takes any text");
+    encoder.into_inner();
+    header
 }
 
 /// Which of `tags` exist in the git repository `repo`, with one request,
@@ -204,11 +210,11 @@ pub async fn list_tags(
     let body = ls_refs_request(tags.iter().map(|tag| tag.as_str()))?;
     let authorization = credentials.map(|(user, password)| basic_auth(user, password));
     let mut headers = vec![
-        ("git-protocol", "version=2"),
-        ("content-type", "application/x-git-upload-pack-request"),
+        ("Git-Protocol", "version=2"),
+        ("Content-Type", "application/x-git-upload-pack-request"),
     ];
     if let Some(authorization) = &authorization {
-        headers.push(("authorization", authorization));
+        headers.push(("Authorization", authorization));
     }
     let response = client
         .post(url, &headers, body.into())

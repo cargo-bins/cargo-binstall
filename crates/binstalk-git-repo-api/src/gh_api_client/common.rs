@@ -70,11 +70,11 @@ where
 
     async move {
         let mut headers = vec![
-            ("accept", GITHUB_JSON),
-            ("x-github-api-version", "2022-11-28"),
+            ("Accept", GITHUB_JSON),
+            ("X-GitHub-Api-Version", "2022-11-28"),
         ];
         if let Some(authorization) = &authorization {
-            headers.push(("authorization", authorization));
+            headers.push(("Authorization", authorization));
         }
         let download = client
             .get(url, &headers)
@@ -124,7 +124,7 @@ where
 
         debug!("Sending graphql query to {url}: '{query}'");
 
-        let headers = [("accept", GITHUB_JSON), ("authorization", &authorization)];
+        let headers = [("Accept", GITHUB_JSON), ("Authorization", &authorization)];
         let download = client
             .post(url, &headers, query.into())
             .await
