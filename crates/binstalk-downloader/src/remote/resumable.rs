@@ -153,7 +153,7 @@ impl Resumable {
             request = request.header(IF_RANGE, validator);
         }
 
-        let response = match request.send(true).await {
+        let response = match request.send().await {
             Ok(response) => response,
             Err(err) => {
                 error!(

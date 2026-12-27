@@ -39,7 +39,7 @@ impl Client {
         resume_url: Option<Url>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
         Box::pin(async move {
-            let response = request?.send(true).await?;
+            let response = request?.send().await?;
             let last_modified = last_modified(&response);
             let retry_after = rate_limit_retry_after(response.headers());
             let unpack_limit = self.unpack_limit();

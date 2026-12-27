@@ -68,7 +68,7 @@ impl RequestBuilder {
         }
     }
 
-    pub fn send(self, error_for_status: bool) -> impl Future<Output = Result<Response>> {
+    pub fn send(self) -> impl Future<Output = Result<Response>> {
         let Self { client, inner } = self;
         // Built here, so that the future holds the request and nothing of
         // the builder it was built from.
@@ -78,7 +78,7 @@ impl RequestBuilder {
             match request {
                 // Borrowed where it is: moving it out would keep room for
                 // it in the future twice.
-                Ok(ref request) => client.0.send_request(request, true, error_for_status).await,
+                Ok(ref request) => client.0.send_request(request, true, true).await,
                 Err(err) => Err(Exn::from(err.without_url())),
             }
         }
