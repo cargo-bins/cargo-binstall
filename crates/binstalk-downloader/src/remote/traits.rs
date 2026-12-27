@@ -11,7 +11,8 @@ use httpdate::parse_http_date;
 use zeroize::Zeroizing;
 
 use super::{
-    Client, HttpError, MirrorUnauthorized, ReqwestError, Response, StatusCode, Url,
+    Client, HttpError, Method, MirrorUnauthorized, RequestBuilder, ReqwestError, Response,
+    StatusCode, Url,
     header::{self, HeaderMap, HeaderName},
     rate_limit_retry_after,
     request_builder::sensitive_header,
@@ -37,28 +38,23 @@ fn last_modified(response: &Response) -> Option<SystemTime> {
 }
 
 impl Client {
-    /// `POST` the `body` if there is one, or else `GET`.
     fn send_for_download(
         &self,
-        url: Url,
+        request: RequestBuilder,
         headers: Headers<'_>,
-        body: Option<Bytes>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        let headers = header_map(headers);
+        let request = header_map(headers).and_then(|headers| request.headers(headers).build());
         Box::pin(async move {
-            let headers = headers?;
-            let is_get = body.is_none();
-            let request = match body {
-                Some(body) => self.post(url.clone(), body),
-                None => self.get(url.clone()),
-            };
-            let response = request.headers(headers.clone()).send().await?;
+            let request = request?;
+            let response = self.0.send_request(&request, true, true).await?;
             let last_modified = last_modified(&response);
             let retry_after = rate_limit_retry_after(response.headers());
             let unpack_limit = self.unpack_limit();
             // A part, which `headers` asked for, starts elsewhere than its continuation would.
-            let download = if is_get && response.status() != StatusCode::PARTIAL_CONTENT {
-                let stream = resumable_stream(self.clone(), url, headers, response);
+            let download = if request.method() == Method::GET
+                && response.status() != StatusCode::PARTIAL_CONTENT
+            {
+                let stream = resumable_stream(self.clone(), request, response);
                 Download::new(stream, unpack_limit)
             } else {
                 Download::new(response.bytes_stream(), unpack_limit)
@@ -66,7 +62,7 @@ impl Client {
             let download = download
                 .with_last_modified(last_modified)
                 .with_retry_after(retry_after);
-            Ok(Box::new(download) as _)
+            Ok(Box::new(download) as Box<dyn downloader::Download>)
         })
     }
 }
@@ -77,7 +73,7 @@ impl Remote for Client {
         url: Url,
         headers: Headers<'_>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        self.send_for_download(url, headers, None)
+        self.send_for_download(self.get(url), headers)
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
@@ -143,7 +139,7 @@ impl PostRemote for Client {
         headers: Headers<'_>,
         body: Bytes,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        self.send_for_download(url, headers, Some(body))
+        self.send_for_download(self.post(url, body), headers)
     }
 }
 
