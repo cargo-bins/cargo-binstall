@@ -13,7 +13,7 @@ use std::{
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use binstalk_types::{
-    downloader::Remote,
+    downloader::PostRemote,
     errors::{OptionExt, Result},
     redact_url,
 };
@@ -192,7 +192,7 @@ fn basic_auth(user: &str, password: &str) -> Zeroizing<String> {
 /// credentials or a server without protocol v2: then check each release some
 /// other way.
 pub async fn list_tags(
-    client: &dyn Remote,
+    client: &dyn PostRemote,
     repo: &Url,
     tags: HashSet<CompactString>,
     credentials: Option<(&str, &str)>,

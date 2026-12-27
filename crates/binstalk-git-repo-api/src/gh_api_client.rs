@@ -10,7 +10,7 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{Download, MAX_RETRY_DURATION, Remote},
+    downloader::{Download, MAX_RETRY_DURATION, PostRemote},
     errors::{Exn, OptionExt, Result, ResultExt, bail},
 };
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -144,7 +144,7 @@ impl GhReleaseArtifact {
 
 #[derive(Debug)]
 struct Inner {
-    client: Arc<dyn Remote>,
+    client: Arc<dyn PostRemote>,
     retry_after: Mutex<Option<Instant>>,
 
     auth_token: Option<Zeroizing<Box<str>>>,
@@ -171,7 +171,7 @@ fn sanitize_auth_token(token: Zeroizing<Box<str>>) -> Option<Zeroizing<Box<str>>
 pub struct GhApiClient(Arc<Inner>);
 
 impl GhApiClient {
-    pub fn new(client: Arc<dyn Remote>, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
+    pub fn new(client: Arc<dyn PostRemote>, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
         Self(Arc::new(Inner {
             client,
             retry_after: Default::default(),
@@ -188,7 +188,7 @@ impl GhApiClient {
         self.0.only_use_restful_api.store(true, Relaxed);
     }
 
-    pub fn remote_client(&self) -> &Arc<dyn Remote> {
+    pub fn remote_client(&self) -> &Arc<dyn PostRemote> {
         &self.0.client
     }
 }
@@ -258,8 +258,8 @@ impl GhApiClient {
         data: &T,
     ) -> Result<U>
     where
-        GraphQLFn: Fn(&Arc<dyn Remote>, &T, &str) -> GraphQLFut,
-        RestfulFn: Fn(&Arc<dyn Remote>, &T, Option<&str>) -> RestfulFut,
+        GraphQLFn: Fn(&Arc<dyn PostRemote>, &T, &str) -> GraphQLFut,
+        RestfulFn: Fn(&Arc<dyn PostRemote>, &T, Option<&str>) -> RestfulFut,
         GraphQLFut: Future<Output = Result<U>> + Send + 'static,
         RestfulFut: Future<Output = Result<U>> + Send + 'static,
     {
@@ -485,7 +485,7 @@ impl GhApiClient {
 mod test {
     use super::*;
     use binstalk_types::{
-        downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
+        downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers, Remote},
         message,
     };
     use compact_str::{CompactString, ToCompactString};
@@ -697,7 +697,7 @@ mod test {
         let _ = set_global_default(subscriber);
     }
 
-    fn create_remote_client() -> Arc<dyn Remote> {
+    fn create_remote_client() -> Arc<dyn PostRemote> {
         let client = binstalk_downloader::remote::Client::new(
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
             None,
@@ -1246,15 +1246,6 @@ mod test {
             self.fail(headers)
         }
 
-        fn post(
-            &self,
-            _: Url,
-            headers: Headers<'_>,
-            _: Bytes,
-        ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
-            self.fail(headers)
-        }
-
         fn error_kind(&self, _: &Exn) -> Option<ErrorKind> {
             Some(self.kind)
         }
@@ -1269,6 +1260,17 @@ mod test {
 
         fn git(&self) -> Option<Arc<dyn Git>> {
             None
+        }
+    }
+
+    impl PostRemote for Failing {
+        fn post(
+            &self,
+            _: Url,
+            headers: Headers<'_>,
+            _: Bytes,
+        ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            self.fail(headers)
         }
     }
 
