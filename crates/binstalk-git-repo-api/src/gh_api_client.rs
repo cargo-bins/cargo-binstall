@@ -386,8 +386,12 @@ impl GhApiClient {
 #[cfg(test)]
 mod test {
     use super::*;
+    use binstalk_types::{
+        downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
+        message,
+    };
     use compact_str::{CompactString, ToCompactString};
-    use std::{env, num::NonZeroU16, time::Duration};
+    use std::{env, mem, num::NonZeroU16, time::Duration};
     use tokio::time::sleep;
     use tracing::subscriber::set_global_default;
     use tracing_subscriber::{filter::LevelFilter, fmt::fmt};
@@ -1100,5 +1104,93 @@ mod test {
         for task in tasks {
             task.await.unwrap();
         }
+    }
+
+    /// Fails every request with `kind`, and keeps the `authorization` of each.
+    #[derive(Debug)]
+    pub(super) struct Failing {
+        kind: ErrorKind,
+        authorizations: Mutex<Vec<Option<String>>>,
+    }
+
+    impl Failing {
+        pub(super) fn new(kind: ErrorKind) -> Arc<Self> {
+            Arc::new(Self {
+                kind,
+                authorizations: Default::default(),
+            })
+        }
+
+        /// The `authorization` of each request since the last call.
+        pub(super) fn authorizations(&self) -> Vec<Option<String>> {
+            mem::take(&mut self.authorizations.lock().unwrap())
+        }
+
+        fn fail<T: Send + 'static>(&self, headers: Headers<'_>) -> BoxFuture<'_, Result<T>> {
+            let authorization = headers.iter().find(|(name, _)| *name == "authorization");
+            self.authorizations
+                .lock()
+                .unwrap()
+                .push(authorization.map(|(_, value)| value.to_string()));
+            Box::pin(async { bail!(message!("failed")) })
+        }
+    }
+
+    impl Remote for Failing {
+        fn get(&self, _: Url, headers: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            self.fail(headers)
+        }
+
+        fn post(
+            &self,
+            _: Url,
+            headers: Headers<'_>,
+            _: Bytes,
+        ) -> BoxFuture<'_, Result<Box<dyn Download>>> {
+            self.fail(headers)
+        }
+
+        fn error_kind(&self, _: &Exn) -> Option<ErrorKind> {
+            Some(self.kind)
+        }
+
+        fn is_mirrored(&self, _: &Url) -> bool {
+            false
+        }
+
+        fn get_redirected_final_url(&self, _: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
+            self.fail(&[])
+        }
+
+        fn git(&self) -> Option<Arc<dyn Git>> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_the_token() {
+        const BEARER: &str = "Bearer token";
+        // base64("x-access-token:token")
+        const BASIC: &str = "Basic eC1hY2Nlc3MtdG9rZW46dG9rZW4=";
+
+        let remote = Failing::new(ErrorKind::NotFound);
+        let client = GhApiClient::new(remote.clone(), Some(Zeroizing::new("token".into())));
+        let repo = cargo_binstall_v0_20_1::RELEASE.repo;
+
+        client.get_repo_info(&repo).await.unwrap();
+        client.set_only_use_restful_api();
+        client.get_repo_info(&repo).await.unwrap();
+        let url = GhReleaseArtifactUrl(Url::parse("https://api.github.com/asset").unwrap());
+        client.download_artifact(url).await.unwrap_err();
+        let tags = HashSet::from(["v1".into()]);
+        client
+            .list_private_repo_tags(&repo, tags)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            remote.authorizations(),
+            [BEARER, BEARER, BEARER, BASIC].map(|value| Some(value.to_owned()))
+        );
     }
 }

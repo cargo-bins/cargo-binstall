@@ -169,17 +169,14 @@ impl Download {
 /// More than `max_len` bytes are an error.
 async fn collect_bytes(
     stream: impl Stream<Item = Result<Bytes>> + Unpin,
-    max_len: Option<u64>,
+    max_len: u64,
 ) -> Result<Bytes> {
-    let mut left = max_len.unwrap_or(u64::MAX);
+    let mut left = max_len;
     let mut stream = stream.map(|chunk| {
         let chunk = chunk?;
         match left.checked_sub(chunk.len() as u64) {
             Some(rest) => left = rest,
-            None => bail!(message!(
-                "longer than {} bytes",
-                max_len.unwrap_or(u64::MAX)
-            )),
+            None => bail!(message!("longer than {max_len} bytes")),
         }
         Ok(chunk)
     });
@@ -266,6 +263,7 @@ impl downloader::Download for Download {
     }
 
     fn bytes(self: Box<Self>, max_len: Option<u64>) -> BoxFuture<'static, Result<Bytes>> {
+        let max_len = max_len.unwrap_or(u64::MAX);
         Box::pin(collect_bytes(self.stream, max_len).instrument(info_span!("bytes")))
     }
 

@@ -675,7 +675,10 @@ mod tests {
 
     use std::time::Instant;
 
-    use binstalk_types::{SecretString, downloader::Remote};
+    use binstalk_types::{
+        SecretString,
+        downloader::{ErrorKind, Remote},
+    };
 
     use crate::test_server::{TestServer, empty_response};
 
@@ -808,13 +811,13 @@ mod tests {
 
         let mut errors = Vec::new();
 
-        client.get(url(addr)).send(true).await.unwrap();
+        client.get(url(addr)).send().await.unwrap();
         client
             .get_redirected_final_url(url(addr), true)
             .await
             .unwrap();
-        errors.push(client.get(url(addr)).send(true).await.unwrap_err());
-        errors.push(client.get(url(addr)).send(true).await.unwrap_err());
+        errors.push(client.get(url(addr)).send().await.unwrap_err());
+        errors.push(client.get(url(addr)).send().await.unwrap_err());
         let download = async || {
             Remote::get(&client, url(addr), &[])
                 .await?
@@ -844,13 +847,13 @@ mod tests {
             mirror_url,
         )
         .unwrap()]);
-        let err = mirrored.get(url(addr)).send(true).await.unwrap_err();
+        let err = mirrored.get(url(addr)).send().await.unwrap_err();
         assert!(err.find::<MirrorUnauthorized>().is_some(), "{err:?}");
         errors.push(err);
         served.requests().await;
 
         // Nothing listens there any more.
-        errors.push(client.get(url(addr)).send(true).await.unwrap_err());
+        errors.push(client.get(url(addr)).send().await.unwrap_err());
 
         // Git sends its requests with this client too. Here it is redirected to
         // a url with a query, which then fails. (The url asked for has no query
@@ -1023,7 +1026,7 @@ mod tests {
         let mut response = client
             .get(Url::parse("https://github.com/old/repo?x=1").unwrap())
             .header("authorization", "Bearer gh-token")
-            .send(true)
+            .send()
             .await
             .unwrap();
         // The url asked for, not where the mirror redirected to.
@@ -1152,7 +1155,7 @@ mod tests {
         let client = test_client_with_mirrors([format!("https://github.com/=http://{addr}/m/")
             .parse()
             .unwrap()]);
-        let response = client.get(url.clone()).send(true).await.unwrap();
+        let response = client.get(url.clone()).send().await.unwrap();
         assert_eq!(response.url(), &url);
 
         assert_eq!(server.requests().await.len(), 1);
@@ -1200,7 +1203,7 @@ mod tests {
             .unwrap();
 
             let start = Instant::now();
-            let err = client.get(url).send(true).await.unwrap_err();
+            let err = client.get(url).send().await.unwrap_err();
             assert_eq!(err.http_status(), Some(StatusCode::BAD_GATEWAY));
             assert!(start.elapsed() >= BACKOFF * max_retries.saturating_sub(2));
             assert_eq!(server.requests().await.len(), requests);
@@ -1230,7 +1233,7 @@ mod tests {
             let server = server.serve(responses);
 
             let err = async {
-                let mut response = test_client(true).get(url).send(true).await?;
+                let mut response = test_client(true).get(url).send().await?;
                 while response.chunk().await?.is_some() {}
                 Ok::<_, Exn>(())
             }
@@ -1251,7 +1254,7 @@ mod tests {
         let url = server.url("/");
         let server = server.serve([empty_response("618 Unknown")]);
 
-        let err = test_client(true).get(url).send(true).await.unwrap_err();
+        let err = test_client(true).get(url).send().await.unwrap_err();
         let Some(err) = err.find::<HttpError>() else {
             panic!("expected an http error, got {err:?}")
         };
@@ -1264,7 +1267,7 @@ mod tests {
         // No server is needed here: with `https_only` the request is rejected
         // before any connection is attempted.
         let url = Url::parse("http://127.0.0.1:1/").unwrap();
-        let res = test_client(false).get(url).send(true).await;
+        let res = test_client(false).get(url).send().await;
         assert!(
             res.is_err(),
             "plaintext http should be rejected unless allow_insecure_http is set"
@@ -1281,11 +1284,12 @@ mod tests {
         ]);
 
         let start = std::time::Instant::now();
-        let response = test_client(true).get(url).send(false).await.unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let client = test_client(true);
+        let err = client.get(url).send().await.unwrap_err();
+        let retry_after = Some(Duration::from_secs(3600));
         assert_eq!(
-            rate_limit_retry_after(response.headers()),
-            Some(Duration::from_secs(3600))
+            client.error_kind(&err),
+            Some(ErrorKind::RateLimit { retry_after })
         );
         assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(server.requests().await.len(), 1);
