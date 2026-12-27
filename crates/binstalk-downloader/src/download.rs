@@ -13,7 +13,7 @@ use binstalk_types::{
     fs::TempDir,
     message,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{
     Stream, StreamExt, TryFutureExt, TryStreamExt, future::Either, stream::FusedStream,
 };
@@ -160,43 +160,34 @@ impl Download {
     }
 }
 
-/// Join a body's chunks into one buffer, copying each byte at most once.
-///
-/// A body that arrived in a single chunk is returned as-is, and one that arrived
-/// in several is copied once into a buffer allocated to fit all of them, rather
-/// than into one that grows (and reallocates) as each chunk comes in.
+/// Join a body's chunks into one buffer, copying each byte at most once: a single chunk is
+/// returned as it is, and more are copied into a buffer that fits all of them.
 ///
 /// More than `max_len` bytes are an error.
 async fn collect_bytes(
-    stream: impl Stream<Item = Result<Bytes>> + Unpin,
+    mut stream: impl Stream<Item = Result<Bytes>> + Unpin,
     max_len: u64,
 ) -> Result<Bytes> {
-    let mut left = max_len;
-    let mut stream = stream.map(|chunk| {
-        let chunk = chunk?;
-        match left.checked_sub(chunk.len() as u64) {
-            Some(rest) => left = rest,
-            None => bail!(message!("longer than {max_len} bytes")),
+    let mut len = 0_usize;
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.try_next().await? {
+        len += chunk.len();
+        if len as u64 > max_len {
+            bail!(message!("longer than {max_len} bytes"));
         }
-        Ok(chunk)
-    });
-    let Some(first) = stream.next().await.transpose()? else {
-        return Ok(Bytes::new());
-    };
-    let Some(second) = stream.next().await.transpose()? else {
-        return Ok(first);
-    };
-
-    let mut chunks = vec![first, second];
-    while let Some(chunk) = stream.next().await.transpose()? {
         chunks.push(chunk);
     }
-
-    let mut bytes = BytesMut::with_capacity(chunks.iter().map(Bytes::len).sum());
-    for chunk in chunks {
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes.freeze())
+    Ok(match <[Bytes; 1]>::try_from(chunks) {
+        Ok([chunk]) => chunk,
+        Err(chunks) => {
+            let mut bytes = Vec::with_capacity(len);
+            // Not `concat`, which would hold all of them until the end.
+            for chunk in chunks {
+                bytes.extend_from_slice(&chunk);
+            }
+            bytes.into()
+        }
+    })
 }
 
 /// Make sure `stream` is an alias instead of taking the value to avoid
@@ -370,6 +361,13 @@ mod test {
             let bytes = download.bytes(max_len).await.ok();
             assert_eq!(bytes, expected.map(Bytes::from), "{chunks:?} {max_len:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_single_chunk_is_not_copied() {
+        let chunk = Bytes::from("body".to_owned());
+        let bytes = collect_bytes(stream::iter([Ok(chunk.clone())]), 4).await;
+        assert_eq!(bytes.unwrap().as_ptr(), chunk.as_ptr());
     }
 
     /// A single file is refused before it is read.
