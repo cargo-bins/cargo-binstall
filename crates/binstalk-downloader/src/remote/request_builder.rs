@@ -46,18 +46,10 @@ impl RequestBuilder {
         }
     }
 
-    /// Set a header whose value is a secret, such as a token, best made
-    /// with [`sensitive_header`].
-    ///
-    /// Unlike with [`RequestBuilder::header`], the value is marked
-    /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
-    /// `Debug` output of the request and does not end up in logs, and it
-    /// isn't copied.
-    pub fn sensitive_header(self, key: impl AsRef<str>, mut value: HeaderValue) -> Self {
-        value.set_sensitive(true);
+    pub fn headers(self, headers: header::HeaderMap) -> Self {
         Self {
             client: self.client,
-            inner: self.inner.header(key.as_ref(), value),
+            inner: self.inner.headers(headers),
         }
     }
 

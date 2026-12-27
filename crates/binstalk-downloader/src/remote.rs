@@ -721,10 +721,17 @@ mod tests {
     #[test]
     fn sensitive_header_is_not_in_debug_output() {
         let url = Url::parse("https://example.com").unwrap();
+        let token = SecretString::from_string("secret-token".into());
+        let ptr = token.as_ptr();
+        let value = sensitive_header_value(token).unwrap();
+        assert!(value.is_sensitive());
+        // Moved, not copied.
+        assert_eq!(value.as_bytes().as_ptr(), ptr);
+
         let request = test_client(false)
             .get(url)
             .header("Accept", "text/plain")
-            .sensitive_header("Authorization", HeaderValue::from_static("secret-token"));
+            .headers([(header::AUTHORIZATION, value)].into_iter().collect());
 
         let debug = format!("{request:?}");
         assert!(debug.contains("text/plain"), "{debug}");
@@ -733,13 +740,6 @@ mod tests {
         let request = request.inner.build().unwrap();
         assert_eq!(request.headers()["Authorization"], "secret-token");
         assert!(!format!("{request:?}").contains("secret-token"));
-
-        let token = SecretString::from_string("secret-token".into());
-        let ptr = token.as_ptr();
-        let value = sensitive_header_value(token).unwrap();
-        assert!(value.is_sensitive());
-        // Moved, not copied.
-        assert_eq!(value.as_bytes().as_ptr(), ptr);
     }
 
     /// Credentials in a url, such as a registry's

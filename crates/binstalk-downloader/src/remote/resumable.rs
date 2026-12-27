@@ -48,12 +48,13 @@ const MAX_RESUMES: u8 = 5;
 const RESUME_DELAY: Duration = Duration::from_millis(500);
 
 /// Read `response`'s body, continuing it with `Range` requests to `url` when it
-/// stops before the end.
+/// stops before the end, sent with the `request_headers` of the first request.
 ///
 /// The stream ends after yielding its first error.
 pub(super) fn resumable_stream(
     client: Client,
     url: Url,
+    request_headers: HeaderMap,
     response: Response,
 ) -> impl Stream<Item = Result<Bytes>> + Send + Sync {
     let headers = response.headers();
@@ -67,6 +68,7 @@ pub(super) fn resumable_stream(
     let state = Resumable {
         client,
         url,
+        request_headers,
         inner: response,
         read: 0,
         len,
@@ -115,6 +117,7 @@ pub(super) fn resumable_stream(
 struct Resumable {
     client: Client,
     url: Url,
+    request_headers: HeaderMap,
     /// The response whose body is currently being read.
     inner: Response,
     /// Bytes given to the caller, and so the offset a continuation starts at.
@@ -148,7 +151,11 @@ impl Resumable {
         tokio::time::sleep(RESUME_DELAY).await;
 
         let range = format!("bytes={}-", self.read);
-        let mut request = self.client.get(self.url.clone()).header(RANGE, &range);
+        let mut request = self
+            .client
+            .get(self.url.clone())
+            .headers(self.request_headers.clone())
+            .header(RANGE, &range);
         if let Some(validator) = self.validator.as_ref().and_then(|v| v.to_str().ok()) {
             request = request.header(IF_RANGE, validator);
         }

@@ -11,17 +11,23 @@ use httpdate::parse_http_date;
 use zeroize::Zeroizing;
 
 use super::{
-    Client, HttpError, MirrorUnauthorized, RequestBuilder, ReqwestError, Response, StatusCode, Url,
-    header, rate_limit_retry_after, request_builder::sensitive_header, resumable::resumable_stream,
+    Client, HttpError, MirrorUnauthorized, ReqwestError, Response, StatusCode, Url,
+    header::{self, HeaderMap, HeaderName},
+    rate_limit_retry_after,
+    request_builder::sensitive_header,
+    resumable::resumable_stream,
 };
 use crate::download::Download;
 
-fn with_headers(mut request: RequestBuilder, headers: Headers<'_>) -> Result<RequestBuilder> {
-    for (name, value) in headers {
-        let value = sensitive_header(Zeroizing::new(value.as_bytes().into()))?;
-        request = request.sensitive_header(name, value);
-    }
-    Ok(request)
+/// `headers`, with their values marked as secrets.
+fn header_map(headers: Headers<'_>) -> Result<HeaderMap> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = sensitive_header(Zeroizing::new(value.as_bytes().into()))?;
+            Ok((HeaderName::try_from(*name)?, value))
+        })
+        .collect()
 }
 
 /// When the content of `response` was last modified, if it says.
@@ -31,23 +37,31 @@ fn last_modified(response: &Response) -> Option<SystemTime> {
 }
 
 impl Client {
-    /// * `resume_url` - The url if `request` is a plain `GET`: only that is continued if its
-    ///   body breaks partway.
+    /// `POST` the `body` if there is one, or else `GET`.
     fn send_for_download(
         &self,
-        request: Result<RequestBuilder>,
-        resume_url: Option<Url>,
+        url: Url,
+        headers: Headers<'_>,
+        body: Option<Bytes>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
+        let headers = header_map(headers);
         Box::pin(async move {
-            let response = request?.send().await?;
+            let headers = headers?;
+            let is_get = body.is_none();
+            let request = match body {
+                Some(body) => self.post(url.clone(), body),
+                None => self.get(url.clone()),
+            };
+            let response = request.headers(headers.clone()).send().await?;
             let last_modified = last_modified(&response);
             let retry_after = rate_limit_retry_after(response.headers());
             let unpack_limit = self.unpack_limit();
-            let download = match resume_url {
-                Some(url) => {
-                    Download::new(resumable_stream(self.clone(), url, response), unpack_limit)
-                }
-                None => Download::new(response.bytes_stream(), unpack_limit),
+            // A part, which `headers` asked for, starts elsewhere than its continuation would.
+            let download = if is_get && response.status() != StatusCode::PARTIAL_CONTENT {
+                let stream = resumable_stream(self.clone(), url, headers, response);
+                Download::new(stream, unpack_limit)
+            } else {
+                Download::new(response.bytes_stream(), unpack_limit)
             };
             let download = download
                 .with_last_modified(last_modified)
@@ -63,9 +77,7 @@ impl Remote for Client {
         url: Url,
         headers: Headers<'_>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        let request = with_headers(self.get(url.clone()), headers);
-        let resume_url = headers.is_empty().then_some(url);
-        self.send_for_download(request, resume_url)
+        self.send_for_download(url, headers, None)
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
@@ -131,7 +143,7 @@ impl PostRemote for Client {
         headers: Headers<'_>,
         body: Bytes,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        self.send_for_download(with_headers(self.post(url, body), headers), None)
+        self.send_for_download(url, headers, Some(body))
     }
 }
 
@@ -149,7 +161,7 @@ mod tests {
 
     use crate::{
         download::test_utils::temp_dir,
-        test_server::{TestServer, client_with_mirror, empty_response},
+        test_server::{Served, TestServer, client_with_mirror, empty_response},
     };
 
     fn client() -> Client {
@@ -219,31 +231,57 @@ mod tests {
     }
 
     /// Answers with "body" in two parts, the second one only to a request for the rest.
-    fn serve_broken_body(server: TestServer) {
+    fn serve_broken_body(server: TestServer) -> Served {
         server.serve([
             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbo",
             "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\
              Content-Range: bytes 2-3/4\r\nConnection: close\r\n\r\ndy",
-        ]);
+        ])
     }
 
     #[tokio::test]
-    async fn only_a_plain_get_is_continued() {
-        for (headers, expected) in [
-            (&[][..], Some(Bytes::from("body"))),
-            (&[("accept", "*/*")], None),
-        ] {
-            let server = TestServer::bind().await;
-            let url = server.url("/");
-            serve_broken_body(server);
-            let download = Remote::get(&client(), url, headers).await.unwrap();
-            assert_eq!(download.bytes(None).await.ok(), expected);
-        }
+    async fn a_get_is_continued_with_its_headers() {
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        let server = serve_broken_body(server);
+        let download = Remote::get(&client(), url, &[("authorization", "Bearer token")])
+            .await
+            .unwrap();
+        assert_eq!(download.bytes(None).await.unwrap(), "body");
 
+        let requests = server.requests().await;
+        assert!(requests[1].contains("range: bytes=2-\r\n"), "{requests:?}");
+        for request in requests {
+            assert!(
+                request.contains("authorization: Bearer token\r\n"),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_is_not_continued() {
         let server = TestServer::bind().await;
         let url = server.url("/");
         serve_broken_body(server);
         let download = PostRemote::post(&client(), url, &[], Bytes::new())
+            .await
+            .unwrap();
+        download.bytes(None).await.unwrap_err();
+    }
+
+    /// The rest of a part isn't the rest of the whole.
+    #[tokio::test]
+    async fn a_get_of_a_part_is_not_continued() {
+        let server = TestServer::bind().await;
+        let url = server.url("/");
+        server.serve([
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\
+             Content-Range: bytes 2-5/6\r\nConnection: close\r\n\r\nbo",
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\
+             Content-Range: bytes 2-5/6\r\nConnection: close\r\n\r\nbody",
+        ]);
+        let download = Remote::get(&client(), url, &[("range", "bytes=2-")])
             .await
             .unwrap();
         download.bytes(None).await.unwrap_err();
@@ -342,8 +380,7 @@ mod tests {
     #[tokio::test]
     async fn header_values_are_secrets() {
         let url = Url::parse("http://127.0.0.1:1/").unwrap();
-        let request = with_headers(client().get(url.clone()), &[("x-token", "secret")]).unwrap();
-        let debug = format!("{request:?}");
+        let debug = format!("{:?}", header_map(&[("x-token", "secret")]).unwrap());
         assert!(debug.contains("x-token"), "{debug}");
         assert!(!debug.contains("secret"), "{debug}");
 
