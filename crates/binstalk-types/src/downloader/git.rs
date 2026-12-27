@@ -43,24 +43,30 @@ impl dyn Git {
     /// Cancel it when the returned guard is dropped, such as with the future that waits for
     /// an operation. The task that runs the operation needs a clone of the `Arc` in it.
     pub fn cancel_on_drop(self: Arc<Self>) -> CancelGitOnDrop {
-        CancelGitOnDrop(self)
+        CancelGitOnDrop::new(self)
     }
 }
 
-/// See [`cancel_on_drop`](trait.Git.html#method.cancel_on_drop).
+/// Cancels the [`Git`] in it when dropped.
 #[derive(Debug)]
 #[must_use = "it is cancelled at once if this is dropped"]
-pub struct CancelGitOnDrop(Arc<dyn Git>);
+pub struct CancelGitOnDrop<T: Git + ?Sized = dyn Git>(Arc<T>);
 
-impl Deref for CancelGitOnDrop {
-    type Target = Arc<dyn Git>;
+impl<T: Git + ?Sized> CancelGitOnDrop<T> {
+    pub fn new(git: Arc<T>) -> Self {
+        Self(git)
+    }
+}
+
+impl<T: Git + ?Sized> Deref for CancelGitOnDrop<T> {
+    type Target = Arc<T>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl Drop for CancelGitOnDrop {
+impl<T: Git + ?Sized> Drop for CancelGitOnDrop<T> {
     fn drop(&mut self) {
         self.0.cancel();
     }
