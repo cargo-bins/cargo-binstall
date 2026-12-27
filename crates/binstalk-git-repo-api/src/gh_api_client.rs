@@ -376,7 +376,7 @@ impl GhApiClient {
         self.0.client.require_token()?;
 
         let client = &*self.0.client;
-        let headers = [("accept", "application/octet-stream")];
+        let headers = [("Accept", "application/octet-stream")];
         client
             .get(artifact_url.0, &headers)
             .await
@@ -1129,7 +1129,7 @@ mod test {
         }
 
         fn fail<T: Send + 'static>(&self, headers: Headers<'_>) -> BoxFuture<'_, Result<T>> {
-            let authorization = headers.iter().find(|(name, _)| *name == "authorization");
+            let authorization = headers.iter().find(|(name, _)| *name == "Authorization");
             self.authorizations
                 .lock()
                 .unwrap()

@@ -192,8 +192,8 @@ pub async fn list_tags(
 
     let body = ls_refs_request(tags.iter().map(|tag| tag.as_str()))?;
     let headers = [
-        ("git-protocol", "version=2"),
-        ("content-type", "application/x-git-upload-pack-request"),
+        ("Git-Protocol", "version=2"),
+        ("Content-Type", "application/x-git-upload-pack-request"),
     ];
     let response = client
         .post(url, &headers, body.into())
