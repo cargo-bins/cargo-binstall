@@ -424,14 +424,13 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                // Cancel git operation if the future is cancelled (dropped).
                 let git = client
                     .git()
-                    .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?
-                    .cancel_on_drop();
+                    .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?;
+                // Cancel git operation if the future is cancelled (dropped).
+                let _cancel = git.clone().cancel_on_drop();
 
                 let (ret, commit_hash) = spawn_blocking({
-                    let git = git.clone();
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
