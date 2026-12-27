@@ -333,7 +333,7 @@ impl GhApiClient {
     /// out.
     ///
     /// Fails with [`GhApiError::Unauthorized`] if `repo` `is_private` and there is no
-    /// valid token: GitHub answers as if there was no such repository.
+    /// token: GitHub would answer as if there was no such repository.
     ///
     /// [sigstore bundles]: https://docs.sigstore.dev/about/bundle/
     /// [artifact attestations]: https://docs.github.com/en/rest/repos/attestations
@@ -344,6 +344,10 @@ impl GhApiClient {
         sha256: &str,
         is_private: bool,
     ) -> Result<Vec<T>> {
+        if is_private {
+            self.0.client.require_token()?;
+        }
+
         // The HTTP client waits for a shorter limit itself.
         if let Err(err) = self.0.client.check_rate_limit()
             && err.rate_limit().flatten() > Some(MAX_RETRY_DURATION)
@@ -353,13 +357,7 @@ impl GhApiClient {
 
         match attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256).await {
             Ok(bundles) => Ok(bundles),
-            Err(err) if err.is_not_found() => {
-                // Checked after the request, which may be the one GitHub rejects the token of.
-                if is_private {
-                    self.0.client.require_token()?;
-                }
-                Ok(Vec::new())
-            }
+            Err(err) if err.is_not_found() => Ok(Vec::new()),
             Err(err) => Err(err).or_raise_simple_msg("Restful API"),
         }
     }
@@ -1228,16 +1226,17 @@ mod test {
     #[tokio::test]
     async fn attestations_of_a_private_repository_need_a_token() {
         let repo = cargo_binstall_v0_20_1::RELEASE.repo;
-        for (kind, token, is_private, is_unauthorized) in [
-            (ErrorKind::NotFound, None, false, false),
-            (ErrorKind::NotFound, None, true, true),
-            (ErrorKind::NotFound, Some("token"), true, false),
-            (ErrorKind::Unauthorized, Some("token"), true, true),
+        for (token, is_private, is_asked) in [
+            (None, false, true),
+            (None, true, false),
+            (Some("token"), true, true),
         ] {
+            let remote = Failing::new(ErrorKind::NotFound);
             let token = token.map(|token| Zeroizing::new(token.into()));
-            let client = GhApiClient::new(Failing::new(kind), token);
+            let client = GhApiClient::new(remote.clone(), token);
             let res = client.get_attestations::<()>(&repo, "00", is_private).await;
-            assert_eq!(res.is_err_and(|err| err.is_unauthorized()), is_unauthorized);
+            assert_eq!(res.is_err_and(|err| err.is_unauthorized()), !is_asked);
+            assert_eq!(!remote.authorizations().is_empty(), is_asked);
         }
     }
 

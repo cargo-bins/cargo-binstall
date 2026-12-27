@@ -407,7 +407,8 @@ mod test {
         let (client, remote) = failing(ErrorKind::Unauthorized);
 
         // The API may still take it.
-        remote.post(url(GIT), &[], Bytes::new()).await.unwrap_err();
+        let err = remote.post(url(GIT), &[], Bytes::new()).await.unwrap_err();
+        assert_eq!(remote.error_kind(&err), Some(ErrorKind::Unauthorized));
         assert!(remote.has_token());
 
         // Asked again without it, and only without it from then on.
@@ -429,9 +430,11 @@ mod test {
         for (page, retry_after, is_limited) in
             [(API, HOUR, true), (API, None, false), (PAGE, HOUR, false)]
         {
-            let (_, remote) = failing(ErrorKind::RateLimit { retry_after });
+            let kind = ErrorKind::RateLimit { retry_after };
+            let (_, remote) = failing(kind);
             remote.check_rate_limit().unwrap();
-            remote.get(url(page), &[]).await.unwrap_err();
+            let err = remote.get(url(page), &[]).await.unwrap_err();
+            assert_eq!(remote.error_kind(&err), Some(kind));
             assert_eq!(remote.check_rate_limit().is_err(), is_limited, "{page}");
         }
     }
