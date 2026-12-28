@@ -161,25 +161,11 @@ impl NamedTempFile {
     pub fn path(&self) -> &Path {
         self.path.path()
     }
-
-    /// Open it again, only to read it.
-    ///
-    /// A program can't be run while it is open for writing (`ETXTBSY`), also under the
-    /// name of another hard link.
-    pub fn reopen_to_read(self) -> io::Result<Self> {
-        let Self { file, path } = self;
-        drop(file);
-        let file = path.open()?;
-        Ok(Self { file, path })
-    }
 }
 
 /// The path of a [`NamedTempFile`], which is removed when this is dropped.
 pub trait TempPath: fmt::Debug + Send + Sync {
     fn path(&self) -> &Path;
-
-    /// Open the file again, only to read it.
-    fn open(&self) -> io::Result<File>;
 
     /// Leave the file there when dropped.
     fn keep(&mut self);
