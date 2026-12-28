@@ -1,7 +1,7 @@
 //! Resolves and installs a crate with the real crates.io and GitHub urls,
-//! answered from memory by a [`Remote`].
+//! answered from memory by a [`FakeRemote`].
 
-use std::{collections::HashMap, env::temp_dir, future::ready, sync::Arc, time::Duration};
+use std::{env::temp_dir, sync::Arc, time::Duration};
 
 use binstalk::{
     fetchers::{FetchContext, Fetcher, GhCrateMeta, SignaturePolicy},
@@ -14,69 +14,13 @@ use binstalk::{
     },
     registry::{Registry, ResolvedRegistry},
 };
-use binstalk_downloader::download::{Download, UnpackLimit};
-use binstalk_types::{
-    downloader::{self, BoxFuture, Bytes, ErrorKind, Git, Headers, PostRemote, Remote, Url},
-    errors::{Error, Exn, Result},
-    fs::{TempDir, WriteDir},
-    message,
-};
+use binstalk_downloader::fake_remote::FakeRemote;
+use binstalk_types::fs::{TempDir, WriteDir};
 use flate2::{Compression, write::GzEncoder};
-use futures_util::stream;
 use sha2::{Digest, Sha256};
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const BIN: &[u8] = b"#!/bin/sh\necho hi\n";
-
-/// Has a body for each of the urls, and [`ErrorKind::NotFound`] for all others.
-#[derive(Debug)]
-struct Pages(HashMap<String, Bytes>);
-
-impl Remote for Pages {
-    fn get(
-        &self,
-        url: Url,
-        _: Headers<'_>,
-    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        Box::pin(ready(match self.0.get(url.as_str()) {
-            Some(body) => {
-                let body = stream::iter([Ok(body.clone())]);
-                Ok(Box::new(Download::new(body, UnpackLimit::DEFAULT)) as _)
-            }
-            None => Err(Exn::from(message!("no page for {url}"))),
-        }))
-    }
-
-    fn error_kind(&self, _: &Error) -> Option<ErrorKind> {
-        Some(ErrorKind::NotFound)
-    }
-
-    fn is_mirrored(&self, _: &Url) -> bool {
-        false
-    }
-
-    fn get_redirected_final_url(&self, url: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
-        Box::pin(async {
-            self.get(url.clone(), &[]).await?;
-            Ok(url)
-        })
-    }
-
-    fn git(&self) -> Option<Arc<dyn Git>> {
-        None
-    }
-}
-
-impl PostRemote for Pages {
-    fn post(
-        &self,
-        url: Url,
-        _: Headers<'_>,
-        _: Bytes,
-    ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        Box::pin(ready(Err(Exn::from(message!("can't post to {url}")))))
-    }
-}
 
 /// A `.tar.gz` with the one file `path`.
 fn tgz(path: &str, content: &[u8]) -> Vec<u8> {
@@ -89,7 +33,7 @@ fn tgz(path: &str, content: &[u8]) -> Vec<u8> {
 }
 
 /// The pages of crates.io and GitHub for `demo` 1.2.3 and its release.
-fn pages() -> Pages {
+fn pages() -> FakeRemote {
     let manifest = r#"
 [package]
 name = "demo"
@@ -112,24 +56,19 @@ path = "src/main.rs"
     let asset = format!("/o/demo/releases/download/v1.2.3/demo-{TARGET}-v1.2.3.tgz");
     let assets = format!(r#"<a href="{asset}">"#);
 
-    Pages(
-        [
-            (
-                "https://index.crates.io/config.json",
-                br#"{"dl":"https://static.crates.io/crates"}"#.to_vec(),
-            ),
-            ("https://index.crates.io/de/mo/demo", index.into_bytes()),
-            ("https://static.crates.io/crates/demo/1.2.3/download", krate),
-            ("https://github.com/o/demo", Vec::new()),
-            (
-                "https://github.com/o/demo/releases/expanded_assets/v1.2.3",
-                assets.into_bytes(),
-            ),
-            (&format!("https://github.com{asset}"), tgz("demo", BIN)),
-        ]
-        .map(|(url, body)| (url.to_owned(), body.into()))
-        .into(),
-    )
+    FakeRemote::default()
+        .content(
+            "https://index.crates.io/config.json",
+            r#"{"dl":"https://static.crates.io/crates"}"#,
+        )
+        .content("https://index.crates.io/de/mo/demo", index)
+        .content("https://static.crates.io/crates/demo/1.2.3/download", krate)
+        .content("https://github.com/o/demo", "")
+        .content(
+            "https://github.com/o/demo/releases/expanded_assets/v1.2.3",
+            assets,
+        )
+        .content(format!("https://github.com{asset}"), tgz("demo", BIN))
 }
 
 #[tokio::test(flavor = "multi_thread")]

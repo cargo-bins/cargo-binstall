@@ -52,6 +52,9 @@ url = { version = "2.5.8", features = ["serde"] }
 zeroize = "1.9.1"
 
 [dev-dependencies]
+binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
+    "__test-server",
+] }
 flate2 = "1.1.8"
 sha2 = "0.11.0"
 tar = "0.4.45"

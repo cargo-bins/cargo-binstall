@@ -43,6 +43,8 @@ binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", def
     "rustls",
     "__test-server",
 ] }
+flate2 = "1.1.8"
+tar = "0.4.45"
 tempfile = "3.5.0"
 
 [features]

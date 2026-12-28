@@ -388,28 +388,25 @@ mod test {
         );
     }
 
-    /// Make a git index holding just the crates.io entry for
-    /// cargo-binstall 1.0.0, with `dl` pointing to crates.io.
-    ///
-    /// Cloning the real github.com/rust-lang/crates.io-index took about 50s
-    /// in CI, nearly all of the unit tests' time, and is a network flake
-    /// risk; the git registry code path is the same for a local index.
+    /// Make a git index of the crate `demo` 1.2.3, downloaded from `dl`, with
+    /// the checksum of `krate`.
     #[cfg(feature = "git")]
-    fn create_local_git_index() -> tempfile::TempDir {
+    fn create_local_git_index(dl: &Url, krate: &[u8]) -> tempfile::TempDir {
         use std::{fs, process::Command};
+
+        use sha2::{Digest, Sha256};
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path();
 
+        fs::write(path.join("config.json"), format!(r#"{{"dl":"{dl}"}}"#)).unwrap();
+        fs::create_dir_all(path.join("de/mo")).unwrap();
+        let checksum = base16::encode_lower(&Sha256::digest(krate));
         fs::write(
-            path.join("config.json"),
-            r#"{"dl": "https://static.crates.io/crates"}"#,
-        )
-        .unwrap();
-        fs::create_dir_all(path.join("ca/rg")).unwrap();
-        fs::write(
-            path.join("ca/rg/cargo-binstall"),
-            include_str!("../tests/fixtures/cargo-binstall-1.0.0.json"),
+            path.join("de/mo/demo"),
+            format!(
+                r#"{{"name":"demo","vers":"1.2.3","cksum":"{checksum}","yanked":false,"pubtime":"2023-06-27T04:27:43Z"}}"#
+            ),
         )
         .unwrap();
 
@@ -440,55 +437,63 @@ mod test {
     #[cfg(feature = "git")]
     #[tokio::test]
     async fn test_git_registry() {
-        let client = create_client();
+        use binstalk_downloader::test_server::{TestServer, client_with_mirror};
+        use flate2::{Compression, write::GzEncoder};
 
-        let crate_name = "cargo-binstall";
-        let version_req = &VersionReq::parse("=1.0.0").unwrap();
+        let mut krate = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for (path, content) in [
+            (
+                "demo-1.2.3/Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"1.2.3\"\n",
+            ),
+            ("demo-1.2.3/src/main.rs", "fn main() {}\n"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            krate
+                .append_data(&mut header, path, content.as_bytes())
+                .unwrap();
+        }
+        let krate = krate.into_inner().unwrap().finish().unwrap();
 
-        let index = create_local_git_index();
+        let server = TestServer::bind().await;
+        let client = client_with_mirror(server.addr(), &[]);
+        let index = create_local_git_index(&server.url("/crates"), &krate);
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            krate.len()
+        )
+        .into_bytes();
+        response.extend(krate);
+        let served = server.serve([response]);
+
         let index_url = Url::from_directory_path(index.path()).unwrap();
+        let git_registry: Registry = index_url.as_str().parse().unwrap();
+        assert!(
+            matches!(git_registry, Registry::Git(_)),
+            "{:?}",
+            git_registry
+        );
 
-        let serialized_manifest_from_git_task = tokio::spawn({
-            let version_req = version_req.clone();
-            let client = client.clone();
-
-            async move {
-                let git_registry: Registry = index_url.as_str().parse().unwrap();
-                assert!(
-                    matches!(git_registry, Registry::Git(_)),
-                    "{:?}",
-                    git_registry
-                );
-
-                let (manifest_from_git, pubtime) = git_registry
-                    .fetch_crate_matched(
-                        Arc::new(NativeFs::default()),
-                        client,
-                        crate_name,
-                        &version_req,
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
-                to_string(&manifest_from_git).unwrap()
-            }
-        });
-
-        let (manifest_from_cratesio_api, _) = Registry::default()
+        let (manifest, pubtime) = git_registry
             .fetch_crate_matched(
                 Arc::new(NativeFs::default()),
                 client,
-                crate_name,
-                version_req,
+                "demo",
+                &VersionReq::parse("=1.2.3").unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
+        assert_eq!(manifest.package().version().to_string(), "1.2.3");
+        // Inferred from the files of the crate.
+        assert_eq!(manifest.bin.len(), 1);
+        assert_eq!(manifest.bin[0].name.as_deref(), Some("demo"));
 
-        let serialized_manifest_from_cratesio_api = to_string(&manifest_from_cratesio_api).unwrap();
-
-        assert_eq!(
-            serialized_manifest_from_git_task.await.unwrap(),
-            serialized_manifest_from_cratesio_api
+        let requests = served.requests().await;
+        assert!(
+            requests[0].starts_with("GET /crates/demo/1.2.3/download "),
+            "{requests:?}"
         );
     }
 

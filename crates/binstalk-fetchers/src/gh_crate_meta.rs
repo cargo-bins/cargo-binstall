@@ -1555,7 +1555,7 @@ mod test {
         use super::{GhCrateMeta, GhCrateMetaFound, Resolved};
         use crate::{SignaturePolicy, TargetData, common::GhApiClient};
 
-        let client = super::probe::test::client();
+        let client = Arc::new(binstalk_downloader::fake_remote::FakeRemote::default());
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
         let package_id = |name: &str, issuer: &str, github_attestations: GithubAttestations| {
             let signing = PkgSigning {
@@ -1631,7 +1631,7 @@ mod test {
             common::GhApiClient,
         };
 
-        let client = super::probe::test::client();
+        let client = super::probe::test::remote();
         let gh_api_client = GhApiClient::new(client.clone(), None);
         let target_data = Arc::new(TargetData {
             target: "x86_64-unknown-linux-musl".into(),
