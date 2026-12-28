@@ -690,7 +690,15 @@ fn do_install_fetches(
 
         // Also after a failure: the crates before it are installed.
         if let Some(manifests) = manifests {
-            manifests.update(metadata_vec)?;
+            manifests.update(metadata_vec).inspect_err(|err| {
+                // After Ctrl-C the error is returned to nobody.
+                if binstall_opts.fs.uncancellable().is_err() {
+                    warn!(
+                        "Failed to record what is installed: {}",
+                        err.display_chain()
+                    );
+                }
+            })?;
         }
         Ok(())
     })
