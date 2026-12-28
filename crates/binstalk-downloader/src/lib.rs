@@ -6,6 +6,9 @@ pub mod download;
 pub mod remote;
 mod utils;
 
+#[cfg(feature = "__test-server")]
+#[doc(hidden)]
+pub mod fake_remote;
 #[cfg(any(test, feature = "__test-server"))]
 #[doc(hidden)]
 pub mod test_server;

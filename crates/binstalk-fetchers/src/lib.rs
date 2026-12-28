@@ -631,12 +631,7 @@ pub type TargetDataErased = TargetData<dyn leon::Values + Send + Sync + 'static>
 
 #[cfg(test)]
 mod test {
-    use std::num::{NonZeroU16, NonZeroU64};
-
-    use binstalk_downloader::{
-        remote::Client,
-        test_server::{TestServer, client_with_404_mirror, client_with_mirror, empty_response},
-    };
+    use binstalk_downloader::{fake_remote::FakeRemote, test_server::client_with_404_mirror};
 
     use super::*;
 
@@ -717,24 +712,13 @@ mod test {
             Some(url_with_git),
         );
 
-        let gh_client = GhApiClient::new(
-            Client::new(
-                "user-agent",
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(1000).unwrap(),
-                NonZeroU64::new(1000).unwrap(),
-                [],
-            )
-            .map(Arc::new)
-            .unwrap(),
-            None,
-        );
+        let client = Arc::new(FakeRemote::default().content(url_without_git, ""));
+        let gh_client = GhApiClient::new(client.clone(), None);
 
         let repo_info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
 
         assert_eq!(url_without_git, repo_info.repo.as_str());
+        assert_eq!(client.requests(), [url_without_git]);
     }
 
     #[test]
@@ -819,20 +803,7 @@ mod test {
             ),
         );
 
-        let gh_client = GhApiClient::new(
-            Client::new(
-                "user-agent",
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(1000).unwrap(),
-                NonZeroU64::new(1000).unwrap(),
-                [],
-            )
-            .map(Arc::new)
-            .unwrap(),
-            None,
-        );
+        let gh_client = GhApiClient::new(Arc::new(FakeRemote::default().content(repo, "")), None);
         for (data, subcrate) in [
             (&bin, Some("bin")),
             (&detect_targets, Some("detect-targets")),
@@ -851,20 +822,7 @@ mod test {
     /// doesn't exist.
     #[tokio::test]
     async fn test_private_repo_hidden_without_token() {
-        let gh_client = GhApiClient::new(
-            Client::new(
-                "user-agent",
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(1000).unwrap(),
-                NonZeroU64::new(1000).unwrap(),
-                [],
-            )
-            .map(Arc::new)
-            .unwrap(),
-            None,
-        );
+        let gh_client = GhApiClient::new(Arc::<FakeRemote>::default(), None);
         let data = Data::new(
             Default::default(),
             "cargo-binstall".into(),
@@ -884,10 +842,16 @@ mod test {
     /// token, it is tried as a private one.
     #[tokio::test]
     async fn test_repo_api_error() {
-        let server = TestServer::bind().await;
-        let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
-        server.serve_forever(empty_response("403 Forbidden"));
-        let gh_client = GhApiClient::new(client, Some("token".to_owned().into_boxed_str().into()));
+        let client = FakeRemote::default()
+            .error("https://api.github.com/graphql", ErrorKind::Forbidden)
+            .error(
+                "https://api.github.com/repos/cargo-bins/private-repo-for-testing",
+                ErrorKind::Forbidden,
+            );
+        let gh_client = GhApiClient::new(
+            Arc::new(client),
+            Some("token".to_owned().into_boxed_str().into()),
+        );
         let data = Data::new(
             Default::default(),
             "test".into(),
