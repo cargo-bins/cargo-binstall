@@ -365,10 +365,7 @@ pub fn install_crates(
         desired_targets,
         resolvers,
         cargo_install_fallback,
-        bins: args.bin.map(|mut bins| {
-            bins.sort_unstable();
-            bins
-        }),
+        bins: args.bin,
         features: args.features,
         no_default_features: args.no_default_features,
         all_features: args.all_features,
