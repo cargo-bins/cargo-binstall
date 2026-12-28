@@ -175,7 +175,10 @@ async fn collect_bytes(
         if len as u64 > max_len {
             bail!(message!("longer than {max_len} bytes"));
         }
-        chunks.push(chunk);
+        // HTTP/2 may end a body with an empty one.
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
     }
     Ok(match <[Bytes; 1]>::try_from(chunks) {
         Ok([chunk]) => chunk,
@@ -366,7 +369,8 @@ mod test {
     #[tokio::test]
     async fn a_single_chunk_is_not_copied() {
         let chunk = Bytes::from("body".to_owned());
-        let bytes = collect_bytes(stream::iter([Ok(chunk.clone())]), 4).await;
+        let chunks = [chunk.clone(), Bytes::new()].map(Ok);
+        let bytes = collect_bytes(stream::iter(chunks), 4).await;
         assert_eq!(bytes.unwrap().as_ptr(), chunk.as_ptr());
     }
 
