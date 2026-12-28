@@ -124,29 +124,9 @@ impl ResolutionFetch {
             found.source_name()
         );
 
-        info!(
-            "This will install the following binaries:{}",
-            self.bins.preview_bins()
-        );
-
-        if !opts.no_symlinks {
-            info!(
-                "And create (or update) the following symlinks:{}",
-                self.bins.preview_links()
-            );
-        }
-
-        let Some(path) = &opts.path_env else {
-            return;
-        };
-        let pathext = opts.pathext_env.as_deref();
-        for (name, other) in self.bins.shadowed(&*opts.fs, path, pathext) {
-            warn!(
-                "{name} is also at {}, which PATH finds before the one installed to {}",
-                other.display(),
-                opts.install_path.display(),
-            );
-        }
+        let path = opts.path_env.as_deref();
+        self.bins
+            .log_preview(&*opts.fs, path, opts.pathext_env.as_deref());
     }
 }
 

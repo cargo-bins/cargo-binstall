@@ -21,7 +21,7 @@ use itertools::Itertools;
 use leon::Template;
 use normalize_path::NormalizePath;
 use thiserror::Error as ThisError;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 mod shadow;
 use shadow::{DEFAULT_PATHEXT, shadowing_file};
@@ -381,12 +381,13 @@ impl BinFile {
         }
     }
 
-    pub fn preview_link(&self) -> impl fmt::Display + '_ {
-        OptionalLazyFormat(self.link.as_ref().map(|link| LazyFormat {
+    /// Only with a link, so not with `--no-symlinks`.
+    pub fn preview_link(&self) -> Option<impl fmt::Display + '_> {
+        self.link.as_ref().map(|link| LazyFormat {
             base_name: &self.base_name,
             source: link.display(),
             dest: self.link_dest().display(),
-        }))
+        })
     }
 
     /// Where the binary is on disk.
@@ -530,6 +531,14 @@ impl BinFiles {
     fn iter(&self) -> impl Iterator<Item = &BinFile> {
         self.0.iter().flat_map(BinFile::iter)
     }
+
+    /// Where the bins are installed, each on a new line.
+    fn preview(&self) -> impl fmt::Display {
+        fmt::from_fn(|f| {
+            self.iter()
+                .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_bin()))
+        })
+    }
 }
 
 impl Bins for BinFiles {
@@ -542,34 +551,40 @@ impl Bins for BinFiles {
         Box::new(self.0.iter().map(|bin| (&*bin.base_name, bin.source())))
     }
 
-    fn fmt_bins(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.iter()
-            .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_bin()))
-    }
+    fn log_preview(&self, fs: &dyn Fs, path: Option<&OsStr>, pathext: Option<&str>) {
+        info!(
+            "This will install the following binaries:{}",
+            self.preview()
+        );
 
-    fn fmt_links(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.iter()
-            .filter(|bin| bin.link.is_some())
-            .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_link()))
-    }
-
-    fn shadowed(
-        &self,
-        fs: &dyn Fs,
-        path: &OsStr,
-        pathext: Option<&str>,
-    ) -> Vec<(CompactString, PathBuf)> {
-        let pathext = pathext.unwrap_or(DEFAULT_PATHEXT);
-        self.iter()
-            .flat_map(|bin| {
-                // Always created in the install dir.
-                let install_path = bin.dest.parent().unwrap();
-                bin.names().filter_map(move |name| {
-                    let other = shadowing_file(fs, path, pathext, install_path, name)?;
-                    Some((name.into(), other))
+        if self.iter().any(|bin| bin.link.is_some()) {
+            info!(
+                "And create (or update) the following symlinks:{}",
+                fmt::from_fn(|f| {
+                    self.iter()
+                        .filter_map(BinFile::preview_link)
+                        .try_for_each(|link| write!(f, "\n  - {link}"))
                 })
-            })
-            .collect()
+            );
+        }
+
+        let Some(path) = path else {
+            return;
+        };
+        let pathext = pathext.unwrap_or(DEFAULT_PATHEXT);
+        for bin in self.iter() {
+            // Always created in the install dir.
+            let install_path = bin.dest.parent().unwrap();
+            for name in bin.names() {
+                if let Some(other) = shadowing_file(fs, path, pathext, install_path, name) {
+                    warn!(
+                        "{name} is also at {}, which PATH finds before the one installed to {}",
+                        other.display(),
+                        install_path.display(),
+                    );
+                }
+            }
+        }
     }
 
     fn install(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
@@ -644,18 +659,6 @@ struct LazyFormat<'a> {
 impl fmt::Display for LazyFormat<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({} -> {})", self.base_name, self.source, self.dest)
-    }
-}
-
-struct OptionalLazyFormat<'a>(Option<LazyFormat<'a>>);
-
-impl fmt::Display for OptionalLazyFormat<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(lazy_format) = self.0.as_ref() {
-            fmt::Display::fmt(lazy_format, f)
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -929,14 +932,13 @@ mod tests {
             link.dest = "/home/user/.cargo/bin/link".into();
             bin.add_link(link);
 
-            let bins: &dyn Bins = &BinFiles(vec![bin]);
+            let bins = BinFiles(vec![bin]);
             assert_eq!(bins.names().join(" "), "mycrate mcr link myc");
             assert_eq!(
-                bins.preview_bins().to_string(),
+                bins.preview().to_string(),
                 "\n  - mycrate => /home/user/.cargo/bin/mycrate (aliases: mcr)\
                  \n  - link => /home/user/.cargo/bin/link (aliases: myc)"
             );
-            assert_eq!(bins.preview_links().to_string(), "");
         }
 
         #[test]
@@ -990,7 +992,7 @@ mod tests {
             assert_eq!(bin.dest, Path::new("/home/user/.cargo/bin/mycrate-v1.2.3"));
             assert_eq!(bin.aliases, [Path::new("/home/user/.cargo/bin/mcr")]);
             assert_eq!(
-                bin.preview_link().to_string(),
+                bin.preview_link().unwrap().to_string(),
                 "mycrate (/home/user/.cargo/bin/mycrate -> mycrate-v1.2.3)"
             );
         }
