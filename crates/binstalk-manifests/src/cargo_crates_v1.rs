@@ -105,9 +105,7 @@ impl<'v1> CratesToml<'v1> {
         for metadata in crates {
             // As cargo does: a file is only of the crate that installed it last.
             for (_, bins) in &mut c1.v1 {
-                if bins.iter().any(|bin| metadata.bins.contains(bin)) {
-                    bins.to_mut().retain(|bin| !metadata.bins.contains(bin));
-                }
+                bins.to_mut().retain(|bin| !metadata.bins.contains(bin));
             }
             c1.add_crate(metadata);
         }

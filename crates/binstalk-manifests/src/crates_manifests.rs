@@ -224,15 +224,17 @@ impl Manifests {
                 .or_raise_simple_msg("failed to write cargo v2 manifest")?;
         }
 
-        // Automatically prune uninstalled and version-drifted records
-        let installed = &self.installed_crates;
-        self.binstall.retain(|crate_info| {
-            installed.get(&crate_info.name) == Some(&crate_info.current_version)
-        });
-
+        let installed = v1
+            .collect_into_crates_versions()
+            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
         for metadata in metadata_vec {
             self.binstall.replace(metadata);
         }
+
+        // Automatically prune uninstalled and version-drifted records
+        self.binstall.retain(|crate_info| {
+            installed.get(&crate_info.name) == Some(&crate_info.current_version)
+        });
         self.binstall
             .overwrite()
             .or_raise_simple_msg("failed to parse binstall crates-v1 manifest")?;
@@ -387,6 +389,34 @@ mod tests {
             // Once without a root, and once with an empty one.
             fs::create_dir_all(&cargo_root).unwrap();
         }
+    }
+
+    #[test]
+    fn a_crate_that_lost_all_its_files_is_in_no_record() {
+        let tempdir = TempDir::new().unwrap();
+        let install = |name: &str| CrateInfo {
+            name: name.into(),
+            version_req: "*".into(),
+            current_version: Version::new(1, 0, 0),
+            source: CrateSource::cratesio_registry(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            bins: vec!["x".into()],
+            pkg_url_hint: None,
+        };
+        for crates in [vec![install("foo")], vec![install("bar"), install("baz")]] {
+            Manifests::open_exclusive(&NativeFs::default().write_dir(tempdir.path()))
+                .unwrap()
+                .update(crates)
+                .unwrap();
+        }
+
+        let records =
+            BinstallCratesV1Records::load(&NativeFs::default().write_dir(tempdir.path())).unwrap();
+        let names: Vec<_> = records.into_iter().map(|r| &*r.crate_info.name).collect();
+        assert_eq!(names, ["baz"]);
+        let v2 = fs::read_to_string(tempdir.path().join(".crates2.json")).unwrap();
+        assert_eq!(v2.matches("\"bins\":").count(), 1);
+        assert!(v2.contains("baz 1.0.0"));
     }
 
     #[test]
