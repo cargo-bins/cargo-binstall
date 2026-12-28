@@ -2,7 +2,6 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
     ffi::OsStr,
     fmt, iter,
     path::{Component, Path, PathBuf},
@@ -176,11 +175,11 @@ impl Link {
             symlinks,
         };
 
-        let mut symlinks: Vec<_> = aliases.iter().map(|alias| link(alias, vec![])).collect();
+        let aliases = aliases.iter().map(|alias| link(alias, vec![]));
         Ok(if data.no_symlinks {
-            link(name, symlinks)
+            link(name, aliases.collect())
         } else {
-            symlinks.insert(0, link(name, vec![]));
+            let symlinks = iter::once(link(name, vec![])).chain(aliases).collect();
             link(&format!("{name}-v{}", data.version), symlinks)
         })
     }
@@ -335,20 +334,17 @@ upstream to fix this issue."
 impl BinFile {
     /// Everything to install, with what it is a symlink to, if it is one, which comes
     /// before it.
-    fn links(&self) -> Vec<(Option<&Link>, &Link)> {
-        fn add<'a>(
-            all: &mut Vec<(Option<&'a Link>, &'a Link)>,
+    fn links(&self) -> impl Iterator<Item = (Option<&Link>, &Link)> {
+        // Boxed, as its type would contain itself otherwise.
+        fn flatten<'a>(
             target: Option<&'a Link>,
             links: &'a [Link],
-        ) {
-            for link in links {
-                all.push((target, link));
-                add(all, Some(link), &link.symlinks);
-            }
+        ) -> Box<dyn Iterator<Item = (Option<&'a Link>, &'a Link)> + 'a> {
+            Box::new(links.iter().flat_map(move |link| {
+                iter::once((target, link)).chain(flatten(Some(link), &link.symlinks))
+            }))
         }
-        let mut all = Vec::new();
-        add(&mut all, None, &self.hardlinks);
-        all
+        flatten(None, &self.hardlinks)
     }
 
     /// The source is left where it is, as it may be installed by other
@@ -408,14 +404,11 @@ impl BinFiles {
 
     /// Return `Err` if an alias has the same file name as something else that is installed.
     fn check_names_unique(&self) -> Result<()> {
-        let mut names = BTreeSet::new();
-        for (_, link) in self.links() {
-            let name = link.file_name();
-            if !names.insert(name) {
-                bail!(Error::AliasClash(name.into()));
-            }
+        let mut clashes = self.links().map(|(_, link)| link.file_name()).duplicates();
+        match clashes.next() {
+            Some(name) => bail!(Error::AliasClash(name.into())),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// See [`BinFile::links`].
