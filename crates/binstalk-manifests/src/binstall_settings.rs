@@ -225,7 +225,7 @@ where
 
         let mut tempfile = dir.create_temp_file().or_raise_else(|| io_error(path))?;
         Self::default().write(&mut tempfile.file, path)?;
-        match tempfile.path.persist_noclobber(path) {
+        match dir.install_file(tempfile.path(), path, false) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             res => res.or_raise_else(|| io_error(path)),
         }

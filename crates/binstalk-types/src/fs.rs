@@ -98,8 +98,8 @@ pub trait WriteDir: fmt::Debug + Send + Sync {
     /// hold the lock. It is created if it doesn't exist.
     fn lock(&self, path: &Path) -> io::Result<FileLock>;
 
-    /// Create a file right in the directory, which only the user can read and write. It
-    /// can only be persisted in the directory too.
+    /// Create a file right in the directory, which only the user can read and write. Use
+    /// [`Self::rename`] or [`Self::install_file`] to give it another name once written.
     fn create_temp_file(&self) -> io::Result<NamedTempFile>;
 
     fn remove_file(&self, path: &Path) -> io::Result<()>;
@@ -169,12 +169,6 @@ pub trait TempPath: fmt::Debug + Send + Sync {
 
     /// Leave the file there when dropped.
     fn keep(&mut self);
-
-    /// Move the file to `to`, replacing that if it exists.
-    fn persist(self: Box<Self>, to: &Path) -> io::Result<()>;
-
-    /// Like [`Self::persist`], but fails if `to` exists.
-    fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()>;
 }
 
 /// In the [`io::Error`] of an operation of a [`Fs`] that is cancelled, see

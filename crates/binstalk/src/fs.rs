@@ -227,7 +227,6 @@ impl NativeWriteDir {
             path: Box::new(NativeTempPath {
                 path,
                 _temp_dir: temp_dir,
-                dir: self.clone(),
             }),
         })
     }
@@ -351,8 +350,6 @@ struct NativeTempPath {
     // Dropped before `_temp_dir`, which it is in.
     path: tempfile::TempPath,
     _temp_dir: Option<NativeTempDir>,
-    /// What it can be persisted in.
-    dir: NativeWriteDir,
 }
 
 impl TempPath for NativeTempPath {
@@ -362,29 +359,6 @@ impl TempPath for NativeTempPath {
 
     fn keep(&mut self) {
         self.path.disable_cleanup(true);
-    }
-
-    fn persist(mut self: Box<Self>, to: &Path) -> io::Result<()> {
-        // Not `tempfile`'s, which can't replace an open or read-only file on Windows.
-        self.dir.run(to, || fs::rename(&self.path, to))?;
-        self.keep();
-        Ok(())
-    }
-
-    fn persist_noclobber(self: Box<Self>, to: &Path) -> io::Result<()> {
-        let Self {
-            path,
-            _temp_dir,
-            dir,
-        } = *self;
-        let mut path = Some(path);
-        dir.run(to, || {
-            let to_persist = path.take().expect("put back if it fails");
-            to_persist.persist_noclobber(to).map_err(|err| {
-                path = Some(err.path);
-                err.error
-            })
-        })
     }
 }
 
@@ -455,12 +429,12 @@ mod tests {
     }
 
     #[test]
-    fn temp_file_is_removed_unless_kept_or_persisted() {
+    fn temp_file_is_removed_unless_kept_or_installed() {
         let dir = tempfile::tempdir().unwrap();
         let fs = NativeFs::default();
         let write_dir = fs.write_dir(dir.path());
-        let [removed, mut kept, persisted, failed, mut replacing] =
-            [(); 5].map(|()| write_dir.create_temp_file().unwrap());
+        let [removed, mut kept, installed, mut replacing] =
+            [(); 4].map(|()| write_dir.create_temp_file().unwrap());
         let kept_path = kept.path().to_owned();
         #[cfg(unix)]
         assert_eq!(
@@ -468,17 +442,22 @@ mod tests {
                 & 0o777,
             0o600
         );
-        let to = dir.path().join("persisted");
+        let to = dir.path().join("installed");
 
         kept.path.keep();
         drop(kept);
-        persisted.path.persist_noclobber(&to).unwrap();
-        failed.path.persist_noclobber(&to).unwrap_err();
+        write_dir
+            .install_file(installed.path(), &to, false)
+            .unwrap();
         replacing.file.write_all(b"new").unwrap();
-        replacing.path.persist(&to).unwrap();
+        let err = write_dir
+            .install_file(replacing.path(), &to, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        write_dir.install_file(replacing.path(), &to, true).unwrap();
         assert_eq!(fs.read(&to).unwrap(), b"new");
         fs.0.cancel();
-        drop(removed);
+        drop((removed, installed, replacing));
 
         let mut left: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
@@ -563,8 +542,6 @@ mod tests {
             PathBuf::from("from"),
         ] {
             for res in [
-                (dir.create_temp_file().unwrap().path).persist(&outside),
-                (dir.create_temp_file().unwrap().path).persist_noclobber(&outside),
                 dir.create_dir_all(&outside),
                 dir.lock(&outside).map(drop),
                 dir.remove_file(&outside),
