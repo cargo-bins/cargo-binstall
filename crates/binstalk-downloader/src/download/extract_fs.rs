@@ -71,8 +71,9 @@ pub trait ExtractFs: Send {
 /// Files are created and written in [`block_in_place`], which panics when
 /// called from async code on a current-thread tokio runtime.
 ///
-/// Each file is open for writing until [`ExtractedFiles`] is dropped, and a
-/// program can't be run until then, also as another hard link (`ETXTBSY`).
+/// Each file is open for writing until [`ExtractedFiles`] and what was taken
+/// from it, such as a [`PackageFile`](binstalk_types::PackageFile), is dropped.
+/// A program can't be run until then, also as another hard link (`ETXTBSY`).
 /// That takes a file descriptor each, so at most [`ExtractDir::MAX_FILES`] are
 /// written, and an archive of more fails to extract with
 /// [`TooManyFiles`](super::TooManyFiles).
