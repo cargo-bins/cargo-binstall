@@ -138,7 +138,8 @@ git = ["dep:simple-git"]
 git-max-perf = ["git", "simple-git/git-max-perf-safe", "simple-git/zlib-sirocco", "zlib-rs"]
 
 # A local HTTP server for the tests of this crate and the ones using it, in
-# `binstalk_downloader::test_server`. Not for use outside of tests.
+# `binstalk_downloader::test_server`, and a `Remote` in memory in
+# `binstalk_downloader::fake_remote`. Not for use outside of tests.
 __test-server = ["tokio/net", "tokio/io-util"]
 
 [target."cfg(unix)".dependencies]

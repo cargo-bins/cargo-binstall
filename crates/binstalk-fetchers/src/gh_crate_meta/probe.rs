@@ -773,10 +773,7 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
-    use binstalk_downloader::{
-        remote::Client,
-        test_server::{TestServer, client_with_mirror, empty_response},
-    };
+    use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -785,19 +782,89 @@ pub(super) mod test {
     const BINSTALL: &str = "https://github.com/cargo-bins/cargo-binstall";
     const QUICKINSTALL: &str = "https://github.com/cargo-bins/cargo-quickinstall";
     const PRIVATE: &str = "https://github.com/cargo-bins/private-repo-for-testing";
+    const GLAB: &str = "https://gitlab.com/gitlab-org/cli";
 
-    pub(in crate::gh_crate_meta) fn client() -> Arc<Client> {
-        Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(300).unwrap(),
-            NonZeroU64::new(1).unwrap(),
-            [],
-        )
-        .map(Arc::new)
-        .unwrap()
+    /// Adds to `remote` the git server's answer about the tags of `repo`.
+    fn add_tags<'a>(
+        remote: FakeRemote,
+        repo: &str,
+        tags: impl IntoIterator<Item = &'a str>,
+    ) -> FakeRemote {
+        let mut refs = String::new();
+        for tag in tags {
+            let line = format!("{:040x} refs/tags/{tag}\n", 0);
+            refs += &format!("{:04x}{line}", line.len() + 4);
+        }
+        refs += "0000";
+        remote.content(format!("{repo}.git/git-upload-pack"), refs)
+    }
+
+    /// Adds to `remote` what github.com has of the public `repo`: its page,
+    /// its tags, and the assets of the release of each. A tag without assets
+    /// has no release. The links are in lower case, however `repo` is written.
+    fn add_github_repo(
+        mut remote: FakeRemote,
+        repo: &str,
+        releases: &[(&str, &[&str])],
+    ) -> FakeRemote {
+        let path = repo
+            .strip_prefix("https://github.com")
+            .unwrap()
+            .to_lowercase();
+        remote = remote.content(repo, "");
+        for (tag, assets) in releases {
+            let encoded_tag = tag.replace('+', "%2B");
+            let mut page = format!(r#"<a href="{path}/archive/refs/tags/{tag}.zip">"#);
+            for asset in *assets {
+                page += &format!(r#"<a href="{path}/releases/download/{encoded_tag}/{asset}">"#);
+                remote = remote.content(format!("{repo}/releases/download/{tag}/{asset}"), "");
+            }
+            remote = remote.content(format!("{repo}/releases/expanded_assets/{tag}"), page);
+        }
+        add_tags(remote, repo, releases.iter().map(|(tag, _)| *tag))
+    }
+
+    /// Some releases of cargo-binstall, cargo-quickinstall and glab.
+    pub(in crate::gh_crate_meta) fn remote() -> Arc<FakeRemote> {
+        let binstall: &[(&str, &[&str])] = &[
+            ("v0.20.1", &["cargo-binstall-x86_64-unknown-linux-musl.tgz"]),
+            (
+                "v1.28.0",
+                &[
+                    "cargo-binstall-x86_64-unknown-linux-musl.full.tgz",
+                    "cargo-binstall-x86_64-unknown-linux-musl.full.tgz.sig",
+                    "cargo-binstall-x86_64-unknown-linux-musl.tgz",
+                    "cargo-binstall-x86_64-unknown-linux-musl.tgz.sig",
+                ],
+            ),
+            ("detect-targets-v0.1.0", &[]),
+        ];
+        let quickinstall: &[(&str, &[&str])] = &[
+            (
+                "cargo-c-0.10.26+cargo-0.100.0",
+                &["cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz"],
+            ),
+            (
+                "ripgrep-14.1.1",
+                &["ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz"],
+            ),
+        ];
+        let glab = format!("{GLAB}/-/releases/v1.131.0/downloads/glab_1.131.0_linux_amd64.tar.gz");
+
+        let remote = add_github_repo(FakeRemote::default(), BINSTALL, binstall);
+        let remote = add_github_repo(remote, QUICKINSTALL, quickinstall);
+        let remote = add_tags(remote, GLAB, ["v1.131.0"])
+            .content(GLAB, "")
+            .content(
+                "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases/v1.131.0",
+                format!(r#"{{"assets":{{"links":[{{"direct_asset_url":"{glab}"}}]}}}}"#),
+            )
+            .content(glab, "")
+            .redirect(
+                "https://github.com/alsuren/cargo-quickinstall",
+                QUICKINSTALL,
+            );
+        Arc::new(remote)
     }
 
     const TEMPLATE: &str =
@@ -834,7 +901,8 @@ pub(super) mod test {
     }
 
     async fn new_probe(
-        gh_api_client: &GhApiClient,
+        client: Arc<dyn PostRemote>,
+        token: Option<&str>,
         repo: &str,
         candidates: Vec<Candidate>,
     ) -> Probe {
@@ -844,11 +912,13 @@ pub(super) mod test {
             "0.0.0".into(),
             Some(repo.into()),
         );
-        data.get_repo_info(gh_api_client).await.unwrap().unwrap();
+        let token = token.map(|token| token.to_owned().into_boxed_str().into());
+        let gh_api_client = GhApiClient::new(client.clone(), token);
+        data.get_repo_info(&gh_api_client).await.unwrap().unwrap();
         Probe::new(
             Arc::new(data),
-            client(),
-            gh_api_client.clone(),
+            client,
+            gh_api_client,
             Some(repo),
             None,
             candidates,
@@ -876,15 +946,20 @@ pub(super) mod test {
 
     /// Resolve the candidates for `assets` of the public `repo`.
     async fn probe(repo: &str, assets: &[&str]) -> Probed {
-        probe_with(&GhApiClient::new(client(), None), repo, assets).await
+        probe_with(remote(), None, repo, assets).await
     }
 
-    async fn probe_with(gh_api_client: &GhApiClient, repo: &str, assets: &[&str]) -> Probed {
+    async fn probe_with(
+        client: Arc<FakeRemote>,
+        token: Option<&str>,
+        repo: &str,
+        assets: &[&str],
+    ) -> Probed {
         let candidates = assets
             .iter()
             .map(|asset| new_candidate(repo, asset, OTHER_TEMPLATE))
             .collect();
-        let mut probe = new_probe(gh_api_client, repo, candidates).await;
+        let mut probe = new_probe(client, token, repo, candidates).await;
         assert!(
             !probe
                 .candidates
@@ -1086,15 +1161,21 @@ pub(super) mod test {
         // The owner and repository written in another case, as crates
         // sometimes do.
         let repo = "https://github.com/Cargo-Bins/Cargo-Binstall";
-        assert_eq!(probe(repo, &[musl_tgz]).await, on_web(musl_tgz, 1));
+        let release = (
+            "v0.20.1",
+            &["cargo-binstall-x86_64-unknown-linux-musl.tgz"][..],
+        );
+        let client = Arc::new(add_github_repo(FakeRemote::default(), repo, &[release]));
+        assert_eq!(
+            probe_with(client, None, repo, &[musl_tgz]).await,
+            on_web(musl_tgz, 1)
+        );
     }
 
     /// The candidates `{tag}/{filepath}` of the releases of glab on GitLab,
     /// resolved like [`probe`]: `after_web` is the ones left once the asset
     /// lists were asked.
     async fn probe_gitlab(assets: &[&str]) -> Probed {
-        const GLAB: &str = "https://gitlab.com/gitlab-org/cli";
-
         let candidates = assets
             .iter()
             .map(|asset| {
@@ -1109,8 +1190,7 @@ pub(super) mod test {
                 )
             })
             .collect();
-        let gh_api_client = GhApiClient::new(client(), None);
-        let mut probe = new_probe(&gh_api_client, GLAB, candidates).await;
+        let mut probe = new_probe(remote(), None, GLAB, candidates).await;
 
         probe.drop_missing_tags().await;
         let after_tags = probe.candidates.len();
@@ -1160,7 +1240,8 @@ pub(super) mod test {
     /// the same repository.
     #[tokio::test]
     async fn test_probe_next_target() {
-        let gh_api_client = GhApiClient::new(client(), None);
+        let client = remote();
+        let gh_api_client = GhApiClient::new(client.clone(), None);
         let context = Arc::<crate::FetchContext>::default();
         let data = Data::new(
             context.clone(),
@@ -1172,6 +1253,7 @@ pub(super) mod test {
         let data = Arc::new(data);
         let probe = |data: &Arc<Data>, assets: &[&str]| {
             let data = data.clone();
+            let client = client.clone();
             let gh_api_client = gh_api_client.clone();
             let candidates = assets
                 .iter()
@@ -1180,7 +1262,7 @@ pub(super) mod test {
             async move {
                 let mut probe = Probe::new(
                     data,
-                    client(),
+                    client,
                     gh_api_client,
                     Some(BINSTALL),
                     None,
@@ -1262,9 +1344,15 @@ pub(super) mod test {
     /// GET, a private one's can't be checked.
     #[tokio::test]
     async fn test_api_error_is_remembered() {
-        let server = TestServer::bind().await;
-        let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
-        let served = server.serve(vec![empty_response("403 Forbidden"); 4]);
+        let api = |repo: &str| {
+            let repo = repo.strip_prefix("https://github.com/").unwrap();
+            format!("https://api.github.com/repos/{repo}/releases/tags/v1.0.0")
+        };
+        let client = Arc::new(
+            FakeRemote::default()
+                .error(api(BINSTALL), ErrorKind::Forbidden)
+                .error(api(PRIVATE), ErrorKind::Forbidden),
+        );
         let shared = Shared {
             data: Arc::new(Data::new(
                 Default::default(),
@@ -1273,7 +1361,7 @@ pub(super) mod test {
                 None,
             )),
             gh_api_client: GhApiClient::new(client.clone(), None),
-            client,
+            client: client.clone(),
             repo: None,
             subcrate: None,
         };
@@ -1292,24 +1380,22 @@ pub(super) mod test {
             assert!(shared.check(private).await.unwrap().is_none());
         }
 
-        assert_eq!(served.requests().await.len(), 2);
+        assert_eq!(client.requests(), [api(BINSTALL), api(PRIVATE)]);
     }
 
     /// Once the API can't tell, github.com refusing an asset is an error,
     /// which stops the other checks. A missing one isn't.
     #[tokio::test]
     async fn test_refused_asset_is_error() {
-        for (status, is_error) in [("403 Forbidden", true), ("404 Not Found", false)] {
-            let server = TestServer::bind().await;
-            let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
-            let mut candidate = new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE);
-            // Not mirrored, unlike the API.
-            candidate.url = server.url("/a.tgz");
-            // The API, then the asset.
-            let served = server.serve(vec![
-                empty_response("403 Forbidden"),
-                empty_response(status),
-            ]);
+        let api = "https://api.github.com/repos/cargo-bins/cargo-binstall/releases/tags/v1.0.0";
+        for (kind, is_error) in [(ErrorKind::Forbidden, true), (ErrorKind::NotFound, false)] {
+            let candidate = new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE);
+            let asset = candidate.url.to_string();
+            let client = Arc::new(
+                FakeRemote::default()
+                    .error(api, ErrorKind::Forbidden)
+                    .error(&asset, kind),
+            );
             let shared = Shared {
                 data: Arc::new(Data::new(
                     Default::default(),
@@ -1318,7 +1404,7 @@ pub(super) mod test {
                     None,
                 )),
                 gh_api_client: GhApiClient::new(client.clone(), None),
-                client,
+                client: client.clone(),
                 repo: None,
                 subcrate: None,
             };
@@ -1327,29 +1413,19 @@ pub(super) mod test {
                 Ok(found) => assert!(!is_error && found.is_none()),
                 Err(err) => assert!(is_error && is_refused(&*shared.client, &err)),
             }
-            assert_eq!(served.requests().await.len(), 2);
+            assert_eq!(client.requests(), [api, &asset]);
         }
     }
 
     /// A public repository needs no API even with a token.
-    ///
-    /// Only meaningful with a token that isn't valid, which the API would
-    /// reject, so in CI: locally the proxy signs every request in.
     #[tokio::test]
     async fn test_probe_public_repo_with_token() {
-        let gh_api_client = GhApiClient::new(
-            client(),
-            Some(
-                "ghp_000000000000000000000000000000000000"
-                    .to_owned()
-                    .into_boxed_str()
-                    .into(),
-            ),
-        );
+        let client = remote();
         let musl_tgz = "v0.20.1/cargo-binstall-x86_64-unknown-linux-musl.tgz";
         assert_eq!(
             probe_with(
-                &gh_api_client,
+                client.clone(),
+                Some("token"),
                 BINSTALL,
                 &[
                     "v0.18.2/cargo-binstall-x86_64-unknown-linux-musl.tgz",
@@ -1359,8 +1435,12 @@ pub(super) mod test {
             .await,
             on_web(musl_tgz, 1)
         );
-        // The API would have rejected it.
-        assert!(gh_api_client.has_gh_token());
+        assert!(
+            !client
+                .requests()
+                .iter()
+                .any(|url| url.starts_with("https://api.github.com/"))
+        );
     }
 
     #[tokio::test]
@@ -1415,23 +1495,19 @@ pub(super) mod test {
     /// request, which is the download if found.
     #[tokio::test]
     async fn test_resolve_only_candidate() {
-        let gh_api_client = GhApiClient::new(client(), None);
         const GNU: &str = "ripgrep-14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz";
-        let resolve = |assets: &'static [&'static str]| {
-            let gh_api_client = gh_api_client.clone();
-            async move {
-                // The crate's own repository is another one.
-                let candidates = assets
-                    .iter()
-                    .map(|asset| {
-                        let url = Url::parse(&format!("{QUICKINSTALL}/releases/download/{asset}"));
-                        Candidate::new(url.unwrap(), PkgFmt::Tgz, None, None, OTHER_TEMPLATE.into())
-                    })
-                    .collect();
-                let probe = new_probe(&gh_api_client, BINSTALL, candidates).await;
-                let context = Arc::clone(&probe.shared.data.context);
-                (probe.resolve().await.unwrap(), context)
-            }
+        let resolve = async |assets: &[&str]| {
+            // The crate's own repository is another one.
+            let candidates = assets
+                .iter()
+                .map(|asset| {
+                    let url = Url::parse(&format!("{QUICKINSTALL}/releases/download/{asset}"));
+                    Candidate::new(url.unwrap(), PkgFmt::Tgz, None, None, OTHER_TEMPLATE.into())
+                })
+                .collect();
+            let probe = new_probe(remote(), None, BINSTALL, candidates).await;
+            let context = Arc::clone(&probe.shared.data.context);
+            (probe.resolve().await.unwrap(), context)
         };
         let quickinstall = Url::parse(QUICKINSTALL).unwrap();
 
@@ -1498,10 +1574,11 @@ pub(super) mod test {
             }))
             .unwrap();
         // cargo-quickinstall is looked up, and public.
+        let client = remote();
         let probe = Probe::new(
             Arc::new(data),
-            client(),
-            GhApiClient::new(client(), None),
+            client.clone(),
+            GhApiClient::new(client, None),
             Some(PRIVATE),
             None,
             vec![
@@ -1540,10 +1617,11 @@ pub(super) mod test {
                 is_hidden: true,
             }))
             .unwrap();
+        let client = remote();
         let probe = Probe::new(
             Arc::new(data),
-            client(),
-            GhApiClient::new(client(), None),
+            client.clone(),
+            GhApiClient::new(client, None),
             Some(PRIVATE),
             None,
             vec![
@@ -1616,14 +1694,11 @@ pub(super) mod test {
 
     /// A candidate in a repository that was transferred is checked where it
     /// is now, without a redirect for each request.
-    ///
-    /// github.com answers 403 for the pages of repositories that aren't
-    /// attached to Claude Code sessions, so this only passes in CI.
     #[tokio::test]
     async fn test_candidate_redirected() {
-        let gh_api_client = GhApiClient::new(client(), None);
         let probe = new_probe(
-            &gh_api_client,
+            remote(),
+            None,
             BINSTALL,
             vec![new_candidate(
                 "https://github.com/alsuren/cargo-quickinstall",
@@ -1643,11 +1718,11 @@ pub(super) mod test {
     /// the candidates are kept for the checks after it.
     #[tokio::test]
     async fn test_drop_missing_tags_not_git() {
-        let gh_api_client = GhApiClient::new(client(), None);
         // The repository of a release asset URL on a download server.
         const NOT_GIT: &str = "https://static.crates.io/a/b";
         let mut probe = new_probe(
-            &gh_api_client,
+            remote(),
+            None,
             BINSTALL,
             vec![
                 new_candidate(NOT_GIT, "v1.0.0/a.tgz", OTHER_TEMPLATE),
@@ -1671,7 +1746,6 @@ pub(super) mod test {
 
     #[tokio::test]
     async fn test_resolve_hint() {
-        let gh_api_client = GhApiClient::new(client(), None);
         let musl_tgz = "v0.20.1/cargo-binstall-x86_64-unknown-linux-musl.tgz";
 
         // A hint written before `rendered_with` was recorded.
@@ -1684,7 +1758,7 @@ pub(super) mod test {
             new_candidate(BINSTALL, musl_tgz, OTHER_TEMPLATE),
             new_candidate(BINSTALL, musl_tgz, TEMPLATE),
         ];
-        let mut probe = new_probe(&gh_api_client, BINSTALL, candidates).await;
+        let mut probe = new_probe(remote(), None, BINSTALL, candidates).await;
 
         let found = probe.resolve_hint(&hint(PkgFmt::Tgz, None)).await.unwrap();
         assert_eq!(asset(found).as_deref(), Some(musl_tgz));
@@ -1729,7 +1803,7 @@ pub(super) mod test {
                 tgz(musl_tgz, Some(".tgz"), None),
             ]
         };
-        let mut probe = new_probe(&gh_api_client, BINSTALL, candidates()).await;
+        let mut probe = new_probe(remote(), None, BINSTALL, candidates()).await;
         assert!(
             probe
                 .resolve_hint(&hint(PkgFmt::Tgz, None))
@@ -1752,7 +1826,7 @@ pub(super) mod test {
                 target_arch: None,
             }),
         );
-        let mut probe = new_probe(&gh_api_client, BINSTALL, candidates()).await;
+        let mut probe = new_probe(remote(), None, BINSTALL, candidates()).await;
         let found = probe.resolve_hint(&exact).await.unwrap();
         assert_eq!(asset(found).as_deref(), Some(musl_tgz));
         assert_eq!(probe.candidates.len(), 2);
@@ -1765,7 +1839,7 @@ pub(super) mod test {
                 target_arch: Some("amd64".into()),
             }),
         );
-        let mut probe = new_probe(&gh_api_client, BINSTALL, candidates()).await;
+        let mut probe = new_probe(remote(), None, BINSTALL, candidates()).await;
         assert!(probe.resolve_hint(&amd64).await.unwrap().is_none());
         // Only the one it named was checked and dropped.
         assert_eq!(probe.candidates.len(), 2);
@@ -1786,7 +1860,19 @@ pub(super) mod test {
         else {
             return;
         };
-        let gh_api_client = GhApiClient::new(client(), Some(auth_token.into_boxed_str().into()));
+        let client: Arc<dyn PostRemote> = Arc::new(
+            Client::new(
+                concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
+                None,
+                false,
+                Default::default(),
+                NonZeroU16::new(300).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+                [],
+            )
+            .unwrap(),
+        );
+        let token = Some(&*auth_token);
 
         let assets = [
             "v0.12.0/cargo-binstall-x86_64-unknown-linux-musl.tgz",
@@ -1797,7 +1883,7 @@ pub(super) mod test {
             .iter()
             .map(|asset| new_candidate(PRIVATE, asset, OTHER_TEMPLATE))
             .collect();
-        let mut probe = new_probe(&gh_api_client, PRIVATE, candidates).await;
+        let mut probe = new_probe(client.clone(), token, PRIVATE, candidates).await;
         assert!(
             probe
                 .candidates
@@ -1848,7 +1934,7 @@ pub(super) mod test {
             ),
             tgz(assets[2], Some(".tgz"), None),
         ];
-        let mut probe = new_probe(&gh_api_client, PRIVATE, candidates).await;
+        let mut probe = new_probe(client.clone(), token, PRIVATE, candidates).await;
         let exact = hint(
             PkgFmt::Tgz,
             Some(RenderedWith {
@@ -1880,7 +1966,7 @@ pub(super) mod test {
                 )
             })
             .collect();
-        let mut probe = new_probe(&gh_api_client, BINSTALL, candidates).await;
+        let mut probe = new_probe(client.clone(), token, BINSTALL, candidates).await;
         assert!(
             probe
                 .candidates

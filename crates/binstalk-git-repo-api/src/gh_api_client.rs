@@ -30,6 +30,7 @@ mod repo_info;
 mod web;
 
 pub(crate) use common::classify;
+use common::get_api_endpoint;
 pub use error::{GhApiError, GhApiErrorExt, GhGraphQLErrors};
 pub use release_artifacts::Artifacts as ReleaseArtifacts;
 use remote::GhRemote;
@@ -172,19 +173,19 @@ impl GhApiClient {
     /// [`git_refs::list_tags`] for a private repository on github.com,
     /// authenticated with the token.
     ///
-    /// Fails with [`GhApiError::Unauthorized`] without a token.
+    /// Fails with [`GhApiError::Unauthorized`] without a token, unless github.com is
+    /// mirrored.
     pub async fn list_private_repo_tags(
         &self,
         GhRepo { owner, repo }: &GhRepo,
         tags: HashSet<CompactString>,
     ) -> Result<git_refs::RepoTags> {
-        self.0.client.require_token()?;
-
         let mut url =
             Url::parse("https://github.com/").expect("Literal provided must be a valid url");
         url.path_segments_mut()
             .expect("https url can be a base")
             .extend([owner, repo]);
+        self.0.client.require_token(&url)?;
 
         git_refs::list_tags(&*self.0.client, &url, tags).await
     }
@@ -335,7 +336,8 @@ impl GhApiClient {
     /// out.
     ///
     /// Fails with [`GhApiError::Unauthorized`] if `repo` `is_private` and there is no
-    /// token: GitHub would answer as if there was no such repository.
+    /// token, unless the API is mirrored: GitHub would answer as if there was no such
+    /// repository.
     ///
     /// [sigstore bundles]: https://docs.sigstore.dev/about/bundle/
     /// [artifact attestations]: https://docs.github.com/en/rest/repos/attestations
@@ -347,7 +349,7 @@ impl GhApiClient {
         is_private: bool,
     ) -> Result<Vec<T>> {
         if is_private {
-            self.0.client.require_token()?;
+            self.0.client.require_token(get_api_endpoint())?;
         }
 
         // The HTTP client waits for a shorter limit itself.
@@ -370,7 +372,7 @@ impl GhApiClient {
         artifact_url: GhReleaseArtifactUrl,
     ) -> Result<Box<dyn Download>> {
         self.0.client.rate_limit.check()?;
-        self.0.client.require_token()?;
+        self.0.client.require_token(&artifact_url.0)?;
 
         let headers = [("Accept", "application/octet-stream")];
         self.0.client.get(artifact_url.0, &headers).await
