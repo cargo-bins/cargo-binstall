@@ -326,9 +326,14 @@ async fn download_extract_and_verify(
 
     // Download and extract it, unless another crate did already. If that
     // fails, then ignore this fetcher.
-    let packages = found.fetch().await?;
-    debug!("packages = {packages:#?}");
-    let bins = find_bins.find_bins(data, target_data, &packages)?;
+    let bins = {
+        let packages = found.fetch().await?;
+        for package in &packages {
+            // Without its `meta`, whose `pkg_url` can have credentials.
+            debug!(bin = ?package.bin, "package = {:#?}", package.files);
+        }
+        find_bins.find_bins(data, target_data, &packages)?
+    };
 
     for (bin, source) in bins.sources() {
         if let Err(reason) = desired_targets.check_binary(source).await {
