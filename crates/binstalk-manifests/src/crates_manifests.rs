@@ -123,6 +123,8 @@ impl InstalledCrates {
 pub struct Manifests {
     binstall: BinstallCratesV1Records,
     cargo_crates_v1: FileLock,
+    /// `.crates.toml` as read when it was locked.
+    cargo_crates_v1_toml: CratesToml<'static>,
     /// `None` if `.crates2.json` could not be parsed, in which case it is
     /// left alone.
     cargo_crates_v2: Option<(FileLock, CratesV2)>,
@@ -139,8 +141,11 @@ impl Manifests {
         let mut cargo_crates_v1 =
             cargo_root.lock_if_not_exist(&cargo_root.path().join(CARGO_CRATES_V1))?;
 
-        let installed_crates = CratesToml::load_from_reader(&mut cargo_crates_v1)
-            .and_then(CratesToml::collect_into_crates_versions)
+        let cargo_crates_v1_toml = CratesToml::load_from_reader(&mut cargo_crates_v1)
+            .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
+        let installed_crates = cargo_crates_v1_toml
+            .clone()
+            .collect_into_crates_versions()
             .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         // Read cargo_install_v2_metadata.
@@ -166,6 +171,7 @@ impl Manifests {
         Ok(Self {
             binstall,
             cargo_crates_v1,
+            cargo_crates_v1_toml,
             cargo_crates_v2,
             installed_crates,
         })
@@ -195,6 +201,14 @@ impl Manifests {
         }
 
         Ok(pruned)
+    }
+
+    /// The name, [`package_id`](crate::cargo_crates_v1::package_id) and files of each package
+    /// in `.crates.toml`. Cargo has one for each version that some of a crate's bins are of.
+    pub fn recorded_bins(&self) -> impl Iterator<Item = (&str, &str, &[CompactString])> {
+        self.cargo_crates_v1_toml
+            .entries()
+            .filter_map(|(id, bins)| Some((id.split_once(' ')?.0, id, bins)))
     }
 
     pub fn update(mut self, metadata_vec: Vec<CrateInfo>) -> Result<()> {

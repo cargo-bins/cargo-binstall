@@ -141,7 +141,7 @@ impl<'v1> CratesToml<'v1> {
 
 /// The key cargo uses for a package in both `.crates.toml` and
 /// `.crates2.json`, i.e. its serialised `PackageId`.
-pub(crate) fn package_id(metadata: &CrateInfo) -> String {
+pub fn package_id(metadata: &CrateInfo) -> String {
     let name = &metadata.name;
     let version = &metadata.current_version;
     let source = Source::from(&metadata.source);
