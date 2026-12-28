@@ -3,8 +3,9 @@
 
 use std::{borrow::Cow, collections::BTreeSet, path::Path, sync::Arc};
 
-use binstalk_bins::{BinFile, PackageFiles};
+use binstalk_bins::{BinFile, BinFiles, PackageFiles};
 use binstalk_types::{
+    bins::Bins,
     cargo_toml_binstall::PkgMeta,
     errors::{FrameExt, Result, bail},
     message,
@@ -45,7 +46,7 @@ pub(crate) fn bin_files(
     packages: Vec<Fetched>,
     install_path: &Path,
     no_symlinks: bool,
-) -> Result<Vec<BinFile>> {
+) -> Result<Box<dyn Bins>> {
     debug!("packages = {packages:#?}");
 
     let mut bin_files = Vec::new();
@@ -59,7 +60,11 @@ pub(crate) fn bin_files(
             no_symlinks,
         )?);
     }
-    Ok(bin_files)
+    if bin_files.is_empty() {
+        bail!(message!("none of the binaries is in the package"));
+    }
+    binstalk_bins::check_aliases_unique(&bin_files)?;
+    Ok(Box::new(BinFiles(bin_files)))
 }
 
 /// The bin files of `package`, of the binaries of [`Data::with_bins`] in it:
@@ -275,5 +280,35 @@ mod tests {
             linked(&["ls", "cp", "multi"], "pkg-1.0/{ bin }", true),
             ["multi[Symlink ls]", "cp[]"]
         );
+    }
+
+    #[test]
+    fn a_package_with_none_of_the_optional_bins_is_an_error() {
+        let bin = |name: &str| crate::BinInfo {
+            name: name.into(),
+            required_features: vec!["feature".into()],
+        };
+        let data = Data::new("multicall".into(), "1.0.0".into(), None).with_bins(vec![bin("a")]);
+        let target_data = crate::TargetData {
+            target: "x86_64-unknown-linux-gnu".into(),
+            meta: PkgMeta::default(),
+            target_related_info: NoValues,
+        };
+        let package = Fetched {
+            bin: None,
+            meta: PkgMeta::default(),
+            files: Arc::new(
+                ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT).into_extracted_files(),
+            ),
+        };
+        let res = bin_files(
+            &data,
+            &target_data,
+            None,
+            vec![package],
+            Path::new("bin"),
+            true,
+        );
+        assert!(res.is_err());
     }
 }

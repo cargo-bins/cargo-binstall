@@ -1,19 +1,6 @@
-use std::{
-    borrow::Cow,
-    env,
-    ffi::OsStr,
-    fmt, iter,
-    mem::DropGuard,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{ffi::OsStr, fmt, iter, mem::DropGuard, path::Path, sync::Arc, time::Duration};
 
-use binstalk_bins::BinFile;
-use binstalk_types::{
-    fs::{Fs, WriteDir},
-    redact_url,
-};
+use binstalk_types::{bins::Bins, redact_url};
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
@@ -29,10 +16,8 @@ use url::Url;
 #[cfg(feature = "git")]
 use crate::ops::{CargoTomlFetchOverride, GitReference};
 use crate::{
-    bins,
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     fetchers::Found,
-    fs::RollbackDir,
     manifests::crate_info::{CrateInfo, CrateSource},
     ops::{InstallRoot, Options},
 };
@@ -45,7 +30,7 @@ pub struct ResolutionFetch {
     pub pubtime: Option<CompactString>,
     pub name: CompactString,
     pub version_req: CompactString,
-    pub bin_files: Vec<bins::BinFile>,
+    pub bins: Box<dyn Bins>,
     pub source: CrateSource,
 }
 
@@ -95,7 +80,8 @@ impl ResolutionFetch {
         let overwrite = opts.force || !opts.no_track;
 
         info!("Installing binaries...");
-        install_bin_files(fs, install_dir, &self.bin_files, overwrite)
+        self.bins
+            .install(fs, install_dir, overwrite)
             .or_raise_err(Exit::BinFile)?;
 
         Ok(CrateInfo {
@@ -104,28 +90,13 @@ impl ResolutionFetch {
             current_version: self.new_version,
             source: self.source,
             target: self.found.target().to_compact_string(),
-            bins: Self::resolve_bins(&self.bin_files),
+            bins: self.bins.names(),
             pkg_url_hint: self.found.pkg_url_hint(),
         })
     }
 
-    /// The names to record of the installed bins, so that uninstall removes them, and
-    /// their aliases too.
-    fn resolve_bins(bin_files: &[BinFile]) -> Vec<CompactString> {
-        bin_files
-            .iter()
-            .flat_map(BinFile::iter)
-            .flat_map(|bin| {
-                let aliases = (bin.aliases.iter())
-                    .map(|alias| alias.file_name().unwrap().to_string_lossy().into());
-                iter::once(bin.base_name.clone()).chain(aliases)
-            })
-            .collect()
-    }
-
     pub fn print(&self, opts: &Options) {
         let found = &self.found;
-        let bin_files = || self.bin_files.iter().flat_map(BinFile::iter);
         let name = &self.name;
         let new_version = &self.new_version;
         let target = found.target();
@@ -150,148 +121,10 @@ impl ResolutionFetch {
             found.source_name()
         );
 
-        info!("This will install the following binaries:");
-        for file in bin_files() {
-            info!("  - {}", file.preview_bin());
-        }
-
-        if !opts.no_symlinks {
-            info!("And create (or update) the following symlinks:");
-            for file in bin_files() {
-                info!("  - {}", file.preview_link());
-            }
-        }
-
-        let Some(path) = &opts.path_env else {
-            return;
-        };
-        let pathext = opts.pathext_env.as_deref().unwrap_or(DEFAULT_PATHEXT);
-        for file in bin_files() {
-            let Some(other) = shadowing_file(
-                &*opts.fs,
-                path,
-                pathext,
-                &opts.install_path,
-                &file.base_name,
-            ) else {
-                continue;
-            };
-            warn!(
-                "{} is also at {}, which PATH finds before the one installed to {}",
-                file.base_name,
-                other.display(),
-                opts.install_path.display(),
-            );
-        }
+        let path = opts.path_env.as_deref();
+        self.bins
+            .log_preview(&*opts.fs, path, opts.pathext_env.as_deref());
     }
-}
-
-/// `PATHEXT` where it isn't set.
-const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
-
-/// An executable named `file_name` in a dir of `path` (a `PATH`-like list)
-/// that comes before `install_path`, so it runs instead of the one installed
-/// to `install_path`.
-///
-/// If `install_path` is not in `path` at all, any such executable runs instead.
-fn shadowing_file(
-    fs: &dyn Fs,
-    path: &OsStr,
-    pathext: &str,
-    install_path: &Path,
-    file_name: &str,
-) -> Option<PathBuf> {
-    // A closure can't tie the returned `Cow` to its argument's lifetime.
-    fn canonicalize<'a>(fs: &dyn Fs, dir: &'a Path) -> Cow<'a, Path> {
-        fs.canonicalize(dir).map(Cow::Owned).unwrap_or(dir.into())
-    }
-
-    let canonical_install_path = canonicalize(fs, install_path);
-
-    env::split_paths(path)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        // Compare as is first, to skip `canonicalize` in the common case.
-        .take_while(|dir| dir != install_path && canonicalize(fs, dir) != canonical_install_path)
-        .find_map(|dir| find_executable(fs, dir, file_name, pathext))
-}
-
-/// The file in `dir` that running `file_name` from `PATH` would pick, if any.
-///
-/// Each candidate is tried in the `dir` buffer itself, so it needs no other.
-fn find_executable(fs: &dyn Fs, dir: PathBuf, file_name: &str, pathext: &str) -> Option<PathBuf> {
-    let mut path = dir;
-    path.push(file_name);
-
-    if !cfg!(windows) {
-        return is_executable(fs, &path).then_some(path);
-    }
-
-    // On Windows only a file with an extension listed in `PATHEXT` runs from
-    // `PATH`, and typing `fnm` picks `fnm` with the first of them that exists,
-    // so an earlier `fnm.cmd` also shadows `fnm.exe`.
-    let exts = || {
-        pathext
-            .split(';')
-            .filter_map(|ext| ext.strip_prefix('.'))
-            .filter(|ext| !ext.is_empty())
-    };
-    let runs = path
-        .extension()
-        .is_some_and(|ext| exts().any(|runnable| ext.eq_ignore_ascii_case(runnable)));
-    if !runs {
-        // The installed file can't be run by its name either.
-        return None;
-    }
-
-    for ext in exts() {
-        path.set_extension(ext);
-        if is_executable(fs, &path) {
-            return Some(path);
-        }
-    }
-
-    None
-}
-
-/// `path` is a file (following symlinks) that can be run: on unix one with an
-/// execute bit set, on Windows any file, since it is picked by its extension.
-fn is_executable(fs: &dyn Fs, path: &Path) -> bool {
-    let Ok(metadata) = fs.metadata(path) else {
-        return false;
-    };
-
-    #[cfg(unix)]
-    let executable = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0;
-    #[cfg(not(unix))]
-    let executable = true;
-
-    metadata.is_file() && executable
-}
-
-/// Install all of `bin_files` and the links to them. If one fails, the new files are
-/// removed, as no record would have them. One that replaced a file is kept: that is likely
-/// of an older version, whose record has it.
-fn install_bin_files(
-    fs: &dyn Fs,
-    dir: &dyn WriteDir,
-    bin_files: &[BinFile],
-    overwrite: bool,
-) -> Result<()> {
-    let dir = RollbackDir::new(fs, dir);
-
-    // Bins that are links to another in the package are installed with it.
-    for file in bin_files {
-        file.install_bin(&dir, overwrite)?;
-    }
-
-    // Generate symlinks: `link` is only set without `--no-symlinks`, but
-    // the aliases are always created.
-    for file in bin_files {
-        file.install_link(&dir, overwrite)?;
-    }
-
-    dir.keep();
-    Ok(())
 }
 
 impl ResolutionSource {
@@ -689,343 +522,5 @@ mod tests {
             ["--config", "registries.crates-io.min-publish-age=\"0\""]
         );
         assert!(args(None, None, None).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod shadowing_tests {
-    use std::fs;
-
-    use crate::fs::NativeFs;
-
-    use super::*;
-
-    #[test]
-    fn shadowing_file_is_found_before_the_install_path() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let [early, install, late] = ["early", "install", "late"].map(|dir| {
-            let dir = tmp.path().join(dir);
-            fs::create_dir(&dir).unwrap();
-            dir
-        });
-        // Windows only runs files with an extension, as in `DEFAULT_PATHEXT`.
-        let [fnm, dir] = ["fnm.EXE", "dir.EXE"];
-        let write_exe = |path: PathBuf| {
-            fs::write(&path, b"").unwrap();
-            #[cfg(unix)]
-            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
-        };
-        write_exe(install.join(fnm));
-        write_exe(late.join(fnm));
-
-        let path = |dirs: &[&Path]| env::join_paths(dirs).unwrap();
-
-        // Nothing earlier in PATH has it, and later ones don't matter.
-        let p = path(&[&early, &install, &late]);
-        assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
-            None
-        );
-
-        // An earlier dir has it.
-        write_exe(early.join(fnm));
-        assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
-            Some(early.join(fnm))
-        );
-
-        // The install path comes first.
-        let p = path(&[&install, &early]);
-        assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
-            None
-        );
-
-        // The install path is not in PATH, so any match runs instead.
-        let p = path(&[&late]);
-        assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, fnm),
-            Some(late.join(fnm))
-        );
-
-        // A dir with that name is not a file that runs.
-        fs::create_dir(early.join(dir)).unwrap();
-        let p = path(&[&early, &install]);
-        assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, dir),
-            None
-        );
-    }
-
-    /// A file without an execute bit can't run, so it doesn't shadow anything.
-    #[cfg(unix)]
-    #[test]
-    fn non_executable_file_does_not_shadow() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let [early, install] = ["early", "install"].map(|dir| {
-            let dir = tmp.path().join(dir);
-            fs::create_dir(&dir).unwrap();
-            dir
-        });
-        fs::write(early.join("fnm"), b"").unwrap();
-        fs::set_permissions(
-            early.join("fnm"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o644),
-        )
-        .unwrap();
-
-        let p = env::join_paths([&early, &install]).unwrap();
-        assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn other_pathext_extensions_shadow() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let [early, install] = ["early", "install"].map(|dir| {
-            let dir = tmp.path().join(dir);
-            fs::create_dir(&dir).unwrap();
-            dir
-        });
-        fs::write(early.join("fnm.cmd"), b"").unwrap();
-
-        let p = env::join_paths([&early, &install]).unwrap();
-        let found = shadowing_file(
-            &NativeFs::default(),
-            &p,
-            DEFAULT_PATHEXT,
-            &install,
-            "fnm.exe",
-        )
-        .unwrap();
-        assert!(
-            found.file_name().unwrap().eq_ignore_ascii_case("fnm.cmd"),
-            "{found:?}"
-        );
-
-        // A file without an extension listed in `PATHEXT` doesn't run.
-        fs::write(early.join("fnm"), b"").unwrap();
-        assert_eq!(
-            shadowing_file(&NativeFs::default(), &p, DEFAULT_PATHEXT, &install, "fnm"),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
-mod rollback_tests {
-    use std::{
-        collections::BTreeSet,
-        ffi::OsStr,
-        fs, io,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    use binstalk_types::{
-        LinkKind, PackageFile, PackageFiles,
-        fs::{FileLock, NamedTempFile},
-    };
-    use leon::Template;
-
-    use crate::fs::{NativeFs, NativeWriteDir};
-
-    use super::*;
-
-    /// Runs out of space once `installs` files are installed.
-    #[derive(Debug)]
-    struct FullDir {
-        dir: NativeWriteDir,
-        installs: AtomicUsize,
-    }
-
-    impl FullDir {
-        fn install(&self) -> io::Result<()> {
-            self.installs
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .map(drop)
-                .map_err(|_| io::ErrorKind::StorageFull.into())
-        }
-    }
-
-    impl WriteDir for FullDir {
-        fn path(&self) -> &Path {
-            self.dir.path()
-        }
-
-        fn create_dir_all(&self, _: &Path) -> io::Result<()> {
-            unimplemented!()
-        }
-
-        fn lock(&self, _: &Path) -> io::Result<FileLock> {
-            unimplemented!()
-        }
-
-        fn create_temp_file(&self) -> io::Result<NamedTempFile> {
-            unimplemented!()
-        }
-
-        fn remove_file(&self, path: &Path) -> io::Result<()> {
-            self.dir.remove_file(path)
-        }
-
-        fn remove_dir_all(&self, _: &Path) -> io::Result<()> {
-            unimplemented!()
-        }
-
-        fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
-            unimplemented!()
-        }
-
-        fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
-            self.install()?;
-            self.dir.install_file(from, to, overwrite)
-        }
-
-        fn install_symlink(&self, target: &Path, link: &Path, overwrite: bool) -> io::Result<()> {
-            self.install()?;
-            self.dir.install_symlink(target, link, overwrite)
-        }
-
-        fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>> {
-            unimplemented!()
-        }
-    }
-
-    /// The same file under any name.
-    #[derive(Debug)]
-    struct Package(Arc<NamedTempFile>);
-
-    impl PackageFiles for Package {
-        fn sole_root_dir(&self) -> Option<&OsStr> {
-            None
-        }
-
-        fn has_dir(&self, _: &Path) -> bool {
-            false
-        }
-
-        fn package_file(&self, path: &Path) -> Option<PackageFile> {
-            let link_kind = match path.to_str()? {
-                "ls" => Some(LinkKind::Symlink),
-                "cp" => Some(LinkKind::HardLink),
-                _ => None,
-            };
-            Some(PackageFile {
-                source: self.0.clone(),
-                link_kind,
-            })
-        }
-    }
-
-    /// A multicall binary with 2 links, and `other` with an alias, for `tmp/bin`.
-    fn bin_files(native: &NativeFs, tmp: &Path) -> Vec<BinFile> {
-        let package = || Package(Arc::new(native.write_dir(tmp).create_temp_file().unwrap()));
-        let bin_file = |package: &Package, name, aliases: &[CompactString]| {
-            let data = bins::Data {
-                name: "a",
-                target: "x86_64-unknown-linux-gnu",
-                version: "1.0.0",
-                repo: None,
-                meta: Default::default(),
-                install_path: &tmp.join("bin"),
-                target_related_info: &[("", ""); 0],
-            };
-            let template = Template::parse("{ bin }").unwrap();
-            BinFile::new(&data, name, &template, package, false, aliases).unwrap()
-        };
-        let multicall = package();
-        let mut bin_files = bins::link_bins(
-            ["multi", "ls", "cp"]
-                .map(|name| bin_file(&multicall, name, &[]))
-                .into(),
-        );
-        bin_files.push(bin_file(&package(), "other", &["alias".into()]));
-        bin_files
-    }
-
-    fn file_names(dir: &Path) -> BTreeSet<String> {
-        fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect()
-    }
-
-    /// Whatever install runs out of space, no new file is left, and none that was there
-    /// is gone.
-    #[test]
-    fn new_files_are_removed_when_the_disk_is_full() {
-        let native = NativeFs::default();
-        let tmp = tempfile::TempDir::new().unwrap();
-        let install_path = tmp.path().join("bin");
-        let bin_files = bin_files(&native, tmp.path());
-
-        // `other` and `ls` replace one of an older version, and link to `kept` then.
-        for (existing, kept) in [
-            (&["unrelated"][..], &[][..]),
-            (&["other", "unrelated"], &["other-v1.0.0"]),
-            (&["ls", "unrelated"], &["ls-v1.0.0", "multi-v1.0.0"]),
-        ] {
-            for installs in 0.. {
-                fs::create_dir(&install_path).unwrap();
-                for name in existing {
-                    fs::write(install_path.join(name), b"").unwrap();
-                }
-                let dir = FullDir {
-                    dir: native.write_dir(&install_path),
-                    installs: installs.into(),
-                };
-                let res = install_bin_files(&native, &dir, &bin_files, true);
-                let files = file_names(&install_path);
-                let replaced = fs::read_link(install_path.join(existing[0])).is_ok();
-                fs::remove_dir_all(&install_path).unwrap();
-
-                if res.is_ok() {
-                    // The bin of each of 4 with its version, a link to it, and the alias.
-                    assert_eq!(installs, 9);
-                    assert_eq!(files.len(), 10);
-                    break;
-                }
-                let kept = if replaced { kept } else { &[] };
-                assert!(
-                    files.iter().eq(existing.iter().chain(kept).sorted()),
-                    "{installs}: {files:?}"
-                );
-            }
-        }
-    }
-
-    /// Without `overwrite`, only the file that made it fail is left.
-    #[test]
-    fn new_files_are_removed_when_one_exists() {
-        let native = NativeFs::default();
-        let tmp = tempfile::TempDir::new().unwrap();
-        let install_path = tmp.path().join("bin");
-        let bin_files = bin_files(&native, tmp.path());
-
-        for existing in [
-            "multi-v1.0.0",
-            "multi",
-            "ls-v1.0.0",
-            "ls",
-            "cp-v1.0.0",
-            "cp",
-            "other-v1.0.0",
-            "other",
-            "alias",
-        ] {
-            fs::create_dir(&install_path).unwrap();
-            fs::write(install_path.join(existing), b"").unwrap();
-
-            install_bin_files(&native, &native.write_dir(&install_path), &bin_files, false)
-                .unwrap_err();
-            let files = file_names(&install_path);
-            fs::remove_dir_all(&install_path).unwrap();
-
-            assert!(files.iter().eq([existing]), "{existing}: {files:?}");
-        }
     }
 }

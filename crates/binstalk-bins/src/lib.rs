@@ -11,16 +11,23 @@ use std::{
 
 pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use binstalk_types::{
+    bins::Bins,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, OptionExt, Result, bail},
-    fs::{NamedTempFile, WriteDir},
+    fs::{Fs, NamedTempFile, WriteDir},
 };
 use compact_str::{CompactString, format_compact};
 use itertools::Itertools;
 use leon::Template;
 use normalize_path::NormalizePath;
 use thiserror::Error as ThisError;
-use tracing::debug;
+use tracing::{debug, info, warn};
+
+mod rollback;
+use rollback::Rollback;
+
+mod shadow;
+use shadow::{DEFAULT_PATHEXT, shadowing_file};
 
 /// Kinds of errors raised by this crate, found in an error tree with
 /// [`FrameExt::find`](binstalk_types::errors::FrameExt::find).
@@ -349,7 +356,7 @@ impl BinFile {
         })
     }
 
-    pub fn preview_bin(&self) -> impl fmt::Display + '_ {
+    fn preview_bin(&self) -> impl fmt::Display + '_ {
         struct PreviewBin<'a> {
             base_name: &'a str,
             dest: path::Display<'a>,
@@ -377,12 +384,13 @@ impl BinFile {
         }
     }
 
-    pub fn preview_link(&self) -> impl fmt::Display + '_ {
-        OptionalLazyFormat(self.link.as_ref().map(|link| LazyFormat {
+    /// Only with a link, so not with `--no-symlinks`.
+    fn preview_link(&self) -> Option<impl fmt::Display + '_> {
+        self.link.as_ref().map(|link| LazyFormat {
             base_name: &self.base_name,
             source: link.display(),
             dest: self.link_dest().display(),
-        }))
+        })
     }
 
     /// Where the binary is on disk.
@@ -429,12 +437,22 @@ impl BinFile {
         iter::once(self).chain(&self.links)
     }
 
+    /// The file name of this bin, then those of its aliases.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        // Always created with a file name, from a `str`.
+        let aliases = self
+            .aliases
+            .iter()
+            .map(|alias| alias.file_name().unwrap().to_str().unwrap());
+        iter::once(&*self.base_name).chain(aliases)
+    }
+
     /// Install the binary, then the bins that are links to it. It fails if any of
     /// them exists, unless `overwrite`.
     ///
     /// The source is left where it is, as it may be installed by other
     /// crates in the same package too.
-    pub fn install_bin(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+    fn install_bin(&self, dir: &mut Rollback, overwrite: bool) -> Result<()> {
         let source = self.pre_install_bin()?;
 
         debug!(
@@ -482,7 +500,7 @@ impl BinFile {
     /// unless `overwrite`.
     ///
     /// A hard link to `dest`, or a copy, is made if creating a symlink fails.
-    pub fn install_link(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+    fn install_link(&self, dir: &mut Rollback, overwrite: bool) -> Result<()> {
         for bin in self.iter() {
             let dest = bin.link_dest();
 
@@ -507,6 +525,89 @@ impl BinFile {
         } else {
             &self.dest
         }
+    }
+}
+
+/// The bins of a crate, see [`link_bins`] and [`check_aliases_unique`].
+pub struct BinFiles(pub Vec<BinFile>);
+
+impl BinFiles {
+    /// All bins, those that are links to another right after it.
+    fn iter(&self) -> impl Iterator<Item = &BinFile> {
+        self.0.iter().flat_map(BinFile::iter)
+    }
+
+    /// Where the bins are installed, each on a new line.
+    fn preview(&self) -> impl fmt::Display {
+        fmt::from_fn(|f| {
+            self.iter()
+                .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_bin()))
+        })
+    }
+}
+
+impl Bins for BinFiles {
+    fn names(&self) -> Vec<CompactString> {
+        self.iter().flat_map(BinFile::names).map_into().collect()
+    }
+
+    fn sources(&self) -> Box<dyn Iterator<Item = (&str, &Path)> + Send + '_> {
+        // Bins that are links to these are of the same file.
+        Box::new(self.0.iter().map(|bin| (&*bin.base_name, bin.source())))
+    }
+
+    fn log_preview(&self, fs: &dyn Fs, path: Option<&OsStr>, pathext: Option<&str>) {
+        info!(
+            "This will install the following binaries:{}",
+            self.preview()
+        );
+
+        if self.iter().any(|bin| bin.link.is_some()) {
+            info!(
+                "And create (or update) the following symlinks:{}",
+                fmt::from_fn(|f| {
+                    self.iter()
+                        .filter_map(BinFile::preview_link)
+                        .try_for_each(|link| write!(f, "\n  - {link}"))
+                })
+            );
+        }
+
+        let Some(path) = path else {
+            return;
+        };
+        let pathext = pathext.unwrap_or(DEFAULT_PATHEXT);
+        for bin in self.iter() {
+            // Always created in the install dir.
+            let install_path = bin.dest.parent().unwrap();
+            for name in bin.names() {
+                if let Some(other) = shadowing_file(fs, path, pathext, install_path, name) {
+                    warn!(
+                        "{name} is also at {}, which PATH finds before the one installed to {}",
+                        other.display(),
+                        install_path.display(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn install(&self, fs: &dyn Fs, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+        let mut dir = Rollback::new(fs, dir);
+
+        // Bins that are links to another in the package are installed with it.
+        for bin in &self.0 {
+            bin.install_bin(&mut dir, overwrite)?;
+        }
+
+        // Generate symlinks: `link` is only set without `--no-symlinks`, but
+        // the aliases are always created.
+        for bin in &self.0 {
+            bin.install_link(&mut dir, overwrite)?;
+        }
+
+        dir.keep();
+        Ok(())
     }
 }
 
@@ -566,18 +667,6 @@ struct LazyFormat<'a> {
 impl fmt::Display for LazyFormat<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({} -> {})", self.base_name, self.source, self.dest)
-    }
-}
-
-struct OptionalLazyFormat<'a>(Option<LazyFormat<'a>>);
-
-impl fmt::Display for OptionalLazyFormat<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(lazy_format) = self.0.as_ref() {
-            fmt::Display::fmt(lazy_format, f)
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -844,6 +933,23 @@ mod tests {
         }
 
         #[test]
+        fn names_and_preview_have_the_links_and_aliases() {
+            let mut bin = bin_file("x86_64-unknown-linux-gnu", true, &["mcr"]);
+            let mut link = bin_file("x86_64-unknown-linux-gnu", true, &["myc"]);
+            link.base_name = "link".into();
+            link.dest = "/home/user/.cargo/bin/link".into();
+            bin.add_link(link);
+
+            let bins = BinFiles(vec![bin]);
+            assert_eq!(bins.names().join(" "), "mycrate mcr link myc");
+            assert_eq!(
+                bins.preview().to_string(),
+                "\n  - mycrate => /home/user/.cargo/bin/mycrate (aliases: mcr)\
+                 \n  - link => /home/user/.cargo/bin/link (aliases: myc)"
+            );
+        }
+
+        #[test]
         fn single_file_formats_install_the_download_itself() {
             let source = |pkg_fmt| {
                 let data = Data {
@@ -894,7 +1000,7 @@ mod tests {
             assert_eq!(bin.dest, Path::new("/home/user/.cargo/bin/mycrate-v1.2.3"));
             assert_eq!(bin.aliases, [Path::new("/home/user/.cargo/bin/mcr")]);
             assert_eq!(
-                bin.preview_link().to_string(),
+                bin.preview_link().unwrap().to_string(),
                 "mycrate (/home/user/.cargo/bin/mycrate -> mycrate-v1.2.3)"
             );
         }
@@ -994,9 +1100,10 @@ mod tests {
 
                 let bin = new_bin_file(&install, "x86_64-unknown-linux-gnu", no_symlinks, &["mcr"])
                     .unwrap();
-                let dir = &NativeFs::default().write_dir(&install);
-                bin.install_bin(dir, true).unwrap();
-                bin.install_link(dir, true).unwrap();
+                let bins = BinFiles(vec![bin]);
+                let native = &NativeFs::default();
+                let dir = &native.write_dir(&install);
+                bins.install(native, dir, true).unwrap();
 
                 let alias = install.join("mcr");
                 assert_eq!(fs::read_link(&alias).unwrap(), Path::new(target));
@@ -1009,11 +1116,11 @@ mod tests {
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // Installing again over an existing alias is fine.
-                bin.install_link(dir, true).unwrap();
+                bins.install(native, dir, true).unwrap();
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // But not without clobbering.
-                bin.install_link(dir, false).unwrap_err();
+                bins.install(native, dir, false).unwrap_err();
             }
         }
     }
@@ -1231,6 +1338,7 @@ mod tests {
                 package_bin(&install, name, &source_file(&source), kind)
             };
             let ino = |path: &Path| fs::metadata(path).unwrap().ino();
+            let native = NativeFs::default();
 
             for overwrite in [true, false] {
                 for name in ["multi", "ls", "cat", "rm", "cp"] {
@@ -1248,8 +1356,8 @@ mod tests {
                     ["multi", "ls", "cat", "rm", "cp"]
                 );
 
-                multi
-                    .install_bin(&NativeFs::default().write_dir(&install), overwrite)
+                BinFiles(vec![multi])
+                    .install(&native, &native.write_dir(&install), overwrite)
                     .unwrap();
 
                 // A hard link to the package's file, the first time, too.
@@ -1285,7 +1393,7 @@ mod tests {
             fs::write(install.join("cat"), b"cat").unwrap();
             let mut multi = bin("multi", None);
             multi.add_link(bin("cat", None));
-            let res = multi.install_bin(&NativeFs::default().write_dir(&install), false);
+            let res = BinFiles(vec![multi]).install(&native, &native.write_dir(&install), false);
             assert!(
                 res.as_ref()
                     .err()
@@ -1293,7 +1401,7 @@ mod tests {
                     .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists),
                 "{res:?}"
             );
-            assert_eq!(fs::read(install.join("multi")).unwrap(), b"bin");
+            assert!(!install.join("multi").exists());
             assert_eq!(fs::read(install.join("cat")).unwrap(), b"cat");
         }
     }

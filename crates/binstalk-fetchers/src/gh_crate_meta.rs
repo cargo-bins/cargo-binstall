@@ -1,8 +1,8 @@
 use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
-use binstalk_bins::BinFile;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
+    bins::Bins,
     cargo_toml_binstall::{GithubAttestations, PkgSigning, SigningAlgorithm, Strategy},
     crate_info::{PkgUrlHint, RenderedWith},
 };
@@ -891,7 +891,7 @@ impl GhCrateMetaFound {
         packages: Vec<Fetched>,
         install_path: &Path,
         no_symlinks: bool,
-    ) -> Result<Vec<BinFile>> {
+    ) -> Result<Box<dyn Bins>> {
         let fetcher = &self.fetcher;
         bin_files(
             &fetcher.data,
@@ -909,7 +909,7 @@ impl Found for GhCrateMetaFound {
         &'a mut self,
         install_path: &'a Path,
         no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
+    ) -> BoxFuture<'a, Result<Box<dyn Bins>>> {
         let download = self.resolved.download.take();
         let this = &*self;
         this.fetch_and_extract(download)
@@ -1016,7 +1016,7 @@ impl Found for PerBinFound {
         &'a mut self,
         install_path: &'a Path,
         no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
+    ) -> BoxFuture<'a, Result<Box<dyn Bins>>> {
         let downloads = (self.0.iter_mut())
             .map(|found| found.resolved.download.take())
             .collect();

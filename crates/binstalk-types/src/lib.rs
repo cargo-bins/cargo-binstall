@@ -1,3 +1,5 @@
+#[cfg(feature = "exn")]
+pub mod bins;
 pub mod cargo_toml_binstall;
 pub mod crate_info;
 #[cfg(feature = "downloader")]

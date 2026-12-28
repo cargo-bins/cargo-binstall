@@ -1,6 +1,7 @@
 use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
+    bins::Bins,
     cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
     downloader::Remote,
@@ -237,7 +238,7 @@ async fn resolve_inner(
         .await;
 
         match ret {
-            Ok(bin_files) if !bin_files.is_empty() => {
+            Ok(bins) => {
                 return Ok(Resolution::Fetch(Box::new(ResolutionFetch {
                     found,
                     new_version: package_info.version,
@@ -245,14 +246,9 @@ async fn resolve_inner(
                     name: package_info.name,
                     version_req: version_req_str,
                     source: package_info.source,
-                    bin_files,
+                    bins,
                 })));
             }
-            Ok(_) => warn!(
-                "Error when checking binaries provided by fetcher {}: \
-                The fetcher does not provide any optional binary",
-                found.source_name(),
-            ),
             Err(err) if is_user_abort(err.frame()) => return Err(err),
             Err(err) => warn!(
                 "Error while downloading and extracting from fetcher {}: {}",
@@ -306,21 +302,18 @@ async fn resolve_inner(
     }))
 }
 
-/// Fetch the package `found` found and the bin files to install from it.
+/// Fetch the package `found` found and the bins to install from it.
 ///
 ///  * `found` - What a fetcher's `find()` returned.
 ///  * `desired_targets` - checks that the binaries can run on this host, if
 ///    the targets were detected from it.
-///
-/// Can return empty Vec if all `BinFile` is optional and does not exist
-/// in the archive downloaded.
 async fn download_extract_and_verify(
     found: &mut dyn Found,
     package_info: &PackageInfo,
     install_path: &Path,
     no_symlinks: bool,
     desired_targets: &DesiredTargets,
-) -> Result<Vec<bins::BinFile>> {
+) -> Result<Box<dyn Bins>> {
     if let Some(name) = found.target_meta().binary.keys().find(|name| {
         !package_info
             .binaries
@@ -332,14 +325,11 @@ async fn download_extract_and_verify(
 
     // Download and extract it, unless another crate did already. If that
     // fails, then ignore this fetcher.
-    let bin_files = found.fetch_bins(install_path, no_symlinks).await?;
+    let bins = found.fetch_bins(install_path, no_symlinks).await?;
 
-    bins::check_aliases_unique(&bin_files)?;
-
-    // Bins that are links to these are of the same file, so need no check.
-    for bin_file in &bin_files {
-        if let Err(reason) = desired_targets.check_binary(bin_file.source()).await {
-            let (bin, target) = (&bin_file.base_name, found.target());
+    for (bin, source) in bins.sources() {
+        if let Err(reason) = desired_targets.check_binary(source).await {
+            let target = found.target();
             bail!(message!(
                 "{bin} for {target} can't run on this system: {reason} \
                  (pass `--targets {target}` to install it anyway)"
@@ -347,7 +337,7 @@ async fn download_extract_and_verify(
         }
     }
 
-    Ok(bin_files)
+    Ok(bins)
 }
 
 /// Whether the user asked for `bin`, with `--bin`.
