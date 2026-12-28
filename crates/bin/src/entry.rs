@@ -591,7 +591,7 @@ type PkgUrlHintForTarget = (CompactString, PkgUrlHint);
 
 /// Return vec of (crate_name, current_version, pkg_url_hint)
 ///
-/// A crate that some of the `requested_bins` are missing of is not installed.
+/// Installs a crate as with `force` if it is installed without some of the `requested_bins`.
 fn filter_out_installed_crates<'a>(
     crate_names: Vec<CrateName>,
     force: bool,
@@ -609,15 +609,9 @@ fn filter_out_installed_crates<'a>(
     .filter_map(move |mut crate_name| {
         let name = &crate_name.name;
 
-        let curr_version = installed
-            .filter(|installed| {
-                let bins = installed.bins(name).unwrap_or_default();
-                requested_bins.iter().all(|requested| {
-                    bins.iter()
-                        .any(|bin| bin.strip_suffix(".exe").unwrap_or(bin) == requested)
-                })
-            })
-            .and_then(|installed| installed.version(name));
+        let curr_version = installed.and_then(|installed| installed.version(name));
+        let force =
+            force || installed.is_some_and(|installed| !installed.has_bins(name, requested_bins));
 
         match (crate_name.version_req.is_some(), version_req.is_some()) {
             (false, true) => crate_name.version_req = version_req.clone(),
