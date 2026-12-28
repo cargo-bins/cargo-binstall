@@ -1,13 +1,10 @@
 use std::mem;
 
-use binstalk_types::{
-    SecretString,
-    errors::{Exn, Result},
-};
+use binstalk_types::{SecretString, errors::Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use reqwest::{
-    Method,
+    Method, Request,
     header::{HeaderValue, InvalidHeaderValue},
 };
 use zeroize::Zeroizing;
@@ -39,6 +36,7 @@ pub(super) struct RequestBuilder {
 }
 
 impl RequestBuilder {
+    #[cfg(test)]
     pub fn header(self, key: impl AsRef<str>, value: &str) -> Self {
         Self {
             client: self.client,
@@ -46,18 +44,11 @@ impl RequestBuilder {
         }
     }
 
-    /// Set a header whose value is a secret, such as a token, best made
-    /// with [`sensitive_header`].
-    ///
-    /// Unlike with [`RequestBuilder::header`], the value is marked
-    /// [sensitive](HeaderValue::set_sensitive), so it is left out of the
-    /// `Debug` output of the request and does not end up in logs, and it
-    /// isn't copied.
-    pub fn sensitive_header(self, key: impl AsRef<str>, mut value: HeaderValue) -> Self {
-        value.set_sensitive(true);
+    /// Set `headers` in place of any of the same name, such as the credentials of the url.
+    pub fn headers(self, headers: header::HeaderMap) -> Self {
         Self {
             client: self.client,
-            inner: self.inner.header(key.as_ref(), value),
+            inner: self.inner.headers(headers),
         }
     }
 
@@ -68,20 +59,14 @@ impl RequestBuilder {
         }
     }
 
-    pub fn send(self) -> impl Future<Output = Result<Response>> {
-        let Self { client, inner } = self;
-        // Built here, so that the future holds the request and nothing of
-        // the builder it was built from.
-        let request = inner.build();
+    pub fn build(self) -> Result<Request> {
+        self.inner.build().map_err(|err| err.without_url().into())
+    }
 
-        async move {
-            match request {
-                // Borrowed where it is: moving it out would keep room for
-                // it in the future twice.
-                Ok(ref request) => client.0.send_request(request, true, true).await,
-                Err(err) => Err(Exn::from(err.without_url())),
-            }
-        }
+    #[cfg(test)]
+    pub async fn send(self) -> Result<Response> {
+        let client = self.client.clone();
+        client.0.send_request(&self.build()?, true, true).await
     }
 }
 

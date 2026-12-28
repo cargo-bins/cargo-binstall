@@ -29,7 +29,7 @@ use futures_util::{Stream, stream::try_unfold};
 use tracing::{debug, error, warn};
 
 use super::{
-    Client, Response, StatusCode, Url,
+    Client, Request, Response, StatusCode,
     header::{
         ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE,
         LAST_MODIFIED, RANGE,
@@ -47,13 +47,13 @@ const MAX_RESUMES: u8 = 5;
 /// connection isn't immediately asked for another.
 const RESUME_DELAY: Duration = Duration::from_millis(500);
 
-/// Read `response`'s body, continuing it with `Range` requests to `url` when it
-/// stops before the end.
+/// Read `response`'s body, sending `request` again with a `Range` when
+/// it stops before the end.
 ///
 /// The stream ends after yielding its first error.
 pub(super) fn resumable_stream(
     client: Client,
-    url: Url,
+    request: Request,
     response: Response,
 ) -> impl Stream<Item = Result<Bytes>> + Send + Sync {
     let headers = response.headers();
@@ -66,7 +66,7 @@ pub(super) fn resumable_stream(
 
     let state = Resumable {
         client,
-        url,
+        request,
         inner: response,
         read: 0,
         len,
@@ -85,7 +85,7 @@ pub(super) fn resumable_stream(
                 Err(err) => {
                     warn!(
                         err = %err.display_chain(),
-                        url = %redact_url(state.url.as_str()),
+                        url = %redact_url(state.request.url().as_str()),
                         offset = state.read,
                         "download broke; trying to continue it",
                     );
@@ -97,7 +97,7 @@ pub(super) fn resumable_stream(
                 // promised length gives us away to notice.
                 Ok(None) if state.is_short() => {
                     warn!(
-                        url = %redact_url(state.url.as_str()),
+                        url = %redact_url(state.request.url().as_str()),
                         read = state.read,
                         expected = ?state.len,
                         "download ended early; trying to continue it",
@@ -114,7 +114,8 @@ pub(super) fn resumable_stream(
 
 struct Resumable {
     client: Client,
-    url: Url,
+    /// Sent again for the rest.
+    request: Request,
     /// The response whose body is currently being read.
     inner: Response,
     /// Bytes given to the caller, and so the offset a continuation starts at.
@@ -139,7 +140,7 @@ impl Resumable {
         self.spent_at = self.read;
         if !spend(&mut self.budget, made_progress) {
             error!(
-                url = %redact_url(self.url.as_str()),
+                url = %redact_url(self.request.url().as_str()),
                 "download cannot be continued; out of attempts",
             );
             return false;
@@ -147,18 +148,19 @@ impl Resumable {
 
         tokio::time::sleep(RESUME_DELAY).await;
 
-        let range = format!("bytes={}-", self.read);
-        let mut request = self.client.get(self.url.clone()).header(RANGE, &range);
-        if let Some(validator) = self.validator.as_ref().and_then(|v| v.to_str().ok()) {
-            request = request.header(IF_RANGE, validator);
+        let range = HeaderValue::try_from(format!("bytes={}-", self.read)).expect("a valid value");
+        let headers = self.request.headers_mut();
+        headers.insert(RANGE, range);
+        if let Some(validator) = &self.validator {
+            headers.insert(IF_RANGE, validator.clone());
         }
 
-        let response = match request.send().await {
+        let response = match self.client.0.send_request(&self.request, true, true).await {
             Ok(response) => response,
             Err(err) => {
                 error!(
                     err = %err.display_chain(),
-                    url = %redact_url(self.url.as_str()),
+                    url = %redact_url(self.request.url().as_str()),
                     "download cannot be continued",
                 );
                 return false;
@@ -168,7 +170,7 @@ impl Resumable {
         let status = response.status();
         if !continues_from(status, response.headers().get(CONTENT_RANGE), self.read) {
             error!(
-                url = %redact_url(self.url.as_str()),
+                url = %redact_url(self.request.url().as_str()),
                 %status,
                 offset = self.read,
                 "download cannot be continued; the answer is not the rest of it",
@@ -177,7 +179,7 @@ impl Resumable {
         }
 
         debug!(
-            url = %redact_url(self.url.as_str()),
+            url = %redact_url(self.request.url().as_str()),
             offset = self.read,
             "continuing download",
         );
@@ -194,7 +196,7 @@ impl Resumable {
     fn truncated(&self) -> Error {
         Exn::from(message!(
             "{} ended after {} of {} bytes",
-            redact_url(self.url.as_str()),
+            redact_url(self.request.url().as_str()),
             self.read,
             self.len.unwrap_or(self.read)
         ))
@@ -264,7 +266,7 @@ mod tests {
 
     use std::num::NonZeroU16;
 
-    use binstalk_types::downloader::Remote;
+    use binstalk_types::downloader::{Remote, Url};
 
     use crate::test_server::TestServer;
 
