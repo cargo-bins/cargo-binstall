@@ -238,7 +238,7 @@ async fn resolve_inner(
         .await;
 
         match ret {
-            Ok(bins) if bins.names().next().is_some() => {
+            Ok(bins) => {
                 return Ok(Resolution::Fetch(Box::new(ResolutionFetch {
                     found,
                     new_version: package_info.version,
@@ -249,11 +249,6 @@ async fn resolve_inner(
                     bins,
                 })));
             }
-            Ok(_) => warn!(
-                "Error when checking binaries provided by fetcher {}: \
-                The fetcher does not provide any optional binary",
-                found.source_name(),
-            ),
             Err(err) if is_user_abort(err.frame()) => return Err(err),
             Err(err) => warn!(
                 "Error while downloading and extracting from fetcher {}: {}",
@@ -312,8 +307,6 @@ async fn resolve_inner(
 ///  * `found` - What a fetcher's `find()` returned.
 ///  * `desired_targets` - checks that the binaries can run on this host, if
 ///    the targets were detected from it.
-///
-/// There can be no bins, see [`Found::fetch_bins`].
 async fn download_extract_and_verify(
     found: &mut dyn Found,
     package_info: &PackageInfo,

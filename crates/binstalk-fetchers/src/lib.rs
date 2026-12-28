@@ -150,7 +150,7 @@ pub trait Found: Send + Sync {
     /// The bins of the same file in the package, such as a multicall binary
     /// under several names, are installed as links to one of them.
     ///
-    /// There can be no bins, if all of them are optional and none is in the
+    /// It is an error too if all of them are optional and none is in the
     /// package.
     fn fetch_bins<'a>(
         &'a mut self,

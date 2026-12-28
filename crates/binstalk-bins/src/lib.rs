@@ -523,13 +523,12 @@ impl BinFiles {
 
 impl Bins for BinFiles {
     fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
-        Box::new(self.iter().map(|bin| &*bin.base_name))
-    }
-
-    fn aliases(&self) -> Box<dyn Iterator<Item = &str> + '_> {
-        let aliases = self.iter().flat_map(|bin| &bin.aliases);
-        // Always created with a file name, from a `str`.
-        Box::new(aliases.map(|alias| alias.file_name().unwrap().to_str().unwrap()))
+        Box::new(self.iter().flat_map(|bin| {
+            // Always created with a file name, from a `str`.
+            let aliases =
+                (bin.aliases.iter()).map(|alias| alias.file_name().unwrap().to_str().unwrap());
+            iter::once(&*bin.base_name).chain(aliases)
+        }))
     }
 
     fn sources(&self) -> Box<dyn Iterator<Item = (&str, &Path)> + Send + '_> {
@@ -537,13 +536,19 @@ impl Bins for BinFiles {
         Box::new(self.0.iter().map(|bin| (&*bin.base_name, bin.source())))
     }
 
-    fn preview_bins(&self) -> Box<dyn Iterator<Item = String> + '_> {
-        Box::new(self.iter().map(|bin| bin.preview_bin().to_string()))
+    fn preview_bins(&self) -> Box<dyn fmt::Display + '_> {
+        Box::new(fmt::from_fn(|f| {
+            self.iter()
+                .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_bin()))
+        }))
     }
 
-    fn preview_links(&self) -> Box<dyn Iterator<Item = String> + '_> {
-        let bins = self.iter().filter(|bin| bin.link.is_some());
-        Box::new(bins.map(|bin| bin.preview_link().to_string()))
+    fn preview_links(&self) -> Box<dyn fmt::Display + '_> {
+        Box::new(fmt::from_fn(|f| {
+            self.iter()
+                .filter(|bin| bin.link.is_some())
+                .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_link()))
+        }))
     }
 
     fn install(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {

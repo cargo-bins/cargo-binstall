@@ -102,10 +102,7 @@ impl ResolutionFetch {
             current_version: self.new_version,
             source: self.source,
             target: self.found.target().to_compact_string(),
-            // With the aliases, so that uninstall removes them too.
-            bins: (self.bins.names().chain(self.bins.aliases()))
-                .map(CompactString::new)
-                .collect(),
+            bins: self.bins.names().map(CompactString::new).collect(),
             pkg_url_hint: self.found.pkg_url_hint(),
         })
     }
@@ -136,16 +133,16 @@ impl ResolutionFetch {
             found.source_name()
         );
 
-        info!("This will install the following binaries:");
-        for bin in self.bins.preview_bins() {
-            info!("  - {bin}");
-        }
+        info!(
+            "This will install the following binaries:{}",
+            self.bins.preview_bins()
+        );
 
         if !opts.no_symlinks {
-            info!("And create (or update) the following symlinks:");
-            for link in self.bins.preview_links() {
-                info!("  - {link}");
-            }
+            info!(
+                "And create (or update) the following symlinks:{}",
+                self.bins.preview_links()
+            );
         }
 
         let Some(path) = &opts.path_env else {

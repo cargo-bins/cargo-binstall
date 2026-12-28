@@ -60,6 +60,9 @@ pub(crate) fn bin_files(
             no_symlinks,
         )?);
     }
+    if bin_files.is_empty() {
+        bail!(message!("none of the binaries is in the package"));
+    }
     binstalk_bins::check_aliases_unique(&bin_files)?;
     Ok(Box::new(BinFiles(bin_files)))
 }
