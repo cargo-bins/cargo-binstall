@@ -60,7 +60,7 @@ impl GhCrateMeta {
 /// [`GhCrateMeta`] for one crate and target.
 struct PkgFetcher {
     client: Arc<dyn PostRemote>,
-    gh_api_client: GhApiClient,
+    gh_api_client: Arc<LazyGhApiClient>,
     context: Arc<FetchContext>,
     data: Arc<Data>,
     target_data: Arc<TargetDataErased>,
@@ -195,23 +195,22 @@ fn candidate_urls(
         .collect()
 }
 
-#[async_trait::async_trait]
 impl super::Fetcher for GhCrateMeta {
-    async fn find(
+    fn find(
         self: Arc<Self>,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
-    ) -> Result<Option<Box<dyn Found>>> {
+    ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>> {
         Arc::new(PkgFetcher {
             client: self.client.clone(),
-            gh_api_client: self.gh_api_client.get().await?.clone(),
+            gh_api_client: self.gh_api_client.clone(),
             context: self.context.clone(),
             data,
             target_data,
             signature_policy: self.signature_policy,
         })
         .find()
-        .await
+        .boxed()
     }
 
     fn fetcher_name(&self) -> &'static str {
@@ -247,7 +246,7 @@ impl PkgFetcher {
         let pkg_url = meta.pkg_url.as_deref().map(parse_template).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
-            RepoInfo::of_crate(&self.data, &self.context, &self.gh_api_client).await?
+            RepoInfo::of_crate(&self.data, &self.context, self.gh_api_client.get().await?).await?
         } else {
             None
         };
@@ -452,7 +451,7 @@ impl PkgFetcher {
         let mut probe = Probe::new(
             self.context.clone(),
             self.client.clone(),
-            self.gh_api_client.clone(),
+            self.gh_api_client.get().await?.clone(),
             info,
             candidates,
         )
@@ -617,7 +616,11 @@ fn download_signature<'a>(
 }
 
 /// The verifier of the GitHub attestations a signing section requires.
-fn github_attestations(fetcher: &PkgFetcher, resolved: &Resolved) -> Result<SignatureVerifier> {
+fn github_attestations(
+    fetcher: &PkgFetcher,
+    gh_api_client: &GhApiClient,
+    resolved: &Resolved,
+) -> Result<SignatureVerifier> {
     if !cfg!(feature = "github-attestations") {
         error!("Built without the `github-attestations` feature");
         return Err(crate::unsupported_signing_algorithm(
@@ -627,7 +630,7 @@ fn github_attestations(fetcher: &PkgFetcher, resolved: &Resolved) -> Result<Sign
     SignatureVerifier::github_attestations(
         &resolved.url,
         resolved.is_repo_private,
-        &fetcher.gh_api_client,
+        gh_api_client,
         &fetcher.context,
         true,
     )
@@ -699,6 +702,7 @@ impl GhCrateMetaFound {
         &self,
         download: Option<Box<dyn Download>>,
     ) -> Result<Arc<dyn PackageFiles>> {
+        let gh_api_client = self.fetcher.gh_api_client.get().await?;
         let attestations = match self.github_attestations() {
             GithubAttestations::No => None,
             // Only GitHub release assets can have any.
@@ -706,7 +710,7 @@ impl GhCrateMetaFound {
                 let verifier = SignatureVerifier::github_attestations(
                     &self.resolved.url,
                     self.resolved.is_repo_private,
-                    &self.fetcher.gh_api_client,
+                    gh_api_client,
                     &self.fetcher.context,
                     false,
                 );
@@ -724,9 +728,9 @@ impl GhCrateMetaFound {
                 verifier
             }
             // `find` refuses `Unknown`.
-            GithubAttestations::Required | GithubAttestations::Unknown => {
-                Some(github_attestations(&self.fetcher, &self.resolved)?)
-            }
+            GithubAttestations::Required | GithubAttestations::Unknown => Some(
+                github_attestations(&self.fetcher, gh_api_client, &self.resolved)?,
+            ),
         };
         let Self { fetcher, resolved } = self;
 
@@ -740,7 +744,7 @@ impl GhCrateMetaFound {
                 match SignatureVerifier::github_attestations(
                     &resolved.url,
                     resolved.is_repo_private,
-                    &fetcher.gh_api_client,
+                    gh_api_client,
                     &fetcher.context,
                     true,
                 ) {
@@ -759,7 +763,7 @@ impl GhCrateMetaFound {
                 SignatureVerifier::Noop
             }
             (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                github_attestations(fetcher, resolved)?
+                github_attestations(fetcher, gh_api_client, resolved)?
             }
             #[cfg(not(feature = "sigstore-signing"))]
             (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
@@ -811,8 +815,7 @@ impl GhCrateMetaFound {
         let mut data_verifier = verifier.data_verifier();
         let download = match (&resolved.gh_release_artifact_url, download) {
             (Some(artifact_url), _) if resolved.is_repo_private => {
-                fetcher
-                    .gh_api_client
+                gh_api_client
                     .download_artifact(artifact_url.clone())
                     .await?
             }
@@ -1554,7 +1557,7 @@ mod test {
         };
 
         use super::{GhCrateMetaFound, PkgFetcher, Resolved};
-        use crate::{SignaturePolicy, TargetData, common::GhApiClient};
+        use crate::{SignaturePolicy, TargetData, common::LazyGhApiClient};
 
         let client = Arc::new(binstalk_downloader::fake_remote::FakeRemote::default());
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
@@ -1572,7 +1575,7 @@ mod test {
             };
             let fetcher = Arc::new(PkgFetcher {
                 client: client.clone(),
-                gh_api_client: GhApiClient::new(client.clone(), None),
+                gh_api_client: Arc::new(LazyGhApiClient::new(client.clone(), None)),
                 context: Default::default(),
                 data: Arc::new(Data::new(name.into(), "1.0.0".into(), None)),
                 target_data: Arc::new(TargetData {

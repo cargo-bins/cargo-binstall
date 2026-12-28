@@ -11,7 +11,6 @@ authors = ["Jiahao XU <Jiahao_XU@outlook.com>"]
 license = "GPL-3.0-only"
 
 [dependencies]
-async-trait = "0.1.88"
 # `unstable` for `PqdsaVerifier::verify_with_context` (SSH's ML-DSA hybrid
 # keys). Pinned, as unstable APIs are not covered by semver; dependabot bumps
 # it. It doesn't change the bundled aws-lc build; with a system AWS-LC, it

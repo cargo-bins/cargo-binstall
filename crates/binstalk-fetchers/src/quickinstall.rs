@@ -234,13 +234,12 @@ by rust officially."#,
     }
 }
 
-#[async_trait::async_trait]
 impl super::Fetcher for QuickInstall {
-    async fn find(
+    fn find(
         self: Arc<Self>,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
-    ) -> Result<Option<Box<dyn Found>>> {
+    ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>> {
         let crate_name = &data.name;
         let version = &data.version;
         let target = &target_data.target;
@@ -260,7 +259,7 @@ impl super::Fetcher for QuickInstall {
             package,
         })
         .find()
-        .await
+        .boxed()
     }
 
     fn fetcher_name(&self) -> &'static str {

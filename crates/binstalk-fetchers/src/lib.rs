@@ -114,7 +114,6 @@ fn unknown_github_attestations() -> Exn {
 
 /// Finds the packages of crates in one way, its [`Strategy`]. One is shared by
 /// all crates resolved together.
-#[async_trait::async_trait]
 pub trait Fetcher: fmt::Debug + Send + Sync {
     /// Find the package of the crate `data` for the target `target_data`, if
     /// it is available for download.
@@ -124,11 +123,11 @@ pub trait Fetcher: fmt::Debug + Send + Sync {
     ///
     /// Must return `None` if no package is available, and reserve errors to
     /// fatal conditions only.
-    async fn find(
+    fn find(
         self: Arc<Self>,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
-    ) -> Result<Option<Box<dyn Found>>>;
+    ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>>;
 
     /// A short human-readable name, must contains only characters
     /// and numbers and it also must be unique.
