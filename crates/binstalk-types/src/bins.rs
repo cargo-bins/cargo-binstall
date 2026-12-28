@@ -35,8 +35,8 @@ pub fn is_valid_bin_name(name: &str) -> bool {
 /// The bins found in the packages of a crate, which are installed together. There
 /// is at least one.
 pub trait Bins: Send + Sync {
-    /// The file names that are installed: of the bins, with `.exe` for Windows,
-    /// and of their aliases. Each is unique.
+    /// The names of all files that are installed, with `.exe` for Windows: of the bins,
+    /// their aliases and links. Each is unique.
     fn names(&self) -> Vec<CompactString>;
 
     /// The files on disk that the bins are installed from, once each, with the
