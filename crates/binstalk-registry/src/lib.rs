@@ -36,11 +36,6 @@ mod git_registry;
 #[cfg(feature = "git")]
 pub use git_registry::GitRegistry;
 
-#[cfg(any(feature = "crates_io_api", test))]
-mod crates_io_registry;
-#[cfg(any(feature = "crates_io_api", test))]
-pub use crates_io_registry::fetch_crate_cratesio_api;
-
 mod sparse_registry;
 pub use sparse_registry::SparseRegistry;
 
@@ -284,6 +279,7 @@ impl FromStr for Registry {
 mod test {
     use std::num::NonZeroU16;
 
+    #[cfg(feature = "git")]
     use toml::to_string;
 
     use binstalk::fs::NativeFs;
@@ -342,50 +338,26 @@ mod test {
 
     #[tokio::test]
     async fn test_crates_io_sparse_registry() {
-        let client = create_client();
+        let sparse_registry = Registry::crates_io_sparse_registry();
+        assert!(
+            matches!(sparse_registry, Registry::Sparse(_)),
+            "{sparse_registry:?}"
+        );
 
-        let crate_name = "cargo-binstall";
-        let version_req = &VersionReq::parse("=1.0.0").unwrap();
-
-        let serialized_manifest_from_sparse_task = tokio::spawn({
-            let client = client.clone();
-            let version_req = version_req.clone();
-
-            async move {
-                let sparse_registry: Registry = Registry::crates_io_sparse_registry();
-                assert!(
-                    matches!(sparse_registry, Registry::Sparse(_)),
-                    "{:?}",
-                    sparse_registry
-                );
-
-                let (manifest_from_sparse, pubtime) = sparse_registry
-                    .fetch_crate_matched(
-                        Arc::new(NativeFs::default()),
-                        client,
-                        crate_name,
-                        &version_req,
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
-
-                to_string(&manifest_from_sparse).unwrap()
-            }
-        });
-
-        let (manifest_from_cratesio_api, pubtime) =
-            fetch_crate_cratesio_api(client, crate_name, version_req, None)
-                .await
-                .unwrap();
+        let (manifest, pubtime) = sparse_registry
+            .fetch_crate_matched(
+                Arc::new(NativeFs::default()),
+                create_client(),
+                "cargo-binstall",
+                &VersionReq::parse("=1.0.0").unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
 
-        let serialized_manifest_from_cratesio_api = to_string(&manifest_from_cratesio_api).unwrap();
-
-        assert_eq!(
-            serialized_manifest_from_sparse_task.await.unwrap(),
-            serialized_manifest_from_cratesio_api
-        );
+        let package = manifest.package();
+        assert_eq!(package.name(), "cargo-binstall");
+        assert_eq!(package.version(), &semver::Version::new(1, 0, 0));
     }
 
     /// Make a git index of the crate `demo` 1.2.3, downloaded from `dl`, with
