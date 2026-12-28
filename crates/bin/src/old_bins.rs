@@ -41,13 +41,14 @@ pub fn remove_old_bins(
             .recorded_bins()
             .partition(|(krate, _)| name == krate);
 
-        let (kept, gone): (Vec<_>, Vec<_>) = old_bins
+        let (in_use, old_bins): (Vec<_>, Vec<_>) = old_bins
             .into_iter()
             .flat_map(|(_, bins)| bins)
-            .unique()
-            .filter(|bin| !has(&new_bins, bin) && !others.iter().any(|(_, bins)| has(bins, bin)))
             // `cargo uninstall` fails if a recorded file doesn't exist.
             .filter(|bin| fs.symlink_metadata(&path(bin)).is_ok())
+            .partition(|bin| has(&new_bins, bin) || others.iter().any(|(_, bins)| has(bins, bin)));
+        let (kept, gone): (Vec<_>, Vec<_>) = old_bins
+            .into_iter()
             .partition(|bin| has(all_names, bin.strip_suffix(".exe").unwrap_or(bin)));
 
         if !kept.is_empty() {
@@ -58,9 +59,11 @@ pub fn remove_old_bins(
         }
         info.bins.extend(kept.into_iter().cloned());
 
+        // What another crate has too can also be a link to a file of this one.
         let files = info
             .bins
             .iter()
+            .chain(in_use)
             .filter_map(|bin| fs.canonicalize(&path(bin)).ok())
             .collect_vec();
         for bin in gone {
@@ -164,7 +167,7 @@ mod tests {
             // Cargo has an entry for each version that some of the bins are of.
             &[
                 ("foo 1.0.0", &["a", "b", "missing"]),
-                ("foo 1.1.0", &["b", "c", "other"]),
+                ("foo 1.1.0", &["c", "other"]),
                 ("bar 1.0.0", &["b2"]),
             ],
             &["a", "b", "b2", "c", "other"],
@@ -242,6 +245,17 @@ mod tests {
                 &["foo", "moved", "z"],
             );
         }
+    }
+
+    #[test]
+    fn what_a_link_that_another_crate_has_too_leads_to_stays() {
+        check(
+            &[("foo 1.0.0", &["a", "x"]), ("bar 1.0.0", &["x"])],
+            &["a", "b", "x->a"],
+            vec![installed("foo", &["b"], &["b"])],
+            &[&["b", "a"]],
+            &["a", "b", "x"],
+        );
     }
 
     #[test]
