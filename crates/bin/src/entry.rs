@@ -752,12 +752,12 @@ pub fn self_install(mut args: Args) -> Result<()> {
 
     // `cargo uninstall` fails with "corrupt metadata" if a recorded binary does not
     // exist, so record the file name as written: with `.exe` on Windows.
-    let bin_file_name = if cfg!(windows) {
+    const BIN_FILE_NAME: &str = if cfg!(windows) {
         "cargo-binstall.exe"
     } else {
         "cargo-binstall"
     };
-    let dest = install_path.join(bin_file_name);
+    let dest = install_path.join(BIN_FILE_NAME);
 
     let current_exe = env::current_exe().or_raise_io()?;
     install_dir.move_file(&current_exe, &dest).or_raise_io()?;
@@ -770,7 +770,7 @@ pub fn self_install(mut args: Args) -> Result<()> {
                 current_version: binstall_version(),
                 source: CrateSource::cratesio_registry(),
                 target: CompactString::const_new(TARGET),
-                bins: vec![CompactString::from(bin_file_name)],
+                bins: vec![CompactString::const_new(BIN_FILE_NAME)],
                 pkg_url_hint: None,
             },
             all_names: vec![CompactString::const_new("cargo-binstall")],

@@ -38,9 +38,11 @@ pub fn remove_old_bins(
     crates: &mut [Installed],
 ) {
     let path = |bin: &CompactString| install_dir.path().join(bin);
-    // Names that only differ in case can be the same file.
+    // Names that only differ in case are the same file on most file systems of Windows and
+    // macOS, and in some dirs on Linux.
     let has = |bins: &[CompactString], bin: &str| bins.iter().any(|b| b.eq_ignore_ascii_case(bin));
 
+    // What the other crates have, and what was just installed, which isn't recorded yet.
     let mut in_use = manifests
         .recorded_bins()
         .filter(|(name, ..)| !crates.iter().any(|krate| krate.info.name == name))
