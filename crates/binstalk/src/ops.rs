@@ -4,7 +4,7 @@ use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use binstalk_types::{
     downloader::Remote,
-    fetcher::Fetcher,
+    fetcher::{Fetcher, FindBins},
     fs::{Fs, WriteDir},
 };
 use compact_str::CompactString;
@@ -34,7 +34,6 @@ pub struct Options {
     /// The file system.
     pub fs: Arc<dyn Fs>,
 
-    pub no_symlinks: bool,
     pub dry_run: bool,
     pub force: bool,
     pub quiet: bool,
@@ -50,6 +49,8 @@ pub struct Options {
     pub desired_targets: DesiredTargets,
     /// Tried in order, each for all targets.
     pub fetchers: Vec<Arc<dyn Fetcher>>,
+    /// Finds the bins in what they fetched.
+    pub find_bins: Arc<dyn FindBins>,
     pub cargo_install_fallback: bool,
 
     pub bins: Option<Vec<CompactString>>,
@@ -63,7 +64,6 @@ pub struct Options {
     /// installing from source.
     pub all_features: bool,
 
-    pub install_path: PathBuf,
     pub has_overriden_install_path: bool,
     pub cargo_root: Option<PathBuf>,
     pub cargo_install_registry: Option<CompactString>,
@@ -86,11 +86,11 @@ pub struct Options {
     pub maximum_resolution_timeout: Duration,
 }
 
-/// The right to install crates to [`Options::install_path`], which
+/// The right to install crates, which
 /// [`ResolutionFetch::install`](resolve::ResolutionFetch::install) takes.
 ///
 /// Make it once it is decided to install: nothing before that installs
-/// anything. The install path must exist.
+/// anything. The dir they are installed to must exist.
 #[derive(Clone, Copy, Debug)]
 pub struct InstallRoot<'a> {
     pub(crate) opts: &'a Options,
@@ -98,7 +98,8 @@ pub struct InstallRoot<'a> {
 }
 
 impl<'a> InstallRoot<'a> {
-    /// `install_dir` writes to [`Options::install_path`]. `None` for a dry run.
+    /// `install_dir` writes to the dir that [`Options::find_bins`] finds the bins for.
+    /// `None` for a dry run.
     pub fn new(opts: &'a Options, install_dir: &'a dyn WriteDir) -> Option<Self> {
         (!opts.dry_run).then_some(Self { opts, install_dir })
     }

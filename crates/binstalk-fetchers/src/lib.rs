@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-// For the boxed `Found::fetch_bins` futures, see rust-lang/rust#159228.
+// For the boxed `Found::fetch` futures, see rust-lang/rust#159228.
 #![recursion_limit = "256"]
 
 use std::{borrow::Cow, fmt, time::Duration};
@@ -9,7 +9,7 @@ use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
 };
 use binstalk_types::{
-    cargo_toml_binstall::{SigningAlgorithm, TargetTriple},
+    cargo_toml_binstall::SigningAlgorithm,
     downloader::ErrorKind,
     errors::{Exn, FrameExt, Result},
     fetcher::Data,
@@ -36,13 +36,8 @@ use signing::*;
 
 mod futures_resolver;
 
-mod target_triple;
-use target_triple::target_value;
-
 mod fetch_context;
 pub use fetch_context::FetchContext;
-
-mod bin_files;
 
 use gh_crate_meta::hosting::RepositoryHost;
 
@@ -110,25 +105,6 @@ fn unknown_github_attestations() -> Exn {
     Exn::from(message!(
         "Package's `github-attestations` setting is misspelled or from a newer Binstall, please upgrade Binstall"
     ))
-}
-
-/// [`leon::Values`] that gives `target-arch` from `target_arch` when it is
-/// set, and everything else from `triple`.
-pub(crate) struct TargetArchOverride<'a> {
-    pub(crate) triple: &'a TargetTriple,
-    /// The name `{ target-arch }` was rendered as in the package's URL, if an
-    /// alias was picked rather than the name from `triple`. Templates
-    /// rendered for the package, such as `bin-dir`, use it too.
-    pub(crate) target_arch: Option<&'a str>,
-}
-
-impl leon::Values for TargetArchOverride<'_> {
-    fn get_value<'s>(&'s self, key: &str) -> Option<Cow<'s, str>> {
-        match (key, self.target_arch) {
-            ("target-arch", Some(target_arch)) => Some(Cow::Borrowed(target_arch)),
-            _ => target_value(self.triple, key),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

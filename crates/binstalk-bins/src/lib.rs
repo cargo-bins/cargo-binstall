@@ -11,9 +11,9 @@ use std::{
 use binstalk_types::{
     LinkKind, PackageFile, PackageFiles,
     bins::{Bins, is_valid_bin_name},
-    cargo_toml_binstall::{PkgFmt, PkgMeta},
+    cargo_toml_binstall::{PkgFmt, TargetTriple},
     errors::{Result, bail},
-    fetcher::BinInfo,
+    fetcher::{self, BinInfo, FindBins, Package, TargetData},
     fs::{Fs, NamedTempFile, WriteDir},
     message,
 };
@@ -137,8 +137,37 @@ fn infer_bin_dir_template(data: &Data, files: &dyn PackageFiles) -> Cow<'static,
         .unwrap_or(default_bin_dir_template)
 }
 
+/// Finds the bins of crates, to be installed to one dir.
+#[derive(Debug)]
+pub struct BinFinder {
+    pub install_path: PathBuf,
+    /// Install the bins with the version in their name, and a symlink with the plain one.
+    pub versioned: bool,
+}
+
+impl FindBins for BinFinder {
+    fn find_bins(
+        &self,
+        data: &fetcher::Data,
+        target_data: &TargetData,
+        packages: &[Package],
+    ) -> Result<Box<dyn Bins>> {
+        let data = Data {
+            name: &data.name,
+            target: &target_data.target,
+            triple: &target_data.triple,
+            version: &data.version,
+            repo: data.repo.as_deref(),
+            bins: &data.bins,
+            install_path: &self.install_path,
+            versioned: self.versioned,
+        };
+        Ok(Box::new(BinFiles::new(&data, packages)?))
+    }
+}
+
 /// The bins of a crate, found in its packages.
-pub struct BinFiles(Vec<BinFile>);
+struct BinFiles(Vec<BinFile>);
 
 /// A file in a package, with what is installed from it.
 struct BinFile {
@@ -176,11 +205,11 @@ impl Link {
         };
 
         let aliases = aliases.iter().map(|alias| link(alias, vec![]));
-        Ok(if data.no_symlinks {
-            link(name, aliases.collect())
-        } else {
+        Ok(if data.versioned {
             let symlinks = iter::once(link(name, vec![])).chain(aliases).collect();
             link(&format!("{name}-v{}", data.version), symlinks)
+        } else {
+            link(name, aliases.collect())
         })
     }
 
@@ -202,17 +231,16 @@ impl Link {
 /// The path in the package of the bin `bin`.
 ///
 /// * `template` - the `bin-dir` template, rendering to the path of the bin in the
-///   package, or to the dir holding it. If it is a dir in `files`, the bin is looked up
-///   in it as `{ bin }{ binary-ext }`.
+///   package, or to the dir holding it. If it is a dir in the package, the bin is looked
+///   up in it as `{ bin }{ binary-ext }`.
 fn path_in_package(
     data: &Data<'_>,
-    pkg_fmt: Option<PkgFmt>,
+    package: &Package,
     template: &Template<'_>,
-    files: &dyn PackageFiles,
     bin: &str,
 ) -> Result<PathBuf> {
     // The download is the binary itself, raw or compressed on its own.
-    if pkg_fmt.is_some_and(PkgFmt::is_single_file) {
+    if package.meta.pkg_fmt.is_some_and(PkgFmt::is_single_file) {
         return Ok(PkgFmt::SINGLE_FILE_NAME.into());
     }
 
@@ -225,7 +253,8 @@ fn path_in_package(
         bin,
         binary_ext,
 
-        target_related_info: data.target_related_info,
+        triple: data.triple,
+        target_arch: package.target_arch.as_deref(),
     })?;
 
     let mut path = Path::new(&path).normalize();
@@ -240,7 +269,7 @@ fn path_in_package(
 
     // `bin-dir` may name the dir holding the binary instead of the
     // binary itself. `bin` is a plain file name, so this cannot leave the dir.
-    if files.has_dir(&path) {
+    if package.files.has_dir(&path) {
         path.push(format!("{bin}{binary_ext}"));
     }
 
@@ -281,7 +310,7 @@ fn find_in_package(data: &Data<'_>, package: &Package) -> Result<Vec<BinFile>> {
             .map(|bin_meta| &*bin_meta.aliases)
             .unwrap_or_default();
         let link = Link::new(data, bin_name, aliases)?;
-        let path = path_in_package(data, meta.pkg_fmt, &template, files, bin_name)?;
+        let path = path_in_package(data, package, &template, bin_name)?;
 
         if let Some(file) = files.package_file(&path) {
             if found.iter().any(|(other, ..)| *other == path) {
@@ -386,9 +415,7 @@ impl BinFile {
 }
 
 impl BinFiles {
-    /// Find the bins of `data` in `packages`. It is an error if one that is not optional
-    /// is missing, or all of them are.
-    pub fn new(data: &Data<'_>, packages: &[Package]) -> Result<Self> {
+    fn new(data: &Data<'_>, packages: &[Package]) -> Result<Self> {
         let mut bin_files = Vec::new();
         for package in packages {
             bin_files.extend(find_in_package(data, package)?);
@@ -482,23 +509,18 @@ impl Bins for BinFiles {
 }
 
 /// What the bins of a crate are found with.
-pub struct Data<'a> {
-    pub name: &'a str,
-    pub target: &'a str,
-    pub version: &'a str,
-    pub repo: Option<&'a str>,
+struct Data<'a> {
+    name: &'a str,
+    target: &'a str,
+    /// `target`, parsed.
+    triple: &'a TargetTriple,
+    version: &'a str,
+    repo: Option<&'a str>,
     /// The bins to find.
-    pub bins: &'a [BinInfo],
-    pub install_path: &'a Path,
-    /// Install the bins under their names, instead of with the version and a symlink
-    /// of that name.
-    pub no_symlinks: bool,
-    /// More target related info, it's recommend to provide the following keys:
-    ///  - target_family,
-    ///  - target_arch
-    ///  - target_libc
-    ///  - target_vendor
-    pub target_related_info: &'a dyn leon::Values,
+    bins: &'a [BinInfo],
+    install_path: &'a Path,
+    /// See [`BinFinder::versioned`].
+    versioned: bool,
 }
 
 impl Data<'_> {
@@ -512,21 +534,6 @@ impl Data<'_> {
     }
 }
 
-/// An extracted package of a crate.
-#[derive(Debug)]
-pub struct Package {
-    /// The bin it is the package of, when each bin is in its own package because
-    /// `pkg-url` contains `{ bin }`. `None` if it provides all of them.
-    ///
-    /// Optional bins whose package was not found have none.
-    pub bin: Option<CompactString>,
-    /// The metadata to find the bins in it with: that of the target, with the format of
-    /// the package.
-    pub meta: PkgMeta,
-    /// Shared with other crates in the same package.
-    pub files: Arc<dyn PackageFiles>,
-}
-
 #[derive(Clone)]
 struct Context<'c> {
     name: &'c str,
@@ -538,7 +545,9 @@ struct Context<'c> {
     /// Filename extension on the binary, i.e. .exe on Windows, nothing otherwise
     binary_ext: &'c str,
 
-    target_related_info: &'c dyn leon::Values,
+    triple: &'c TargetTriple,
+    /// See [`Package::target_arch`].
+    target_arch: Option<&'c str>,
 }
 
 impl leon::Values for Context<'_> {
@@ -553,17 +562,22 @@ impl leon::Values for Context<'_> {
             // Soft-deprecated alias for binary-ext
             "format" => Some(Cow::Borrowed(self.binary_ext)),
 
-            key => self.target_related_info.get_value(key),
+            "target-arch" if self.target_arch.is_some() => self.target_arch.map(Cow::Borrowed),
+
+            key => self.triple.template_value(key),
         }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::LazyLock};
 
     use binstalk::fs::NativeFs;
-    use binstalk_types::{cargo_toml_binstall::BinaryMeta, errors::FrameExt};
+    use binstalk_types::{
+        cargo_toml_binstall::{BinaryMeta, PkgMeta},
+        errors::FrameExt,
+    };
 
     use super::*;
 
@@ -647,16 +661,21 @@ pub(crate) mod tests {
             .collect()
     }
 
+    fn triple() -> &'static TargetTriple {
+        static TRIPLE: LazyLock<TargetTriple> = LazyLock::new(|| LINUX.parse().unwrap());
+        &TRIPLE
+    }
+
     pub(crate) fn data<'a>(bins: &'a [BinInfo], install_path: &'a Path) -> Data<'a> {
         Data {
             name: "mycrate",
             target: LINUX,
+            triple: triple(),
             version: "1.2.3",
             repo: None,
             bins,
             install_path,
-            no_symlinks: true,
-            target_related_info: &[("", ""); 0],
+            versioned: false,
         }
     }
 
@@ -675,6 +694,7 @@ pub(crate) mod tests {
                 binary: binary.collect(),
                 ..Default::default()
             },
+            target_arch: None,
             files: Arc::new(files),
         }
     }
@@ -789,10 +809,10 @@ pub(crate) mod tests {
 
         const INSTALL_PATH: &str = "/home/user/.cargo/bin";
 
-        fn new_link(target: &str, no_symlinks: bool, aliases: &[&str]) -> Result<Link> {
+        fn new_link(target: &str, versioned: bool, aliases: &[&str]) -> Result<Link> {
             let data = Data {
                 target,
-                no_symlinks,
+                versioned,
                 ..data(&[], Path::new(INSTALL_PATH))
             };
             let aliases: Vec<CompactString> = aliases.iter().copied().map(Into::into).collect();
@@ -800,8 +820,8 @@ pub(crate) mod tests {
         }
 
         /// The paths of the bin and of the symlinks to it.
-        fn paths(target: &str, no_symlinks: bool, aliases: &[&str]) -> Vec<Box<Path>> {
-            let link = new_link(target, no_symlinks, aliases).unwrap();
+        fn paths(target: &str, versioned: bool, aliases: &[&str]) -> Vec<Box<Path>> {
+            let link = new_link(target, versioned, aliases).unwrap();
             assert!(link.symlinks.iter().all(|link| link.symlinks.is_empty()));
             iter::once(link.path)
                 .chain(link.symlinks.into_iter().map(|link| link.path))
@@ -811,7 +831,7 @@ pub(crate) mod tests {
         #[test]
         fn aliases_are_named_alongside_the_binary() {
             assert_eq!(
-                paths(LINUX, true, &["mcr", "myc"]),
+                paths(LINUX, false, &["mcr", "myc"]),
                 [
                     Path::new("/home/user/.cargo/bin/mycrate"),
                     Path::new("/home/user/.cargo/bin/mcr"),
@@ -846,7 +866,7 @@ pub(crate) mod tests {
             );
 
             let data = Data {
-                no_symlinks: false,
+                versioned: true,
                 ..data
             };
             let bins = BinFiles::new(&data, package).unwrap();
@@ -867,7 +887,7 @@ pub(crate) mod tests {
         #[test]
         fn aliases_do_not_depend_on_the_versioned_link() {
             assert_eq!(
-                paths(LINUX, false, &["mcr"]),
+                paths(LINUX, true, &["mcr"]),
                 [
                     Path::new("/home/user/.cargo/bin/mycrate-v1.2.3"),
                     Path::new("/home/user/.cargo/bin/mycrate"),
@@ -880,7 +900,7 @@ pub(crate) mod tests {
         #[test]
         fn aliases_get_the_windows_binary_extension() {
             assert_eq!(
-                paths(WINDOWS, true, &["mcr", "mcr.v2"]),
+                paths(WINDOWS, false, &["mcr", "mcr.v2"]),
                 [
                     Path::new("/home/user/.cargo/bin/mycrate.exe"),
                     Path::new("/home/user/.cargo/bin/mcr.exe"),
@@ -893,31 +913,31 @@ pub(crate) mod tests {
 
         #[test]
         fn aliases_must_not_clash() {
-            let find = |no_symlinks, a: &[&str], b: &[&str]| {
+            let find = |versioned, a: &[&str], b: &[&str]| {
                 let bins = bin_infos(&["a", "b"]);
                 let data = Data {
-                    no_symlinks,
+                    versioned,
                     ..data(&bins, Path::new(INSTALL_PATH))
                 };
                 let package = package(Files::new(&["a", "b"]), &[("a", a), ("b", b)]);
                 BinFiles::new(&data, &[package])
             };
 
-            find(true, &["x"], &["y"]).unwrap();
+            find(false, &["x"], &["y"]).unwrap();
 
-            for (no_symlinks, a, b) in [
+            for (versioned, a, b) in [
                 // An alias named like the versioned file of a binary
-                (false, &["a-v1.2.3"], &[][..]),
+                (true, &["a-v1.2.3"], &[][..]),
                 // ... or like the link to it
-                (false, &["x"], &["a"]),
+                (true, &["x"], &["a"]),
                 // An alias of a binary named like another binary
-                (true, &["b"], &[]),
+                (false, &["b"], &[]),
                 // ... or like itself
-                (true, &["a"], &[]),
+                (false, &["a"], &[]),
                 // Two binaries with the same alias
-                (true, &["x"], &["x"]),
+                (false, &["x"], &["x"]),
             ] {
-                let res = find(no_symlinks, a, b);
+                let res = find(versioned, a, b);
                 assert!(
                     matches!(kind(&res), Some(Error::AliasClash(_))),
                     "{a:?} {b:?}"
@@ -928,7 +948,7 @@ pub(crate) mod tests {
         #[test]
         fn aliases_must_be_plain_file_names() {
             for alias in ["", "..", "../mcr", "sub/mcr", "/usr/bin/mcr", "C:mcr"] {
-                let res = new_link(LINUX, false, &["mcr", alias]);
+                let res = new_link(LINUX, true, &["mcr", alias]);
                 assert!(
                     matches!(kind(&res), Some(Error::InvalidBinName(name)) if name == alias),
                     "{alias:?}: {:?}",
@@ -944,7 +964,7 @@ pub(crate) mod tests {
         fn aliases_are_relative_symlinks() {
             use std::fs;
 
-            for (no_symlinks, target) in [(true, "mycrate"), (false, "mycrate-v1.2.3")] {
+            for (versioned, target) in [(false, "mycrate"), (true, "mycrate-v1.2.3")] {
                 let install = tempfile::TempDir::new().unwrap();
                 let install = install.path();
                 let files = Files::new(&["mycrate"]);
@@ -952,7 +972,7 @@ pub(crate) mod tests {
 
                 let bins = bin_infos(&["mycrate"]);
                 let data = Data {
-                    no_symlinks,
+                    versioned,
                     ..data(&bins, install)
                 };
                 let bins =
@@ -963,7 +983,7 @@ pub(crate) mod tests {
 
                 let alias = install.join("mcr");
                 assert_eq!(fs::read_link(&alias).unwrap(), Path::new(target));
-                if !no_symlinks {
+                if versioned {
                     assert_eq!(
                         fs::read_link(install.join("mycrate")).unwrap(),
                         Path::new(target)
@@ -988,8 +1008,10 @@ pub(crate) mod tests {
                 target,
                 ..data(&[], Path::new("bin"))
             };
+            let mut package = package(Files::with_dirs(dirs), &[]);
+            package.meta.pkg_fmt = pkg_fmt;
             let template = Template::parse(bin_dir).unwrap();
-            path_in_package(&data, pkg_fmt, &template, &Files::with_dirs(dirs), "mybin").unwrap()
+            path_in_package(&data, &package, &template, "mybin").unwrap()
         }
 
         fn source_path(bin_dir: &str, target: &str, dirs: &[&str]) -> PathBuf {
@@ -1040,6 +1062,18 @@ pub(crate) mod tests {
                 source_path("{ bin }-{ target }{ binary-ext }", WINDOWS, &[]),
                 Path::new("mybin-x86_64-pc-windows-msvc.exe")
             );
+        }
+
+        #[test]
+        fn target_arch_is_the_one_of_the_url() {
+            let data = data(&[], Path::new("bin"));
+            let template = Template::parse("{ target-arch }-{ target-libc }/{ bin }").unwrap();
+            let mut package = package(Files::default(), &[]);
+            let path = |package: &_| path_in_package(&data, package, &template, "mybin").unwrap();
+
+            assert_eq!(path(&package), Path::new("x86_64-gnu/mybin"));
+            package.target_arch = Some("amd64".into());
+            assert_eq!(path(&package), Path::new("amd64-gnu/mybin"));
         }
 
         #[test]
