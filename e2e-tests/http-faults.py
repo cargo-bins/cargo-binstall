@@ -100,6 +100,10 @@ with HttpsServer(serve_dir, routes) as server:
     assert "URL scheme is not allowed" in output
     assert "SECRET" not in output
 
+    # Nor are those in `pkg-url` shown, not even when debugging.
+    output = install("retry.tar?SECRET", "--log-level", "debug", capture=True).stdout
+    assert "SECRET" not in output
+
     # A download cut short is continued with a Range request. The GET that
     # found the package is the download, so that is the only other request.
     install("truncated.tar")
