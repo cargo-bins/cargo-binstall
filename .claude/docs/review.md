@@ -48,6 +48,8 @@ Short and in the maintainer's own style:
 - Only where nobody besides the person you're working for takes part (see
   "Agent workflow" in AGENTS.md): post a review as one `COMMENT` review with
   inline comments. Approving is theirs.
+- Never reply to a comment or review by anyone else: tell the person you're
+  working for and let them answer.
 - A review of someone else's PR: give the person you're working for the
   exact text, in the tone above; don't post it.
 - Carrying over a fork PR that can't be pushed to: make a branch here that
