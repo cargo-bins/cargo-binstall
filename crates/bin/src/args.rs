@@ -342,10 +342,19 @@ pub struct Args {
     #[clap(help_heading = "Overrides", long, value_name = "SECS")]
     pub(crate) http_timeout: Option<u64>,
 
-    /// This flag is now enabled by default thus a no-op.
+    /// Install each binary with its version in the name, such as `foo-v1.2.3`, and a
+    /// symlink `foo` to it.
     ///
-    /// By default, Binstall will install a binary as-is in the install path.
-    #[clap(help_heading = "Options", long, default_value_t = true)]
+    /// Ignored for a crate that is built from source.
+    #[clap(help_heading = "Options", long)]
+    pub(crate) versioned: bool,
+
+    /// Install binaries only under their own name. This is the default.
+    #[clap(help_heading = "Options", long, overrides_with = "versioned")]
+    pub(crate) no_versioned: bool,
+
+    /// Deprecated, use `--no-versioned`.
+    #[clap(long, hide = true, overrides_with = "versioned")]
     pub(crate) no_symlinks: bool,
 
     /// Dry run, fetch and show changes without installing binaries.
@@ -1291,6 +1300,20 @@ mod test {
                 "aarch64-apple-darwin"
             ]
         );
+    }
+
+    #[test]
+    fn the_last_of_versioned_and_no_versioned_wins() {
+        for (args, versioned) in [
+            (&["--versioned"][..], true),
+            (&["--versioned", "--no-versioned"], false),
+            (&["--no-versioned", "--versioned"], true),
+            (&["--versioned", "--no-symlinks"], false),
+            (&["--no-symlinks", "--versioned"], true),
+        ] {
+            let args = ["cargo-binstall", "foo"].iter().chain(args);
+            assert_eq!(Args::parse_from(args).versioned, versioned);
+        }
     }
 
     #[test]
