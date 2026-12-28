@@ -279,9 +279,6 @@ impl FromStr for Registry {
 mod test {
     use std::num::NonZeroU16;
 
-    #[cfg(feature = "git")]
-    use toml::to_string;
-
     use binstalk::fs::NativeFs;
     use binstalk_downloader::remote::Client;
     use binstalk_types::SecretString;
