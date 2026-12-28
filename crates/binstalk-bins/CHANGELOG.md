@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-bins-v0.11.0...binstalk-bins-v0.12.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] `Remote` and `Download` traits, implemented by `Client` ([#3075](https://github.com/cargo-bins/cargo-binstall/pull/3075))
+- [**breaking**] install only to what a `WriteDir` writes to ([#3063](https://github.com/cargo-bins/cargo-binstall/pull/3063))
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+
+### Other
+
+- *(fetchers)* [**breaking**] don't depend on binstalk-bins ([#3101](https://github.com/cargo-bins/cargo-binstall/pull/3101))
+- *(bins)* [**breaking**] find, check and install all bins at once with `BinFiles` ([#3100](https://github.com/cargo-bins/cargo-binstall/pull/3100))
+- [**breaking**] move the `Fetcher` trait to binstalk-types ([#3096](https://github.com/cargo-bins/cargo-binstall/pull/3096))
+- *(fetchers)* [**breaking**] a `Bins` trait for the bins found in a package ([#3095](https://github.com/cargo-bins/cargo-binstall/pull/3095))
+- don't reopen extracted files to only read them ([#3091](https://github.com/cargo-bins/cargo-binstall/pull/3091))
+- *(deps)* bump the deps group across 1 directory with 2 updates ([#3067](https://github.com/cargo-bins/cargo-binstall/pull/3067))
+- [**breaking**] write the settings file with a `WriteDir` ([#3065](https://github.com/cargo-bins/cargo-binstall/pull/3065))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+
 ## [0.11.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-bins-v0.10.0...binstalk-bins-v0.11.0) - 2026-12-20
 
 ### Added

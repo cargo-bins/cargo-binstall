@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.13.0...binstalk-fetchers-v0.14.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] `Remote` and `Download` traits, implemented by `Client` ([#3075](https://github.com/cargo-bins/cargo-binstall/pull/3075))
+
+### Fixed
+
+- *(downloader)* don't panic on Ctrl-C while extracting ([#3066](https://github.com/cargo-bins/cargo-binstall/pull/3066))
+- redact urls in the logs and errors of pkg-url, repository and registry ([#3045](https://github.com/cargo-bins/cargo-binstall/pull/3045))
+- *(binstalk-fetchers)* ask the GitHub API about a release once, even if it fails ([#3049](https://github.com/cargo-bins/cargo-binstall/pull/3049))
+- *(binstalk-fetchers)* wait up to 2 minutes for the API to look up attestations ([#3043](https://github.com/cargo-bins/cargo-binstall/pull/3043))
+- *(binstalk-fetchers)* [**breaking**] update Sigstore's trusted roots through `Client` ([#3017](https://github.com/cargo-bins/cargo-binstall/pull/3017))
+
+### Other
+
+- *(types)* [**breaking**] drop `TempPath::persist` and `persist_noclobber` ([#3105](https://github.com/cargo-bins/cargo-binstall/pull/3105))
+- *(fetchers)* [**breaking**] don't depend on binstalk-bins ([#3101](https://github.com/cargo-bins/cargo-binstall/pull/3101))
+- *(bins)* [**breaking**] find, check and install all bins at once with `BinFiles` ([#3100](https://github.com/cargo-bins/cargo-binstall/pull/3100))
+- [**breaking**] move the `Fetcher` trait to binstalk-types ([#3096](https://github.com/cargo-bins/cargo-binstall/pull/3096))
+- *(fetchers)* [**breaking**] a `Bins` trait for the bins found in a package ([#3095](https://github.com/cargo-bins/cargo-binstall/pull/3095))
+- *(fetchers)* [**breaking**] share one fetcher per strategy between all crates ([#3092](https://github.com/cargo-bins/cargo-binstall/pull/3092))
+- answer the network tests from memory with `FakeRemote` ([#3088](https://github.com/cargo-bins/cargo-binstall/pull/3088))
+- *(git-repo-api)* [**breaking**] `GhRemote`, a `Remote` with the rules of GitHub ([#3081](https://github.com/cargo-bins/cargo-binstall/pull/3081))
+- *(fetchers)* [**breaking**] download through `dyn Remote` ([#3079](https://github.com/cargo-bins/cargo-binstall/pull/3079))
+- *(git-repo-api)* [**breaking**] ask through `dyn Remote` ([#3077](https://github.com/cargo-bins/cargo-binstall/pull/3077))
+- *(deps)* bump the deps group across 1 directory with 2 updates ([#3067](https://github.com/cargo-bins/cargo-binstall/pull/3067))
+- [**breaking**] keep Sigstore's trusted roots with a `WriteDir` ([#3070](https://github.com/cargo-bins/cargo-binstall/pull/3070))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+- move sync prefixes out of async state machines ([#3053](https://github.com/cargo-bins/cargo-binstall/pull/3053))
+- async extraction with block_in_place writes, bins found by fetchers ([#2995](https://github.com/cargo-bins/cargo-binstall/pull/2995))
+
 ## [0.13.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-fetchers-v0.12.0...binstalk-fetchers-v0.13.0) - 2026-12-20
 
 ### Added

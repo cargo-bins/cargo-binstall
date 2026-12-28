@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.7.0...binstalk-git-repo-api-v0.8.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+
+### Fixed
+
+- *(git-repo-api)* ask a mirror of GitHub without a token ([#3087](https://github.com/cargo-bins/cargo-binstall/pull/3087))
+- *(git-repo-api)* recognise the rate limit of GitHub's GraphQL API ([#3082](https://github.com/cargo-bins/cargo-binstall/pull/3082))
+- redact urls in the logs and errors of pkg-url, repository and registry ([#3045](https://github.com/cargo-bins/cargo-binstall/pull/3045))
+- *(binstalk-fetchers)* ask the GitHub API about a release once, even if it fails ([#3049](https://github.com/cargo-bins/cargo-binstall/pull/3049))
+- *(binstalk-fetchers)* wait up to 2 minutes for the API to look up attestations ([#3043](https://github.com/cargo-bins/cargo-binstall/pull/3043))
+
+### Other
+
+- *(fetchers)* [**breaking**] share one fetcher per strategy between all crates ([#3092](https://github.com/cargo-bins/cargo-binstall/pull/3092))
+- *(git-repo-api)* [**breaking**] `GhRemote`, a `Remote` with the rules of GitHub ([#3081](https://github.com/cargo-bins/cargo-binstall/pull/3081))
+- *(git-repo-api)* [**breaking**] ask through `dyn Remote` ([#3077](https://github.com/cargo-bins/cargo-binstall/pull/3077))
+- move sync prefixes out of async state machines ([#3053](https://github.com/cargo-bins/cargo-binstall/pull/3053))
+
 ## [0.7.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-git-repo-api-v0.6.1...binstalk-git-repo-api-v0.7.0) - 2026-12-20
 
 ### Other
