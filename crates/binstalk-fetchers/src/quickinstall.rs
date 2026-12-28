@@ -10,9 +10,11 @@ use tracing::{error, info, trace};
 use url::Url;
 
 use crate::{
-    Data, Fetched, Found, InvalidSignature, SignaturePolicy, SignatureVerifier, SigningAlgorithm,
-    TargetDataErased, Verified, bin_files::bin_files, common::*,
+    Data, FetchContext, Fetched, Found, InvalidSignature, SignaturePolicy, SignatureVerifier,
+    SigningAlgorithm, TargetDataErased, Verified, bin_files::bin_files, common::*,
 };
+
+const FETCHER_QUICKINSTALL: &str = "QuickInstall";
 
 const BASE_URL: &str = "https://github.com/cargo-bins/cargo-quickinstall/releases/download";
 pub const QUICKINSTALL_STATS_URL: &str =
@@ -27,42 +29,58 @@ fn is_universal_macos(target: &str) -> bool {
     ["universal-apple-darwin", "universal2-apple-darwin"].contains(&target)
 }
 
-async fn get_quickinstall_supported_targets(
-    client: &dyn Remote,
-) -> Result<&'static [CompactString]> {
-    static SUPPORTED_TARGETS: OnceCell<Box<[CompactString]>> = OnceCell::const_new();
+async fn get_quickinstall_supported_targets(client: &dyn Remote) -> Result<Vec<CompactString>> {
+    let url = parse_url(QUICKINSTALL_SUPPORTED_TARGETS_URL)?;
+    let bytes = client.get(url, &[]).await?.bytes(None).await?;
 
-    SUPPORTED_TARGETS
-        .get_or_try_init(|| async {
-            let url = parse_url(QUICKINSTALL_SUPPORTED_TARGETS_URL)?;
-            let bytes = client.get(url, &[]).await?.bytes(None).await?;
-
-            let mut v: Vec<CompactString> = String::from_utf8_lossy(&bytes)
-                .split_whitespace()
-                .map(CompactString::new)
-                .collect();
-            v.sort_unstable();
-            v.dedup();
-            Ok(v.into())
-        })
-        .await
-        .map(Box::as_ref)
+    let mut v: Vec<CompactString> = String::from_utf8_lossy(&bytes)
+        .split_whitespace()
+        .map(CompactString::new)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    Ok(v)
 }
 
+/// Finds the packages cargo-quickinstall built.
+#[derive(Debug)]
 pub struct QuickInstall {
     client: Arc<dyn PostRemote>,
-    is_supported_v: OnceCell<bool>,
+    context: Arc<FetchContext>,
+    signature_policy: SignaturePolicy,
+    /// Send [`Status`] to quickinstall's stats server.
+    telemetry: bool,
+    /// The targets it builds packages for, sorted.
+    supported_targets: OnceCell<Vec<CompactString>>,
+}
 
+impl QuickInstall {
+    /// `telemetry`: whether to report to quickinstall how finding and
+    /// installing the packages went.
+    pub fn new(
+        client: Arc<dyn PostRemote>,
+        context: Arc<FetchContext>,
+        signature_policy: SignaturePolicy,
+        telemetry: bool,
+    ) -> Self {
+        Self {
+            client,
+            context,
+            signature_policy,
+            telemetry,
+            supported_targets: OnceCell::new(),
+        }
+    }
+}
+
+/// [`QuickInstall`] for one crate and target.
+struct PkgFetcher {
+    quickinstall: Arc<QuickInstall>,
     data: Arc<Data>,
+    target_data: Arc<TargetDataErased>,
     package: String,
     package_url: Url,
     signature_url: Url,
-    signature_policy: SignaturePolicy,
-
-    target_data: Arc<TargetDataErased>,
-
-    /// Send [`Status`] to quickinstall's stats server.
-    telemetry: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,26 +104,25 @@ impl Status {
     }
 }
 
-impl QuickInstall {
+impl PkgFetcher {
     async fn is_supported(&self) -> Result<bool> {
-        self.is_supported_v
-            .get_or_try_init(|| async {
-                Ok(get_quickinstall_supported_targets(&*self.client)
-                    .await?
-                    .binary_search(&CompactString::new(&self.target_data.target))
-                    .is_ok())
-            })
-            .await
-            .copied()
+        let quickinstall = &self.quickinstall;
+        Ok(quickinstall
+            .supported_targets
+            .get_or_try_init(|| get_quickinstall_supported_targets(&*quickinstall.client))
+            .await?
+            .binary_search(&CompactString::new(&self.target_data.target))
+            .is_ok())
     }
 
     fn download_signature(self: Arc<Self>) -> AutoAbortJoinHandle<Result<SignatureVerifier>> {
         AutoAbortJoinHandle::spawn(async move {
-            if self.signature_policy == SignaturePolicy::Ignore {
+            if self.quickinstall.signature_policy == SignaturePolicy::Ignore {
                 Ok(SignatureVerifier::Noop)
             } else {
                 debug!(url=%self.signature_url, "Downloading signature");
                 let signature = self
+                    .quickinstall
                     .client
                     .get(self.signature_url.clone(), &[])
                     .and_then(|download| download.bytes(None))
@@ -126,7 +143,7 @@ impl QuickInstall {
                         Ok(verifier)
                     }
                     Err(err) => {
-                        if self.signature_policy == SignaturePolicy::Require {
+                        if self.quickinstall.signature_policy == SignaturePolicy::Require {
                             error!("Failed to download signature: {}", err.display_chain());
                             Err(crate::missing_signature())
                         } else {
@@ -171,7 +188,12 @@ impl QuickInstall {
         let download_signature_task = self.clone().download_signature();
 
         debug!("Checking for package at: '{}'", self.package_url);
-        let Some(download) = self.client.get_if_exists(self.package_url.clone()).await? else {
+        let Some(download) = self
+            .quickinstall
+            .client
+            .get_if_exists(self.package_url.clone())
+            .await?
+        else {
             return Ok(None);
         };
         let verifier = download_signature_task.await??;
@@ -185,7 +207,7 @@ impl QuickInstall {
 
     /// Sends `status` to quickinstall's stats server in the background.
     fn send_report(self: Arc<Self>, status: Status) {
-        if !self.telemetry {
+        if !self.quickinstall.telemetry {
             return;
         }
 
@@ -198,7 +220,7 @@ and universal2-apple-darwin.
 Quickinstall does not support these targets, it only supports targets supported
 by rust officially."#,
             );
-        } else if self.is_supported_v.get().copied() != Some(false) {
+        } else {
             tokio::spawn(async move {
                 if let Err(err) = self.report(status).await {
                     warn!(
@@ -214,14 +236,11 @@ by rust officially."#,
 
 #[async_trait::async_trait]
 impl super::Fetcher for QuickInstall {
-    fn new(
-        client: Arc<dyn PostRemote>,
-        _gh_api_client: GhApiClient,
+    async fn find(
+        self: Arc<Self>,
         data: Arc<Data>,
         target_data: Arc<TargetDataErased>,
-        signature_policy: SignaturePolicy,
-        telemetry: bool,
-    ) -> Arc<dyn super::Fetcher> {
+    ) -> Result<Option<Box<dyn Found>>> {
         let crate_name = &data.name;
         let version = &data.version;
         let target = &target_data.target;
@@ -230,23 +249,30 @@ impl super::Fetcher for QuickInstall {
 
         let url = format!("{BASE_URL}/{crate_name}-{version}/{package}.tar.gz");
 
-        Arc::new(Self {
-            client,
+        Arc::new(PkgFetcher {
+            quickinstall: self,
             data,
-            is_supported_v: OnceCell::new(),
-
+            target_data,
             package_url: Url::parse(&url)
                 .expect("package_url is pre-generated and should never be invalid url"),
             signature_url: Url::parse(&format!("{url}.sig"))
                 .expect("signature_url is pre-generated and should never be invalid url"),
             package,
-            signature_policy,
-
-            target_data,
-            telemetry,
         })
+        .find()
+        .await
     }
 
+    fn fetcher_name(&self) -> &'static str {
+        FETCHER_QUICKINSTALL
+    }
+
+    fn strategy(&self) -> Strategy {
+        Strategy::QuickInstall
+    }
+}
+
+impl PkgFetcher {
     async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>> {
         let ret = self.clone().find_package().await;
 
@@ -263,19 +289,11 @@ impl super::Fetcher for QuickInstall {
 
         ret
     }
-
-    fn fetcher_name(&self) -> &'static str {
-        "QuickInstall"
-    }
-
-    fn strategy(&self) -> Strategy {
-        Strategy::QuickInstall
-    }
 }
 
 /// The package [`QuickInstall`] found.
 struct QuickInstallFound {
-    fetcher: Arc<QuickInstall>,
+    fetcher: Arc<PkgFetcher>,
     verifier: SignatureVerifier,
     /// The package from the GET that found it, not read yet,
     /// which `fetch_bins` takes and downloads instead of asking again.
@@ -293,12 +311,22 @@ impl QuickInstallFound {
         let mut data_verifier = self.verifier.data_verifier();
         let download = match download {
             Some(download) => download,
-            None => fetcher.client.get(fetcher.package_url.clone(), &[]).await?,
+            None => {
+                fetcher
+                    .quickinstall
+                    .client
+                    .get(fetcher.package_url.clone(), &[])
+                    .await?
+            }
         };
         let dir = fetcher
-            .data
+            .quickinstall
             .context
-            .extract_dir(&**fetcher, &fetcher.data.name, &fetcher.target_data.target)
+            .extract_dir(
+                FETCHER_QUICKINSTALL,
+                &fetcher.data.name,
+                &fetcher.target_data.target,
+            )
             .await?;
         let files = download
             .extract(PkgFmt::Tgz, dir, Some(&mut data_verifier))
@@ -377,11 +405,11 @@ impl Found for QuickInstallFound {
     }
 
     fn source_name(&self) -> CompactString {
-        CompactString::from("QuickInstall")
+        CompactString::from(FETCHER_QUICKINSTALL)
     }
 }
 
-impl QuickInstall {
+impl PkgFetcher {
     async fn report(&self, status: Status) -> Result<()> {
         if !self.is_supported().await? {
             debug!(
@@ -405,7 +433,10 @@ impl QuickInstall {
             .append_pair("status", status.as_str());
         debug!("Sending installation report to quickinstall ({url})");
 
-        self.client.post(url, &[], Bytes::new()).await?;
+        self.quickinstall
+            .client
+            .post(url, &[], Bytes::new())
+            .await?;
 
         Ok(())
     }

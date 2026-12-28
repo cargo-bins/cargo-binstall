@@ -4,10 +4,10 @@
 use std::{env::temp_dir, sync::Arc, time::Duration};
 
 use binstalk::{
-    fetchers::{FetchContext, Fetcher, GhCrateMeta, SignaturePolicy},
+    fetchers::{FetchContext, GhCrateMeta, SignaturePolicy},
     fs::NativeFs,
     get_desired_targets,
-    helpers::{jobserver_client::LazyJobserverClient, lazy_gh_api_client::LazyGhApiClient},
+    helpers::{gh_api_client::LazyGhApiClient, jobserver_client::LazyJobserverClient},
     ops::{
         InstallRoot, Options,
         resolve::{Resolution, resolve},
@@ -82,6 +82,13 @@ async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>)
     let install_dir = fs.write_dir(&install_path);
     install_dir.create_dir_all(&install_path).unwrap();
 
+    let fetcher = GhCrateMeta::new(
+        client.clone(),
+        Arc::new(LazyGhApiClient::new(client.clone(), None)),
+        Arc::new(FetchContext::new(Arc::new(root))),
+        SignaturePolicy::IfPresent,
+    );
+
     let opts = Arc::new(Options {
         fs: Arc::new(fs),
         no_symlinks: true,
@@ -94,7 +101,7 @@ async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>)
         cli_overrides: Default::default(),
         binstall_version: "1.0.0".parse().unwrap(),
         desired_targets: get_desired_targets(Some(vec![target.into()])),
-        resolvers: vec![GhCrateMeta::new],
+        fetchers: vec![Arc::new(fetcher)],
         cargo_install_fallback: false,
         bins,
         features: None,
@@ -108,14 +115,10 @@ async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>)
         cargo: "cargo".into(),
         path_env: None,
         pathext_env: None,
-        gh_api_client: LazyGhApiClient::new(client.clone(), None),
         jobserver_client: LazyJobserverClient::new(),
         client,
         registry: ResolvedRegistry::new(Registry::crates_io_sparse_registry(), None),
-        signature_policy: SignaturePolicy::IfPresent,
-        disable_telemetry: true,
         maximum_resolution_timeout: Duration::from_secs(10),
-        fetch_context: Arc::new(FetchContext::new(Arc::new(root))),
     });
 
     let resolution = resolve(opts.clone(), "demo".parse().unwrap(), None, None)

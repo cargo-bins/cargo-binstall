@@ -36,7 +36,7 @@ use url::Url;
 use binstalk_types::{crate_info::PkgUrlHint, downloader::ErrorKind};
 
 use super::{Resolved, hosting::RepositoryHost};
-use crate::{Data, RepoInfo, common::*, futures_resolver::FuturesResolver};
+use crate::{FetchContext, RepoInfo, common::*, futures_resolver::FuturesResolver};
 
 /// A URL the package may be at, rendered from a `pkg-url` template.
 #[derive(Debug)]
@@ -181,7 +181,7 @@ pub(super) struct Probe {
 
 /// What checking a candidate needs, shared by the checks running at once.
 struct Shared {
-    data: Arc<Data>,
+    context: Arc<FetchContext>,
     client: Arc<dyn PostRemote>,
     gh_api_client: GhApiClient,
     repo: Option<CompactString>,
@@ -189,28 +189,26 @@ struct Shared {
 }
 
 impl Probe {
-    /// `data`'s repository info, if needed, must be got first, with
-    /// [`Data::get_repo_info`]. Without it the crate's repository is
-    /// treated as any other.
+    /// * `crate_repo` - The crate's repository, if needed. Without it, it is
+    ///   treated as any other.
     pub(super) async fn new(
-        data: Arc<Data>,
+        context: Arc<FetchContext>,
         client: Arc<dyn PostRemote>,
         gh_api_client: GhApiClient,
-        repo: Option<&str>,
-        subcrate: Option<&str>,
+        crate_repo: Option<&RepoInfo>,
         candidates: Vec<Candidate>,
     ) -> Self {
         let mut probe = Self {
             shared: Shared {
-                data,
+                context,
                 client,
                 gh_api_client,
-                repo: repo.map(CompactString::from),
-                subcrate: subcrate.map(CompactString::from),
+                repo: crate_repo.map(|info| info.repo().into()),
+                subcrate: crate_repo.and_then(|info| info.subcrate.clone()),
             },
             candidates,
         };
-        probe.find_repos().await;
+        probe.find_repos(crate_repo).await;
         probe
     }
 
@@ -225,10 +223,9 @@ impl Probe {
     ///   can be downloaded.
     ///
     /// The crate's repository is known already. Another one is looked up
-    /// once per run, see [`FetchContext`](crate::FetchContext).
-    async fn find_repos(&mut self) {
+    /// once per run, see [`FetchContext`].
+    async fn find_repos(&mut self, crate_repo: Option<&RepoInfo>) {
         let Self { shared, candidates } = self;
-        let crate_repo = shared.data.repo_info.get().and_then(Option::as_ref);
 
         // Normally one or two repositories.
         let mut repos = Vec::<(Url, CandidateRepo)>::new();
@@ -280,11 +277,14 @@ impl Probe {
     /// So is the hint of a private GitHub repository, whose assets can't be
     /// checked without the API: ls-refs normally leaves the candidates of one
     /// release, whose assets are then all asked with one API request.
-    pub(super) async fn resolve_hint(&mut self, hint: &PkgUrlHint) -> Result<Option<Resolved>> {
-        let crate_name = &self.shared.data.name;
+    pub(super) async fn resolve_hint(
+        &mut self,
+        hint: &PkgUrlHint,
+        crate_name: &str,
+    ) -> Result<Option<Resolved>> {
         let is_hinted = |candidate: &Candidate| {
             candidate.pkg_fmt == hint.pkg_fmt
-                && *candidate.name.as_ref().unwrap_or(crate_name) == hint.name
+                && candidate.name.as_deref().unwrap_or(crate_name) == hint.name
                 && *candidate.pkg_url == *hint.pkg_url
                 && hint.rendered_with.as_ref().is_none_or(|rendered_with| {
                     candidate.archive_suffix == rendered_with.archive_suffix.as_deref()
@@ -385,7 +385,7 @@ impl Probe {
         };
         let is_tag_missing = match &candidate.release_tag {
             Some(ReleaseTag { repo, tag }) => {
-                shared.data.context.repo_tags(repo).lock().await.exists(tag) == Some(false)
+                shared.context.repo_tags(repo).lock().await.exists(tag) == Some(false)
             }
             None => false,
         };
@@ -408,7 +408,7 @@ impl Probe {
     ///
     /// A private repository on github.com is asked with the token.
     ///
-    /// The answers are kept in the [`FetchContext`](crate::FetchContext):
+    /// The answers are kept in the [`FetchContext`]:
     /// only tags no target or crate asked about yet are asked, normally none
     /// after the first target.
     async fn drop_missing_tags(&mut self) {
@@ -428,7 +428,7 @@ impl Probe {
             let is_private = tags_and_flags.iter().any(|(_, is_private)| *is_private);
             let tags = || tags_and_flags.iter().map(|(tag, _)| *tag);
 
-            let known = shared.data.context.repo_tags(repo);
+            let known = shared.context.repo_tags(repo);
             let mut known = known.lock().await;
             let unasked = known.unasked(tags());
             if !unasked.is_empty() && tags().dedup().nth(1).is_some() {
@@ -500,7 +500,7 @@ impl Probe {
             let names = of_release.iter().filter_map(|candidate| {
                 Some(candidate.gh_artifact.as_ref()?.artifact_name.as_str())
             });
-            let page = self.shared.data.context.release_assets_page(&release);
+            let page = self.shared.context.release_assets_page(&release);
             let page = page
                 .get_or_init(|| ReleaseAssetsPage::fetch(&*self.shared.client, &release))
                 .await;
@@ -549,7 +549,7 @@ impl Probe {
             });
             let of_release: Vec<Candidate> = of_release.collect();
 
-            let list = self.shared.data.context.asset_list(&listing);
+            let list = self.shared.context.asset_list(&listing);
             let list = list
                 .get_or_init(|| AssetList::fetch(&*self.shared.client, &listing))
                 .await;
@@ -580,7 +580,7 @@ impl Probe {
     /// release.
     async fn prefetch_gh_releases(&self) {
         let Shared {
-            data,
+            context,
             gh_api_client,
             ..
         } = &self.shared;
@@ -606,7 +606,7 @@ impl Probe {
                         repo: gh_repo.clone(),
                         tag: tag.clone(),
                     };
-                    let cell = data.context.release_artifacts(&release);
+                    let cell = context.release_artifacts(&release);
                     (release.tag, cell)
                 })
                 .filter(|(_, cell)| !cell.initialized())
@@ -647,11 +647,11 @@ impl Probe {
 
 impl Shared {
     /// [`CandidateRepo`] of `repo`, which is not the crate's repository.
-    /// Kept in the [`FetchContext`](crate::FetchContext), so looked up once
+    /// Kept in the [`FetchContext`], so looked up once
     /// per run. If it can't be, its assets are checked as public ones where
     /// they are.
     async fn other_repo_info(&self, repo: &Url) -> CandidateRepo {
-        let info = self.data.context.repo_info(repo.as_str());
+        let info = self.context.repo_info(repo.as_str());
         match RepoInfo::get(&info, Some(repo.as_str()), &self.gh_api_client).await {
             Ok(info) => CandidateRepo::new(repo, info),
             Err(err) => {
@@ -750,7 +750,7 @@ impl Shared {
     /// * `is_private` - Whether its repository is private, see
     ///   [`Candidate::is_private`].
     async fn check_gh_artifact(&self, artifact: &GhReleaseArtifact, is_private: bool) -> GhAsset {
-        let cell = self.data.context.release_artifacts(&artifact.release);
+        let cell = self.context.release_artifacts(&artifact.release);
         let assets = cell
             .get_or_init(|| {
                 get_gh_release_assets(&self.gh_api_client, &artifact.release, is_private)
@@ -777,7 +777,7 @@ pub(super) mod test {
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
-    use crate::gh_crate_meta::hosting::RepositoryHost;
+    use crate::{Data, gh_crate_meta::hosting::RepositoryHost};
 
     const BINSTALL: &str = "https://github.com/cargo-bins/cargo-binstall";
     const QUICKINSTALL: &str = "https://github.com/cargo-bins/cargo-quickinstall";
@@ -906,24 +906,14 @@ pub(super) mod test {
         repo: &str,
         candidates: Vec<Candidate>,
     ) -> Probe {
-        let data = Data::new(
-            Default::default(),
-            "test".into(),
-            "0.0.0".into(),
-            Some(repo.into()),
-        );
+        let context = Arc::<FetchContext>::default();
+        let data = Data::new("test".into(), "0.0.0".into(), Some(repo.into()));
         let token = token.map(|token| token.to_owned().into_boxed_str().into());
         let gh_api_client = GhApiClient::new(client.clone(), token);
-        data.get_repo_info(&gh_api_client).await.unwrap().unwrap();
-        Probe::new(
-            Arc::new(data),
-            client,
-            gh_api_client,
-            Some(repo),
-            None,
-            candidates,
-        )
-        .await
+        let info = RepoInfo::of_crate(&data, &context, &gh_api_client)
+            .await
+            .unwrap();
+        Probe::new(context, client, gh_api_client, info.as_ref(), candidates).await
     }
 
     /// The asset of `resolved`, `{tag}/{name}`.
@@ -1242,17 +1232,18 @@ pub(super) mod test {
     async fn test_probe_next_target() {
         let client = remote();
         let gh_api_client = GhApiClient::new(client.clone(), None);
-        let context = Arc::<crate::FetchContext>::default();
-        let data = Data::new(
-            context.clone(),
-            "test".into(),
-            "0.0.0".into(),
-            Some(BINSTALL.into()),
-        );
-        data.get_repo_info(&gh_api_client).await.unwrap();
-        let data = Arc::new(data);
-        let probe = |data: &Arc<Data>, assets: &[&str]| {
-            let data = data.clone();
+        let context = Arc::<FetchContext>::default();
+        let repo_info = async |name: &str, repo: String| {
+            let data = Data::new(name.into(), "0.0.0".into(), Some(repo));
+            RepoInfo::of_crate(&data, &context, &gh_api_client)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let info = repo_info("test", BINSTALL.into()).await;
+        let probe = |info: &RepoInfo, assets: &[&str]| {
+            let info = info.clone();
+            let context = context.clone();
             let client = client.clone();
             let gh_api_client = gh_api_client.clone();
             let candidates = assets
@@ -1260,15 +1251,8 @@ pub(super) mod test {
                 .map(|asset| new_candidate(BINSTALL, asset, OTHER_TEMPLATE))
                 .collect();
             async move {
-                let mut probe = Probe::new(
-                    data,
-                    client,
-                    gh_api_client,
-                    Some(BINSTALL),
-                    None,
-                    candidates,
-                )
-                .await;
+                let mut probe =
+                    Probe::new(context, client, gh_api_client, Some(&info), candidates).await;
                 probe.drop_missing_tags().await;
                 probe.check_on_web().await.unwrap()
             }
@@ -1281,17 +1265,16 @@ pub(super) mod test {
             "v0.20.1/cargo-binstall-riscv64gc-unknown-linux-gnu.zip",
             "v0.18.2/cargo-binstall-riscv64gc-unknown-linux-gnu.tgz",
         ];
-        assert!(probe(&data, &riscv).await.is_none());
+        assert!(probe(&info, &riscv).await.is_none());
         let musl_tgz = "v0.20.1/cargo-binstall-x86_64-unknown-linux-musl.tgz";
         let musl = [
             musl_tgz,
             "v0.18.2/cargo-binstall-x86_64-unknown-linux-musl.tgz",
         ];
-        assert_eq!(asset(probe(&data, &musl).await).as_deref(), Some(musl_tgz));
+        assert_eq!(asset(probe(&info, &musl).await).as_deref(), Some(musl_tgz));
 
         // One ls-refs answer, one page.
-        let repo = &data.repo_info.get().unwrap().as_ref().unwrap().repo;
-        let repo_tags = context.repo_tags(repo);
+        let repo_tags = context.repo_tags(&info.repo);
         let tags = repo_tags.lock().await;
         assert_eq!(tags.exists("v0.20.1"), Some(true));
         assert_eq!(tags.exists("v0.18.2"), Some(false));
@@ -1303,7 +1286,7 @@ pub(super) mod test {
         // named after the crate is found, are in the same releases: nothing
         // is asked again.
         let found = probe(
-            &data,
+            &info,
             &[
                 "v0.20.1/binary-x86_64-unknown-linux-musl.tgz",
                 "v0.18.2/binary-x86_64-unknown-linux-musl.tgz",
@@ -1318,16 +1301,10 @@ pub(super) mod test {
 
         // Another crate, whose `repository` is a subdirectory of the same
         // repository, shares the tags and pages too.
-        let other = Data::new(
-            context.clone(),
-            "other".into(),
-            "0.0.0".into(),
-            Some(format!("{BINSTALL}/tree/main/crates/bin")),
-        );
-        let info = other.get_repo_info(&gh_api_client).await.unwrap().unwrap();
+        let info = repo_info("other", format!("{BINSTALL}/tree/main/crates/bin")).await;
         assert_eq!(info.subcrate.as_deref(), Some("bin"));
         assert!(Arc::ptr_eq(&context.repo_tags(&info.repo), &repo_tags));
-        let found = probe(&Arc::new(other), &musl).await;
+        let found = probe(&info, &musl).await;
         assert_eq!(asset(found).as_deref(), Some(musl_tgz));
         assert!(
             repo_tags
@@ -1354,12 +1331,7 @@ pub(super) mod test {
                 .error(api(PRIVATE), ErrorKind::Forbidden),
         );
         let shared = Shared {
-            data: Arc::new(Data::new(
-                Default::default(),
-                "test".into(),
-                "0.0.0".into(),
-                None,
-            )),
+            context: Default::default(),
             gh_api_client: GhApiClient::new(client.clone(), None),
             client: client.clone(),
             repo: None,
@@ -1397,12 +1369,7 @@ pub(super) mod test {
                     .error(&asset, kind),
             );
             let shared = Shared {
-                data: Arc::new(Data::new(
-                    Default::default(),
-                    "test".into(),
-                    "0.0.0".into(),
-                    None,
-                )),
+                context: Default::default(),
                 gh_api_client: GhApiClient::new(client.clone(), None),
                 client: client.clone(),
                 repo: None,
@@ -1506,7 +1473,7 @@ pub(super) mod test {
                 })
                 .collect();
             let probe = new_probe(remote(), None, BINSTALL, candidates).await;
-            let context = Arc::clone(&probe.shared.data.context);
+            let context = Arc::clone(&probe.shared.context);
             (probe.resolve().await.unwrap(), context)
         };
         let quickinstall = Url::parse(QUICKINSTALL).unwrap();
@@ -1557,30 +1524,21 @@ pub(super) mod test {
     /// not those of a `pkg-url` pointing at another, public one.
     #[tokio::test]
     async fn test_candidate_is_private() {
-        let data = Data::new(
-            Default::default(),
-            "test".into(),
-            "0.0.0".into(),
-            Some(PRIVATE.into()),
-        );
-        // What `get_repo_info` finds with a token.
-        data.repo_info
-            .set(Some(RepoInfo {
-                repo: Url::parse(PRIVATE).unwrap(),
-                repository_host: RepositoryHost::GitHub,
-                subcrate: None,
-                is_private: true,
-                is_hidden: false,
-            }))
-            .unwrap();
+        // What `RepoInfo::of_crate` finds with a token.
+        let info = RepoInfo {
+            repo: Url::parse(PRIVATE).unwrap(),
+            repository_host: RepositoryHost::GitHub,
+            subcrate: None,
+            is_private: true,
+            is_hidden: false,
+        };
         // cargo-quickinstall is looked up, and public.
         let client = remote();
         let probe = Probe::new(
-            Arc::new(data),
+            Default::default(),
             client.clone(),
             GhApiClient::new(client, None),
-            Some(PRIVATE),
-            None,
+            Some(&info),
             vec![
                 new_candidate(PRIVATE, "0.12.0/a.tgz", OTHER_TEMPLATE),
                 // The owner and repository written in another case.
@@ -1601,29 +1559,20 @@ pub(super) mod test {
     /// github.com hides: they are dropped before any request.
     #[tokio::test]
     async fn test_hidden_repo_candidates_dropped() {
-        let data = Data::new(
-            Default::default(),
-            "test".into(),
-            "0.0.0".into(),
-            Some(PRIVATE.into()),
-        );
-        // What `get_repo_info` finds without a token.
-        data.repo_info
-            .set(Some(RepoInfo {
-                repo: Url::parse(PRIVATE).unwrap(),
-                repository_host: RepositoryHost::GitHub,
-                subcrate: None,
-                is_private: false,
-                is_hidden: true,
-            }))
-            .unwrap();
+        // What `RepoInfo::of_crate` finds without a token.
+        let info = RepoInfo {
+            repo: Url::parse(PRIVATE).unwrap(),
+            repository_host: RepositoryHost::GitHub,
+            subcrate: None,
+            is_private: false,
+            is_hidden: true,
+        };
         let client = remote();
         let probe = Probe::new(
-            Arc::new(data),
+            Default::default(),
             client.clone(),
             GhApiClient::new(client, None),
-            Some(PRIVATE),
-            None,
+            Some(&info),
             vec![
                 new_candidate(PRIVATE, "0.12.0/a.tgz", OTHER_TEMPLATE),
                 new_candidate(
@@ -1735,7 +1684,6 @@ pub(super) mod test {
 
         let tags = probe
             .shared
-            .data
             .context
             .repo_tags(&Url::parse(NOT_GIT).unwrap());
         let tags = tags.lock().await;
@@ -1760,7 +1708,10 @@ pub(super) mod test {
         ];
         let mut probe = new_probe(remote(), None, BINSTALL, candidates).await;
 
-        let found = probe.resolve_hint(&hint(PkgFmt::Tgz, None)).await.unwrap();
+        let found = probe
+            .resolve_hint(&hint(PkgFmt::Tgz, None), "test")
+            .await
+            .unwrap();
         assert_eq!(asset(found).as_deref(), Some(musl_tgz));
         // The one not found is dropped, the one of another template is
         // left for `resolve`.
@@ -1770,7 +1721,7 @@ pub(super) mod test {
         // Another pkg-fmt.
         assert!(
             probe
-                .resolve_hint(&hint(PkgFmt::Zip, None))
+                .resolve_hint(&hint(PkgFmt::Zip, None), "test")
                 .await
                 .unwrap()
                 .is_none()
@@ -1806,7 +1757,7 @@ pub(super) mod test {
         let mut probe = new_probe(remote(), None, BINSTALL, candidates()).await;
         assert!(
             probe
-                .resolve_hint(&hint(PkgFmt::Tgz, None))
+                .resolve_hint(&hint(PkgFmt::Tgz, None), "test")
                 .await
                 .unwrap()
                 .is_none()
@@ -1827,7 +1778,7 @@ pub(super) mod test {
             }),
         );
         let mut probe = new_probe(remote(), None, BINSTALL, candidates()).await;
-        let found = probe.resolve_hint(&exact).await.unwrap();
+        let found = probe.resolve_hint(&exact, "test").await.unwrap();
         assert_eq!(asset(found).as_deref(), Some(musl_tgz));
         assert_eq!(probe.candidates.len(), 2);
 
@@ -1840,7 +1791,7 @@ pub(super) mod test {
             }),
         );
         let mut probe = new_probe(remote(), None, BINSTALL, candidates()).await;
-        assert!(probe.resolve_hint(&amd64).await.unwrap().is_none());
+        assert!(probe.resolve_hint(&amd64, "test").await.unwrap().is_none());
         // Only the one it named was checked and dropped.
         assert_eq!(probe.candidates.len(), 2);
         assert!(
@@ -1942,11 +1893,11 @@ pub(super) mod test {
                 target_arch: None,
             }),
         );
-        assert!(probe.resolve_hint(&exact).await.unwrap().is_none());
+        assert!(probe.resolve_hint(&exact, "test").await.unwrap().is_none());
         assert_eq!(probe.candidates.len(), 4);
-        assert_eq!(probe.shared.data.context.release_artifacts_len(), 0);
+        assert_eq!(probe.shared.context.release_artifacts_len(), 0);
 
-        let context = Arc::clone(&probe.shared.data.context);
+        let context = Arc::clone(&probe.shared.context);
         let found = probe.resolve().await.unwrap().unwrap();
         assert!(found.gh_release_artifact_url.is_some());
         assert_eq!(asset(Some(found)).as_deref(), Some(assets[2]));

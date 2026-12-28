@@ -26,7 +26,7 @@ use crate::{
         Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
         is_user_abort, message,
     },
-    fetchers::{BinInfo, Data, Fetcher, Found, TargetData},
+    fetchers::{BinInfo, Data, Found, TargetData},
     helpers::{
         cargo_toml::Manifest,
         cargo_toml_workspace::load_manifest_from_workspace,
@@ -169,9 +169,6 @@ async fn resolve_inner(
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    let resolvers = &opts.resolvers;
-
-    let gh_api_client = opts.gh_api_client.get().await?;
 
     // The binaries the user asked for, for a `pkg-url` with one package per
     // binary, or packages named after them.
@@ -190,7 +187,6 @@ async fn resolve_inner(
         .collect();
 
     let data = Data::new(
-        opts.fetch_context.clone(),
         package_info.name.clone(),
         package_info.version_str.clone(),
         package_info.repo.clone(),
@@ -202,32 +198,15 @@ async fn resolve_inner(
         None => data,
     });
 
-    let handles: Vec<Arc<dyn Fetcher>> = resolvers
-        .iter()
-        .cartesian_product(&desired_targets)
-        .filter_map(|(f, target_data)| {
-            let fetcher = f(
-                opts.client.clone(),
-                gh_api_client.clone(),
-                data.clone(),
-                target_data.clone(),
-                opts.signature_policy,
-                !opts.disable_telemetry,
-            );
-
-            if let Some(disabled_strategies) = target_data.meta.disabled_strategies.as_deref()
-                && disabled_strategies.contains(&fetcher.strategy())
-            {
-                return None;
-            }
-
-            Some(fetcher)
-        })
-        .collect();
-
-    for fetcher in &handles {
-        let mut found = match timeout(opts.maximum_resolution_timeout, fetcher.clone().find()).await
+    for (fetcher, target_data) in opts.fetchers.iter().cartesian_product(&desired_targets) {
+        if let Some(disabled_strategies) = target_data.meta.disabled_strategies.as_deref()
+            && disabled_strategies.contains(&fetcher.strategy())
         {
+            continue;
+        }
+
+        let find = fetcher.clone().find(data.clone(), target_data.clone());
+        let mut found = match timeout(opts.maximum_resolution_timeout, find).await {
             Ok(Ok(Some(found))) => found,
             Ok(Ok(None)) => continue,
             Ok(Err(err)) => {

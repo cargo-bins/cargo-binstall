@@ -39,11 +39,11 @@ use binstalk_types::{
 
 #[cfg(feature = "sigstore-signing")]
 use crate::signing::TrustedRoots;
-use crate::{Fetcher, RepoInfo, common::GhReleaseAssets};
+use crate::{RepoInfo, common::GhReleaseAssets};
 
-/// Shared by the fetchers of all crates resolved together, through
-/// [`Data::new`](crate::Data::new), so that what one crate's fetchers asked
-/// about a repository isn't asked again for another crate.
+/// Kept by the fetchers, which all crates resolved together share, so that
+/// what was asked about a repository for one crate isn't asked again for
+/// another.
 pub struct FetchContext {
     /// What packages are extracted to, each in a directory of its own.
     temp_dir: Arc<dyn TempDir>,
@@ -116,16 +116,16 @@ impl FetchContext {
         &self.trusted_roots
     }
 
-    /// Where to extract the package that `fetcher` found of the crate `name`: which one
-    /// it is of can be told from the name of the directory, for `--no-cleanup`. A package
-    /// of several crates is extracted once, for the first of them.
+    /// Where to extract the package that the fetcher `fetcher_name` found of the crate
+    /// `name`: which one it is of can be told from the name of the directory, for
+    /// `--no-cleanup`. A package of several crates is extracted once, for the first of them.
     pub(crate) async fn extract_dir(
         &self,
-        fetcher: &dyn Fetcher,
+        fetcher_name: &str,
         name: &str,
         target: &str,
     ) -> Result<Arc<dyn TempDir>> {
-        let prefix = format!("{name}-{target}-{}-", fetcher.fetcher_name());
+        let prefix = format!("{name}-{target}-{fetcher_name}-");
         let dir = block_in_place(|| self.temp_dir.create_temp_dir(&prefix));
         // Ends the task if it was cancelled in the meantime.
         yield_now().await;
