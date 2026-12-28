@@ -43,7 +43,6 @@ mod fetch_context;
 pub use fetch_context::FetchContext;
 
 mod bin_files;
-use bin_files::Fetched;
 
 use gh_crate_meta::hosting::RepositoryHost;
 

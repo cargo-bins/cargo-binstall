@@ -1,5 +1,6 @@
 use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 
+use binstalk_bins::Package;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
     bins::Bins,
@@ -20,7 +21,7 @@ use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::{
-    Fetched, InvalidPkgFmtError, RepoInfo, SignaturePolicy, SignatureVerifier,
+    InvalidPkgFmtError, RepoInfo, SignaturePolicy, SignatureVerifier,
     bin_files::bin_files,
     common::*,
     fetch_context::{FetchContext, PackageId},
@@ -88,7 +89,7 @@ struct Resolved {
     /// `fetch_bins` takes and downloads instead of asking again.
     download: Option<Box<dyn Download>>,
     /// The binary it is the package of, if each binary is in its own
-    /// package, see [`Fetched::bin`].
+    /// package, see [`Package::bin`].
     bin: Option<CompactString>,
     /// What `{ name }` was rendered as in `url`, if not the crate's name.
     name: Option<CompactString>,
@@ -884,17 +885,17 @@ impl GhCrateMetaFound {
     fn fetch_and_extract(
         &self,
         download: Option<Box<dyn Download>>,
-    ) -> impl Future<Output = Result<Vec<Fetched>>> {
+    ) -> impl Future<Output = Result<Vec<Package>>> {
         let bin = self.resolved.bin.clone();
         let mut meta = self.fetcher.target_data.meta.clone();
         meta.pkg_fmt = Some(self.resolved.pkg_fmt);
         self.extract(download)
-            .map_ok(|files| vec![Fetched { bin, meta, files }])
+            .map_ok(|files| vec![Package { bin, meta, files }])
     }
 
     fn bin_files(
         &self,
-        packages: Vec<Fetched>,
+        packages: &[Package],
         install_path: &Path,
         no_symlinks: bool,
     ) -> Result<Box<dyn Bins>> {
@@ -919,7 +920,7 @@ impl Found for GhCrateMetaFound {
         let download = self.resolved.download.take();
         let this = &*self;
         this.fetch_and_extract(download)
-            .map(move |packages| this.bin_files(packages?, install_path, no_symlinks))
+            .map(move |packages| this.bin_files(&packages?, install_path, no_symlinks))
             .boxed()
     }
 
@@ -981,7 +982,7 @@ fn needs_repo_info(pkg_url: Option<&Template<'_>>, meta: &PkgMeta) -> Result<boo
 }
 
 /// The packages [`GhCrateMeta`] found when each binary is in its own
-/// package, see [`Fetched::bin`].
+/// package, see [`Package::bin`].
 ///
 /// Never empty. Everything but the packages themselves is the same for all
 /// of them, and is taken from the first.
@@ -998,7 +999,7 @@ impl PerBinFound {
     async fn fetch_and_extract(
         &self,
         downloads: Vec<Option<Box<dyn Download>>>,
-    ) -> Result<Vec<Fetched>> {
+    ) -> Result<Vec<Package>> {
         let mut packages = Vec::with_capacity(self.0.len());
         for (found, download) in self.0.iter().zip(downloads) {
             packages.extend(found.fetch_and_extract(download).await?);
@@ -1018,7 +1019,10 @@ impl Found for PerBinFound {
             .collect();
         let this = &*self;
         this.fetch_and_extract(downloads)
-            .map(move |packages| this.first().bin_files(packages?, install_path, no_symlinks))
+            .map(move |packages| {
+                this.first()
+                    .bin_files(&packages?, install_path, no_symlinks)
+            })
             .boxed()
     }
 
