@@ -466,7 +466,8 @@ pub fn install_crates(
         }
 
         // Not kept while crates are built from source, also if none of the
-        // packages is installed.
+        // packages is installed. Building may run installed programs, which fails
+        // while their files are still open for writing (`ETXTBSY`).
         block_in_place(|| binstall_opts.fetch_context.clear_packages());
 
         if let Err(err) = do_install_fetches(

@@ -57,3 +57,16 @@ with HttpsServer(serve_dir) as server:
             os.remove(path)
 
     install_both("b3sum{ binary-ext }", "--force")
+
+    # While a crate that isn't in the package is built from source, the ones
+    # installed can be run: none is still open for writing (ETXTBSY).
+    if os.name != "nt":
+        cargo = os.path.join(serve_dir, "cargo")
+        with open(cargo, "w", opener=lambda path, flags: os.open(path, flags, 0o755)) as f:
+            f.write("#!/bin/sh\nset -ex\n" + "".join(f'"$CARGO_HOME/bin/{bin}"\n' for bin in BINS))
+        binstall(
+            "--no-confirm", "--strategies", "crate-meta-data,compile", "--targets", target,
+            "--pkg-url", f"{server.url}/shared.tgz", "--pkg-fmt", "tgz", "--force",
+            "--bin-dir", "{ bin }{ binary-ext }", "b3sum@1.5.0", "cargo-watch@8.4.0", "hexyl@0.14.0",
+            env={"CARGO": cargo},
+        )
