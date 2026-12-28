@@ -37,7 +37,7 @@ const API_ORIGIN: &str = "https://api.github.com";
 /// - Once GitHub rejects the token it isn't sent again. A `GET` is then sent again without
 ///   it, as what is public can be had without.
 /// - What GitHub is known to fail with is a [`GhApiError`].
-/// - It remembers until when the API limits the rate, see [`GhRemote::check_rate_limit`].
+/// - It remembers until when the API limits the rate, see [`RateLimit`].
 #[derive(Debug)]
 pub(super) struct GhRemote {
     client: Arc<dyn PostRemote>,
@@ -45,7 +45,41 @@ pub(super) struct GhRemote {
     token: Option<Redacted<Zeroizing<Box<str>>>>,
     is_token_valid: AtomicBool,
 
-    limited_until: Mutex<Option<Instant>>,
+    pub(super) rate_limit: RateLimit,
+    /// The limit of the GraphQL API alone: the REST API can still be asked after it.
+    pub(super) graphql_rate_limit: RateLimit,
+}
+
+/// Until when the API limits the rate, if it does.
+///
+/// Requests are sent anyway, as the client waits for a short limit itself: check it first
+/// if there is something better to do than to wait.
+#[derive(Debug, Default)]
+pub(super) struct RateLimit(Mutex<Option<Instant>>);
+
+impl RateLimit {
+    /// Fails with [`GhApiError::RateLimit`] until it is over.
+    pub(super) fn check(&self) -> Result<()> {
+        let mut guard = self.0.lock().unwrap();
+
+        if let Some(limited_until) = *guard {
+            let now = Instant::now();
+            if now < limited_until {
+                bail!(GhApiError::RateLimit {
+                    retry_after: Some(limited_until - now),
+                });
+            }
+            *guard = None;
+        }
+
+        Ok(())
+    }
+
+    /// * `retry_after` - How long it lasts, if GitHub says.
+    pub(super) fn note(&self, retry_after: Option<Duration>) {
+        *self.0.lock().unwrap() =
+            Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
+    }
 }
 
 /// Trim surrounding whitespace (e.g. a trailing `\n` from a CI secret), and drop
@@ -86,7 +120,8 @@ impl GhRemote {
             client,
             token: token.and_then(sanitize_token).map(Redacted::new),
             is_token_valid: AtomicBool::new(true),
-            limited_until: Default::default(),
+            rate_limit: Default::default(),
+            graphql_rate_limit: Default::default(),
         }
     }
 
@@ -119,32 +154,6 @@ impl GhRemote {
             .ok_or_raise_else(|| GhApiError::Unauthorized)
     }
 
-    /// Fails with [`GhApiError::RateLimit`] while the API limits the rate.
-    ///
-    /// Requests are sent anyway, as the client waits for a short limit itself: check it
-    /// first if there is something better to do than to wait.
-    pub(super) fn check_rate_limit(&self) -> Result<()> {
-        let mut guard = self.limited_until.lock().unwrap();
-
-        if let Some(limited_until) = *guard {
-            let now = Instant::now();
-            if now < limited_until {
-                bail!(GhApiError::RateLimit {
-                    retry_after: Some(limited_until - now),
-                });
-            }
-            *guard = None;
-        }
-
-        Ok(())
-    }
-
-    /// * `retry_after` - How long the limit lasts, if GitHub says.
-    fn note_rate_limit(&self, retry_after: Option<Duration>) {
-        *self.limited_until.lock().unwrap() =
-            Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
-    }
-
     /// `send` a request to `url` with `headers` and `token`.
     fn send<'a>(
         &'a self,
@@ -174,7 +183,7 @@ impl GhRemote {
                     }
                 }
                 Some(GhApiError::RateLimit { retry_after }) if is_api => {
-                    self.note_rate_limit(*retry_after);
+                    self.rate_limit.note(*retry_after);
                 }
                 _ => (),
             }
@@ -210,13 +219,15 @@ impl GhRemote {
             debug!("response = {response:?}");
 
             let Some(error) = response.errors else {
-                return Ok(response.data);
+                return response
+                    .data
+                    .ok_or_raise_simple_msg("the GraphQL answer has no data");
             };
             // GraphQL reports an exceeded rate limit in the body, keep the
             // reset time from the headers.
             let err = error.classify(retry_after);
             if let Some(retry_after) = err.rate_limit() {
-                client.note_rate_limit(retry_after);
+                client.graphql_rate_limit.note(retry_after);
             }
             Err(err)
         }
@@ -225,7 +236,8 @@ impl GhRemote {
 
 #[derive(Debug, Deserialize)]
 struct GraphQLResponse<T> {
-    data: T,
+    /// Missing if the rate limit is exceeded.
+    data: Option<T>,
     errors: Option<GhGraphQLErrors>,
 }
 
@@ -417,17 +429,17 @@ mod test {
         {
             let kind = ErrorKind::RateLimit { retry_after };
             let (_, remote) = failing(kind);
-            remote.check_rate_limit().unwrap();
+            remote.rate_limit.check().unwrap();
             let err = remote.get(url(page), &[]).await.unwrap_err();
             assert_eq!(remote.error_kind(&err), Some(kind));
-            assert_eq!(remote.check_rate_limit().is_err(), is_limited, "{page}");
+            assert_eq!(remote.rate_limit.check().is_err(), is_limited, "{page}");
         }
     }
 
     /// GitHub answers an exceeded GraphQL rate limit with a success.
     #[tokio::test]
     async fn graphql_rate_limit_has_the_reset_time_of_the_headers() {
-        let body = r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"exceeded"}]}"#;
+        let body = r#"{"errors":[{"type":"RATE_LIMIT","code":"graphql_rate_limit","message":"API rate limit already exceeded for user ID 1."}]}"#;
         let server = TestServer::bind().await;
         let client = client_with_mirror(server.addr(), &["https://api.github.com/"]);
         server.serve([format!(
@@ -437,11 +449,10 @@ mod test {
         )]);
 
         let client = Arc::new(GhRemote::new(client, Some(Zeroizing::new("token".into()))));
-        let err = client
-            .graphql::<Option<()>>(String::new())
-            .await
-            .unwrap_err();
+        let err = client.graphql::<()>(String::new()).await.unwrap_err();
         assert_eq!(err.rate_limit(), Some(Some(Duration::from_secs(3600))));
-        assert!(client.check_rate_limit().is_err());
+        assert!(client.graphql_rate_limit.check().is_err());
+        // The REST API has a limit of its own.
+        client.rate_limit.check().unwrap();
     }
 }
