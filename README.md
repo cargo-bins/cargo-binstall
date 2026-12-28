@@ -30,7 +30,7 @@ $ cargo binstall radio-sx128x@0.14.1-alpha.5
 cargo-binstall:  INFO resolve: Resolving package: 'radio-sx128x@=0.14.1-alpha.5'
 cargo-binstall:  WARN The package radio-sx128x v0.14.1-alpha.5 (x86_64-unknown-linux-gnu) has been downloaded from github.com
 cargo-binstall:  INFO This will install the following binaries:
-cargo-binstall:  INFO   - sx128x-util (sx128x-util-x86_64-unknown-linux-gnu -> /home/.cargo/bin/sx128x-util)
+  - sx128x-util => /home/.cargo/bin/sx128x-util
 Do you wish to continue? [yes]/no
 ? yes
 cargo-binstall:  INFO Installing binaries...

@@ -901,6 +901,24 @@ mod tests {
         }
 
         #[test]
+        fn names_and_preview_have_the_links_and_aliases() {
+            let mut bin = bin_file("x86_64-unknown-linux-gnu", true, &["mcr"]);
+            let mut link = bin_file("x86_64-unknown-linux-gnu", true, &["myc"]);
+            link.base_name = "link".into();
+            link.dest = "/home/user/.cargo/bin/link".into();
+            bin.add_link(link);
+
+            let bins = BinFiles(vec![bin]);
+            assert_eq!(bins.names().join(" "), "mycrate mcr link myc");
+            assert_eq!(
+                bins.preview_bins().to_string(),
+                "\n  - mycrate => /home/user/.cargo/bin/mycrate (aliases: mcr)\
+                 \n  - link => /home/user/.cargo/bin/link (aliases: myc)"
+            );
+            assert_eq!(bins.preview_links().to_string(), "");
+        }
+
+        #[test]
         fn single_file_formats_install_the_download_itself() {
             let source = |pkg_fmt| {
                 let data = Data {

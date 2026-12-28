@@ -281,4 +281,34 @@ mod tests {
             ["multi[Symlink ls]", "cp[]"]
         );
     }
+
+    #[test]
+    fn a_package_with_none_of_the_optional_bins_is_an_error() {
+        let bin = |name: &str| crate::BinInfo {
+            name: name.into(),
+            required_features: vec!["feature".into()],
+        };
+        let data = Data::new("multicall".into(), "1.0.0".into(), None).with_bins(vec![bin("a")]);
+        let target_data = crate::TargetData {
+            target: "x86_64-unknown-linux-gnu".into(),
+            meta: PkgMeta::default(),
+            target_related_info: NoValues,
+        };
+        let package = Fetched {
+            bin: None,
+            meta: PkgMeta::default(),
+            files: Arc::new(
+                ExtractDir::new(temp_dir(), UnpackLimit::DEFAULT).into_extracted_files(),
+            ),
+        };
+        let res = bin_files(
+            &data,
+            &target_data,
+            None,
+            vec![package],
+            Path::new("bin"),
+            true,
+        );
+        assert!(res.is_err());
+    }
 }
