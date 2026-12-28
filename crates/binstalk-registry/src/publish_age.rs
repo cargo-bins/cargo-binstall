@@ -149,7 +149,7 @@ mod test {
         assert!(!is_too_new(Some("2026-11-06T23:59:59Z"), cutoff));
         assert!(!is_too_new(Some("2026-11-07T00:00:00Z"), cutoff));
         assert!(is_too_new(Some("2026-11-07T00:00:01Z"), cutoff));
-        // crates.io API's `created_at` format
+        // With fractional seconds and a numeric offset
         assert!(!is_too_new(
             Some("2026-11-06T12:00:00.123456+00:00"),
             cutoff

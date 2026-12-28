@@ -258,9 +258,8 @@ impl MatchedVersion {
         for res in it {
             let entry = res?;
 
-            // The index is looked up by the lowercase name, and the crates.io
-            // API also treats `-` and `_` as the same, so this can be a crate
-            // whose name is spelled differently. Like for cargo, that is
+            // The index is looked up by the lowercase name, so this can be a
+            // crate whose name is spelled differently. Like for cargo, that is
             // another crate, and its download url has the name as written here.
             if entry.name != crate_name {
                 bail!(not_found(crate_name));
