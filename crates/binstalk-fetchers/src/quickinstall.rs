@@ -1,10 +1,8 @@
-use std::{borrow::Cow, path::Path, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 
-use binstalk_bins::Package;
 use binstalk_types::{
-    bins::Bins,
     cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgSigning, Strategy},
-    fetcher::{Data, Fetcher, Found, TargetData},
+    fetcher::{Data, Fetcher, Found, Package, TargetData},
 };
 use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
@@ -13,7 +11,7 @@ use url::Url;
 
 use crate::{
     FetchContext, InvalidSignature, SignaturePolicy, SignatureVerifier, SigningAlgorithm, Verified,
-    bin_files::bin_files, common::*,
+    common::*,
 };
 
 const FETCHER_QUICKINSTALL: &str = "QuickInstall";
@@ -297,7 +295,7 @@ struct QuickInstallFound {
     fetcher: Arc<PkgFetcher>,
     verifier: SignatureVerifier,
     /// The package from the GET that found it, not read yet,
-    /// which `fetch_bins` takes and downloads instead of asking again.
+    /// which `fetch` takes and downloads instead of asking again.
     download: Option<Box<dyn Download>>,
 }
 
@@ -362,6 +360,8 @@ impl QuickInstallFound {
                 vec![Package {
                     bin: None,
                     meta,
+                    // Its URL has no `{ target-arch }`.
+                    target_arch: None,
                     files,
                 }]
             })
@@ -370,27 +370,9 @@ impl QuickInstallFound {
 }
 
 impl Found for QuickInstallFound {
-    fn fetch_bins<'a>(
-        &'a mut self,
-        install_path: &'a Path,
-        no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Box<dyn Bins>>> {
+    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
         let download = self.download.take();
-        let this = &*self;
-        this.fetch_and_extract(download)
-            .map(move |packages| {
-                let fetcher = &this.fetcher;
-                // Its URL has no `{ target-arch }` alias.
-                bin_files(
-                    &fetcher.data,
-                    &fetcher.target_data,
-                    None,
-                    &packages?,
-                    install_path,
-                    no_symlinks,
-                )
-            })
-            .boxed()
+        self.fetch_and_extract(download).boxed()
     }
 
     fn is_third_party(&self) -> bool {

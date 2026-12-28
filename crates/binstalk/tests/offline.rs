@@ -13,6 +13,7 @@ use binstalk::{
     },
     registry::{Registry, ResolvedRegistry},
 };
+use binstalk_bins::BinFinder;
 use binstalk_downloader::fake_remote::FakeRemote;
 use binstalk_fetchers::{FetchContext, GhCrateMeta, SignaturePolicy};
 use binstalk_git_repo_api::gh_api_client::LazyGhApiClient;
@@ -83,6 +84,10 @@ async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>)
     let install_dir = fs.write_dir(&install_path);
     install_dir.create_dir_all(&install_path).unwrap();
 
+    let bin_finder = BinFinder {
+        install_path: install_path.clone(),
+        versioned: false,
+    };
     let fetcher = GhCrateMeta::new(
         client.clone(),
         Arc::new(LazyGhApiClient::new(client.clone(), None)),
@@ -92,7 +97,6 @@ async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>)
 
     let opts = Arc::new(Options {
         fs: Arc::new(fs),
-        no_symlinks: true,
         dry_run: false,
         force: false,
         quiet: false,
@@ -103,12 +107,12 @@ async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>)
         binstall_version: "1.0.0".parse().unwrap(),
         desired_targets: get_desired_targets(Some(vec![target.into()])),
         fetchers: vec![Arc::new(fetcher)],
+        find_bins: Arc::new(bin_finder),
         cargo_install_fallback: false,
         bins,
         features: None,
         no_default_features: false,
         all_features: false,
-        install_path: install_path.clone(),
         has_overriden_install_path: true,
         cargo_root: None,
         cargo_install_registry: None,

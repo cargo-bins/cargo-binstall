@@ -182,7 +182,7 @@ mod tests {
             .link("cp", "multi", Some(LinkKind::HardLink));
         let bins = bin_infos(&["multi", "ls", "cp", "other"]);
         let data = Data {
-            no_symlinks: false,
+            versioned: true,
             ..data(&bins, install_path)
         };
         BinFiles::new(&data, &[package(files, &[("other", &["alias"])])]).unwrap()

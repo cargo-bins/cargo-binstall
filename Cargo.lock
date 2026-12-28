@@ -357,6 +357,7 @@ name = "binstalk"
 version = "0.34.0"
 dependencies = [
  "atomic-file-install",
+ "binstalk-bins",
  "binstalk-downloader",
  "binstalk-fetchers",
  "binstalk-git-repo-api",
@@ -806,6 +807,7 @@ name = "cargo-binstall"
 version = "1.31.0"
 dependencies = [
  "binstalk",
+ "binstalk-bins",
  "binstalk-downloader",
  "binstalk-fetchers",
  "binstalk-git-repo-api",

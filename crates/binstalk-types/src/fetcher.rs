@@ -1,11 +1,12 @@
 //! The interface to find and fetch the packages of crates.
 
-use std::{fmt, path::Path, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use compact_str::CompactString;
 use futures_core::future::BoxFuture;
 
 use crate::{
+    PackageFiles,
     bins::Bins,
     cargo_toml_binstall::{PkgMeta, Strategy, TargetTriple},
     crate_info::PkgUrlHint,
@@ -19,7 +20,7 @@ pub trait Fetcher: fmt::Debug + Send + Sync {
     /// it is available for download.
     ///
     /// This may look for multiple remote targets, and returns the best one,
-    /// which [`Found::fetch_bins`] downloads without additional work.
+    /// which [`Found::fetch`] downloads without additional work.
     ///
     /// Must return `None` if no package is available, and reserve errors to
     /// fatal conditions only.
@@ -39,23 +40,9 @@ pub trait Fetcher: fmt::Debug + Send + Sync {
 
 /// A package [`Fetcher::find`] found.
 pub trait Found: Send + Sync {
-    /// Fetch the package and find the binaries [`Data::bins`] in it, to be
-    /// installed to `install_path`. A missing one is an error, unless it is
-    /// optional.
-    ///
-    /// The package is extracted once for all crates in it. When `pkg-url`
+    /// Fetch and extract the package, once for all crates in it. When `pkg-url`
     /// contains `{ bin }`, there is one package per binary.
-    ///
-    /// The bins of the same file in the package, such as a multicall binary
-    /// under several names, are installed as links to one of them.
-    ///
-    /// It is an error too if all of them are optional and none is in the
-    /// package.
-    fn fetch_bins<'a>(
-        &'a mut self,
-        install_path: &'a Path,
-        no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Box<dyn Bins>>>;
+    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>>;
 
     /// A short human-readable name or descriptor for the package source
     fn source_name(&self) -> CompactString;
@@ -68,6 +55,42 @@ pub trait Found: Send + Sync {
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
         None
     }
+}
+
+/// Finds the bins of crates in the packages that a [`Found`] fetched.
+pub trait FindBins: fmt::Debug + Send + Sync {
+    /// Find the binaries [`Data::bins`] in `packages`, to be installed. A missing one is
+    /// an error, unless it is optional.
+    ///
+    /// The bins of the same file in the package, such as a multicall binary
+    /// under several names, are installed as links to one of them.
+    ///
+    /// It is an error too if all of them are optional and none is in the
+    /// packages.
+    fn find_bins(
+        &self,
+        data: &Data,
+        target_data: &TargetData,
+        packages: &[Package],
+    ) -> Result<Box<dyn Bins>>;
+}
+
+/// An extracted package of a crate.
+#[derive(Debug)]
+pub struct Package {
+    /// The binary it is the package of, when each binary is in its own package because
+    /// `pkg-url` contains `{ bin }`. `None` if it provides all of them.
+    ///
+    /// Optional binaries whose package was not found have none.
+    pub bin: Option<CompactString>,
+    /// The metadata to find the binaries in it with: [`TargetData::meta`], with the
+    /// format of the package.
+    pub meta: PkgMeta,
+    /// What `{ target-arch }` was rendered as in its URL, if not the architecture's own
+    /// name. It is the same in `bin-dir`.
+    pub target_arch: Option<CompactString>,
+    /// Shared with other crates in the same package.
+    pub files: Arc<dyn PackageFiles>,
 }
 
 /// The crate to find a package of.

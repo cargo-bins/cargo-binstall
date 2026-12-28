@@ -5,7 +5,7 @@ use binstalk_types::{
     cargo_toml_binstall::{BinaryMeta, Strategy, TargetTriple, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
     downloader::Remote,
-    fetcher::{BinInfo, Data, Found, TargetData},
+    fetcher::{BinInfo, Data, FindBins, Found, TargetData},
     fs::Fs,
     redact_url,
 };
@@ -226,10 +226,10 @@ async fn resolve_inner(
 
         let ret = download_extract_and_verify(
             found.as_mut(),
+            &*opts.find_bins,
+            &data,
             target_data,
             &package_info,
-            &opts.install_path,
-            opts.no_symlinks,
             &opts.desired_targets,
         )
         .await;
@@ -300,17 +300,17 @@ async fn resolve_inner(
     }))
 }
 
-/// Fetch the package `found` found and the bins to install from it.
+/// Fetch the package `found` found, and find the bins to install in it.
 ///
 ///  * `found` - What a fetcher's `find()` returned for `target_data`.
 ///  * `desired_targets` - checks that the binaries can run on this host, if
 ///    the targets were detected from it.
 async fn download_extract_and_verify(
     found: &mut dyn Found,
+    find_bins: &dyn FindBins,
+    data: &Data,
     target_data: &TargetData,
     package_info: &PackageInfo,
-    install_path: &Path,
-    no_symlinks: bool,
     desired_targets: &DesiredTargets,
 ) -> Result<Box<dyn Bins>> {
     if let Some(name) = target_data.meta.binary.keys().find(|name| {
@@ -326,7 +326,9 @@ async fn download_extract_and_verify(
 
     // Download and extract it, unless another crate did already. If that
     // fails, then ignore this fetcher.
-    let bins = found.fetch_bins(install_path, no_symlinks).await?;
+    let packages = found.fetch().await?;
+    debug!("packages = {packages:#?}");
+    let bins = find_bins.find_bins(data, target_data, &packages)?;
 
     for (bin, source) in bins.sources() {
         if let Err(reason) = desired_targets.check_binary(source).await {

@@ -21,6 +21,7 @@ use binstalk::{
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
+use binstalk_bins::BinFinder;
 use binstalk_downloader::remote::{Certificate, Client, TLSVersion, UnpackLimit};
 use binstalk_fetchers::{FetchContext, GhCrateMeta, QuickInstall, SignaturePolicy};
 use binstalk_git_repo_api::gh_api_client::LazyGhApiClient;
@@ -306,6 +307,10 @@ pub fn install_crates(
         )
         .or_raise_io()
         .or_raise_simple_msg("Creating a temporary directory failed.")?;
+    let bin_finder = BinFinder {
+        install_path,
+        versioned: !args.no_symlinks,
+    };
     let fetch_context = FetchContext::new(Arc::new(temp_dir));
     #[cfg(feature = "sigstore-signing")]
     let fetch_context = match sigstore_cache_dir() {
@@ -347,7 +352,6 @@ pub fn install_crates(
     let binstall_opts = Arc::new(Options {
         fs: Arc::new(fs),
 
-        no_symlinks: args.no_symlinks,
         dry_run: args.dry_run,
         force: args.force,
         quiet: args.log_level == Some(LevelFilter::Off),
@@ -380,13 +384,13 @@ pub fn install_crates(
 
         desired_targets,
         fetchers,
+        find_bins: Arc::new(bin_finder),
         cargo_install_fallback,
         bins: args.bin,
         features: args.features,
         no_default_features: args.no_default_features,
         all_features: args.all_features,
 
-        install_path,
         has_overriden_install_path: args.install_path.is_some(),
         cargo_root: Some(cargo_root),
         cargo_install_registry,

@@ -1,14 +1,12 @@
-use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
+use std::{borrow::Cow, fmt, iter, sync::Arc};
 
-use binstalk_bins::Package;
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
-    bins::Bins,
     cargo_toml_binstall::{
         GithubAttestations, PkgSigning, SigningAlgorithm, Strategy, TargetTriple,
     },
     crate_info::{PkgUrlHint, RenderedWith},
-    fetcher::{Data, Fetcher, Found, TargetData},
+    fetcher::{Data, Fetcher, Found, Package, TargetData},
 };
 use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
@@ -22,10 +20,8 @@ use url::Url;
 
 use crate::{
     InvalidPkgFmtError, RepoInfo, SignaturePolicy, SignatureVerifier,
-    bin_files::bin_files,
     common::*,
     fetch_context::{FetchContext, PackageId},
-    target_triple::target_value,
 };
 
 const FETCHER_GH_CRATE_META: &str = "GhCrateMeta";
@@ -86,7 +82,7 @@ struct Resolved {
     /// [`PkgUrlHint::pkg_url`].
     pkg_url: Arc<str>,
     /// The package from the GET that found `url`, not read yet, which
-    /// `fetch_bins` takes and downloads instead of asking again.
+    /// `fetch` takes and downloads instead of asking again.
     download: Option<Box<dyn Download>>,
     /// The binary it is the package of, if each binary is in its own
     /// package, see [`Package::bin`].
@@ -170,7 +166,7 @@ fn candidate_urls(
     let target_arches = iter::once(None).chain(
         pkg_url
             .has_key("target-arch")
-            .then(|| target_value(triple, "target-arch"))
+            .then(|| triple.template_value("target-arch"))
             .flatten()
             .map(|target_arch| target_arch_aliases(&target_arch))
             .unwrap_or_default()
@@ -889,39 +885,22 @@ impl GhCrateMetaFound {
         let bin = self.resolved.bin.clone();
         let mut meta = self.fetcher.target_data.meta.clone();
         meta.pkg_fmt = Some(self.resolved.pkg_fmt);
-        self.extract(download)
-            .map_ok(|files| vec![Package { bin, meta, files }])
-    }
-
-    fn bin_files(
-        &self,
-        packages: &[Package],
-        install_path: &Path,
-        no_symlinks: bool,
-    ) -> Result<Box<dyn Bins>> {
-        let fetcher = &self.fetcher;
-        bin_files(
-            &fetcher.data,
-            &fetcher.target_data,
-            self.resolved.target_arch,
-            packages,
-            install_path,
-            no_symlinks,
-        )
+        let target_arch = self.resolved.target_arch.map(CompactString::from);
+        self.extract(download).map_ok(|files| {
+            vec![Package {
+                bin,
+                meta,
+                target_arch,
+                files,
+            }]
+        })
     }
 }
 
 impl Found for GhCrateMetaFound {
-    fn fetch_bins<'a>(
-        &'a mut self,
-        install_path: &'a Path,
-        no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Box<dyn Bins>>> {
+    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
         let download = self.resolved.download.take();
-        let this = &*self;
-        this.fetch_and_extract(download)
-            .map(move |packages| this.bin_files(&packages?, install_path, no_symlinks))
-            .boxed()
+        self.fetch_and_extract(download).boxed()
     }
 
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
@@ -1009,21 +988,11 @@ impl PerBinFound {
 }
 
 impl Found for PerBinFound {
-    fn fetch_bins<'a>(
-        &'a mut self,
-        install_path: &'a Path,
-        no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Box<dyn Bins>>> {
+    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
         let downloads = (self.0.iter_mut())
             .map(|found| found.resolved.download.take())
             .collect();
-        let this = &*self;
-        this.fetch_and_extract(downloads)
-            .map(move |packages| {
-                this.first()
-                    .bin_files(&packages?, install_path, no_symlinks)
-            })
-            .boxed()
+        self.fetch_and_extract(downloads).boxed()
     }
 
     /// The pkg-url is the same for all binaries, so the hint is too.
@@ -1125,7 +1094,7 @@ impl leon::Values for Context<'_> {
 
             "target-arch" if self.target_arch.is_some() => self.target_arch.map(Cow::Borrowed),
 
-            key => target_value(self.triple, key),
+            key => self.triple.template_value(key),
         }
     }
 }
@@ -1687,6 +1656,56 @@ mod test {
         );
     }
 
+    /// `bin-dir` is rendered with the `{ target-arch }` of the URL of each package.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn packages_have_the_target_arch_they_were_found_with() {
+        use std::sync::Arc;
+
+        use binstalk_downloader::fake_remote::FakeRemote;
+        use binstalk_types::{cargo_toml_binstall::PkgMeta, fetcher::BinInfo};
+
+        use crate::{GhCrateMeta, SignaturePolicy, common::LazyGhApiClient};
+
+        // One is named after an alias, the other after the architecture's own name.
+        let mut client = FakeRemote::default();
+        for (bin, arch) in [("a", "amd64"), ("b", "x86_64")] {
+            client = client.content(format!("https://example.com/{bin}-{arch}"), "bin");
+        }
+        let client = Arc::new(client);
+
+        let fetcher = GhCrateMeta::new(
+            client.clone(),
+            Arc::new(LazyGhApiClient::new(client, None)),
+            Default::default(),
+            SignaturePolicy::IfPresent,
+        );
+        let mut data = Data::new("demo".into(), "1.2.3".into(), None);
+        data.bins = ["a", "b"]
+            .map(|name| BinInfo {
+                name: name.into(),
+                required_features: Vec::new(),
+            })
+            .into();
+        let target_data = TargetData {
+            target: "x86_64-unknown-linux-gnu".into(),
+            triple: "x86_64-unknown-linux-gnu".parse().unwrap(),
+            meta: PkgMeta {
+                pkg_url: Some("https://example.com/{ bin }-{ target-arch }".into()),
+                pkg_fmt: Some(PkgFmt::Bin),
+                ..Default::default()
+            },
+        };
+
+        let mut found = Arc::new(fetcher)
+            .find(Arc::new(data), Arc::new(target_data))
+            .await
+            .unwrap()
+            .unwrap();
+        let packages = found.fetch().await.unwrap();
+        let arches: Vec<_> = packages.iter().map(|p| p.target_arch.as_deref()).collect();
+        assert_eq!(arches, [Some("amd64"), None]);
+    }
+
     /// The credentials and the query of a `pkg-url` or of a signature file are
     /// left out of the log lines and errors of this crate.
     #[tokio::test]
@@ -1766,10 +1785,9 @@ mod test {
             .await
             .unwrap()
             .unwrap();
-        let dir = tempfile::TempDir::new().unwrap();
         let errors = [
             // The signature is missing.
-            found.fetch_bins(dir.path(), false).await.err().unwrap(),
+            found.fetch().await.err().unwrap(),
             // An invalid template, and one without a known `pkg-fmt`.
             find("{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
             find("a.tgz?{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),

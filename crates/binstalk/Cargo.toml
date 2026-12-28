@@ -44,6 +44,7 @@ tracing = "0.1.43"
 url = { version = "2.5.8", features = ["serde"] }
 
 [dev-dependencies]
+binstalk-bins = { path = "../binstalk-bins" }
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
     "__test-server",
 ] }
