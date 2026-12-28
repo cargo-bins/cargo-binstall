@@ -65,6 +65,9 @@ unseen: run `cargo nextest run` locally, or dispatch `ci.yml` on the branch.
 
 ## Agent workflow
 
+- Never reply on GitHub to a comment or review by anyone other than the
+  person you're working for, on any PR or issue, including PRs you opened.
+  Tell that person about it and let them answer.
 - Don't comment on GitHub (comments, reviews, replies) on any PR or issue
   where anyone besides the person you're working for takes part. Give that
   person the text instead; agents must not speak for them. One exception:
