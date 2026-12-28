@@ -1,5 +1,6 @@
 use std::{borrow::Cow, path::Path, sync::Arc};
 
+use binstalk_bins::Package;
 use binstalk_types::{
     bins::Bins,
     cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgSigning, Strategy},
@@ -11,8 +12,8 @@ use tracing::{error, info, trace};
 use url::Url;
 
 use crate::{
-    FetchContext, Fetched, InvalidSignature, SignaturePolicy, SignatureVerifier, SigningAlgorithm,
-    Verified, bin_files::bin_files, common::*,
+    FetchContext, InvalidSignature, SignaturePolicy, SignatureVerifier, SigningAlgorithm, Verified,
+    bin_files::bin_files, common::*,
 };
 
 const FETCHER_QUICKINSTALL: &str = "QuickInstall";
@@ -346,7 +347,7 @@ impl QuickInstallFound {
     fn fetch_and_extract(
         &self,
         download: Option<Box<dyn Download>>,
-    ) -> impl Future<Output = Result<Vec<Fetched>>> {
+    ) -> impl Future<Output = Result<Vec<Package>>> {
         // Its URLs are per crate, so it is not kept in `FetchContext`.
         self.download_and_extract(download).map(|ret| {
             self.fetcher.clone().send_report(match &ret {
@@ -358,7 +359,7 @@ impl QuickInstallFound {
                 let mut meta = self.fetcher.target_data.meta.clone();
                 meta.pkg_fmt = Some(PkgFmt::Tgz);
                 meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
-                vec![Fetched {
+                vec![Package {
                     bin: None,
                     meta,
                     files,
@@ -384,7 +385,7 @@ impl Found for QuickInstallFound {
                     &fetcher.data,
                     &fetcher.target_data,
                     None,
-                    packages?,
+                    &packages?,
                     install_path,
                     no_symlinks,
                 )

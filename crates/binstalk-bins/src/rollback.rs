@@ -92,25 +92,22 @@ impl Drop for Rollback<'_> {
 mod tests {
     use std::{
         collections::BTreeSet,
-        ffi::OsStr,
         fs, io,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     use binstalk::fs::{NativeFs, NativeWriteDir};
     use binstalk_types::{
-        LinkKind, PackageFile, PackageFiles,
+        LinkKind,
         bins::Bins,
         fs::{FileLock, NamedTempFile},
     };
-    use compact_str::CompactString;
     use itertools::Itertools;
-    use leon::Template;
 
-    use crate::{self as bins, BinFile, BinFiles};
+    use crate::{
+        BinFiles, Data,
+        tests::{Files, bin_infos, data, package},
+    };
 
     use super::*;
 
@@ -160,6 +157,10 @@ mod tests {
         }
 
         fn install_file(&self, from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
+            if to.file_name().unwrap() == "cp-v1.2.3" {
+                // Linked to the installed file, as the package may be on another file system.
+                assert_eq!(from, to.with_file_name("multi-v1.2.3"));
+            }
             self.install()?;
             self.dir.install_file(from, to, overwrite)
         }
@@ -174,56 +175,17 @@ mod tests {
         }
     }
 
-    /// The same file under any name.
-    #[derive(Debug)]
-    struct Package(Arc<NamedTempFile>);
-
-    impl PackageFiles for Package {
-        fn sole_root_dir(&self) -> Option<&OsStr> {
-            None
-        }
-
-        fn has_dir(&self, _: &Path) -> bool {
-            false
-        }
-
-        fn package_file(&self, path: &Path) -> Option<PackageFile> {
-            let link_kind = match path.to_str()? {
-                "ls" => Some(LinkKind::Symlink),
-                "cp" => Some(LinkKind::HardLink),
-                _ => None,
-            };
-            Some(PackageFile {
-                source: self.0.clone(),
-                link_kind,
-            })
-        }
-    }
-
-    /// A multicall binary with 2 links, and `other` with an alias, for `tmp/bin`.
-    fn bin_files(native: &NativeFs, tmp: &Path) -> BinFiles {
-        let package = || Package(Arc::new(native.write_dir(tmp).create_temp_file().unwrap()));
-        let bin_file = |package: &Package, name, aliases: &[CompactString]| {
-            let data = bins::Data {
-                name: "a",
-                target: "x86_64-unknown-linux-gnu",
-                version: "1.0.0",
-                repo: None,
-                meta: Default::default(),
-                install_path: &tmp.join("bin"),
-                target_related_info: &[("", ""); 0],
-            };
-            let template = Template::parse("{ bin }").unwrap();
-            BinFile::new(&data, name, &template, package, false, aliases).unwrap()
+    /// A multicall binary with 2 links, and `other` with an alias, for `install_path`.
+    fn bin_files(install_path: &Path) -> BinFiles {
+        let files = Files::new(&["multi", "other"])
+            .link("ls", "multi", Some(LinkKind::Symlink))
+            .link("cp", "multi", Some(LinkKind::HardLink));
+        let bins = bin_infos(&["multi", "ls", "cp", "other"]);
+        let data = Data {
+            no_symlinks: false,
+            ..data(&bins, install_path)
         };
-        let multicall = package();
-        let mut bin_files = bins::link_bins(
-            ["multi", "ls", "cp"]
-                .map(|name| bin_file(&multicall, name, &[]))
-                .into(),
-        );
-        bin_files.push(bin_file(&package(), "other", &["alias".into()]));
-        BinFiles(bin_files)
+        BinFiles::new(&data, &[package(files, &[("other", &["alias"])])]).unwrap()
     }
 
     fn file_names(dir: &Path) -> BTreeSet<String> {
@@ -240,13 +202,13 @@ mod tests {
         let native = NativeFs::default();
         let tmp = tempfile::TempDir::new().unwrap();
         let install_path = tmp.path().join("bin");
-        let bin_files = bin_files(&native, tmp.path());
+        let bin_files = bin_files(&install_path);
 
         // `other` and `ls` replace one of an older version, and link to `kept` then.
         for (existing, kept) in [
             (&["unrelated"][..], &[][..]),
-            (&["other", "unrelated"], &["other-v1.0.0"]),
-            (&["ls", "unrelated"], &["ls-v1.0.0", "multi-v1.0.0"]),
+            (&["other", "unrelated"], &["other-v1.2.3"]),
+            (&["ls", "unrelated"], &["ls-v1.2.3", "multi-v1.2.3"]),
         ] {
             for installs in 0.. {
                 fs::create_dir(&install_path).unwrap();
@@ -283,16 +245,16 @@ mod tests {
         let native = NativeFs::default();
         let tmp = tempfile::TempDir::new().unwrap();
         let install_path = tmp.path().join("bin");
-        let bin_files = bin_files(&native, tmp.path());
+        let bin_files = bin_files(&install_path);
 
         for existing in [
-            "multi-v1.0.0",
+            "multi-v1.2.3",
             "multi",
-            "ls-v1.0.0",
+            "ls-v1.2.3",
             "ls",
-            "cp-v1.0.0",
+            "cp-v1.2.3",
             "cp",
-            "other-v1.0.0",
+            "other-v1.2.3",
             "other",
             "alias",
         ] {

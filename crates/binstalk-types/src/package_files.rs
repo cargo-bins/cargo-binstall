@@ -6,7 +6,7 @@ use crate::fs::NamedTempFile;
 
 /// How a file in a package is a link to another.
 ///
-/// Ordered by how much it is a file of its own, as `binstalk_bins::link_bins`
+/// Ordered by how much it is a file of its own, as `binstalk_bins::BinFiles`
 /// picks by it which bin of one file the others are linked to, so keep the
 /// variants in that order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
