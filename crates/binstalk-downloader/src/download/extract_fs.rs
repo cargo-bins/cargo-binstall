@@ -72,7 +72,7 @@ pub trait ExtractFs: Send {
 /// called from async code on a current-thread tokio runtime.
 ///
 /// Each file is open for writing until [`ExtractedFiles`] and what was taken
-/// from it, such as a [`PackageFile`](binstalk_types::PackageFile), is dropped.
+/// from it, such as a [`PackageFile`](binstalk_types::PackageFile), are dropped.
 /// A program can't be run until then, also as another hard link (`ETXTBSY`).
 /// That takes a file descriptor each, so at most [`ExtractDir::MAX_FILES`] are
 /// written, and an archive of more fails to extract with
@@ -251,7 +251,7 @@ impl ExtractFs for ExtractDir {
             if filled < BUF_LEN && n > 0 {
                 continue;
             }
-            let done = block_in_place(|| {
+            let write_result = block_in_place(|| {
                 if file.is_none() {
                     let created = temp_dir.create_temp_file()?;
                     // To tell which is which with `--no-cleanup`.
@@ -270,7 +270,7 @@ impl ExtractFs for ExtractDir {
             // download would panic when polled. This ends the task before that,
             // also if writing failed: the rest of the download may still be read.
             yield_now().await;
-            done?;
+            write_result?;
             if n == 0 {
                 break file.expect("made above");
             }
