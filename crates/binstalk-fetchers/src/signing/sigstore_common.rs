@@ -129,7 +129,7 @@ impl MetadataStore for TufCache {
             self.dir.create_dir_all(path.parent().unwrap_or(&path))?;
             let mut file = self.dir.create_temp_file()?;
             file.file.write_all(bytes)?;
-            file.path.persist(&path)
+            self.dir.rename(file.path(), &path)
         };
         store().map_err(|err| sigstore_tuf::Error::io(format!("writing {}", path.display()), err))
     }
