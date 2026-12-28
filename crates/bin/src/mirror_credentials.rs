@@ -14,11 +14,8 @@
 
 use std::{cell::LazyCell, env, path::Path};
 
-use binstalk::{
-    errors::FrameExt,
-    helpers::remote::{Mirror, Url, header::HeaderValue, sensitive_header_value},
-    registry::Registry,
-};
+use binstalk::{errors::FrameExt, registry::Registry};
+use binstalk_downloader::remote::{Mirror, Url, header::HeaderValue, sensitive_header_value};
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
 use binstalk_types::fs::Fs;
 use compact_str::CompactString;
