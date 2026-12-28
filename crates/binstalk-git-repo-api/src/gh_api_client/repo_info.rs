@@ -1,14 +1,11 @@
 use std::{fmt, future::Future, sync::Arc};
 
-use binstalk_types::{downloader::PostRemote, errors::Result};
+use binstalk_types::errors::Result;
 use compact_str::CompactString;
 use futures_util::TryFutureExt;
 use serde::Deserialize;
 
-use super::{
-    GhRepo,
-    common::{issue_graphql_query, issue_restful_api},
-};
+use super::{GhRepo, common::issue_restful_api, remote::GhRemote};
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug, Deserialize)]
 struct Owner {
@@ -54,11 +51,10 @@ impl RepoInfo {
 }
 
 pub(super) fn fetch_repo_info_restful_api(
-    client: &Arc<dyn PostRemote>,
+    client: &Arc<GhRemote>,
     GhRepo { owner, repo }: &GhRepo,
-    auth_token: Option<&str>,
 ) -> impl Future<Output = Result<Option<RepoInfo>>> + Send + 'static + use<> {
-    issue_restful_api(client, &["repos", owner, repo], auth_token)
+    issue_restful_api(client, &["repos", owner, repo])
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,9 +63,8 @@ struct GraphQLData {
 }
 
 pub(super) fn fetch_repo_info_graphql_api(
-    client: &Arc<dyn PostRemote>,
+    client: &Arc<GhRemote>,
     GhRepo { owner, repo }: &GhRepo,
-    auth_token: &str,
 ) -> impl Future<Output = Result<Option<RepoInfo>>> + Send + 'static + use<> {
     let query = format!(
         r#"
@@ -84,5 +79,7 @@ query {{
 }}"#
     );
 
-    issue_graphql_query(client, query, auth_token).map_ok(|data: GraphQLData| data.repository)
+    client
+        .graphql(query)
+        .map_ok(|data: GraphQLData| data.repository)
 }

@@ -3,19 +3,18 @@ use std::{
     future::Future,
     hash::{Hash, Hasher},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
 };
 
 use binstalk_types::{
     downloader::{Download, MAX_RETRY_DURATION, PostRemote, Remote},
-    errors::{Exn, OptionExt, Result, ResultExt, bail},
+    errors::{Result, ResultExt},
 };
 use compact_str::{CompactString, ToCompactString, format_compact};
 use futures_util::FutureExt;
-use tracing::{Instrument, debug, info_span, instrument, warn};
+use tracing::{Instrument, debug, info_span, instrument};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -26,18 +25,16 @@ mod common;
 mod error;
 mod graphql;
 mod release_artifacts;
+mod remote;
 mod repo_info;
 mod web;
 
-use common::bearer;
 pub(crate) use common::classify;
 pub use error::{GhApiError, GhApiErrorExt, GhGraphQLErrors};
 pub use release_artifacts::Artifacts as ReleaseArtifacts;
+use remote::GhRemote;
 pub use repo_info::RepoInfo;
 pub use web::{ReleaseAssets, ReleaseAssetsPage};
-
-/// default retry duration if x-ratelimit-reset is not found in response header
-const DEFAULT_RETRY_DURATION: Duration = Duration::from_secs(10 * 60);
 
 /// A GitHub repository.
 ///
@@ -144,25 +141,8 @@ impl GhReleaseArtifact {
 
 #[derive(Debug)]
 struct Inner {
-    client: Arc<dyn PostRemote>,
-    retry_after: Mutex<Option<Instant>>,
-
-    auth_token: Option<Zeroizing<Box<str>>>,
-    is_auth_token_valid: AtomicBool,
-
+    client: Arc<GhRemote>,
     only_use_restful_api: AtomicBool,
-}
-
-/// Trim surrounding whitespace (e.g. a trailing `\n` from a CI secret), and drop
-/// a token that still can't be sent in an HTTP header: it would make every
-/// request fail to build, instead of falling back to unauthenticated requests.
-fn sanitize_auth_token(token: Zeroizing<Box<str>>) -> Option<Zeroizing<Box<str>>> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        warn!("Ignoring the GitHub token: it is empty or contains invalid characters");
-        return None;
-    }
-    Some(Zeroizing::new(trimmed.into()))
 }
 
 /// Github API client for querying whether a release artifact exists.
@@ -173,12 +153,7 @@ pub struct GhApiClient(Arc<Inner>);
 impl GhApiClient {
     pub fn new(client: Arc<dyn PostRemote>, auth_token: Option<Zeroizing<Box<str>>>) -> Self {
         Self(Arc::new(Inner {
-            client,
-            retry_after: Default::default(),
-
-            auth_token: auth_token.and_then(sanitize_auth_token),
-            is_auth_token_valid: AtomicBool::new(true),
-
+            client: Arc::new(GhRemote::new(client, auth_token)),
             only_use_restful_api: AtomicBool::new(false),
         }))
     }
@@ -189,46 +164,13 @@ impl GhApiClient {
     }
 
     pub fn remote_client(&self) -> Arc<dyn Remote> {
-        self.0.client.clone()
+        self.0.client.inner().clone()
     }
 }
 
 impl GhApiClient {
-    fn check_retry_after(&self) -> Result<()> {
-        let mut guard = self.0.retry_after.lock().unwrap();
-
-        if let Some(retry_after) = *guard {
-            if retry_after.elapsed().is_zero() {
-                bail!(GhApiError::RateLimit {
-                    retry_after: Some(retry_after - Instant::now()),
-                });
-            } else {
-                // Instant retry_after is already reached.
-                *guard = None;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_auth_token(&self) -> Option<&str> {
-        if self.0.is_auth_token_valid.load(Relaxed) {
-            self.0.auth_token.as_deref().map(|s| &**s)
-        } else {
-            None
-        }
-    }
-
-    /// The token, [`GhApiError::Unauthorized`] if there is none.
-    #[track_caller]
-    fn require_auth_token(&self) -> Result<&str> {
-        self.get_auth_token()
-            .ok_or_raise_else(|| GhApiError::Unauthorized)
-    }
-
     /// [`git_refs::list_tags`] for a private repository on github.com,
-    /// authenticated with the token: GitHub's git server takes it as the
-    /// password of HTTP Basic authentication.
+    /// authenticated with the token.
     ///
     /// Fails with [`GhApiError::Unauthorized`] without a token.
     pub async fn list_private_repo_tags(
@@ -236,7 +178,7 @@ impl GhApiClient {
         GhRepo { owner, repo }: &GhRepo,
         tags: HashSet<CompactString>,
     ) -> Result<git_refs::RepoTags> {
-        let token = self.require_auth_token()?;
+        self.0.client.require_token()?;
 
         let mut url =
             Url::parse("https://github.com/").expect("Literal provided must be a valid url");
@@ -244,11 +186,11 @@ impl GhApiClient {
             .expect("https url can be a base")
             .extend([owner, repo]);
 
-        git_refs::list_tags(&*self.0.client, &url, tags, Some(("x-access-token", token))).await
+        git_refs::list_tags(&*self.0.client, &url, tags).await
     }
 
     pub fn has_gh_token(&self) -> bool {
-        self.get_auth_token().is_some()
+        self.0.client.has_token()
     }
 
     async fn do_fetch<T, U, GraphQLFn, RestfulFn, GraphQLFut, RestfulFut>(
@@ -258,25 +200,22 @@ impl GhApiClient {
         data: &T,
     ) -> Result<U>
     where
-        GraphQLFn: Fn(&Arc<dyn PostRemote>, &T, &str) -> GraphQLFut,
-        RestfulFn: Fn(&Arc<dyn PostRemote>, &T, Option<&str>) -> RestfulFut,
+        GraphQLFn: Fn(&Arc<GhRemote>, &T) -> GraphQLFut,
+        RestfulFn: Fn(&Arc<GhRemote>, &T) -> RestfulFut,
         GraphQLFut: Future<Output = Result<U>> + Send + 'static,
         RestfulFut: Future<Output = Result<U>> + Send + 'static,
     {
-        self.check_retry_after()?;
+        self.0.client.check_rate_limit()?;
 
-        if !self.0.only_use_restful_api.load(Relaxed)
-            && let Some(auth_token) = self.get_auth_token()
-        {
-            match graphql_func(&self.0.client, data, auth_token).await {
-                Err(err) if err.is_unauthorized() => {
-                    self.0.is_auth_token_valid.store(false, Relaxed);
-                }
+        if self.can_batch() {
+            match graphql_func(&self.0.client, data).await {
+                // The Restful API answers without the token too.
+                Err(err) if err.is_unauthorized() => (),
                 res => return res.or_raise_simple_msg("GraphQL API"),
             }
         }
 
-        restful_func(&self.0.client, data, self.get_auth_token())
+        restful_func(&self.0.client, data)
             .await
             .or_raise_simple_msg("Restful API")
     }
@@ -327,10 +266,7 @@ impl GhApiClient {
         .map(|res| match res {
             Ok(artifacts) => Ok(Some(artifacts)),
             Err(err) if err.is_not_found() => Ok(None),
-            Err(err) => {
-                self.note_error(&err);
-                Err(err)
-            }
+            Err(err) => Err(err),
         })
         .instrument(info_span!("get_release_artifacts", ?release))
     }
@@ -359,17 +295,14 @@ impl GhApiClient {
         repo: &GhRepo,
         tags: &[CompactString],
     ) -> Result<Vec<Result<Option<ReleaseArtifacts>>>> {
-        self.check_retry_after()?;
-        let auth_token = self.require_auth_token()?;
+        self.0.client.check_rate_limit()?;
 
         let releases = release_artifacts::fetch_releases_artifacts_graphql_api(
             &self.0.client,
             repo,
             tags.iter().map(CompactString::as_str),
-            auth_token,
         )
-        .await
-        .inspect_err(|err| self.note_error(err))?;
+        .await?;
 
         let mut results = Vec::with_capacity(tags.len());
         for (tag, release) in tags.iter().zip(releases) {
@@ -383,13 +316,11 @@ impl GhApiClient {
                     &self.0.client,
                     repo,
                     tag,
-                    auth_token,
                     artifacts,
                     end_cursor,
                 )
                 .await
-                .map(Some)
-                .inspect_err(|err| self.note_error(err)),
+                .map(Some),
             });
         }
         Ok(results)
@@ -397,11 +328,12 @@ impl GhApiClient {
 
     /// Get the [sigstore bundles] of the [artifact attestations] that `repo`
     /// has for the artifact with the hex-encoded `sha256` digest.
-    /// `is_private` says whether `repo` is private, so a rejected token isn't
-    /// retried without it when that can't work.
     ///
     /// Bundles GitHub only serves compressed from a separate URL are left
     /// out.
+    ///
+    /// Fails with [`GhApiError::Unauthorized`] if `repo` `is_private` and there is no
+    /// token: GitHub would answer as if there was no such repository.
     ///
     /// [sigstore bundles]: https://docs.sigstore.dev/about/bundle/
     /// [artifact attestations]: https://docs.github.com/en/rest/repos/attestations
@@ -412,47 +344,21 @@ impl GhApiClient {
         sha256: &str,
         is_private: bool,
     ) -> Result<Vec<T>> {
+        if is_private {
+            self.0.client.require_token()?;
+        }
+
         // The HTTP client waits for a shorter limit itself.
-        if let Err(err) = self.check_retry_after()
+        if let Err(err) = self.0.client.check_rate_limit()
             && err.rate_limit().flatten() > Some(MAX_RETRY_DURATION)
         {
             return Err(err);
         }
 
-        let fetch = |auth_token| {
-            attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256, auth_token)
-        };
-        let auth_token = self.get_auth_token();
-        let mut res = fetch(auth_token).await;
-        // A public repository answers without the token, as in `do_fetch`.
-        if auth_token.is_some()
-            && !is_private
-            && res.as_ref().is_err_and(|err| err.is_unauthorized())
-        {
-            self.0.is_auth_token_valid.store(false, Relaxed);
-            res = fetch(None).await;
-        }
-
-        match res {
+        match attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256).await {
             Ok(bundles) => Ok(bundles),
             Err(err) if err.is_not_found() => Ok(Vec::new()),
-            Err(err) => {
-                self.note_error(&err);
-                Err(err).or_raise_simple_msg("Restful API")
-            }
-        }
-    }
-
-    /// Remember what an error says about the token and the rate limit.
-    fn note_error(&self, err: &Exn) {
-        match err.gh_api_error() {
-            None => (),
-            Some(GhApiError::Unauthorized) => self.0.is_auth_token_valid.store(false, Relaxed),
-            Some(GhApiError::RateLimit { retry_after }) => {
-                *self.0.retry_after.lock().unwrap() =
-                    Some(Instant::now() + retry_after.unwrap_or(DEFAULT_RETRY_DURATION));
-            }
-            Some(_) => (),
+            Err(err) => Err(err).or_raise_simple_msg("Restful API"),
         }
     }
 
@@ -461,23 +367,11 @@ impl GhApiClient {
         &self,
         artifact_url: GhReleaseArtifactUrl,
     ) -> Result<Box<dyn Download>> {
-        self.check_retry_after()?;
+        self.0.client.check_rate_limit()?;
+        self.0.client.require_token()?;
 
-        let auth_token = self.require_auth_token()?;
-
-        let authorization = bearer(auth_token);
-        let headers = [
-            ("Accept", "application/octet-stream"),
-            ("Authorization", &authorization),
-        ];
-        let client = &*self.0.client;
-        client.get(artifact_url.0, &headers).await.map_err(|err| {
-            let err = classify(client, err);
-            if err.is_unauthorized() {
-                self.0.is_auth_token_valid.store(false, Relaxed);
-            }
-            err
-        })
+        let headers = [("Accept", "application/octet-stream")];
+        self.0.client.get(artifact_url.0, &headers).await
     }
 }
 
@@ -486,10 +380,10 @@ mod test {
     use super::*;
     use binstalk_types::{
         downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
-        message,
+        errors::{Exn, FrameExt, bail},
     };
     use compact_str::{CompactString, ToCompactString};
-    use std::{env, mem, num::NonZeroU16, time::Duration};
+    use std::{env, mem, num::NonZeroU16, sync::Mutex, time::Duration};
     use tokio::time::sleep;
     use tracing::subscriber::set_global_default;
     use tracing_subscriber::{filter::LevelFilter, fmt::fmt};
@@ -515,16 +409,6 @@ mod test {
             hasher.hash_one(repo("ab", "c")),
             hasher.hash_one(repo("a", "bc"))
         );
-    }
-
-    #[test]
-    fn test_sanitize_auth_token() {
-        let sanitize =
-            |s: &str| sanitize_auth_token(Zeroizing::new(s.into())).map(|t| t.to_string());
-        assert_eq!(sanitize("ghp_abc123\n").as_deref(), Some("ghp_abc123"));
-        assert_eq!(sanitize(" ghp_abc123\r\n").as_deref(), Some("ghp_abc123"));
-        assert_eq!(sanitize("ghp_abc 123"), None);
-        assert_eq!(sanitize("\n"), None);
     }
 
     mod cargo_binstall_v0_20_1 {
@@ -855,7 +739,10 @@ mod test {
         else {
             return;
         };
-        let client = create_remote_client();
+        let client = Arc::new(GhRemote::new(
+            create_remote_client(),
+            Some(auth_token.into_boxed_str().into()),
+        ));
 
         let cost = |query: String| {
             // Ask for the cost of the query itself in the same query.
@@ -863,7 +750,7 @@ mod test {
                 "{} rateLimit {{ cost }} }}",
                 query.trim_end().strip_suffix('}').unwrap()
             );
-            let future = common::issue_graphql_query::<Cost>(&client, query, &auth_token);
+            let future = client.graphql::<Cost>(query);
             async move { future.await.unwrap().rate_limit.cost }
         };
 
@@ -936,7 +823,7 @@ mod test {
         // Without the token, the git server asks for credentials as if the
         // repository did not exist.
         let url = Url::parse("https://github.com/cargo-bins/private-repo-for-testing").unwrap();
-        let err = git_refs::list_tags(&*create_remote_client(), &url, tags(), None)
+        let err = git_refs::list_tags(&*create_remote_client(), &url, tags())
             .await
             .unwrap_err();
         assert!(err.is_unauthorized(), "{err:?}");
@@ -1124,7 +1011,7 @@ mod test {
                             artifact_name: artifact_name.to_compact_string(),
                         };
 
-                        let browser_download_task = client.get_auth_token().map(|_| {
+                        let browser_download_task = client.has_gh_token().then(|| {
                             let url = Url::parse(&format!(
                                 "https://github.com/{}/{}/releases/download/{}/{}",
                                 artifact.release.repo.owner,
@@ -1211,7 +1098,12 @@ mod test {
         }
     }
 
-    /// Fails every request with `kind`, and keeps the `authorization` of each.
+    #[derive(Debug, thiserror::Error)]
+    #[error("failed")]
+    struct Failed(ErrorKind);
+
+    /// Fails every request with `kind`, and keeps the `authorization` of each. Only a
+    /// token can be rejected: without one, nothing is found instead.
     #[derive(Debug)]
     pub(super) struct Failing {
         kind: ErrorKind,
@@ -1226,18 +1118,22 @@ mod test {
             })
         }
 
-        /// The `authorization` of each request since the last call.
+        /// The `authorization` of each request sent since the last call.
         pub(super) fn authorizations(&self) -> Vec<Option<String>> {
             mem::take(&mut self.authorizations.lock().unwrap())
         }
 
         fn fail<T: Send + 'static>(&self, headers: Headers<'_>) -> BoxFuture<'_, Result<T>> {
             let authorization = headers.iter().find(|(name, _)| *name == "Authorization");
-            self.authorizations
-                .lock()
-                .unwrap()
-                .push(authorization.map(|(_, value)| value.to_string()));
-            Box::pin(async { bail!(message!("failed")) })
+            let authorization = authorization.map(|(_, value)| value.to_string());
+            let kind = match self.kind {
+                ErrorKind::Unauthorized if authorization.is_none() => ErrorKind::NotFound,
+                kind => kind,
+            };
+            Box::pin(async move {
+                self.authorizations.lock().unwrap().push(authorization);
+                bail!(Failed(kind))
+            })
         }
     }
 
@@ -1246,8 +1142,8 @@ mod test {
             self.fail(headers)
         }
 
-        fn error_kind(&self, _: &Exn) -> Option<ErrorKind> {
-            Some(self.kind)
+        fn error_kind(&self, err: &Exn) -> Option<ErrorKind> {
+            err.find::<Failed>().map(|err| err.0)
         }
 
         fn is_mirrored(&self, _: &Url) -> bool {
@@ -1299,5 +1195,61 @@ mod test {
             remote.authorizations(),
             [BEARER, BEARER, BEARER, BASIC].map(|value| Some(value.to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn asks_again_without_a_rejected_token() {
+        let release = &cargo_binstall_v0_20_1::RELEASE;
+        let bearer = || Some("Bearer token".to_owned());
+        let failing = || {
+            let remote = Failing::new(ErrorKind::Unauthorized);
+            let client = GhApiClient::new(remote.clone(), Some(Zeroizing::new("token".into())));
+            (remote, client)
+        };
+
+        let (remote, client) = failing();
+        client.get_release_artifacts(release).await.unwrap();
+        assert_eq!(remote.authorizations(), [bearer(), None]);
+        // GraphQL needs one.
+        let res = client.0.client.graphql::<()>(String::new()).await;
+        assert!(res.unwrap_err().is_unauthorized());
+        assert_eq!(remote.authorizations(), []);
+
+        let (remote, client) = failing();
+        client
+            .get_attestations::<()>(&release.repo, "00", false)
+            .await
+            .unwrap();
+        assert_eq!(remote.authorizations(), [bearer(), None]);
+    }
+
+    #[tokio::test]
+    async fn attestations_of_a_private_repository_need_a_token() {
+        let repo = cargo_binstall_v0_20_1::RELEASE.repo;
+        for (token, is_private, is_asked) in [
+            (None, false, true),
+            (None, true, false),
+            (Some("token"), true, true),
+        ] {
+            let remote = Failing::new(ErrorKind::NotFound);
+            let token = token.map(|token| Zeroizing::new(token.into()));
+            let client = GhApiClient::new(remote.clone(), token);
+            let res = client.get_attestations::<()>(&repo, "00", is_private).await;
+            assert_eq!(res.is_err_and(|err| err.is_unauthorized()), !is_asked);
+            assert_eq!(!remote.authorizations().is_empty(), is_asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn is_not_asked_again_while_it_limits_the_rate() {
+        let retry_after = Some(Duration::from_secs(3600));
+        let remote = Failing::new(ErrorKind::RateLimit { retry_after });
+        let client = GhApiClient::new(remote.clone(), None);
+        for _ in 0..2 {
+            let release = &cargo_binstall_v0_20_1::RELEASE;
+            let err = client.get_release_artifacts(release).await.unwrap_err();
+            assert!(err.rate_limit().is_some(), "{err:?}");
+        }
+        assert_eq!(remote.authorizations().len(), 1);
     }
 }

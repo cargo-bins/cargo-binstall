@@ -439,7 +439,7 @@ impl Probe {
                             .list_private_repo_tags(&gh_repo, unasked)
                             .await
                     }
-                    _ => git_refs::list_tags(&*shared.client, repo, unasked, None).await,
+                    _ => git_refs::list_tags(&*shared.client, repo, unasked).await,
                 };
                 known.add(
                     listed
