@@ -24,7 +24,7 @@ use thiserror::Error as ThisError;
 use tracing::{debug, info, warn};
 
 mod rollback;
-use rollback::RollbackDir;
+use rollback::Rollback;
 
 mod shadow;
 use shadow::{DEFAULT_PATHEXT, shadowing_file};
@@ -440,8 +440,10 @@ impl BinFile {
     /// The file name of this bin, then those of its aliases.
     fn names(&self) -> impl Iterator<Item = &str> {
         // Always created with a file name, from a `str`.
-        let aliases =
-            (self.aliases.iter()).map(|alias| alias.file_name().unwrap().to_str().unwrap());
+        let aliases = self
+            .aliases
+            .iter()
+            .map(|alias| alias.file_name().unwrap().to_str().unwrap());
         iter::once(&*self.base_name).chain(aliases)
     }
 
@@ -450,7 +452,7 @@ impl BinFile {
     ///
     /// The source is left where it is, as it may be installed by other
     /// crates in the same package too.
-    fn install_bin(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+    fn install_bin(&self, dir: &mut Rollback, overwrite: bool) -> Result<()> {
         let source = self.pre_install_bin()?;
 
         debug!(
@@ -498,7 +500,7 @@ impl BinFile {
     /// unless `overwrite`.
     ///
     /// A hard link to `dest`, or a copy, is made if creating a symlink fails.
-    fn install_link(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+    fn install_link(&self, dir: &mut Rollback, overwrite: bool) -> Result<()> {
         for bin in self.iter() {
             let dest = bin.link_dest();
 
@@ -591,17 +593,17 @@ impl Bins for BinFiles {
     }
 
     fn install(&self, fs: &dyn Fs, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
-        let dir = RollbackDir::new(fs, dir);
+        let mut dir = Rollback::new(fs, dir);
 
         // Bins that are links to another in the package are installed with it.
         for bin in &self.0 {
-            bin.install_bin(&dir, overwrite)?;
+            bin.install_bin(&mut dir, overwrite)?;
         }
 
         // Generate symlinks: `link` is only set without `--no-symlinks`, but
         // the aliases are always created.
         for bin in &self.0 {
-            bin.install_link(&dir, overwrite)?;
+            bin.install_link(&mut dir, overwrite)?;
         }
 
         dir.keep();
@@ -1098,9 +1100,10 @@ mod tests {
 
                 let bin = new_bin_file(&install, "x86_64-unknown-linux-gnu", no_symlinks, &["mcr"])
                     .unwrap();
-                let dir = &NativeFs::default().write_dir(&install);
-                bin.install_bin(dir, true).unwrap();
-                bin.install_link(dir, true).unwrap();
+                let bins = BinFiles(vec![bin]);
+                let native = &NativeFs::default();
+                let dir = &native.write_dir(&install);
+                bins.install(native, dir, true).unwrap();
 
                 let alias = install.join("mcr");
                 assert_eq!(fs::read_link(&alias).unwrap(), Path::new(target));
@@ -1113,11 +1116,11 @@ mod tests {
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // Installing again over an existing alias is fine.
-                bin.install_link(dir, true).unwrap();
+                bins.install(native, dir, true).unwrap();
                 assert_eq!(fs::read(&alias).unwrap(), b"bin");
 
                 // But not without clobbering.
-                bin.install_link(dir, false).unwrap_err();
+                bins.install(native, dir, false).unwrap_err();
             }
         }
     }
@@ -1335,6 +1338,7 @@ mod tests {
                 package_bin(&install, name, &source_file(&source), kind)
             };
             let ino = |path: &Path| fs::metadata(path).unwrap().ino();
+            let native = NativeFs::default();
 
             for overwrite in [true, false] {
                 for name in ["multi", "ls", "cat", "rm", "cp"] {
@@ -1352,8 +1356,8 @@ mod tests {
                     ["multi", "ls", "cat", "rm", "cp"]
                 );
 
-                multi
-                    .install_bin(&NativeFs::default().write_dir(&install), overwrite)
+                BinFiles(vec![multi])
+                    .install(&native, &native.write_dir(&install), overwrite)
                     .unwrap();
 
                 // A hard link to the package's file, the first time, too.
@@ -1389,7 +1393,7 @@ mod tests {
             fs::write(install.join("cat"), b"cat").unwrap();
             let mut multi = bin("multi", None);
             multi.add_link(bin("cat", None));
-            let res = multi.install_bin(&NativeFs::default().write_dir(&install), false);
+            let res = BinFiles(vec![multi]).install(&native, &native.write_dir(&install), false);
             assert!(
                 res.as_ref()
                     .err()
@@ -1397,7 +1401,7 @@ mod tests {
                     .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists),
                 "{res:?}"
             );
-            assert_eq!(fs::read(install.join("multi")).unwrap(), b"bin");
+            assert!(!install.join("multi").exists());
             assert_eq!(fs::read(install.join("cat")).unwrap(), b"cat");
         }
     }
