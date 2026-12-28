@@ -17,9 +17,7 @@ use binstalk::{
     fs::{NativeFs, NativeWriteDir},
     get_desired_targets,
     helpers::{
-        jobserver_client::LazyJobserverClient,
-        lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client, TLSVersion, UnpackLimit},
+        jobserver_client::LazyJobserverClient, lazy_gh_api_client::LazyGhApiClient,
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -27,6 +25,7 @@ use binstalk::{
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
+use binstalk_downloader::remote::{Certificate, Client, TLSVersion, UnpackLimit};
 use binstalk_manifests::{
     cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},

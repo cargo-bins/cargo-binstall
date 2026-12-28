@@ -12,7 +12,6 @@ license = "GPL-3.0-only"
 [dependencies]
 atomic-file-install = { version = "2.0.0", path = "../atomic-file-install" }
 binstalk-bins = { version = "0.11.0", path = "../binstalk-bins" }
-binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false }
 binstalk-git-repo-api = { version = "0.7.0", path = "../binstalk-git-repo-api" }
 binstalk-fetchers = { version = "0.13.0", path = "../binstalk-fetchers", default-features = false, features = [
     "quickinstall",
@@ -65,8 +64,6 @@ tokio = { version = "1.52.3", features = [
 
 [features]
 default = [
-    "static",
-    "rustls",
     "git",
     "github-attestations",
     "openpgp-signing",
@@ -86,26 +83,7 @@ sigstore-signing = ["binstalk-fetchers/sigstore-signing"]
 # Verify SSH signatures (sshsig) of packages.
 ssh-signing = ["binstalk-fetchers/ssh-signing"]
 
-git = ["binstalk-registry/git", "binstalk-downloader/git"]
-git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
-
-static = ["binstalk-downloader/static"]
-pkg-config = ["binstalk-downloader/pkg-config"]
-
-zlib-ng = ["binstalk-downloader/zlib-ng"]
-zlib-rs = ["binstalk-downloader/zlib-rs"]
-
-rustls = ["binstalk-downloader/rustls"]
-native-tls = ["binstalk-downloader/native-tls"]
-
-trust-dns = ["binstalk-downloader/trust-dns"]
-
-# Experimental HTTP/3 client, this would require `--cfg reqwest_unstable`
-# to be passed to `rustc`.
-http3 = ["binstalk-downloader/http3"]
-
-zstd-thin = ["binstalk-downloader/zstd-thin"]
-cross-lang-fat-lto = ["binstalk-downloader/cross-lang-fat-lto"]
+git = ["binstalk-registry/git"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

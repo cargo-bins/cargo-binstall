@@ -6,8 +6,9 @@ use std::{
 use binstalk::{
     errors::{Error, Exit, IoResultExt, Result, exit_code},
     fs::NativeFs,
-    helpers::{remote::is_hickory_dns_error, tasks::AutoAbortJoinHandle},
+    helpers::tasks::AutoAbortJoinHandle,
 };
+use binstalk_downloader::remote::is_hickory_dns_error;
 use tokio::runtime::Runtime;
 use tracing::{error, info, warn};
 
