@@ -720,7 +720,7 @@ jobs:
         run: cargo test --lib -- --ignored matches_getaddrinfo_hosts_file cancels_
         working-directory: crates/binstalk-downloader
 
-  # The unit-tests job runs on Linux only; this runs binstalk's tests on Windows,
+  # The unit-tests job runs on Linux only; this runs the tests that need it on Windows,
   # where files are locked, replaced and linked to in other ways. The default
   # features have no such code, and about double the crates to build.
   binstalk-windows-test:
@@ -741,7 +741,7 @@ jobs:
         # and build quite a few unused dependencies.
         working-directory: crates/binstalk
       - name: Test the rollback and what PATH finds
-        run: cargo test --lib -- rollback:: shadow::
+        run: cargo test --lib -- rollback shadow
         working-directory: crates/binstalk-bins
 
   fs-lock-cross-check:

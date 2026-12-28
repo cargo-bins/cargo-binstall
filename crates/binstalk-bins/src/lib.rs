@@ -356,7 +356,7 @@ impl BinFile {
         })
     }
 
-    pub fn preview_bin(&self) -> impl fmt::Display + '_ {
+    fn preview_bin(&self) -> impl fmt::Display + '_ {
         struct PreviewBin<'a> {
             base_name: &'a str,
             dest: path::Display<'a>,
@@ -385,7 +385,7 @@ impl BinFile {
     }
 
     /// Only with a link, so not with `--no-symlinks`.
-    pub fn preview_link(&self) -> Option<impl fmt::Display + '_> {
+    fn preview_link(&self) -> Option<impl fmt::Display + '_> {
         self.link.as_ref().map(|link| LazyFormat {
             base_name: &self.base_name,
             source: link.display(),
@@ -450,7 +450,7 @@ impl BinFile {
     ///
     /// The source is left where it is, as it may be installed by other
     /// crates in the same package too.
-    pub fn install_bin(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+    fn install_bin(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
         let source = self.pre_install_bin()?;
 
         debug!(
@@ -498,7 +498,7 @@ impl BinFile {
     /// unless `overwrite`.
     ///
     /// A hard link to `dest`, or a copy, is made if creating a symlink fails.
-    pub fn install_link(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+    fn install_link(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
         for bin in self.iter() {
             let dest = bin.link_dest();
 
