@@ -522,7 +522,6 @@ e2e-test-http-faults: (e2e-test "http-faults")
 e2e-test-target-arch: (e2e-test "target-arch")
 e2e-test-pkg-url-hint: (e2e-test "pkg-url-hint")
 e2e-test-manifest-lock: (e2e-test "manifest-lock")
-e2e-test-ctrl-c: (e2e-test "ctrl-c")
 e2e-test-dry-run: (e2e-test "dry-run")
 e2e-test-shared-package: (e2e-test "shared-package")
 e2e-test-multicall-bins: (e2e-test "multicall-bins")
@@ -546,6 +545,13 @@ e2e-test-unpack-limit: (e2e-test "unpack-limit")
 e2e-test-compressed-bin: (e2e-test "compressed-bin")
 [windows]
 e2e-test-compressed-bin:
+
+# Windows has no fifos.
+[linux]
+[macos]
+e2e-test-ctrl-c: (e2e-test "ctrl-c")
+[windows]
+e2e-test-ctrl-c:
 
 e2e-test-per-bin-pkg-url: (e2e-test "per-bin-pkg-url")
 e2e-test-per-bin-sccache: (e2e-test "per-bin-sccache")

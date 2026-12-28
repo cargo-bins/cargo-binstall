@@ -4,7 +4,7 @@
 use std::{
     env,
     fs::{self, File, Metadata, ReadDir},
-    io, mem,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -17,10 +17,7 @@ use atomic_file_install::{
 use binstalk_types::fs::{Cancelled, FileLock, Fs, NamedTempFile, TempDir, TempPath, WriteDir};
 use futures_executor::block_on;
 use normalize_path::NormalizePath;
-use tokio::{
-    runtime::Handle,
-    sync::{OwnedRwLockReadGuard, RwLock, oneshot},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::info;
 
@@ -29,28 +26,14 @@ pub(crate) use rollback::RollbackDir;
 
 /// The file system of the OS, until it is [cancelled](Self::cancel_on_drop).
 #[derive(Clone, Debug, Default)]
-pub struct NativeFs {
-    cancelled: CancellationToken,
-    /// Locked to read by all that is uncancellable, and to write once cancelled.
-    unfinished: Arc<RwLock<()>>,
-    /// Of `unfinished`, if this is uncancellable.
-    guard: Option<Arc<OwnedRwLockReadGuard<()>>>,
-}
+pub struct NativeFs(CancellationToken);
 
 impl NativeFs {
     /// Once the guard is dropped, every operation of this and its clones fails, also
     /// one that is waiting for another process.
     #[must_use = "it is cancelled at once if the guard is dropped"]
     pub fn cancel_on_drop(&self) -> DropGuard {
-        self.cancelled.clone().drop_guard()
-    }
-
-    /// Cancel this and its clones, and wait for what is [uncancellable](Fs::uncancellable).
-    /// After that, all threads that still use this can be abandoned.
-    pub async fn cancel_and_wait(&self) {
-        self.cancelled.cancel();
-        // Never unlocked, so nothing uncancellable starts later.
-        mem::forget(self.unfinished.clone().write_owned().await);
+        self.0.clone().drop_guard()
     }
 
     /// What can write to `dir`, until this is cancelled.
@@ -61,24 +44,10 @@ impl NativeFs {
         }
     }
 
-    fn to_uncancellable(&self) -> io::Result<Self> {
-        if self.guard.is_some() {
-            return Ok(self.clone());
-        }
-        self.run(|| {
-            let guard = self.unfinished.clone().try_read_owned();
-            Ok(Self {
-                cancelled: CancellationToken::new(),
-                unfinished: self.unfinished.clone(),
-                guard: Some(Arc::new(guard.map_err(|_| cancelled())?)),
-            })
-        })
-    }
-
     /// Every operation is done by this: it is not started once cancelled, and one
     /// that a signal interrupts is only done again if that didn't cancel it.
     fn run<T>(&self, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        while !self.cancelled.is_cancelled() {
+        while !self.0.is_cancelled() {
             match op() {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 res => return res,
@@ -99,7 +68,7 @@ impl NativeFs {
         thread::Builder::new().spawn(move || {
             let _ = sender.send(fs.run(op));
         })?;
-        match block_on(self.cancelled.run_until_cancelled(done)) {
+        match block_on(self.0.run_until_cancelled(done)) {
             Some(res) => res.expect("only dropped by a panic"),
             None => Err(cancelled()),
         }
@@ -202,7 +171,7 @@ impl Fs for NativeFs {
     }
 
     fn uncancellable(&self) -> io::Result<Box<dyn Fs>> {
-        self.to_uncancellable().map(|fs| Box::new(fs) as _)
+        self.run(|| Ok(Box::new(Self::default()) as _))
     }
 }
 
@@ -320,8 +289,8 @@ impl WriteDir for NativeWriteDir {
     }
 
     fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>> {
-        let fs = self.fs.to_uncancellable()?;
-        Ok(Box::new(fs.write_dir(&self.dir)))
+        self.fs
+            .run(|| Ok(Box::new(NativeFs::default().write_dir(&self.dir)) as _))
     }
 }
 
@@ -428,10 +397,10 @@ impl TempPath for NativeTempPath {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write, pin::pin, sync::mpsc, time::Duration};
+    use std::{io::Write, sync::mpsc, time::Duration};
 
     use binstalk_types::errors::is_cancelled;
-    use tokio::{runtime::Runtime, time::timeout};
+    use tokio::runtime::Runtime;
 
     use super::*;
 
@@ -450,7 +419,7 @@ mod tests {
         receiver
             .recv_timeout(Duration::from_millis(100))
             .unwrap_err();
-        fs.cancelled.cancel();
+        fs.0.cancel();
         let res = receiver.recv_timeout(Duration::from_secs(10));
         drop(held);
         assert!(is_cancelled(&res.unwrap().unwrap_err().into()));
@@ -462,7 +431,7 @@ mod tests {
         let path = dir.path().join("new");
         let fs = NativeFs::default();
         let write_dir = fs.write_dir(dir.path());
-        fs.cancelled.cancel();
+        fs.0.cancel();
 
         for res in [
             write_dir.create_dir_all(&path),
@@ -485,7 +454,7 @@ mod tests {
         let err = fs
             .run(|| {
                 count += 1;
-                fs.cancelled.cancel();
+                fs.0.cancel();
                 interrupted()
             })
             .unwrap_err();
@@ -515,7 +484,7 @@ mod tests {
         replacing.file.write_all(b"new").unwrap();
         replacing.path.persist(&to).unwrap();
         assert_eq!(fs.read(&to).unwrap(), b"new");
-        fs.cancelled.cancel();
+        fs.0.cancel();
         drop(removed);
 
         let mut left: Vec<_> = fs::read_dir(dir.path())
@@ -650,26 +619,6 @@ mod tests {
             let err = outer.create_temp_dir(prefix).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{prefix}");
         }
-    }
-
-    #[tokio::test]
-    async fn cancel_waits_for_what_is_uncancellable() {
-        let fs = NativeFs::default();
-        let first = fs.uncancellable().unwrap();
-        let second = first.uncancellable().unwrap();
-
-        let mut cancel = pin!(fs.cancel_and_wait());
-        for uncancellable in [first, second] {
-            timeout(Duration::from_millis(50), &mut cancel)
-                .await
-                .unwrap_err();
-            // Also while it is waited for.
-            uncancellable.uncancellable().unwrap();
-        }
-        timeout(Duration::from_secs(10), cancel).await.unwrap();
-
-        let err = fs.uncancellable().unwrap_err();
-        assert!(is_cancelled(&err.into()));
     }
 
     #[test]
