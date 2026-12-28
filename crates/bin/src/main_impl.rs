@@ -71,9 +71,10 @@ rustc-llvm-version: {rustc_llvm_version}"#
 
         let time_in_prompts = TimeInPrompts::default();
 
-        let result = run_tokio_main(|fs| {
+        let result = run_tokio_main(|fs, installing| {
             entry::install_crates(
                 fs,
+                installing,
                 args,
                 cli_overrides,
                 jobserver_client,

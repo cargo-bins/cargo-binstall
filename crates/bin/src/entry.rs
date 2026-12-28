@@ -40,7 +40,7 @@ use itertools::{Itertools, repeat_n};
 use log::LevelFilter;
 use semver::{Version, VersionReq};
 use terminal_size::{Width, terminal_size};
-use tokio::task::block_in_place;
+use tokio::{sync::Mutex, task::block_in_place};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -54,6 +54,7 @@ use crate::{
 
 pub fn install_crates(
     fs: NativeFs,
+    installing: Arc<Mutex<()>>,
     mut args: Args,
     cli_overrides: PkgOverride,
     jobserver_client: LazyJobserverClient,
@@ -476,6 +477,7 @@ pub fn install_crates(
 
         if let Err(err) = do_install_fetches(
             resolution_fetches,
+            &installing,
             manifests_dir.as_ref(),
             &binstall_opts,
             &install_dir,
@@ -649,6 +651,7 @@ fn pkg_url_hint(installed: Option<&InstalledCrates>, name: &str) -> Option<PkgUr
 #[allow(clippy::vec_box)]
 fn do_install_fetches(
     resolution_fetches: Vec<Box<ResolutionFetch>>,
+    installing: &Mutex<()>,
     manifests_dir: Option<&NativeWriteDir>,
     binstall_opts: &Options,
     install_dir: &dyn WriteDir,
@@ -667,6 +670,10 @@ fn do_install_fetches(
     block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
         let manifests = open_manifests(manifests_dir)?;
+        // Ctrl-C only stops before the next crate, and waits for the manifests.
+        let Ok(_installing) = installing.try_lock() else {
+            return Err(Exn::from(Exit::UserAbort));
+        };
 
         let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
         for fetch in resolution_fetches {
