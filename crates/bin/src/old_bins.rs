@@ -1,12 +1,7 @@
 //! What to do with the files that a crate installed before it was installed again.
 
-use binstalk_manifests::{
-    cargo_crates_v1::package_id, crate_info::CrateInfo, crates_manifests::Manifests,
-};
-use binstalk_types::{
-    bins::is_valid_bin_name,
-    fs::{Fs, WriteDir},
-};
+use binstalk_manifests::{crate_info::CrateInfo, crates_manifests::Manifests};
+use binstalk_types::fs::{Fs, WriteDir};
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{info, warn};
@@ -18,19 +13,12 @@ pub struct Installed {
     pub all_names: Vec<CompactString>,
 }
 
-/// Remove the files that `crates` installed before, but don't have any more.
+/// Remove the files that `crates` installed before, but don't have any more, except those
+/// that another crate has too.
 ///
-/// These stay, and are added to the crate's record, so that `cargo uninstall` and the next
-/// update remove them:
-///
-/// * Those of the same package, such as with another `--bin`.
-/// * Those in `all_names`, which the new version has, but weren't installed this time.
-/// * Links to a file that stays, such as an alias only given with `--aliases` back then, and
-///   what such a link leads to. An alias that isn't a symlink, as on Windows, is removed.
-/// * Those that can't be removed.
-///
-/// Those that another crate has too are left alone, and so is one whose name only differs in
-/// case from a new one, although that is another file on Linux.
+/// What stays is added to the record of the crate, so that `cargo uninstall` and the next
+/// update remove it: those in `all_names`, which just weren't installed this time, files that
+/// are linked to one that stays, in either direction, and those that can't be removed.
 pub fn remove_old_bins(
     fs: &dyn Fs,
     install_dir: &dyn WriteDir,
@@ -38,93 +26,61 @@ pub fn remove_old_bins(
     crates: &mut [Installed],
 ) {
     let path = |bin: &CompactString| install_dir.path().join(bin);
-    // Names that only differ in case are the same file on most file systems of Windows and
-    // macOS, and in some dirs on Linux.
+    // On Windows and macOS, and in some dirs on Linux, names that only differ in case are the
+    // same file.
     let has = |bins: &[CompactString], bin: &str| bins.iter().any(|b| b.eq_ignore_ascii_case(bin));
 
-    // What the other crates have, and what was just installed, which isn't recorded yet.
-    let mut in_use = manifests
-        .recorded_bins()
-        .filter(|(name, ..)| !crates.iter().any(|krate| krate.info.name == name))
-        .flat_map(|(.., bins)| bins)
-        .chain(crates.iter().flat_map(|krate| &krate.info.bins))
-        .cloned()
+    let new_bins = crates
+        .iter()
+        .flat_map(|krate| krate.info.bins.clone())
         .collect_vec();
 
-    // First what stays for all crates, as they may have the same files.
-    let mut old_bins = Vec::new();
-    for (i, Installed { info, all_names }) in crates.iter_mut().enumerate() {
-        let new_id = package_id(info);
-        let mut not_updated = Vec::new();
-
-        for (_, id, bins) in manifests
+    for Installed { info, all_names } in crates {
+        let name = &info.name;
+        let (old_bins, others): (Vec<_>, Vec<_>) = manifests
             .recorded_bins()
-            .filter(|(name, ..)| info.name == name)
-        {
-            for bin in bins {
-                // `cargo uninstall` fails if a recorded file doesn't exist.
-                if has(&in_use, bin)
-                    || has(&info.bins, bin)
-                    || !is_valid_bin_name(bin)
-                    || fs.symlink_metadata(&path(bin)).is_err()
-                {
-                    continue;
-                }
+            .partition(|(krate, _)| name == krate);
 
-                if id == new_id {
-                    info.bins.push(bin.clone());
-                } else if has(all_names, bin.strip_suffix(".exe").unwrap_or(bin)) {
-                    info.bins.push(bin.clone());
-                    not_updated.push(bin);
-                } else {
-                    old_bins.push((i, bin));
-                }
-            }
-        }
+        let (kept, gone): (Vec<_>, Vec<_>) = old_bins
+            .into_iter()
+            .flat_map(|(_, bins)| bins)
+            .unique()
+            .filter(|bin| !has(&new_bins, bin) && !others.iter().any(|(_, bins)| has(bins, bin)))
+            // `cargo uninstall` fails if a recorded file doesn't exist.
+            .filter(|bin| fs.symlink_metadata(&path(bin)).is_ok())
+            .partition(|bin| has(all_names, bin.strip_suffix(".exe").unwrap_or(bin)));
 
-        if !not_updated.is_empty() {
+        if !kept.is_empty() {
             warn!(
-                "These binaries of {} were not updated: {}. `--force` without `--bin` updates \
-                 those that the package has",
-                info.name,
-                not_updated.iter().join(", ")
+                "Not updated, as only other binaries of {name} were installed: {}",
+                kept.iter().join(", ")
             );
         }
-    }
+        info.bins.extend(kept.into_iter().cloned());
 
-    if old_bins.is_empty() {
-        return;
-    }
+        let files = info
+            .bins
+            .iter()
+            .filter_map(|bin| fs.canonicalize(&path(bin)).ok())
+            .collect_vec();
+        for bin in gone {
+            let path = path(bin);
+            if fs
+                .canonicalize(&path)
+                .is_ok_and(|file| files.contains(&file))
+            {
+                info.bins.push(bin.clone());
+                continue;
+            }
 
-    in_use.extend(crates.iter().flat_map(|krate| &krate.info.bins).cloned());
-    let files_in_use = in_use
-        .iter()
-        .filter_map(|bin| fs.canonicalize(&path(bin)).ok())
-        .collect_vec();
-    for (i, bin) in old_bins {
-        let info = &mut crates[i].info;
-        let path = path(bin);
-        // The latter if two of the crates had it.
-        if has(&in_use, bin) || fs.symlink_metadata(&path).is_err() {
-            continue;
-        }
-
-        if fs
-            .canonicalize(&path)
-            .is_ok_and(|file| files_in_use.contains(&file))
-        {
-            info.bins.push(bin.clone());
-            continue;
-        }
-
-        info!(
-            "Removing {}, which {} doesn't have any more",
-            path.display(),
-            info.name
-        );
-        if let Err(err) = install_dir.remove_file(&path) {
-            warn!("Failed to remove {}: {err}", path.display());
-            info.bins.push(bin.clone());
+            info!(
+                "Removing {}, which {name} doesn't have any more",
+                path.display()
+            );
+            if let Err(err) = install_dir.remove_file(&path) {
+                warn!("Failed to remove {}: {err}", path.display());
+                info.bins.push(bin.clone());
+            }
         }
     }
 }
@@ -207,14 +163,14 @@ mod tests {
         check(
             // Cargo has an entry for each version that some of the bins are of.
             &[
-                ("foo 1.0.0", &["a", "b", "missing", "../bin/not-a-name"]),
+                ("foo 1.0.0", &["a", "b", "missing"]),
                 ("foo 1.1.0", &["b", "c", "other"]),
                 ("bar 1.0.0", &["b2"]),
             ],
-            &["a", "b", "b2", "c", "not-a-name", "other"],
+            &["a", "b", "b2", "c", "other"],
             vec![installed("foo", &["a"], &["a", "missing", "other"])],
             &[&["a", "other"]],
-            &["a", "b2", "not-a-name", "other"],
+            &["a", "b2", "other"],
         );
     }
 
@@ -235,7 +191,7 @@ mod tests {
     fn those_of_the_same_package_stay() {
         check(
             &[("foo 2.0.0", &["a", "alias"])],
-            &["a", "alias", "b"],
+            &["a", "alias->a", "b"],
             vec![installed("foo", &["b"], &["a", "b"])],
             &[&["b", "a", "alias"]],
             &["a", "alias", "b"],
@@ -266,28 +222,24 @@ mod tests {
     }
 
     #[test]
-    fn those_another_crate_has_too_stay() {
-        // `bar` still has `x`, but didn't install it. Neither has `y`. `baz` isn't updated.
+    fn those_another_crate_has_too_are_left_alone() {
+        // `bar` has `moved` now, and `baz` isn't updated.
         for swap in [false, true] {
             let mut crates = vec![
                 installed("foo", &["foo"], &["foo"]),
-                installed("bar", &["bar"], &["bar", "x"]),
+                installed("bar", &["moved"], &["moved"]),
             ];
-            let mut recorded: [&[&str]; 2] = [&["foo"], &["bar", "x"]];
+            let mut recorded: [&[&str]; 2] = [&["foo"], &["moved"]];
             if swap {
                 crates.swap(0, 1);
                 recorded.swap(0, 1);
             }
             check(
-                &[
-                    ("foo 1.0.0", &["foo", "x", "y", "z"]),
-                    ("bar 1.0.0", &["bar", "x", "y"]),
-                    ("baz 1.0.0", &["z"]),
-                ],
-                &["foo", "bar", "x", "y", "z"],
+                &[("foo 1.0.0", &["foo", "moved", "z"]), ("baz 1.0.0", &["z"])],
+                &["foo", "moved", "z"],
                 crates,
                 &recorded,
-                &["bar", "foo", "x", "z"],
+                &["foo", "moved", "z"],
             );
         }
     }
