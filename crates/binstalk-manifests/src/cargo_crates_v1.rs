@@ -103,8 +103,15 @@ impl<'v1> CratesToml<'v1> {
         c1.v1.reserve_exact(crates.len());
 
         for metadata in crates {
+            // As cargo does: a file is only of the crate that installed it last.
+            for (_, bins) in &mut c1.v1 {
+                if bins.iter().any(|bin| metadata.bins.contains(bin)) {
+                    bins.to_mut().retain(|bin| !metadata.bins.contains(bin));
+                }
+            }
             c1.add_crate(metadata);
         }
+        c1.v1.retain(|(_, bins)| !bins.is_empty());
 
         c1.write_to_file(file)?;
 
@@ -218,6 +225,41 @@ mod tests {
             crates.get("cargo-binstall").unwrap(),
             &Version::new(0, 12, 0)
         );
+    }
+
+    #[test]
+    fn a_file_is_only_of_the_crate_that_installed_it_last() {
+        let install = |name: &str, bins: &[&str]| CrateInfo {
+            name: name.into(),
+            version_req: "*".into(),
+            current_version: Version::new(1, 0, 0),
+            source: CrateSource::cratesio_registry(),
+            target: TARGET.into(),
+            bins: bins.iter().copied().map(CompactString::from).collect(),
+            pkg_url_hint: None,
+        };
+        let mut file = tempfile::tempfile().unwrap();
+        let recorded = |file: &mut File| {
+            file.rewind().unwrap();
+            let crates = CratesToml::load_from_reader(file).unwrap();
+            crates
+                .entries()
+                .map(|(id, bins)| format!("{} {}", id.split_once(' ').unwrap().0, bins.join(" ")))
+                .collect::<Vec<_>>()
+        };
+
+        CratesToml::append_to_file(&mut file, &[install("foo", &["a", "b"])]).unwrap();
+        file.rewind().unwrap();
+        CratesToml::append_to_file(
+            &mut file,
+            &[install("bar", &["b", "c"]), install("baz", &["c"])],
+        )
+        .unwrap();
+        assert_eq!(recorded(&mut file), ["foo a", "bar b", "baz c"]);
+
+        file.rewind().unwrap();
+        CratesToml::append_to_file(&mut file, &[install("bar", &["a"])]).unwrap();
+        assert_eq!(recorded(&mut file), ["baz c", "bar a"]);
     }
 
     #[test]

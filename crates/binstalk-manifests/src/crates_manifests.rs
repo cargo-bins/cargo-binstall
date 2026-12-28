@@ -203,12 +203,13 @@ impl Manifests {
         Ok(pruned)
     }
 
-    /// The name and files of each package in `.crates.toml`. Cargo has one for each version
-    /// that some of a crate's bins are of.
-    pub fn recorded_bins(&self) -> impl Iterator<Item = (&str, &[CompactString])> {
+    /// The files recorded in `.crates.toml` for the crate `name`. Cargo has an entry for each
+    /// version that some of them are of.
+    pub fn recorded_bins(&self, name: &str) -> impl Iterator<Item = &CompactString> {
         self.cargo_crates_v1_toml
             .entries()
-            .filter_map(|(id, bins)| Some((id.split_once(' ')?.0, bins)))
+            .filter(move |(id, _)| id.split_once(' ').is_some_and(|(krate, _)| krate == name))
+            .flat_map(|(_, bins)| bins)
     }
 
     pub fn update(mut self, metadata_vec: Vec<CrateInfo>) -> Result<()> {

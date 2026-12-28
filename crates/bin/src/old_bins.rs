@@ -13,8 +13,7 @@ pub struct Installed {
     pub all_names: Vec<CompactString>,
 }
 
-/// Remove the files that `crates` installed before, but don't have any more, except those
-/// that another crate has too.
+/// Remove the files that `crates` installed before, but don't have any more.
 ///
 /// What stays is added to the record of the crate, so that `cargo uninstall` and the next
 /// update remove it: those in `all_names`, which just weren't installed this time, files that
@@ -30,6 +29,7 @@ pub fn remove_old_bins(
     // same file.
     let has = |bins: &[CompactString], bin: &str| bins.iter().any(|b| b.eq_ignore_ascii_case(bin));
 
+    // Of all crates, as a bin can move from one to another.
     let new_bins = crates
         .iter()
         .flat_map(|krate| krate.info.bins.clone())
@@ -37,18 +37,10 @@ pub fn remove_old_bins(
 
     for Installed { info, all_names } in crates {
         let name = &info.name;
-        let (old_bins, others): (Vec<_>, Vec<_>) = manifests
-            .recorded_bins()
-            .partition(|(krate, _)| name == krate);
-
-        let (in_use, old_bins): (Vec<_>, Vec<_>) = old_bins
-            .into_iter()
-            .flat_map(|(_, bins)| bins)
+        let (kept, gone): (Vec<_>, Vec<_>) = manifests
+            .recorded_bins(name)
             // `cargo uninstall` fails if a recorded file doesn't exist.
-            .filter(|bin| fs.symlink_metadata(&path(bin)).is_ok())
-            .partition(|bin| has(&new_bins, bin) || others.iter().any(|(_, bins)| has(bins, bin)));
-        let (kept, gone): (Vec<_>, Vec<_>) = old_bins
-            .into_iter()
+            .filter(|bin| !has(&new_bins, bin) && fs.symlink_metadata(&path(bin)).is_ok())
             .partition(|bin| has(all_names, bin.strip_suffix(".exe").unwrap_or(bin)));
 
         if !kept.is_empty() {
@@ -59,11 +51,9 @@ pub fn remove_old_bins(
         }
         info.bins.extend(kept.into_iter().cloned());
 
-        // What another crate has too can also be a link to a file of this one.
         let files = info
             .bins
             .iter()
-            .chain(in_use)
             .filter_map(|bin| fs.canonicalize(&path(bin)).ok())
             .collect_vec();
         for bin in gone {
@@ -225,8 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn those_another_crate_has_too_are_left_alone() {
-        // `bar` has `moved` now, and `baz` isn't updated.
+    fn one_that_moved_to_another_crate_stays() {
         for swap in [false, true] {
             let mut crates = vec![
                 installed("foo", &["foo"], &["foo"]),
@@ -238,24 +227,13 @@ mod tests {
                 recorded.swap(0, 1);
             }
             check(
-                &[("foo 1.0.0", &["foo", "moved", "z"]), ("baz 1.0.0", &["z"])],
-                &["foo", "moved", "z"],
+                &[("foo 1.0.0", &["foo", "moved"])],
+                &["foo", "moved"],
                 crates,
                 &recorded,
-                &["foo", "moved", "z"],
+                &["foo", "moved"],
             );
         }
-    }
-
-    #[test]
-    fn what_a_link_that_another_crate_has_too_leads_to_stays() {
-        check(
-            &[("foo 1.0.0", &["a", "x"]), ("bar 1.0.0", &["x"])],
-            &["a", "b", "x->a"],
-            vec![installed("foo", &["b"], &["b"])],
-            &[&["b", "a"]],
-            &["a", "b", "x"],
-        );
     }
 
     #[test]
