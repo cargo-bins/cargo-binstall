@@ -146,10 +146,11 @@ impl GhRemote {
         self.token().is_some()
     }
 
-    /// Fails with [`GhApiError::Unauthorized`] without a token.
+    /// Fails with [`GhApiError::Unauthorized`] without a token for `url`, unless that is
+    /// mirrored: the mirror isn't sent the token, but has credentials of its own.
     #[track_caller]
-    pub(super) fn require_token(&self) -> Result<()> {
-        self.has_token()
+    pub(super) fn require_token(&self, url: &Url) -> Result<()> {
+        (self.has_token() || self.is_mirrored(url))
             .then_some(())
             .ok_or_raise_else(|| GhApiError::Unauthorized)
     }
@@ -209,7 +210,7 @@ impl GhRemote {
             debug!("Sending graphql query to {url}: '{query}'");
 
             // The token may have been rejected since the caller checked.
-            client.require_token()?;
+            client.require_token(&url)?;
             let headers = [("Accept", GITHUB_JSON)];
             let download = client.post(url, &headers, query.into()).await?;
             let retry_after = download.retry_after();
@@ -412,13 +413,22 @@ mod test {
         let err = remote.get(url(API), &[]).await.unwrap_err();
         assert_eq!(remote.error_kind(&err), Some(ErrorKind::NotFound));
         assert!(!remote.has_token());
-        remote.require_token().unwrap_err();
+        remote.require_token(&url(API)).unwrap_err();
 
         remote.get(url(API), &[]).await.unwrap_err();
         assert_eq!(
             client.authorizations(),
             [Some(BASIC.to_owned()), Some(BEARER.to_owned()), None, None]
         );
+    }
+
+    #[test]
+    fn a_mirror_needs_no_token() {
+        let addr = ([127, 0, 0, 1], 1).into();
+        let client = client_with_mirror(addr, &["https://api.github.com/"]);
+        let remote = GhRemote::new(client, None);
+        remote.require_token(&url(API)).unwrap();
+        remote.require_token(&url(GIT)).unwrap_err();
     }
 
     #[tokio::test]
