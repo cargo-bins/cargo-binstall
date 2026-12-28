@@ -66,7 +66,6 @@ pub struct Options {
     pub resolvers: Vec<Resolver>,
     pub cargo_install_fallback: bool,
 
-    /// If provided, the names are sorted.
     pub bins: Option<Vec<CompactString>>,
 
     /// Features to pass to `cargo install` when falling back to installing from source.

@@ -16,10 +16,10 @@ use binstalk::{
 };
 use binstalk_downloader::fake_remote::FakeRemote;
 use binstalk_types::fs::{TempDir, WriteDir};
+use compact_str::CompactString;
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 
-const TARGET: &str = "x86_64-unknown-linux-gnu";
 const BIN: &[u8] = b"#!/bin/sh\necho hi\n";
 
 /// A `.tar.gz` with the one file `path`.
@@ -32,8 +32,9 @@ fn tgz(path: &str, content: &[u8]) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
-/// The pages of crates.io and GitHub for `demo` 1.2.3 and its release.
-fn pages() -> FakeRemote {
+/// The pages of crates.io and GitHub for `demo` 1.2.3 and its release, with `bin`
+/// for `target`.
+fn pages(target: &str, bin: &str) -> FakeRemote {
     let manifest = r#"
 [package]
 name = "demo"
@@ -53,7 +54,7 @@ path = "src/main.rs"
         r#"{{"name":"demo","vers":"1.2.3","deps":[],"cksum":"{checksum}","features":{{}},"yanked":false}}"#
     );
 
-    let asset = format!("/o/demo/releases/download/v1.2.3/demo-{TARGET}-v1.2.3.tgz");
+    let asset = format!("/o/demo/releases/download/v1.2.3/demo-{target}-v1.2.3.tgz");
     let assets = format!(r#"<a href="{asset}">"#);
 
     FakeRemote::default()
@@ -68,12 +69,13 @@ path = "src/main.rs"
             "https://github.com/o/demo/releases/expanded_assets/v1.2.3",
             assets,
         )
-        .content(format!("https://github.com{asset}"), tgz("demo", BIN))
+        .content(format!("https://github.com{asset}"), tgz(bin, BIN))
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn resolves_and_installs_without_a_network() {
-    let client = Arc::new(pages());
+/// Installs `bins` of `demo` for `target`, whose package has `bin`, and checks what is
+/// installed and recorded.
+async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>) {
+    let client = Arc::new(pages(target, bin));
     let fs = NativeFs::default();
     let root = fs.create_temp_dir("test", &temp_dir(), false).unwrap();
     let install_path = root.path().join("bin");
@@ -91,10 +93,10 @@ async fn resolves_and_installs_without_a_network() {
         cargo_toml_fetch_override: None,
         cli_overrides: Default::default(),
         binstall_version: "1.0.0".parse().unwrap(),
-        desired_targets: get_desired_targets(Some(vec![TARGET.into()])),
+        desired_targets: get_desired_targets(Some(vec![target.into()])),
         resolvers: vec![GhCrateMeta::new],
         cargo_install_fallback: false,
-        bins: None,
+        bins,
         features: None,
         no_default_features: false,
         all_features: false,
@@ -122,9 +124,22 @@ async fn resolves_and_installs_without_a_network() {
     let Resolution::Fetch(fetch) = resolution else {
         panic!("no package to fetch");
     };
-    fetch
+    let info = fetch
         .install(InstallRoot::new(&opts, &install_dir).unwrap())
         .unwrap();
 
-    assert_eq!(opts.fs.read(&install_path.join("demo")).unwrap(), BIN);
+    assert_eq!(opts.fs.read(&install_path.join(bin)).unwrap(), BIN);
+    assert_eq!(info.bins, [bin]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolves_and_installs_without_a_network() {
+    install_demo("x86_64-unknown-linux-gnu", "demo", None).await;
+}
+
+/// `--bin demo` installs `demo.exe` for Windows.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_the_requested_bin_with_its_extension() {
+    let bins = Some(vec!["demo".into()]);
+    install_demo("x86_64-pc-windows-msvc", "demo.exe", bins).await;
 }
