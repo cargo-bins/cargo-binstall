@@ -1,7 +1,6 @@
 use std::{future::Future, sync::Arc};
 
-use binstalk_git_repo_api::gh_api_client::GhApiClient;
-use binstalk_types::downloader::PostRemote;
+use binstalk_types::{AutoAbortJoinHandle, downloader::PostRemote, errors::Result};
 use futures_util::{
     FutureExt, TryFutureExt,
     future::{MapErr, Shared},
@@ -9,10 +8,7 @@ use futures_util::{
 use tokio::{sync::OnceCell, task::JoinError};
 use zeroize::Zeroizing;
 
-use crate::{
-    errors::{Exit, Result, ResultExt},
-    helpers::tasks::AutoAbortJoinHandle,
-};
+use super::GhApiClient;
 
 pub type GitHubToken = Option<Zeroizing<Box<str>>>;
 
@@ -20,6 +16,7 @@ pub type GitHubToken = Option<Zeroizing<Box<str>>>;
 /// until one of them creates the client.
 type TokenTask = Shared<MapErr<AutoAbortJoinHandle<GitHubToken>, fn(JoinError) -> Arc<JoinError>>>;
 
+/// Makes a [`GhApiClient`] once it is needed, with a token that a task gets.
 #[derive(Debug)]
 pub struct LazyGhApiClient {
     client: Arc<dyn PostRemote>,
@@ -57,7 +54,7 @@ impl LazyGhApiClient {
     pub fn get(&self) -> impl Future<Output = Result<&GhApiClient>> {
         self.inner.get_or_try_init(|| async {
             let token = match &self.token_task {
-                Some(task) => task.clone().await.or_raise_err(Exit::TaskJoin)?,
+                Some(task) => task.clone().await?,
                 None => None,
             };
             Ok(GhApiClient::new(self.client.clone(), token))

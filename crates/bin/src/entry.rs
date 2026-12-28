@@ -17,11 +17,11 @@ use binstalk::{
     fs::{NativeFs, NativeWriteDir},
     get_desired_targets,
     helpers::{
-        jobserver_client::LazyJobserverClient, lazy_gh_api_client::LazyGhApiClient,
+        gh_api_client::LazyGhApiClient, jobserver_client::LazyJobserverClient,
         tasks::AutoAbortJoinHandle,
     },
     ops::{
-        self, CargoTomlFetchOverride, InstallRoot, Options, Resolver,
+        self, CargoTomlFetchOverride, InstallRoot, Options,
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
@@ -66,20 +66,6 @@ pub fn install_crates(
         manifests_root,
     } = crate::initialise::initialise(&fs, &mut args, &time_in_prompts)?;
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
-
-    let mut cargo_install_fallback = false;
-    let resolvers: Vec<_> = settings
-        .strategies
-        .into_iter()
-        .filter_map(|strategy| match strategy {
-            Strategy::CrateMetaData => Some(GhCrateMeta::new as Resolver),
-            Strategy::QuickInstall => Some(QuickInstall::new as Resolver),
-            Strategy::Compile => {
-                cargo_install_fallback = true;
-                None
-            }
-        })
-        .collect();
 
     // Only locks the manifests while reading them: resolving can take a while
     // (GitHub API, timeouts, ...), and concurrent `cargo-binstall` processes
@@ -246,6 +232,7 @@ pub fn install_crates(
                 })
             }
         });
+    let gh_api_client = Arc::new(gh_api_client);
 
     let cargo_home_dir = Arc::new(fs.write_dir(cargo_home));
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
@@ -326,6 +313,34 @@ pub fn install_crates(
         }
         None => fetch_context,
     };
+    let fetch_context = Arc::new(fetch_context);
+
+    let signature_policy = if args.only_signed {
+        SignaturePolicy::Require
+    } else if args.skip_signatures {
+        SignaturePolicy::Ignore
+    } else {
+        SignaturePolicy::IfPresent
+    };
+    let mut fetchers = Vec::<Arc<dyn Fetcher>>::new();
+    let mut cargo_install_fallback = false;
+    for strategy in settings.strategies {
+        match strategy {
+            Strategy::CrateMetaData => fetchers.push(Arc::new(GhCrateMeta::new(
+                client.clone(),
+                gh_api_client.clone(),
+                fetch_context.clone(),
+                signature_policy,
+            ))),
+            Strategy::QuickInstall => fetchers.push(Arc::new(QuickInstall::new(
+                client.clone(),
+                fetch_context.clone(),
+                signature_policy,
+                settings.telemetry.enabled,
+            ))),
+            Strategy::Compile => cargo_install_fallback = true,
+        }
+    }
 
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
@@ -363,7 +378,7 @@ pub fn install_crates(
         binstall_version: binstall_version(),
 
         desired_targets,
-        resolvers,
+        fetchers,
         cargo_install_fallback,
         bins: args.bin,
         features: args.features,
@@ -381,24 +396,12 @@ pub fn install_crates(
         pathext_env: env::var("PATHEXT").ok(),
 
         client,
-        gh_api_client,
         jobserver_client: jobserver_client.with_jobs(jobs),
         registry: resolved_registry,
-
-        signature_policy: if args.only_signed {
-            SignaturePolicy::Require
-        } else if args.skip_signatures {
-            SignaturePolicy::Ignore
-        } else {
-            SignaturePolicy::IfPresent
-        },
-        disable_telemetry: !settings.telemetry.enabled,
 
         maximum_resolution_timeout: Duration::from_secs(
             args.maximum_resolution_timeout.get().into(),
         ),
-
-        fetch_context: Arc::new(fetch_context),
     });
 
     // Destruct args before any async function to reduce size of the future
@@ -464,7 +467,7 @@ pub fn install_crates(
         // Not kept while crates are built from source, also if none of the
         // packages is installed. Building may run installed programs, which fails
         // while their files are still open for writing (`ETXTBSY`).
-        block_in_place(|| binstall_opts.fetch_context.clear_packages());
+        block_in_place(|| fetch_context.clear_packages());
 
         if let Err(err) = do_install_fetches(
             resolution_fetches,

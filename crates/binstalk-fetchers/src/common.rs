@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Once};
 
-pub(super) use binstalk_git_repo_api::gh_api_client::GhApiClient;
+pub(super) use binstalk_git_repo_api::gh_api_client::{GhApiClient, LazyGhApiClient};
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRelease, ReleaseArtifacts,
 };

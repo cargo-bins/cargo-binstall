@@ -388,7 +388,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
- "zeroize",
 ]
 
 [[package]]
@@ -457,7 +456,6 @@ dependencies = [
 name = "binstalk-fetchers"
 version = "0.13.0"
 dependencies = [
- "async-trait",
  "aws-lc-rs",
  "binstalk",
  "binstalk-bins",

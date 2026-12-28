@@ -12,11 +12,11 @@ use binstalk_git_repo_api::gh_api_client::{
 use binstalk_types::{
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
-    downloader::{ErrorKind, PostRemote},
+    downloader::ErrorKind,
     errors::{Exn, FrameExt, Result},
     message, redact_url,
 };
-use futures_util::{TryFutureExt, future::BoxFuture};
+use futures_util::future::BoxFuture;
 use thiserror::Error as ThisError;
 use tokio::{sync::OnceCell, time::sleep};
 use tracing::{Instrument, info_span};
@@ -112,32 +112,22 @@ fn unknown_github_attestations() -> Exn {
     ))
 }
 
-#[async_trait::async_trait]
-pub trait Fetcher: Send + Sync {
-    /// Create a new fetcher from some data.
-    ///
-    /// `telemetry`: whether the fetcher may report to its upstream how
-    /// finding and installing the package went (only QuickInstall does).
-    #[allow(clippy::new_ret_no_self)]
-    fn new(
-        client: Arc<dyn PostRemote>,
-        gh_api_client: GhApiClient,
-        data: Arc<Data>,
-        target_data: Arc<TargetDataErased>,
-        signature_policy: SignaturePolicy,
-        telemetry: bool,
-    ) -> Arc<dyn Fetcher>
-    where
-        Self: Sized;
-
-    /// Find the package, if it is available for download.
+/// Finds the packages of crates in one way, its [`Strategy`]. One is shared by
+/// all crates resolved together.
+pub trait Fetcher: fmt::Debug + Send + Sync {
+    /// Find the package of the crate `data` for the target `target_data`, if
+    /// it is available for download.
     ///
     /// This may look for multiple remote targets, and returns the best one,
     /// which [`Found::fetch_bins`] downloads without additional work.
     ///
     /// Must return `None` if no package is available, and reserve errors to
     /// fatal conditions only.
-    async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>>;
+    fn find(
+        self: Arc<Self>,
+        data: Arc<Data>,
+        target_data: Arc<TargetDataErased>,
+    ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>>;
 
     /// A short human-readable name, must contains only characters
     /// and numbers and it also must be unique.
@@ -239,11 +229,6 @@ pub struct Data {
     name: CompactString,
     version: CompactString,
     repo: Option<String>,
-    /// Shared with the other crates being resolved.
-    context: Arc<FetchContext>,
-    /// The crate's own view of what `context` keeps about its repository,
-    /// with its own subcrate, see [`Data::get_repo_info`].
-    repo_info: Arc<OnceCell<Option<RepoInfo>>>,
     /// The target the hint was found for, and the hint.
     pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
     /// See [`Data::with_bins`].
@@ -268,20 +253,11 @@ impl BinInfo {
 }
 
 impl Data {
-    /// `context` is shared by all crates resolved together, so that what
-    /// is learnt about a repository is asked only once.
-    pub fn new(
-        context: Arc<FetchContext>,
-        name: CompactString,
-        version: CompactString,
-        repo: Option<String>,
-    ) -> Self {
+    pub fn new(name: CompactString, version: CompactString, repo: Option<String>) -> Self {
         Self {
             name,
             version,
             repo,
-            context,
-            repo_info: Arc::default(),
             pkg_url_hint: None,
             bins: Vec::new(),
             pubtime: None,
@@ -321,33 +297,6 @@ impl Data {
             .as_ref()
             .filter(|(hint_target, _)| hint_target == target)
             .map(|(_, hint)| hint)
-    }
-
-    /// What is known about the crate's repository.
-    ///
-    /// It is kept in `context` by the repository without the path of the
-    /// subcrate, so that crates in subdirectories of the same repository,
-    /// e.g. nushell's plugins, ask about it once.
-    fn get_repo_info(
-        &self,
-        client: &GhApiClient,
-    ) -> impl Future<Output = Result<Option<&RepoInfo>>> {
-        self.repo_info
-            .get_or_try_init(|| async {
-                let Some(repo) = self.repo.as_deref() else {
-                    return Ok(None);
-                };
-                let (repo, subcrate) = RepoInfo::split_subcrate(repo);
-                let info = self.context.repo_info(&repo);
-                Ok(RepoInfo::get(&info, Some(&repo), client)
-                    .await?
-                    .map(|info| RepoInfo {
-                        subcrate: subcrate.or_else(|| info.subcrate.clone()),
-                        ..info.clone()
-                    }))
-            })
-            .map_ok(Option::as_ref)
-            .instrument(info_span!("get_repo_info", name = %self.name))
     }
 }
 
@@ -405,6 +354,37 @@ async fn redirected_final_url(client: &GhApiClient, url: Url) -> Result<Url> {
 }
 
 impl RepoInfo {
+    /// What is known about the repository of the crate `data`.
+    ///
+    /// It is kept in `context` by the repository without the path of the
+    /// subcrate, so that crates in subdirectories of the same repository,
+    /// e.g. nushell's plugins, ask about it once.
+    fn of_crate(
+        data: &Data,
+        context: &FetchContext,
+        client: &GhApiClient,
+    ) -> impl Future<Output = Result<Option<RepoInfo>>> {
+        async {
+            let Some(repo) = data.repo.as_deref() else {
+                return Ok(None);
+            };
+            let (repo, subcrate) = Self::split_subcrate(repo);
+            let info = context.repo_info(&repo);
+            Ok(Self::get(&info, Some(&repo), client)
+                .await?
+                .map(|info| RepoInfo {
+                    subcrate: subcrate.or_else(|| info.subcrate.clone()),
+                    ..info.clone()
+                }))
+        }
+        .instrument(info_span!("get_repo_info", name = %data.name))
+    }
+
+    /// `{ repo }`.
+    fn repo(&self) -> &str {
+        self.repo.as_str().trim_end_matches('/')
+    }
+
     /// What is known about the repository `repo`, kept in `cell`, `None` if
     /// there is none.
     async fn get<'a>(
@@ -705,17 +685,15 @@ mod test {
         let url_without_git = "https://github.com/cargo-bins/cargo-binstall";
         let url_with_git = format!("{}.git", url_without_git);
 
-        let data = Data::new(
-            Default::default(),
-            "cargo-binstall".into(),
-            "v1.2.3".into(),
-            Some(url_with_git),
-        );
+        let data = Data::new("cargo-binstall".into(), "v1.2.3".into(), Some(url_with_git));
 
         let client = Arc::new(FakeRemote::default().content(url_without_git, ""));
         let gh_client = GhApiClient::new(client.clone(), None);
 
-        let repo_info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        let repo_info = RepoInfo::of_crate(&data, &Default::default(), &gh_client)
+            .await
+            .unwrap()
+            .unwrap();
 
         assert_eq!(url_without_git, repo_info.repo.as_str());
         assert_eq!(client.requests(), [url_without_git]);
@@ -783,10 +761,9 @@ mod test {
     #[tokio::test]
     async fn test_repo_info_shared_by_subcrates() {
         let repo = "https://github.com/cargo-bins/cargo-binstall";
-        let context = Arc::new(FetchContext::default());
+        let context = FetchContext::default();
         let data = |subcrate: &str| {
             Data::new(
-                Arc::clone(&context),
                 subcrate.into(),
                 "1.0.0".into(),
                 Some(format!("{repo}/tree/main/crates/{subcrate}")),
@@ -795,12 +772,7 @@ mod test {
         let (bin, detect_targets, root) = (
             data("bin"),
             data("detect-targets"),
-            Data::new(
-                Arc::clone(&context),
-                "cargo-binstall".into(),
-                "1.0.0".into(),
-                Some(repo.into()),
-            ),
+            Data::new("cargo-binstall".into(), "1.0.0".into(), Some(repo.into())),
         );
 
         let gh_client = GhApiClient::new(Arc::new(FakeRemote::default().content(repo, "")), None);
@@ -809,7 +781,10 @@ mod test {
             (&detect_targets, Some("detect-targets")),
             (&root, None),
         ] {
-            let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+            let info = RepoInfo::of_crate(data, &context, &gh_client)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(info.repo.as_str(), repo);
             assert_eq!(info.subcrate.as_deref(), subcrate);
             assert!(!info.is_private);
@@ -824,12 +799,14 @@ mod test {
     async fn test_private_repo_hidden_without_token() {
         let gh_client = GhApiClient::new(Arc::<FakeRemote>::default(), None);
         let data = Data::new(
-            Default::default(),
             "cargo-binstall".into(),
             "0.12.0".into(),
             Some("https://github.com/cargo-bins/private-repo-for-testing.git".into()),
         );
-        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        let info = RepoInfo::of_crate(&data, &Default::default(), &gh_client)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(info.is_hidden);
         assert!(!info.is_private);
         assert_eq!(
@@ -853,12 +830,14 @@ mod test {
             Some("token".to_owned().into_boxed_str().into()),
         );
         let data = Data::new(
-            Default::default(),
             "test".into(),
             "1.0.0".into(),
             Some("https://github.com/cargo-bins/private-repo-for-testing".into()),
         );
-        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        let info = RepoInfo::of_crate(&data, &Default::default(), &gh_client)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(info.is_private);
         assert!(!info.is_hidden);
     }
@@ -870,12 +849,14 @@ mod test {
         let gh_client =
             GhApiClient::new(client_with_404_mirror(&["https://github.com/"]).await, None);
         let data = Data::new(
-            Default::default(),
             "cargo-binstall".into(),
             "1.0.0".into(),
             Some("https://github.com/cargo-bins/cargo-binstall".into()),
         );
-        let info = data.get_repo_info(&gh_client).await.unwrap().unwrap();
+        let info = RepoInfo::of_crate(&data, &Default::default(), &gh_client)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!info.is_hidden);
         assert!(!info.is_private);
         assert_eq!(

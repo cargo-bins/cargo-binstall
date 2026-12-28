@@ -3,37 +3,21 @@
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use binstalk_types::{
-    downloader::PostRemote,
+    downloader::Remote,
     fs::{Fs, WriteDir},
 };
 use compact_str::CompactString;
 use semver::Version;
 
 use crate::{
-    DesiredTargets,
-    fetchers::{Data, FetchContext, Fetcher, SignaturePolicy, TargetDataErased},
-    helpers::{
-        gh_api_client::GhApiClient, jobserver_client::LazyJobserverClient,
-        lazy_gh_api_client::LazyGhApiClient,
-    },
-    manifests::cargo_toml_binstall::PkgOverride,
-    registry::ResolvedRegistry,
+    DesiredTargets, fetchers::Fetcher, helpers::jobserver_client::LazyJobserverClient,
+    manifests::cargo_toml_binstall::PkgOverride, registry::ResolvedRegistry,
 };
 
 pub mod resolve;
 
 #[cfg(feature = "git")]
 pub use binstalk_types::downloader::GitReference;
-
-/// [`Fetcher::new`]
-pub type Resolver = fn(
-    Arc<dyn PostRemote>,
-    GhApiClient,
-    Arc<Data>,
-    Arc<TargetDataErased>,
-    SignaturePolicy,
-    bool,
-) -> Arc<dyn Fetcher>;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -63,7 +47,8 @@ pub struct Options {
     pub binstall_version: Version,
 
     pub desired_targets: DesiredTargets,
-    pub resolvers: Vec<Resolver>,
+    /// Tried in order, each for all targets.
+    pub fetchers: Vec<Arc<dyn Fetcher>>,
     pub cargo_install_fallback: bool,
 
     pub bins: Option<Vec<CompactString>>,
@@ -93,19 +78,11 @@ pub struct Options {
     /// `PATHEXT`, only used on Windows, where it has a default.
     pub pathext_env: Option<String>,
 
-    pub client: Arc<dyn PostRemote>,
-    pub gh_api_client: LazyGhApiClient,
+    pub client: Arc<dyn Remote>,
     pub jobserver_client: LazyJobserverClient,
     pub registry: ResolvedRegistry,
 
-    pub signature_policy: SignaturePolicy,
-    pub disable_telemetry: bool,
-
     pub maximum_resolution_timeout: Duration,
-
-    /// Shared by the fetchers of all crates, so that crates in the same
-    /// repository look it up once.
-    pub fetch_context: Arc<FetchContext>,
 }
 
 /// The right to install crates to [`Options::install_path`], which
