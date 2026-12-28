@@ -71,9 +71,12 @@ pub trait ExtractFs: Send {
 /// Files are created and written in [`block_in_place`], which panics when
 /// called from async code on a current-thread tokio runtime.
 ///
-/// Each file takes a file descriptor until [`ExtractedFiles`] is dropped, so
-/// at most [`ExtractDir::MAX_FILES`] are written, and an archive of more fails
-/// to extract with [`TooManyFiles`](super::TooManyFiles).
+/// Each file is open for writing until [`ExtractedFiles`] and what was taken
+/// from it, such as a [`PackageFile`](binstalk_types::PackageFile), are dropped.
+/// A program can't be run until then, also as another hard link (`ETXTBSY`).
+/// That takes a file descriptor each, so at most [`ExtractDir::MAX_FILES`] are
+/// written, and an archive of more fails to extract with
+/// [`TooManyFiles`](super::TooManyFiles).
 /// That is more than the default soft limit on open files (1024 on Linux, 256
 /// on macOS), which a caller should raise, as cargo-binstall does with
 /// `RLIMIT_NOFILE`, or it may fail with "Too many open files" first.
@@ -248,7 +251,7 @@ impl ExtractFs for ExtractDir {
             if filled < BUF_LEN && n > 0 {
                 continue;
             }
-            let done = block_in_place(|| {
+            let write_result = block_in_place(|| {
                 if file.is_none() {
                     let created = temp_dir.create_temp_file()?;
                     // To tell which is which with `--no-cleanup`.
@@ -261,20 +264,17 @@ impl ExtractFs for ExtractDir {
                     *files_written += 1;
                 }
                 let written = file.as_ref().expect("made above");
-                budget.writer(&written.file).write_all(&buf[..filled])?;
-                if n > 0 {
-                    return Ok(None);
-                }
-                file.take().expect("made above").reopen_to_read().map(Some)
+                budget.writer(&written.file).write_all(&buf[..filled])
             });
             // If the runtime was shut down in the meantime, the timeouts of the
             // download would panic when polled. This ends the task before that,
             // also if writing failed: the rest of the download may still be read.
             yield_now().await;
-            filled = 0;
-            if let Some(file) = done? {
-                break file;
+            write_result?;
+            if n == 0 {
+                break file.expect("made above");
             }
+            filled = 0;
         };
 
         self.add(name, ExtractedFilesEntry::File(Arc::new(file)))

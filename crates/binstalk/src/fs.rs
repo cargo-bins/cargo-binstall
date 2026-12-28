@@ -363,10 +363,6 @@ impl TempPath for NativeTempPath {
         &self.path
     }
 
-    fn open(&self) -> io::Result<File> {
-        self.dir.fs.open(&self.path)
-    }
-
     fn keep(&mut self) {
         self.path.disable_cleanup(true);
     }

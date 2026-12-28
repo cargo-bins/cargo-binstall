@@ -811,6 +811,7 @@ name = "cargo-binstall"
 version = "1.31.0"
 dependencies = [
  "binstalk",
+ "binstalk-downloader",
  "binstalk-manifests",
  "binstalk-types",
  "clap",

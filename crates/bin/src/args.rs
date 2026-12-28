@@ -11,11 +11,11 @@ use std::{
 };
 
 use binstalk::{
-    helpers::remote,
     manifests::cargo_toml_binstall::PkgFmt,
     ops::resolve::{CrateName, VersionReqExt},
     registry::Registry,
 };
+use binstalk_downloader::remote;
 use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgOverride, Strategy};
 use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
@@ -141,7 +141,7 @@ pub struct Args {
         conflicts_with("manifest_path"),
         value_name = "URL"
     )]
-    pub(crate) git: Option<binstalk::helpers::remote::Url>,
+    pub(crate) git: Option<remote::Url>,
 
     #[cfg(feature = "git")]
     /// Branch to use when installing from git.

@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::Path};
 
 use binstalk::errors::{FrameExt, OptionExt, Result, ResultExt};
 use binstalk::fs::NativeFs;
-use binstalk::helpers::remote::{Mirror, MirrorError};
+use binstalk_downloader::remote::{Mirror, MirrorError};
 use binstalk_manifests::binstall_settings;
 use tracing::{info, warn};
 

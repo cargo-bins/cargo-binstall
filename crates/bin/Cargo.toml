@@ -39,6 +39,7 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36
 
 [dependencies]
 binstalk = { path = "../binstalk", version = "0.34.0", default-features = false }
+binstalk-downloader = { path = "../binstalk-downloader", version = "0.17.0", default-features = false }
 binstalk-manifests = { path = "../binstalk-manifests", version = "0.20.0" }
 binstalk-types = { path = "../binstalk-types", version = "0.14.0" }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }
@@ -93,8 +94,8 @@ default = [
     "ssh-signing",
 ]
 
-git = ["binstalk/git"]
-git-max-perf = ["binstalk/git-max-perf"]
+git = ["binstalk/git", "binstalk-downloader/git"]
+git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
 
 # Verify GitHub artifact attestations of packages (`algorithm =
 # "github-attestations"`, or `--only-signed` without a signing section).
@@ -111,23 +112,23 @@ ssh-signing = ["binstalk/ssh-signing"]
 
 mimalloc = ["dep:mimalloc"]
 
-static = ["binstalk/static"]
-pkg-config = ["binstalk/pkg-config"]
+static = ["binstalk-downloader/static"]
+pkg-config = ["binstalk-downloader/pkg-config"]
 
-zlib-ng = ["binstalk/zlib-ng"]
-zlib-rs = ["binstalk/zlib-rs"]
+zlib-ng = ["binstalk-downloader/zlib-ng"]
+zlib-rs = ["binstalk-downloader/zlib-rs"]
 
-rustls = ["binstalk/rustls"]
-native-tls = ["binstalk/native-tls"]
+rustls = ["binstalk-downloader/rustls"]
+native-tls = ["binstalk-downloader/native-tls"]
 
-trust-dns = ["binstalk/trust-dns"]
+trust-dns = ["binstalk-downloader/trust-dns"]
 
 # Experimental HTTP/3 client, this would require `--cfg reqwest_unstable`
 # to be passed to `rustc`.
-http3 = ["binstalk/http3"]
+http3 = ["binstalk-downloader/http3"]
 
-zstd-thin = ["binstalk/zstd-thin"]
-cross-lang-fat-lto = ["binstalk/cross-lang-fat-lto"]
+zstd-thin = ["binstalk-downloader/zstd-thin"]
+cross-lang-fat-lto = ["binstalk-downloader/cross-lang-fat-lto"]
 
 fancy-no-backtrace = ["miette/fancy-no-backtrace"]
 fancy-with-backtrace = ["fancy-no-backtrace", "miette/fancy"]

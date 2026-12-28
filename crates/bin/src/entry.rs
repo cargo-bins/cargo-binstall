@@ -17,9 +17,7 @@ use binstalk::{
     fs::{NativeFs, NativeWriteDir},
     get_desired_targets,
     helpers::{
-        jobserver_client::LazyJobserverClient,
-        lazy_gh_api_client::LazyGhApiClient,
-        remote::{Certificate, Client, TLSVersion, UnpackLimit},
+        jobserver_client::LazyJobserverClient, lazy_gh_api_client::LazyGhApiClient,
         tasks::AutoAbortJoinHandle,
     },
     ops::{
@@ -27,6 +25,7 @@ use binstalk::{
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
+use binstalk_downloader::remote::{Certificate, Client, TLSVersion, UnpackLimit};
 use binstalk_manifests::{
     cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
@@ -467,7 +466,8 @@ pub fn install_crates(
         }
 
         // Not kept while crates are built from source, also if none of the
-        // packages is installed.
+        // packages is installed. Building may run installed programs, which fails
+        // while their files are still open for writing (`ETXTBSY`).
         block_in_place(|| binstall_opts.fetch_context.clear_packages());
 
         if let Err(err) = do_install_fetches(
