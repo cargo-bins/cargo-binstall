@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 
-use binstalk_bins::BinFile;
 use binstalk_types::{
+    bins::{Bin, Bins},
     fs::{Fs, WriteDir},
     redact_url,
 };
@@ -29,7 +29,6 @@ use url::Url;
 #[cfg(feature = "git")]
 use crate::ops::{CargoTomlFetchOverride, GitReference};
 use crate::{
-    bins,
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     fetchers::Found,
     fs::RollbackDir,
@@ -45,7 +44,7 @@ pub struct ResolutionFetch {
     pub pubtime: Option<CompactString>,
     pub name: CompactString,
     pub version_req: CompactString,
-    pub bin_files: Vec<bins::BinFile>,
+    pub bins: Box<dyn Bins>,
     pub source: CrateSource,
 }
 
@@ -95,8 +94,7 @@ impl ResolutionFetch {
         let overwrite = opts.force || !opts.no_track;
 
         info!("Installing binaries...");
-        install_bin_files(fs, install_dir, &self.bin_files, overwrite)
-            .or_raise_err(Exit::BinFile)?;
+        install_bins(fs, install_dir, &*self.bins, overwrite).or_raise_err(Exit::BinFile)?;
 
         Ok(CrateInfo {
             name: self.name,
@@ -104,28 +102,26 @@ impl ResolutionFetch {
             current_version: self.new_version,
             source: self.source,
             target: self.found.target().to_compact_string(),
-            bins: Self::resolve_bins(&self.bin_files),
+            bins: Self::resolve_bins(&self.bins.list()),
             pkg_url_hint: self.found.pkg_url_hint(),
         })
     }
 
     /// The names to record of the installed bins, so that uninstall removes them, and
     /// their aliases too.
-    fn resolve_bins(bin_files: &[BinFile]) -> Vec<CompactString> {
-        bin_files
-            .iter()
-            .flat_map(BinFile::iter)
+    fn resolve_bins(bins: &[Bin<'_>]) -> Vec<CompactString> {
+        bins.iter()
             .flat_map(|bin| {
                 let aliases = (bin.aliases.iter())
                     .map(|alias| alias.file_name().unwrap().to_string_lossy().into());
-                iter::once(bin.base_name.clone()).chain(aliases)
+                iter::once(bin.name.into()).chain(aliases)
             })
             .collect()
     }
 
     pub fn print(&self, opts: &Options) {
         let found = &self.found;
-        let bin_files = || self.bin_files.iter().flat_map(BinFile::iter);
+        let bins = self.bins.list();
         let name = &self.name;
         let new_version = &self.new_version;
         let target = found.target();
@@ -151,14 +147,17 @@ impl ResolutionFetch {
         );
 
         info!("This will install the following binaries:");
-        for file in bin_files() {
-            info!("  - {}", file.preview_bin());
+        for bin in &bins {
+            info!("  - {}", preview_bin(bin));
         }
 
         if !opts.no_symlinks {
             info!("And create (or update) the following symlinks:");
-            for file in bin_files() {
-                info!("  - {}", file.preview_link());
+            for bin in &bins {
+                if let Some(link) = bin.link {
+                    let (link, target) = (link.display(), bin.link_target.display());
+                    info!("  - {} ({link} -> {target})", bin.name);
+                }
             }
         }
 
@@ -166,24 +165,32 @@ impl ResolutionFetch {
             return;
         };
         let pathext = opts.pathext_env.as_deref().unwrap_or(DEFAULT_PATHEXT);
-        for file in bin_files() {
-            let Some(other) = shadowing_file(
-                &*opts.fs,
-                path,
-                pathext,
-                &opts.install_path,
-                &file.base_name,
-            ) else {
+        for bin in &bins {
+            let Some(other) =
+                shadowing_file(&*opts.fs, path, pathext, &opts.install_path, bin.name)
+            else {
                 continue;
             };
             warn!(
                 "{} is also at {}, which PATH finds before the one installed to {}",
-                file.base_name,
+                bin.name,
                 other.display(),
                 opts.install_path.display(),
             );
         }
     }
+}
+
+/// What `bin` is installed as.
+fn preview_bin(bin: &Bin<'_>) -> String {
+    let mut preview = format!("{} => {}", bin.name, bin.dest.display());
+    if !bin.aliases.is_empty() {
+        let names = (bin.aliases.iter())
+            // Aliases are always created with a file name.
+            .map(|alias| alias.file_name().unwrap().display());
+        preview += &format!(" (aliases: {})", names.format(", "));
+    }
+    preview
 }
 
 /// `PATHEXT` where it isn't set.
@@ -268,28 +275,12 @@ fn is_executable(fs: &dyn Fs, path: &Path) -> bool {
     metadata.is_file() && executable
 }
 
-/// Install all of `bin_files` and the links to them. If one fails, the new files are
-/// removed, as no record would have them. One that replaced a file is kept: that is likely
-/// of an older version, whose record has it.
-fn install_bin_files(
-    fs: &dyn Fs,
-    dir: &dyn WriteDir,
-    bin_files: &[BinFile],
-    overwrite: bool,
-) -> Result<()> {
+/// Install `bins` and the links to them. If one fails, the new files are removed, as no
+/// record would have them. One that replaced a file is kept: that is likely of an older
+/// version, whose record has it.
+fn install_bins(fs: &dyn Fs, dir: &dyn WriteDir, bins: &dyn Bins, overwrite: bool) -> Result<()> {
     let dir = RollbackDir::new(fs, dir);
-
-    // Bins that are links to another in the package are installed with it.
-    for file in bin_files {
-        file.install_bin(&dir, overwrite)?;
-    }
-
-    // Generate symlinks: `link` is only set without `--no-symlinks`, but
-    // the aliases are always created.
-    for file in bin_files {
-        file.install_link(&dir, overwrite)?;
-    }
-
+    bins.install(&dir, overwrite)?;
     dir.keep();
     Ok(())
 }
@@ -693,6 +684,28 @@ mod tests {
 }
 
 #[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_are_named_after_the_bin() {
+        let mut bin = Bin {
+            name: "a",
+            source: Path::new("tmp/a"),
+            dest: Path::new("bin/a"),
+            link: None,
+            aliases: &[],
+            link_target: Path::new("a"),
+        };
+        assert_eq!(preview_bin(&bin), "a => bin/a");
+
+        let aliases = ["bin/b".into(), "bin/c".into()];
+        bin.aliases = &aliases;
+        assert_eq!(preview_bin(&bin), "a => bin/a (aliases: b, c)");
+    }
+}
+
+#[cfg(test)]
 mod shadowing_tests {
     use std::fs;
 
@@ -831,7 +844,10 @@ mod rollback_tests {
     };
     use leon::Template;
 
-    use crate::fs::{NativeFs, NativeWriteDir};
+    use crate::{
+        bins::{self, BinFile, BinFiles},
+        fs::{NativeFs, NativeWriteDir},
+    };
 
     use super::*;
 
@@ -922,7 +938,7 @@ mod rollback_tests {
     }
 
     /// A multicall binary with 2 links, and `other` with an alias, for `tmp/bin`.
-    fn bin_files(native: &NativeFs, tmp: &Path) -> Vec<BinFile> {
+    fn bin_files(native: &NativeFs, tmp: &Path) -> BinFiles {
         let package = || Package(Arc::new(native.write_dir(tmp).create_temp_file().unwrap()));
         let bin_file = |package: &Package, name, aliases: &[CompactString]| {
             let data = bins::Data {
@@ -944,7 +960,7 @@ mod rollback_tests {
                 .into(),
         );
         bin_files.push(bin_file(&package(), "other", &["alias".into()]));
-        bin_files
+        BinFiles(bin_files)
     }
 
     fn file_names(dir: &Path) -> BTreeSet<String> {
@@ -978,7 +994,7 @@ mod rollback_tests {
                     dir: native.write_dir(&install_path),
                     installs: installs.into(),
                 };
-                let res = install_bin_files(&native, &dir, &bin_files, true);
+                let res = install_bins(&native, &dir, &bin_files, true);
                 let files = file_names(&install_path);
                 let replaced = fs::read_link(install_path.join(existing[0])).is_ok();
                 fs::remove_dir_all(&install_path).unwrap();
@@ -1020,8 +1036,7 @@ mod rollback_tests {
             fs::create_dir(&install_path).unwrap();
             fs::write(install_path.join(existing), b"").unwrap();
 
-            install_bin_files(&native, &native.write_dir(&install_path), &bin_files, false)
-                .unwrap_err();
+            install_bins(&native, &native.write_dir(&install_path), &bin_files, false).unwrap_err();
             let files = file_names(&install_path);
             fs::remove_dir_all(&install_path).unwrap();
 

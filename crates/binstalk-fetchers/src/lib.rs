@@ -5,11 +5,11 @@
 
 use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
 
-use binstalk_bins::BinFile;
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
 };
 use binstalk_types::{
+    bins::Bins,
     cargo_toml_binstall::{SigningAlgorithm, Strategy},
     crate_info::PkgUrlHint,
     downloader::ErrorKind,
@@ -148,16 +148,15 @@ pub trait Found: Send + Sync {
     /// contains `{ bin }`, there is one package per binary.
     ///
     /// The bins of the same file in the package, such as a multicall binary
-    /// under several names, are added to one of them, see
-    /// [`binstalk_bins::link_bins`].
+    /// under several names, are installed as links to one of them.
     ///
-    /// Can return an empty `Vec` if all of them are optional and none is in
-    /// the package.
+    /// There can be no bins, if all of them are optional and none is in the
+    /// package.
     fn fetch_bins<'a>(
         &'a mut self,
         install_path: &'a Path,
         no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Vec<BinFile>>>;
+    ) -> BoxFuture<'a, Result<Box<dyn Bins>>>;
 
     /// Return finalized target meta.
     fn target_meta(&self) -> PkgMeta;

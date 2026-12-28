@@ -1,8 +1,8 @@
 use std::{borrow::Cow, path::Path, sync::Arc};
 
-use binstalk_bins::BinFile;
-use binstalk_types::cargo_toml_binstall::{
-    GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy,
+use binstalk_types::{
+    bins::Bins,
+    cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy},
 };
 use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
@@ -369,7 +369,7 @@ impl Found for QuickInstallFound {
         &'a mut self,
         install_path: &'a Path,
         no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Vec<BinFile>>> {
+    ) -> BoxFuture<'a, Result<Box<dyn Bins>>> {
         let download = self.download.take();
         let this = &*self;
         this.fetch_and_extract(download)

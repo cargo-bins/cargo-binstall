@@ -3,8 +3,9 @@
 
 use std::{borrow::Cow, collections::BTreeSet, path::Path, sync::Arc};
 
-use binstalk_bins::{BinFile, PackageFiles};
+use binstalk_bins::{BinFile, BinFiles, PackageFiles};
 use binstalk_types::{
+    bins::Bins,
     cargo_toml_binstall::PkgMeta,
     errors::{FrameExt, Result, bail},
     message,
@@ -45,7 +46,7 @@ pub(crate) fn bin_files(
     packages: Vec<Fetched>,
     install_path: &Path,
     no_symlinks: bool,
-) -> Result<Vec<BinFile>> {
+) -> Result<Box<dyn Bins>> {
     debug!("packages = {packages:#?}");
 
     let mut bin_files = Vec::new();
@@ -59,7 +60,8 @@ pub(crate) fn bin_files(
             no_symlinks,
         )?);
     }
-    Ok(bin_files)
+    binstalk_bins::check_aliases_unique(&bin_files)?;
+    Ok(Box::new(BinFiles(bin_files)))
 }
 
 /// The bin files of `package`, of the binaries of [`Data::with_bins`] in it:
