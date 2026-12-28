@@ -662,6 +662,8 @@ fn do_install_fetches(
     block_in_place(|| {
         // Hold the manifest locks while replacing binaries and recording them.
         let manifests = open_manifests(manifests_dir)?;
+        // Ctrl-C only stops before the next crate, and waits for the manifests.
+        let _uncancellable = binstall_opts.fs.uncancellable().or_raise_io()?;
 
         let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
         for fetch in resolution_fetches {

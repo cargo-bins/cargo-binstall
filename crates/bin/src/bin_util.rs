@@ -1,4 +1,5 @@
 use std::{
+    pin::pin,
     process::{ExitCode, Termination},
     time::Duration,
 };
@@ -8,10 +9,13 @@ use binstalk::{
     fs::NativeFs,
     helpers::{remote::is_hickory_dns_error, tasks::AutoAbortJoinHandle},
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, time::timeout};
 use tracing::{error, info, warn};
 
 use crate::{report::report, signal::cancel_on_user_sig_term};
+
+/// How long Ctrl-C waits before it says why, or leaves temporary files.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 pub enum MainExit {
     Success(Option<Duration>),
@@ -68,14 +72,31 @@ pub fn run_tokio_main(
     f: impl FnOnce(NativeFs) -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
 ) -> Result<()> {
     let rt = Runtime::new().or_raise_io()?;
-    let _guard = rt.enter();
+    let guard = rt.enter();
 
     let fs = NativeFs::default();
     // Dropped before the runtime, which waits for its blocking tasks.
     let _cancel = fs.cancel_on_drop();
 
-    match f(fs)? {
-        Some(handle) => rt.block_on(cancel_on_user_sig_term(handle)).flatten(),
-        None => Ok(()),
+    let Some(handle) = f(fs.clone())? else {
+        return Ok(());
+    };
+    let result = rt.block_on(cancel_on_user_sig_term(handle)).flatten();
+
+    if let Err(err) = &result
+        && err.downcast_ref::<Exit>() == Some(&Exit::UserAbort)
+    {
+        rt.block_on(async {
+            let mut finished = pin!(fs.cancel_and_wait());
+            if timeout(PATIENCE, &mut finished).await.is_err() {
+                warn!("Finishing what is being installed, so that it is complete and recorded");
+                finished.await;
+            }
+        });
+        // A thread blocked by the file system can't be cancelled, and only temporary files
+        // are left if it is abandoned.
+        drop(guard);
+        rt.shutdown_timeout(PATIENCE);
     }
+    result
 }
