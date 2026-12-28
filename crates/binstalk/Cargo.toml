@@ -11,13 +11,8 @@ license = "GPL-3.0-only"
 
 [dependencies]
 atomic-file-install = { version = "2.0.0", path = "../atomic-file-install" }
-binstalk-bins = { version = "0.11.0", path = "../binstalk-bins" }
-binstalk-git-repo-api = { version = "0.7.0", path = "../binstalk-git-repo-api" }
-binstalk-fetchers = { version = "0.13.0", path = "../binstalk-fetchers", default-features = false, features = [
-    "quickinstall",
-] }
 binstalk-registry = { version = "0.16.0", path = "../binstalk-registry" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader", "fetcher"] }
 cargo-toml-workspace = { version = "7.0.13", path = "../cargo-toml-workspace" }
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
@@ -29,7 +24,6 @@ futures-executor = { version = "0.3.30", default-features = false, features = ["
 futures-util = "0.3.30"
 itertools = "0.16.0"
 jobslot = { version = "0.4.0", features = ["tokio"] }
-leon = "3.0.0"
 maybe-owned = "0.3.4"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 once_cell = "1.18.0"
@@ -53,6 +47,8 @@ url = { version = "2.5.8", features = ["serde"] }
 binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
     "__test-server",
 ] }
+binstalk-fetchers = { path = "../binstalk-fetchers", default-features = false }
+binstalk-git-repo-api = { path = "../binstalk-git-repo-api" }
 flate2 = "1.1.8"
 sha2 = "0.11.0"
 tar = "0.4.45"
@@ -62,25 +58,7 @@ tokio = { version = "1.52.3", features = [
 ], default-features = false }
 
 [features]
-default = [
-    "git",
-    "github-attestations",
-    "openpgp-signing",
-    "sigstore-signing",
-    "ssh-signing",
-]
-
-# Verify GitHub artifact attestations of GitHub release assets.
-github-attestations = ["binstalk-fetchers/github-attestations", "sigstore-signing"]
-
-# Verify OpenPGP (GnuPG) signatures of packages.
-openpgp-signing = ["binstalk-fetchers/openpgp-signing"]
-
-# Verify Sigstore bundles of keyless signatures, e.g. made by cosign.
-sigstore-signing = ["binstalk-fetchers/sigstore-signing"]
-
-# Verify SSH signatures (sshsig) of packages.
-ssh-signing = ["binstalk-fetchers/ssh-signing"]
+default = ["git"]
 
 git = ["binstalk-registry/git"]
 

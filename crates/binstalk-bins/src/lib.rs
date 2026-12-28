@@ -11,7 +11,7 @@ use std::{
 
 pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use binstalk_types::{
-    bins::Bins,
+    bins::{Bins, is_valid_bin_name},
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, OptionExt, Result, bail},
     fs::{Fs, NamedTempFile, WriteDir},
@@ -45,10 +45,6 @@ pub enum Error {
     #[error("bin-dir configuration provided generates empty source path")]
     EmptySourceFilePath,
 
-    /// `binary.NAME` is set for a binary the crate does not have.
-    #[error("`binary.{0}` is set, but the crate has no binary named {0}")]
-    UnknownBinary(CompactString),
-
     /// Bin file is not found.
     #[error("bin file {} not found", .0.display())]
     BinFileNotFound(Box<Path>),
@@ -74,26 +70,6 @@ fn is_valid_path(path: &Path) -> bool {
         // so checking prefix/rootdir is enough.
         Some(Component::Prefix(..) | Component::RootDir)
     )
-}
-
-/// Return true if `name` is safe to use as a file name inside the install dir.
-///
-/// Bin names come from the crate's `Cargo.toml`, which is controlled by the
-/// crate publisher, so they must not contain anything that lets
-/// `install_path.join(name)` escape `install_path`: path separators of any
-/// platform, `.`/`..`, drive prefixes (`C:`) or NUL.
-///
-/// The check is the same on every platform so that a name rejected on
-/// Windows is also rejected on unix and vice versa.
-pub fn is_valid_bin_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', ':', '\0'])
-        && matches!(
-            Path::new(name).components().collect::<Vec<_>>().as_slice(),
-            [Component::Normal(_)]
-        )
 }
 
 /// Return `Err` if an alias of any of `bin_files` has the same file name as
@@ -812,43 +788,6 @@ mod tests {
                 .unwrap(),
             r"{ name }\/foo"
         );
-    }
-
-    #[test]
-    fn valid_bin_names() {
-        for name in [
-            "foo",
-            "foo-bar",
-            "foo_bar",
-            "foo.bar",
-            "cargo-binstall",
-            "..foo",
-            "foo..",
-        ] {
-            assert!(is_valid_bin_name(name), "{name:?} should be valid");
-        }
-    }
-
-    #[test]
-    fn invalid_bin_names() {
-        for name in [
-            "",
-            ".",
-            "..",
-            "../foo",
-            "../../.bashrc",
-            "foo/bar",
-            "foo/",
-            "/etc/passwd",
-            "..\\foo",
-            "foo\\bar",
-            "C:foo",
-            "C:\\Windows\\foo",
-            "\\\\server\\share\\foo",
-            "foo\0",
-        ] {
-            assert!(!is_valid_bin_name(name), "{name:?} should be invalid");
-        }
     }
 
     mod aliases {

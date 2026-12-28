@@ -1,8 +1,8 @@
 use std::{ffi::OsStr, fmt, iter, mem::DropGuard, path::Path, sync::Arc, time::Duration};
 
-use binstalk_types::{bins::Bins, redact_url};
+use binstalk_types::{bins::Bins, fetcher::Found, redact_url};
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
-use compact_str::{CompactString, ToCompactString};
+use compact_str::CompactString;
 use either::Either;
 use futures_util::TryFutureExt;
 use itertools::Itertools;
@@ -17,7 +17,6 @@ use url::Url;
 use crate::ops::{CargoTomlFetchOverride, GitReference};
 use crate::{
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
-    fetchers::Found,
     manifests::crate_info::{CrateInfo, CrateSource},
     ops::{InstallRoot, Options},
 };
@@ -25,6 +24,8 @@ use crate::{
 pub struct ResolutionFetch {
     /// The package found, already downloaded and extracted.
     pub found: Box<dyn Found>,
+    /// The target it was found for.
+    pub target: String,
     pub new_version: Version,
     /// Publish time (RFC 3339) from the registry index, if known
     pub pubtime: Option<CompactString>,
@@ -89,7 +90,7 @@ impl ResolutionFetch {
             version_req: self.version_req,
             current_version: self.new_version,
             source: self.source,
-            target: self.found.target().to_compact_string(),
+            target: self.target.into(),
             bins: self.bins.names(),
             pkg_url_hint: self.found.pkg_url_hint(),
         })
@@ -99,7 +100,7 @@ impl ResolutionFetch {
         let found = &self.found;
         let name = &self.name;
         let new_version = &self.new_version;
-        let target = found.target();
+        let target = &self.target;
         let released = self
             .pubtime
             .as_deref()

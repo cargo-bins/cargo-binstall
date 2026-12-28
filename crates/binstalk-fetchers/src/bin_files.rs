@@ -1,4 +1,4 @@
-//! The binaries to install from the packages a [`Found`](crate::Found)
+//! The binaries to install from the packages a [`Found`](binstalk_types::fetcher::Found)
 //! fetched.
 
 use std::{borrow::Cow, collections::BTreeSet, path::Path, sync::Arc};
@@ -8,6 +8,7 @@ use binstalk_types::{
     bins::Bins,
     cargo_toml_binstall::PkgMeta,
     errors::{FrameExt, Result, bail},
+    fetcher::{Data, TargetData},
     message,
 };
 use compact_str::CompactString;
@@ -15,9 +16,9 @@ use itertools::Itertools;
 use leon::Template;
 use tracing::{debug, error, warn};
 
-use crate::{Data, TargetArchOverride, TargetDataErased};
+use crate::TargetArchOverride;
 
-/// A package that a [`Found`](crate::Found) fetched.
+/// A package that a [`Found`](binstalk_types::fetcher::Found) fetched.
 #[derive(Debug)]
 pub struct Fetched {
     /// The binary it is the package of, when each binary is in its own
@@ -25,23 +26,23 @@ pub struct Fetched {
     /// all of them.
     ///
     /// Optional binaries whose package was not found have none, see
-    /// [`Data::with_bins`](crate::Data::with_bins).
+    /// [`Data::bins`].
     pub bin: Option<CompactString>,
-    /// The metadata to find the binaries in it with, see
-    /// [`Found::target_meta`](crate::Found::target_meta).
+    /// The metadata to find the binaries in it with: that of the target, with
+    /// the format of the package.
     pub meta: PkgMeta,
     /// Shared with other crates in the same package.
     pub files: Arc<dyn PackageFiles>,
 }
 
 /// The bin files of `packages`, fetched for `data` and `target_data`, see
-/// [`Found::fetch_bins`](crate::Found::fetch_bins).
+/// [`Found::fetch_bins`](binstalk_types::fetcher::Found::fetch_bins).
 ///
 /// `target_arch` is the name `{ target-arch }` was rendered as in their URL,
 /// see [`TargetArchOverride`].
 pub(crate) fn bin_files(
     data: &Data,
-    target_data: &TargetDataErased,
+    target_data: &TargetData,
     target_arch: Option<&str>,
     packages: Vec<Fetched>,
     install_path: &Path,
@@ -67,11 +68,11 @@ pub(crate) fn bin_files(
     Ok(Box::new(BinFiles(bin_files)))
 }
 
-/// The bin files of `package`, of the binaries of [`Data::with_bins`] in it:
+/// The bin files of `package`, of the binaries of [`Data::bins`] in it:
 /// all of them, or its own one.
 fn package_bin_files(
     data: &Data,
-    target_data: &TargetDataErased,
+    target_data: &TargetData,
     target_arch: Option<&str>,
     package: Fetched,
     install_path: &Path,
@@ -82,7 +83,7 @@ fn package_bin_files(
     // `bin-dir` must use the same `{ target-arch }` as the URL the
     // package was found at.
     let target_related_info = TargetArchOverride {
-        values: &target_data.target_related_info,
+        triple: &target_data.triple,
         target_arch,
     };
     let bin_data = binstalk_bins::Data {
@@ -171,7 +172,7 @@ mod tests {
     use crate::fetch_context::temp_dir;
     use binstalk_bins as bins;
     use binstalk_downloader::download::{EntryName, ExtractDir, ExtractFs, UnpackLimit};
-    use binstalk_types::cargo_toml_binstall::PkgMeta;
+    use binstalk_types::{cargo_toml_binstall::PkgMeta, fetcher::BinInfo};
 
     struct NoValues;
     impl leon::Values for NoValues {
@@ -284,15 +285,18 @@ mod tests {
 
     #[test]
     fn a_package_with_none_of_the_optional_bins_is_an_error() {
-        let bin = |name: &str| crate::BinInfo {
-            name: name.into(),
-            required_features: vec!["feature".into()],
+        let data = Data {
+            bins: vec![BinInfo {
+                name: "a".into(),
+                required_features: vec!["feature".into()],
+            }],
+            ..Data::new("multicall".into(), "1.0.0".into(), None)
         };
-        let data = Data::new("multicall".into(), "1.0.0".into(), None).with_bins(vec![bin("a")]);
-        let target_data = crate::TargetData {
-            target: "x86_64-unknown-linux-gnu".into(),
+        let target = "x86_64-unknown-linux-gnu";
+        let target_data = TargetData {
+            target: target.into(),
+            triple: target.parse().unwrap(),
             meta: PkgMeta::default(),
-            target_related_info: NoValues,
         };
         let package = Fetched {
             bin: None,

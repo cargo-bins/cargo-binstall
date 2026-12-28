@@ -13,26 +13,27 @@ use binstalk::{
         Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_errors,
         message,
     },
-    fetchers::{FetchContext, Fetcher, GhCrateMeta, QuickInstall, SignaturePolicy},
     fs::{NativeFs, NativeWriteDir},
     get_desired_targets,
-    helpers::{
-        gh_api_client::LazyGhApiClient, jobserver_client::LazyJobserverClient,
-        tasks::AutoAbortJoinHandle,
-    },
+    helpers::{jobserver_client::LazyJobserverClient, tasks::AutoAbortJoinHandle},
     ops::{
         self, CargoTomlFetchOverride, InstallRoot, Options,
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
 use binstalk_downloader::remote::{Certificate, Client, TLSVersion, UnpackLimit};
+use binstalk_fetchers::{FetchContext, GhCrateMeta, QuickInstall, SignaturePolicy};
+use binstalk_git_repo_api::gh_api_client::LazyGhApiClient;
 use binstalk_manifests::{
     cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_types::fs::{Fs, WriteDir};
+use binstalk_types::{
+    fetcher::Fetcher,
+    fs::{Fs, WriteDir},
+};
 use compact_str::{CompactString, format_compact};
 use itertools::{Itertools, repeat_n};
 use log::LevelFilter;

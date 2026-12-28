@@ -69,7 +69,7 @@ pub(crate) fn load(
         && !args.no_confirm
         && !settings.telemetry.consent_asked
     {
-        info!(url=?binstalk::QUICKINSTALL_STATS_URL, "the current QuickInstall statistics endpoint");
+        info!(url=?binstalk_fetchers::QUICKINSTALL_STATS_URL, "the current QuickInstall statistics endpoint");
         eprintln!(
             "\n{}\n{}\n{}\n{}",
             "Binstall would like to collect install statistics for the QuickInstall project",

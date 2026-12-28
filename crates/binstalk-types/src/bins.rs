@@ -1,6 +1,9 @@
 //! The bins found in the packages of a crate.
 
-use std::{ffi::OsStr, path::Path};
+use std::{
+    ffi::OsStr,
+    path::{Component, Path},
+};
 
 use compact_str::CompactString;
 
@@ -8,6 +11,26 @@ use crate::{
     errors::Result,
     fs::{Fs, WriteDir},
 };
+
+/// Return true if `name` is safe to use as a file name inside the install dir.
+///
+/// Bin names come from the crate's `Cargo.toml`, which is controlled by the
+/// crate publisher, so they must not contain anything that lets
+/// `install_path.join(name)` escape `install_path`: path separators of any
+/// platform, `.`/`..`, drive prefixes (`C:`) or NUL.
+///
+/// The check is the same on every platform so that a name rejected on
+/// Windows is also rejected on unix and vice versa.
+pub fn is_valid_bin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':', '\0'])
+        && matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
+}
 
 /// The bins found in the packages of a crate, which are installed together. There
 /// is at least one.
@@ -37,4 +60,46 @@ pub trait Bins: Send + Sync {
     ///
     /// The sources are kept, as other crates may be in the same package.
     fn install(&self, fs: &dyn Fs, dir: &dyn WriteDir, overwrite: bool) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_bin_names() {
+        for name in [
+            "foo",
+            "foo-bar",
+            "foo_bar",
+            "foo.bar",
+            "cargo-binstall",
+            "..foo",
+            "foo..",
+        ] {
+            assert!(is_valid_bin_name(name), "{name:?} should be valid");
+        }
+    }
+
+    #[test]
+    fn invalid_bin_names() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../foo",
+            "../../.bashrc",
+            "foo/bar",
+            "foo/",
+            "/etc/passwd",
+            "..\\foo",
+            "foo\\bar",
+            "C:foo",
+            "C:\\Windows\\foo",
+            "\\\\server\\share\\foo",
+            "foo\0",
+        ] {
+            assert!(!is_valid_bin_name(name), "{name:?} should be invalid");
+        }
+    }
 }

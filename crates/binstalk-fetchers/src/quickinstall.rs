@@ -2,7 +2,8 @@ use std::{borrow::Cow, path::Path, sync::Arc};
 
 use binstalk_types::{
     bins::Bins,
-    cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgMeta, PkgSigning, Strategy},
+    cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgSigning, Strategy},
+    fetcher::{Data, Fetcher, Found, TargetData},
 };
 use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
@@ -10,8 +11,8 @@ use tracing::{error, info, trace};
 use url::Url;
 
 use crate::{
-    Data, FetchContext, Fetched, Found, InvalidSignature, SignaturePolicy, SignatureVerifier,
-    SigningAlgorithm, TargetDataErased, Verified, bin_files::bin_files, common::*,
+    FetchContext, Fetched, InvalidSignature, SignaturePolicy, SignatureVerifier, SigningAlgorithm,
+    Verified, bin_files::bin_files, common::*,
 };
 
 const FETCHER_QUICKINSTALL: &str = "QuickInstall";
@@ -77,7 +78,7 @@ impl QuickInstall {
 struct PkgFetcher {
     quickinstall: Arc<QuickInstall>,
     data: Arc<Data>,
-    target_data: Arc<TargetDataErased>,
+    target_data: Arc<TargetData>,
     package: String,
     package_url: Url,
     signature_url: Url,
@@ -234,11 +235,11 @@ by rust officially."#,
     }
 }
 
-impl super::Fetcher for QuickInstall {
+impl Fetcher for QuickInstall {
     fn find(
         self: Arc<Self>,
         data: Arc<Data>,
-        target_data: Arc<TargetDataErased>,
+        target_data: Arc<TargetData>,
     ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>> {
         let crate_name = &data.name;
         let version = &data.version;
@@ -354,9 +355,12 @@ impl QuickInstallFound {
                 Err(_) => Status::AttemptingInstall,
             });
             ret.map(|files| {
+                let mut meta = self.fetcher.target_data.meta.clone();
+                meta.pkg_fmt = Some(PkgFmt::Tgz);
+                meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
                 vec![Fetched {
                     bin: None,
-                    meta: self.target_meta(),
+                    meta,
                     files,
                 }]
             })
@@ -388,19 +392,8 @@ impl Found for QuickInstallFound {
             .boxed()
     }
 
-    fn target_meta(&self) -> PkgMeta {
-        let mut meta = self.fetcher.target_data.meta.clone();
-        meta.pkg_fmt = Some(PkgFmt::Tgz);
-        meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
-        meta
-    }
-
     fn is_third_party(&self) -> bool {
         true
-    }
-
-    fn target(&self) -> &str {
-        &self.fetcher.target_data.target
     }
 
     fn source_name(&self) -> CompactString {

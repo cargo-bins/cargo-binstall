@@ -1,10 +1,11 @@
 use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
-    bins::Bins,
-    cargo_toml_binstall::{BinaryMeta, Strategy, host_glibc_has},
+    bins::{Bins, is_valid_bin_name},
+    cargo_toml_binstall::{BinaryMeta, Strategy, TargetTriple, host_glibc_has},
     crate_info::{CrateSource, PkgUrlHint, SourceType},
     downloader::Remote,
+    fetcher::{BinInfo, Data, Found, TargetData},
     fs::Fs,
     redact_url,
 };
@@ -22,16 +23,14 @@ use url::Url;
 #[cfg(feature = "git")]
 use crate::ops::GitReference;
 use crate::{
-    DesiredTargets, bins,
+    DesiredTargets,
     errors::{
         Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
         is_user_abort, message,
     },
-    fetchers::{BinInfo, Data, Found, TargetData},
     helpers::{
         cargo_toml::Manifest,
         cargo_toml_workspace::load_manifest_from_workspace,
-        target_triple::TargetTriple,
         tasks::{AutoAbortJoinHandle, spawn_blocking},
     },
     manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
@@ -51,7 +50,7 @@ mod resolution;
 pub use resolution::{Resolution, ResolutionFetch, ResolutionSource};
 
 /// * `pkg_url_hint` - the target and [`PkgUrlHint`] the installed version was
-///   found with, if any, see [`Data::with_pkg_url_hint`].
+///   found with, if any, see [`Data::pkg_url_hint`].
 pub fn resolve(
     opts: Arc<Options>,
     crate_name: CrateName,
@@ -142,9 +141,9 @@ async fn resolve_inner(
         .map(|(target, host_glibc)| {
             debug!("Building metadata for target: {target}");
 
-            let target_related_info = TargetTriple::from_str(target)?;
+            let triple = TargetTriple::from_str(target).or_raise_err(Exit::TargetTripleParse)?;
 
-            let mut cfgs = target_related_info.cfgs();
+            let mut cfgs = triple.cfgs();
             cfgs.extend(host_glibc);
             let meta = package_info.meta.merge_overrides(
                 iter::once(&opts.cli_overrides).chain(package_info.overrides.get_matching(
@@ -165,8 +164,8 @@ async fn resolve_inner(
 
             Ok(Arc::new(TargetData {
                 target: target.clone(),
+                triple,
                 meta,
-                target_related_info,
             }))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -187,16 +186,13 @@ async fn resolve_inner(
         })
         .collect();
 
-    let data = Data::new(
-        package_info.name.clone(),
-        package_info.version_str.clone(),
-        package_info.repo.clone(),
-    )
-    .with_bins(bin_infos)
-    .with_pubtime(package_info.pubtime.clone());
-    let data = Arc::new(match pkg_url_hint {
-        Some((target, hint)) => data.with_pkg_url_hint(target, hint),
-        None => data,
+    let data = Arc::new(Data {
+        name: package_info.name.clone(),
+        version: package_info.version_str.clone(),
+        repo: package_info.repo.clone(),
+        bins: bin_infos,
+        pubtime: package_info.pubtime.clone(),
+        pkg_url_hint,
     });
 
     for (fetcher, target_data) in opts.fetchers.iter().cartesian_product(&desired_targets) {
@@ -230,6 +226,7 @@ async fn resolve_inner(
 
         let ret = download_extract_and_verify(
             found.as_mut(),
+            target_data,
             &package_info,
             &opts.install_path,
             opts.no_symlinks,
@@ -241,6 +238,7 @@ async fn resolve_inner(
             Ok(bins) => {
                 return Ok(Resolution::Fetch(Box::new(ResolutionFetch {
                     found,
+                    target: target_data.target.clone(),
                     new_version: package_info.version,
                     pubtime: package_info.pubtime,
                     name: package_info.name,
@@ -304,23 +302,26 @@ async fn resolve_inner(
 
 /// Fetch the package `found` found and the bins to install from it.
 ///
-///  * `found` - What a fetcher's `find()` returned.
+///  * `found` - What a fetcher's `find()` returned for `target_data`.
 ///  * `desired_targets` - checks that the binaries can run on this host, if
 ///    the targets were detected from it.
 async fn download_extract_and_verify(
     found: &mut dyn Found,
+    target_data: &TargetData,
     package_info: &PackageInfo,
     install_path: &Path,
     no_symlinks: bool,
     desired_targets: &DesiredTargets,
 ) -> Result<Box<dyn Bins>> {
-    if let Some(name) = found.target_meta().binary.keys().find(|name| {
+    if let Some(name) = target_data.meta.binary.keys().find(|name| {
         !package_info
             .binaries
             .iter()
             .any(|bin| bin.name == name.as_str())
     }) {
-        bail!(bins::Error::UnknownBinary(name.clone()));
+        bail!(message!(
+            "`binary.{name}` is set, but the crate has no binary named {name}"
+        ));
     }
 
     // Download and extract it, unless another crate did already. If that
@@ -329,7 +330,7 @@ async fn download_extract_and_verify(
 
     for (bin, source) in bins.sources() {
         if let Err(reason) = desired_targets.check_binary(source).await {
-            let target = found.target();
+            let target = &target_data.target;
             bail!(message!(
                 "{bin} for {target} can't run on this system: {reason} \
                  (pass `--targets {target}` to install it anyway)"
@@ -517,12 +518,11 @@ impl PackageInfo {
         // Bin names come from the crate publisher and are later joined onto
         // the install path, so reject anything that is not a plain file name
         // before downloading anything.
-        if let Some(bin) = binaries
-            .iter()
-            .find(|bin| !bins::is_valid_bin_name(&bin.name))
-        {
-            return Err(bins::Error::InvalidBinName(bin.name.as_str().into()))
-                .or_raise_err(Exit::BinFile);
+        if let Some(bin) = binaries.iter().find(|bin| !is_valid_bin_name(&bin.name)) {
+            bail!(Exit::BinFile.with(message!(
+                "invalid bin name {:?}: must be a plain file name",
+                bin.name
+            )));
         }
 
         // Check binaries

@@ -40,8 +40,10 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36
 [dependencies]
 binstalk = { path = "../binstalk", version = "0.34.0", default-features = false }
 binstalk-downloader = { path = "../binstalk-downloader", version = "0.17.0", default-features = false }
+binstalk-fetchers = { path = "../binstalk-fetchers", version = "0.13.0", default-features = false, features = ["quickinstall"] }
+binstalk-git-repo-api = { path = "../binstalk-git-repo-api", version = "0.7.0" }
 binstalk-manifests = { path = "../binstalk-manifests", version = "0.20.0" }
-binstalk-types = { path = "../binstalk-types", version = "0.14.0" }
+binstalk-types = { path = "../binstalk-types", version = "0.14.0", features = ["fetcher"] }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }
 clap-cargo = "0.19.0"
 clap_complete = "4.5.54"
@@ -99,16 +101,16 @@ git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
 
 # Verify GitHub artifact attestations of packages (`algorithm =
 # "github-attestations"`, or `--only-signed` without a signing section).
-github-attestations = ["binstalk/github-attestations", "sigstore-signing"]
+github-attestations = ["binstalk-fetchers/github-attestations", "sigstore-signing"]
 
 # Verify OpenPGP (GnuPG) signatures of packages (`algorithm = "openpgp"`).
-openpgp-signing = ["binstalk/openpgp-signing"]
+openpgp-signing = ["binstalk-fetchers/openpgp-signing"]
 
 # Verify Sigstore bundles of keyless signatures (`algorithm = "sigstore"`).
-sigstore-signing = ["binstalk/sigstore-signing", "dep:directories"]
+sigstore-signing = ["binstalk-fetchers/sigstore-signing", "dep:directories"]
 
 # Verify SSH signatures (sshsig) of packages (`algorithm = "ssh"`).
-ssh-signing = ["binstalk/ssh-signing"]
+ssh-signing = ["binstalk-fetchers/ssh-signing"]
 
 mimalloc = ["dep:mimalloc"]
 

@@ -357,7 +357,6 @@ name = "binstalk"
 version = "0.34.0"
 dependencies = [
  "atomic-file-install",
- "binstalk-bins",
  "binstalk-downloader",
  "binstalk-fetchers",
  "binstalk-git-repo-api",
@@ -373,7 +372,6 @@ dependencies = [
  "futures-util",
  "itertools",
  "jobslot",
- "leon",
  "maybe-owned",
  "normalize-path",
  "once_cell",
@@ -809,6 +807,8 @@ version = "1.31.0"
 dependencies = [
  "binstalk",
  "binstalk-downloader",
+ "binstalk-fetchers",
+ "binstalk-git-repo-api",
  "binstalk-manifests",
  "binstalk-types",
  "clap",
