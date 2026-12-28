@@ -10,7 +10,7 @@ use std::{
 };
 
 use binstalk_types::{
-    bins::{Bin, Bins},
+    bins::Bins,
     fs::{Fs, WriteDir},
     redact_url,
 };
@@ -102,26 +102,16 @@ impl ResolutionFetch {
             current_version: self.new_version,
             source: self.source,
             target: self.found.target().to_compact_string(),
-            bins: Self::resolve_bins(&self.bins.list()),
+            // With the aliases, so that uninstall removes them too.
+            bins: (self.bins.names().chain(self.bins.aliases()))
+                .map(CompactString::new)
+                .collect(),
             pkg_url_hint: self.found.pkg_url_hint(),
         })
     }
 
-    /// The names to record of the installed bins, so that uninstall removes them, and
-    /// their aliases too.
-    fn resolve_bins(bins: &[Bin<'_>]) -> Vec<CompactString> {
-        bins.iter()
-            .flat_map(|bin| {
-                let aliases = (bin.aliases.iter())
-                    .map(|alias| alias.file_name().unwrap().to_string_lossy().into());
-                iter::once(bin.name.into()).chain(aliases)
-            })
-            .collect()
-    }
-
     pub fn print(&self, opts: &Options) {
         let found = &self.found;
-        let bins = self.bins.list();
         let name = &self.name;
         let new_version = &self.new_version;
         let target = found.target();
@@ -147,17 +137,14 @@ impl ResolutionFetch {
         );
 
         info!("This will install the following binaries:");
-        for bin in &bins {
-            info!("  - {}", preview_bin(bin));
+        for bin in self.bins.preview_bins() {
+            info!("  - {bin}");
         }
 
         if !opts.no_symlinks {
             info!("And create (or update) the following symlinks:");
-            for bin in &bins {
-                if let Some(link) = bin.link {
-                    let (link, target) = (link.display(), bin.link_target.display());
-                    info!("  - {} ({link} -> {target})", bin.name);
-                }
+            for link in self.bins.preview_links() {
+                info!("  - {link}");
             }
         }
 
@@ -165,32 +152,18 @@ impl ResolutionFetch {
             return;
         };
         let pathext = opts.pathext_env.as_deref().unwrap_or(DEFAULT_PATHEXT);
-        for bin in &bins {
-            let Some(other) =
-                shadowing_file(&*opts.fs, path, pathext, &opts.install_path, bin.name)
+        for name in self.bins.names() {
+            let Some(other) = shadowing_file(&*opts.fs, path, pathext, &opts.install_path, name)
             else {
                 continue;
             };
             warn!(
-                "{} is also at {}, which PATH finds before the one installed to {}",
-                bin.name,
+                "{name} is also at {}, which PATH finds before the one installed to {}",
                 other.display(),
                 opts.install_path.display(),
             );
         }
     }
-}
-
-/// What `bin` is installed as.
-fn preview_bin(bin: &Bin<'_>) -> String {
-    let mut preview = format!("{} => {}", bin.name, bin.dest.display());
-    if !bin.aliases.is_empty() {
-        let names = (bin.aliases.iter())
-            // Aliases are always created with a file name.
-            .map(|alias| alias.file_name().unwrap().display());
-        preview += &format!(" (aliases: {})", names.format(", "));
-    }
-    preview
 }
 
 /// `PATHEXT` where it isn't set.
@@ -680,28 +653,6 @@ mod tests {
             ["--config", "registries.crates-io.min-publish-age=\"0\""]
         );
         assert!(args(None, None, None).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod preview_tests {
-    use super::*;
-
-    #[test]
-    fn aliases_are_named_after_the_bin() {
-        let mut bin = Bin {
-            name: "a",
-            source: Path::new("tmp/a"),
-            dest: Path::new("bin/a"),
-            link: None,
-            aliases: &[],
-            link_target: Path::new("a"),
-        };
-        assert_eq!(preview_bin(&bin), "a => bin/a");
-
-        let aliases = ["bin/b".into(), "bin/c".into()];
-        bin.aliases = &aliases;
-        assert_eq!(preview_bin(&bin), "a => bin/a (aliases: b, c)");
     }
 }
 

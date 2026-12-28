@@ -238,7 +238,7 @@ async fn resolve_inner(
         .await;
 
         match ret {
-            Ok(bins) if !bins.list().is_empty() => {
+            Ok(bins) if bins.names().next().is_some() => {
                 return Ok(Resolution::Fetch(Box::new(ResolutionFetch {
                     found,
                     new_version: package_info.version,
@@ -334,10 +334,9 @@ async fn download_extract_and_verify(
     // fails, then ignore this fetcher.
     let bins = found.fetch_bins(install_path, no_symlinks).await?;
 
-    // Once for the bins of the same file.
-    for bin in bins.list().iter().dedup_by(|a, b| a.source == b.source) {
-        if let Err(reason) = desired_targets.check_binary(bin.source).await {
-            let (bin, target) = (bin.name, found.target());
+    for (bin, source) in bins.sources() {
+        if let Err(reason) = desired_targets.check_binary(source).await {
+            let target = found.target();
             bail!(message!(
                 "{bin} for {target} can't run on this system: {reason} \
                  (pass `--targets {target}` to install it anyway)"

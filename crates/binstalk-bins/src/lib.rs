@@ -4,19 +4,20 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    iter, mem,
-    path::{Component, Path, PathBuf},
+    fmt, iter, mem,
+    path::{self, Component, Path, PathBuf},
     sync::Arc,
 };
 
 pub use binstalk_types::{LinkKind, PackageFile, PackageFiles};
 use binstalk_types::{
-    bins::{Bin, Bins},
+    bins::Bins,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, OptionExt, Result, bail},
     fs::{NamedTempFile, WriteDir},
 };
 use compact_str::{CompactString, format_compact};
+use itertools::Itertools;
 use leon::Template;
 use normalize_path::NormalizePath;
 use thiserror::Error as ThisError;
@@ -349,6 +350,42 @@ impl BinFile {
         })
     }
 
+    pub fn preview_bin(&self) -> impl fmt::Display + '_ {
+        struct PreviewBin<'a> {
+            base_name: &'a str,
+            dest: path::Display<'a>,
+            aliases: &'a [PathBuf],
+        }
+
+        impl fmt::Display for PreviewBin<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{} => {}", self.base_name, self.dest)?;
+                if !self.aliases.is_empty() {
+                    let names = self.aliases.iter().map(|alias| {
+                        // Aliases are always created with a file name.
+                        alias.file_name().unwrap().display()
+                    });
+                    write!(f, " (aliases: {})", names.format(", "))?;
+                }
+                Ok(())
+            }
+        }
+
+        PreviewBin {
+            base_name: &self.base_name,
+            dest: self.dest.display(),
+            aliases: &self.aliases,
+        }
+    }
+
+    pub fn preview_link(&self) -> impl fmt::Display + '_ {
+        OptionalLazyFormat(self.link.as_ref().map(|link| LazyFormat {
+            base_name: &self.base_name,
+            source: link.display(),
+            dest: self.link_dest().display(),
+        }))
+    }
+
     /// Where the binary is on disk.
     pub fn source(&self) -> &Path {
         self.source.path()
@@ -477,20 +514,36 @@ impl BinFile {
 /// The bins of a crate, see [`link_bins`] and [`check_aliases_unique`].
 pub struct BinFiles(pub Vec<BinFile>);
 
+impl BinFiles {
+    /// All bins, those that are links to another right after it.
+    fn iter(&self) -> impl Iterator<Item = &BinFile> {
+        self.0.iter().flat_map(BinFile::iter)
+    }
+}
+
 impl Bins for BinFiles {
-    fn list(&self) -> Vec<Bin<'_>> {
-        self.0
-            .iter()
-            .flat_map(BinFile::iter)
-            .map(|bin| Bin {
-                name: &bin.base_name,
-                source: bin.source(),
-                dest: &bin.dest,
-                link: bin.link.as_deref(),
-                aliases: &bin.aliases,
-                link_target: bin.link_dest(),
-            })
-            .collect()
+    fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        Box::new(self.iter().map(|bin| &*bin.base_name))
+    }
+
+    fn aliases(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        let aliases = self.iter().flat_map(|bin| &bin.aliases);
+        // Always created with a file name, from a `str`.
+        Box::new(aliases.map(|alias| alias.file_name().unwrap().to_str().unwrap()))
+    }
+
+    fn sources(&self) -> Box<dyn Iterator<Item = (&str, &Path)> + Send + '_> {
+        // Bins that are links to these are of the same file.
+        Box::new(self.0.iter().map(|bin| (&*bin.base_name, bin.source())))
+    }
+
+    fn preview_bins(&self) -> Box<dyn Iterator<Item = String> + '_> {
+        Box::new(self.iter().map(|bin| bin.preview_bin().to_string()))
+    }
+
+    fn preview_links(&self) -> Box<dyn Iterator<Item = String> + '_> {
+        let bins = self.iter().filter(|bin| bin.link.is_some());
+        Box::new(bins.map(|bin| bin.preview_link().to_string()))
     }
 
     fn install(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
@@ -556,14 +609,35 @@ impl leon::Values for Context<'_> {
     }
 }
 
+struct LazyFormat<'a> {
+    base_name: &'a str,
+    source: path::Display<'a>,
+    dest: path::Display<'a>,
+}
+
+impl fmt::Display for LazyFormat<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({} -> {})", self.base_name, self.source, self.dest)
+    }
+}
+
+struct OptionalLazyFormat<'a>(Option<LazyFormat<'a>>);
+
+impl fmt::Display for OptionalLazyFormat<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(lazy_format) = self.0.as_ref() {
+            fmt::Display::fmt(lazy_format, f)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fmt;
-
     use super::*;
     use binstalk::fs::NativeFs;
     use binstalk_types::fs::TempPath;
-    use itertools::Itertools;
 
     use binstalk_types::errors::FrameExt;
 
@@ -815,6 +889,10 @@ mod tests {
                     Path::new("/home/user/.cargo/bin/myc"),
                 ]
             );
+            assert_eq!(
+                bin.preview_bin().to_string(),
+                "mycrate => /home/user/.cargo/bin/mycrate (aliases: mcr, myc)"
+            );
         }
 
         #[test]
@@ -867,7 +945,10 @@ mod tests {
             );
             assert_eq!(bin.dest, Path::new("/home/user/.cargo/bin/mycrate-v1.2.3"));
             assert_eq!(bin.aliases, [Path::new("/home/user/.cargo/bin/mcr")]);
-            assert_eq!(bin.link_dest(), "mycrate-v1.2.3");
+            assert_eq!(
+                bin.preview_link().to_string(),
+                "mycrate (/home/user/.cargo/bin/mycrate -> mycrate-v1.2.3)"
+            );
         }
 
         #[test]
