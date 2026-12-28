@@ -14,7 +14,7 @@ use binstalk_types::{
     bins::Bins,
     cargo_toml_binstall::{PkgFmt, PkgMeta},
     errors::{Exn, OptionExt, Result, bail},
-    fs::{NamedTempFile, WriteDir},
+    fs::{Fs, NamedTempFile, WriteDir},
 };
 use compact_str::{CompactString, format_compact};
 use itertools::Itertools;
@@ -22,6 +22,9 @@ use leon::Template;
 use normalize_path::NormalizePath;
 use thiserror::Error as ThisError;
 use tracing::debug;
+
+mod shadow;
+use shadow::{DEFAULT_PATHEXT, shadowing_file};
 
 /// Kinds of errors raised by this crate, found in an error tree with
 /// [`FrameExt::find`](binstalk_types::errors::FrameExt::find).
@@ -430,6 +433,14 @@ impl BinFile {
         iter::once(self).chain(&self.links)
     }
 
+    /// The file name of this bin, then those of its aliases.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        // Always created with a file name, from a `str`.
+        let aliases =
+            (self.aliases.iter()).map(|alias| alias.file_name().unwrap().to_str().unwrap());
+        iter::once(&*self.base_name).chain(aliases)
+    }
+
     /// Install the binary, then the bins that are links to it. It fails if any of
     /// them exists, unless `overwrite`.
     ///
@@ -522,13 +533,8 @@ impl BinFiles {
 }
 
 impl Bins for BinFiles {
-    fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
-        Box::new(self.iter().flat_map(|bin| {
-            // Always created with a file name, from a `str`.
-            let aliases =
-                (bin.aliases.iter()).map(|alias| alias.file_name().unwrap().to_str().unwrap());
-            iter::once(&*bin.base_name).chain(aliases)
-        }))
+    fn names(&self) -> Vec<CompactString> {
+        self.iter().flat_map(BinFile::names).map_into().collect()
     }
 
     fn sources(&self) -> Box<dyn Iterator<Item = (&str, &Path)> + Send + '_> {
@@ -536,19 +542,34 @@ impl Bins for BinFiles {
         Box::new(self.0.iter().map(|bin| (&*bin.base_name, bin.source())))
     }
 
-    fn preview_bins(&self) -> Box<dyn fmt::Display + '_> {
-        Box::new(fmt::from_fn(|f| {
-            self.iter()
-                .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_bin()))
-        }))
+    fn fmt_bins(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.iter()
+            .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_bin()))
     }
 
-    fn preview_links(&self) -> Box<dyn fmt::Display + '_> {
-        Box::new(fmt::from_fn(|f| {
-            self.iter()
-                .filter(|bin| bin.link.is_some())
-                .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_link()))
-        }))
+    fn fmt_links(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.iter()
+            .filter(|bin| bin.link.is_some())
+            .try_for_each(|bin| write!(f, "\n  - {}", bin.preview_link()))
+    }
+
+    fn shadowed(
+        &self,
+        fs: &dyn Fs,
+        path: &OsStr,
+        pathext: Option<&str>,
+    ) -> Vec<(CompactString, PathBuf)> {
+        let pathext = pathext.unwrap_or(DEFAULT_PATHEXT);
+        self.iter()
+            .flat_map(|bin| {
+                // Always created in the install dir.
+                let install_path = bin.dest.parent().unwrap();
+                bin.names().filter_map(move |name| {
+                    let other = shadowing_file(fs, path, pathext, install_path, name)?;
+                    Some((name.into(), other))
+                })
+            })
+            .collect()
     }
 
     fn install(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
@@ -908,7 +929,7 @@ mod tests {
             link.dest = "/home/user/.cargo/bin/link".into();
             bin.add_link(link);
 
-            let bins = BinFiles(vec![bin]);
+            let bins: &dyn Bins = &BinFiles(vec![bin]);
             assert_eq!(bins.names().join(" "), "mycrate mcr link myc");
             assert_eq!(
                 bins.preview_bins().to_string(),

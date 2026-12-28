@@ -740,6 +740,9 @@ jobs:
         # Set working directory here, otherwise `cargo` would download
         # and build quite a few unused dependencies.
         working-directory: crates/binstalk
+      - name: Test what PATH finds
+        run: cargo test --lib shadow::
+        working-directory: crates/binstalk-bins
 
   fs-lock-cross-check:
     needs: changed-files
