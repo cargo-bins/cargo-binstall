@@ -150,11 +150,10 @@ Some crate installation strategies may collect anonymized usage statistics by de
    Can also be set with the `CARGO_HTTP_TIMEOUT` environment variable. Defaults to Cargo's `http.timeout`, then the `HTTP_TIMEOUT` environment variable, then 30 seconds.
 
    A request that timed out, failed to connect or got a transient error status is retried twice, or as often as Cargo's `net.retry` (or the `CARGO_NET_RETRY` environment variable) says.
-* `--no-symlinks` — This flag is now enabled by default thus a no-op.
+* `--versioned` — Install each binary with its version in the name, such as `foo-v1.2.3`, and a symlink `foo` to it.
 
-   By default, Binstall will install a binary as-is in the install path.
-
-  Default value: `true`
+   Ignored for a crate that is built from source.
+* `--no-versioned` — Install binaries only under their own name. This is the default
 * `--dry-run` — Dry run, fetch and show changes without installing binaries
 * `-y`, `--no-confirm` — Disable interactive mode / confirmation prompts
 * `--no-cleanup` — Do not cleanup temporary files

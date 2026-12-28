@@ -234,8 +234,7 @@ pub struct PkgOverride {
 pub struct BinaryMeta {
     /// Extra names to symlink to the installed binary, in the same dir.
     ///
-    /// Only created when symlinks are (i.e. not with `--no-symlinks`), and
-    /// recorded like the binary itself so that uninstalling removes them.
+    /// They are recorded like the binary itself, so that uninstalling removes them.
     pub aliases: Vec<CompactString>,
 }
 

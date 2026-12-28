@@ -69,6 +69,9 @@ pub fn install_crates(
         install_path,
         manifests_root,
     } = crate::initialise::initialise(&fs, &mut args, &time_in_prompts)?;
+    if args.no_symlinks {
+        warn!("`--no-symlinks` is deprecated, use `--no-versioned` instead");
+    }
     let cargo_home = cargo_home.as_deref().unwrap_or(&cargo_root);
 
     // Only locks the manifests while reading them: resolving can take a while
@@ -312,7 +315,7 @@ pub fn install_crates(
         .or_raise_simple_msg("Creating a temporary directory failed.")?;
     let bin_finder = BinFinder {
         install_path,
-        versioned: !args.no_symlinks,
+        versioned: args.versioned,
     };
     let fetch_context = FetchContext::new(Arc::new(temp_dir));
     #[cfg(feature = "sigstore-signing")]
