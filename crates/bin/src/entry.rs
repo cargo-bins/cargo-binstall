@@ -86,6 +86,7 @@ pub fn install_crates(
         args.force,
         installed.as_ref(),
         args.version_req,
+        args.bin.as_deref().unwrap_or_default(),
     )
     .collect();
 
@@ -589,11 +590,14 @@ fn read_root_certs(
 type PkgUrlHintForTarget = (CompactString, PkgUrlHint);
 
 /// Return vec of (crate_name, current_version, pkg_url_hint)
+///
+/// A crate that some of the `requested_bins` are missing of is not installed.
 fn filter_out_installed_crates<'a>(
     crate_names: Vec<CrateName>,
     force: bool,
     installed: Option<&'a InstalledCrates>,
     version_req: Option<VersionReq>,
+    requested_bins: &'a [CompactString],
 ) -> impl Iterator<
     Item = Result<(
         CrateName,
@@ -605,7 +609,15 @@ fn filter_out_installed_crates<'a>(
     .filter_map(move |mut crate_name| {
         let name = &crate_name.name;
 
-        let curr_version = installed.and_then(|installed| installed.version(name));
+        let curr_version = installed
+            .filter(|installed| {
+                let bins = installed.bins(name).unwrap_or_default();
+                requested_bins.iter().all(|requested| {
+                    bins.iter()
+                        .any(|bin| bin.strip_suffix(".exe").unwrap_or(bin) == requested)
+                })
+            })
+            .and_then(|installed| installed.version(name));
 
         match (crate_name.version_req.is_some(), version_req.is_some()) {
             (false, true) => crate_name.version_req = version_req.clone(),
@@ -1028,22 +1040,24 @@ mod tests {
         fs::write(
             root.path().join(".crates.toml"),
             r#"[v1]
-"foo 1.1.0 (registry+https://github.com/rust-lang/crates.io-index)" = ["foo"]
+"foo 1.1.0 (registry+https://github.com/rust-lang/crates.io-index)" = ["foo", "bar.exe"]
 "#,
         )
         .unwrap();
         let installed_crates = InstalledCrates::load(&NativeFs::default(), root.path()).unwrap();
 
-        let curr_version = |name: &str, force| {
+        let curr_version_with_bins = |name: &str, force, bins: &[CompactString]| {
             filter_out_installed_crates(
                 vec![name.parse().unwrap()],
                 force,
                 Some(&installed_crates),
                 None,
+                bins,
             )
             .next()
             .map(|res| res.unwrap().1)
         };
+        let curr_version = |name: &str, force| curr_version_with_bins(name, force, &[]);
         let installed = Some(semver::Version::new(1, 1, 0));
 
         // The newest version these accept is not known yet: resolving it
@@ -1060,5 +1074,13 @@ mod tests {
         assert_eq!(curr_version("foo@^2", false), Some(None));
         assert_eq!(curr_version("foo@1.0.0", false), Some(None));
         assert_eq!(curr_version("foo@^1", true), Some(None));
+
+        // `--bin` with bins that are installed, and one that isn't.
+        let bins = ["foo", "bar", "baz"].map(CompactString::from);
+        assert_eq!(curr_version_with_bins("foo@1.1.0", false, &bins[..2]), None);
+        assert_eq!(
+            curr_version_with_bins("foo@1.1.0", false, &bins),
+            Some(None)
+        );
     }
 }

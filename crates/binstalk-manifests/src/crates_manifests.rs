@@ -81,6 +81,11 @@ impl InstalledCrates {
         self.details.get(name).map(|(version, ..)| version)
     }
 
+    /// The files recorded for an installed crate.
+    pub fn bins(&self, name: &str) -> Option<&[CompactString]> {
+        self.details.get(name).map(|(.., bins)| &bins[..])
+    }
+
     /// The binstall record of an installed crate, if it was installed by
     /// binstall.
     pub fn binstall_record(&self, name: &str) -> Option<&CrateInfo> {
