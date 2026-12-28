@@ -2,6 +2,7 @@ use std::{
     mem,
     pin::pin,
     process::{ExitCode, Termination},
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,10 +19,6 @@ use crate::{report::report, signal::cancel_on_user_sig_term};
 /// How long exiting after Ctrl-C or an error waits before it says why, or leaves temporary
 /// files.
 const PATIENCE: Duration = Duration::from_secs(3);
-
-/// Held while crates are installed and recorded, and for good once it exits after Ctrl-C or
-/// an error.
-pub static INSTALLING: Mutex<()> = Mutex::const_new(());
 
 pub enum MainExit {
     Success(Option<Duration>),
@@ -74,8 +71,11 @@ impl MainExit {
 ///
 /// It will cancel the future if user requested cancellation
 /// via signal.
+///
+/// `f` also gets the lock to hold while crates are installed and recorded: exiting after
+/// Ctrl-C or an error waits for it, and then never unlocks it.
 pub fn run_tokio_main(
-    f: impl FnOnce(NativeFs) -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
+    f: impl FnOnce(NativeFs, Arc<Mutex<()>>) -> Result<Option<AutoAbortJoinHandle<Result<()>>>>,
 ) -> Result<()> {
     let rt = Runtime::new().or_raise_io()?;
     let guard = rt.enter();
@@ -84,23 +84,24 @@ pub fn run_tokio_main(
     // Dropped before the runtime, which waits for its blocking tasks.
     let cancel = fs.cancel_on_drop();
 
-    let Some(handle) = f(fs)? else {
+    let installing = Arc::new(Mutex::new(()));
+    let Some(handle) = f(fs, installing.clone())? else {
         return Ok(());
     };
     let result = rt.block_on(cancel_on_user_sig_term(handle)).flatten();
 
     if result.is_err() {
         drop(cancel);
-        let installing = rt.block_on(async {
-            let mut finished = pin!(INSTALLING.lock());
-            if let Ok(installing) = timeout(PATIENCE, &mut finished).await {
-                return installing;
+        let locked = rt.block_on(async {
+            let mut finished = pin!(installing.lock());
+            if let Ok(locked) = timeout(PATIENCE, &mut finished).await {
+                return locked;
             }
             warn!("Finishing what is being installed, so that it is complete and recorded");
             finished.await
         });
         // Never unlocked, so an abandoned thread can't begin to install.
-        mem::forget(installing);
+        mem::forget(locked);
         // A thread blocked by the file system can't be cancelled, and only temporary files
         // are left if it is abandoned.
         drop(guard);
