@@ -4,10 +4,9 @@
 use std::{env::temp_dir, sync::Arc, time::Duration};
 
 use binstalk::{
-    fetchers::{FetchContext, GhCrateMeta, SignaturePolicy},
     fs::NativeFs,
     get_desired_targets,
-    helpers::{gh_api_client::LazyGhApiClient, jobserver_client::LazyJobserverClient},
+    helpers::jobserver_client::LazyJobserverClient,
     ops::{
         InstallRoot, Options,
         resolve::{Resolution, resolve},
@@ -15,6 +14,8 @@ use binstalk::{
     registry::{Registry, ResolvedRegistry},
 };
 use binstalk_downloader::fake_remote::FakeRemote;
+use binstalk_fetchers::{FetchContext, GhCrateMeta, SignaturePolicy};
+use binstalk_git_repo_api::gh_api_client::LazyGhApiClient;
 use binstalk_types::fs::{TempDir, WriteDir};
 use compact_str::CompactString;
 use flate2::{Compression, write::GzEncoder};

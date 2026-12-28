@@ -3,20 +3,18 @@
 // For the boxed `Found::fetch_bins` futures, see rust-lang/rust#159228.
 #![recursion_limit = "256"]
 
-use std::{borrow::Cow, fmt, path::Path, sync::Arc, time::Duration};
+use std::{borrow::Cow, fmt, time::Duration};
 
 use binstalk_git_repo_api::gh_api_client::{
     GhApiError, GhApiErrorExt, GhRepo, RepoInfo as GhRepoInfo,
 };
 use binstalk_types::{
-    bins::Bins,
-    cargo_toml_binstall::{SigningAlgorithm, Strategy},
-    crate_info::PkgUrlHint,
+    cargo_toml_binstall::{SigningAlgorithm, TargetTriple},
     downloader::ErrorKind,
     errors::{Exn, FrameExt, Result},
+    fetcher::Data,
     message, redact_url,
 };
-use futures_util::future::BoxFuture;
 use thiserror::Error as ThisError;
 use tokio::{sync::OnceCell, time::sleep};
 use tracing::{Instrument, info_span};
@@ -37,6 +35,9 @@ mod signing;
 use signing::*;
 
 mod futures_resolver;
+
+mod target_triple;
+use target_triple::target_value;
 
 mod fetch_context;
 pub use fetch_context::FetchContext;
@@ -112,79 +113,13 @@ fn unknown_github_attestations() -> Exn {
     ))
 }
 
-/// Finds the packages of crates in one way, its [`Strategy`]. One is shared by
-/// all crates resolved together.
-pub trait Fetcher: fmt::Debug + Send + Sync {
-    /// Find the package of the crate `data` for the target `target_data`, if
-    /// it is available for download.
-    ///
-    /// This may look for multiple remote targets, and returns the best one,
-    /// which [`Found::fetch_bins`] downloads without additional work.
-    ///
-    /// Must return `None` if no package is available, and reserve errors to
-    /// fatal conditions only.
-    fn find(
-        self: Arc<Self>,
-        data: Arc<Data>,
-        target_data: Arc<TargetDataErased>,
-    ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>>;
-
-    /// A short human-readable name, must contains only characters
-    /// and numbers and it also must be unique.
-    fn fetcher_name(&self) -> &'static str;
-
-    /// The strategy used by this fetcher
-    fn strategy(&self) -> Strategy;
-}
-
-/// A package [`Fetcher::find`] found.
-pub trait Found: Send + Sync {
-    /// Fetch the package and find the binaries of [`Data::with_bins`] in
-    /// it, to be installed to `install_path`. A missing one is an error,
-    /// unless it is optional.
-    ///
-    /// The package is extracted to a directory of its own in the `TempDir` of the
-    /// [`FetchContext`], unless it was for another crate already. When `pkg-url`
-    /// contains `{ bin }`, there is one package per binary.
-    ///
-    /// The bins of the same file in the package, such as a multicall binary
-    /// under several names, are installed as links to one of them.
-    ///
-    /// It is an error too if all of them are optional and none is in the
-    /// package.
-    fn fetch_bins<'a>(
-        &'a mut self,
-        install_path: &'a Path,
-        no_symlinks: bool,
-    ) -> BoxFuture<'a, Result<Box<dyn Bins>>>;
-
-    /// Return finalized target meta.
-    fn target_meta(&self) -> PkgMeta;
-
-    /// A short human-readable name or descriptor for the package source
-    fn source_name(&self) -> CompactString;
-
-    /// Should return true if the remote is from a third-party source
-    fn is_third_party(&self) -> bool;
-
-    /// Return the target of the package
-    fn target(&self) -> &str;
-
-    /// How [`Fetcher::find`] found the package, worth trying first next time,
-    /// see [`Data::with_pkg_url_hint`].
-    fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
-        None
-    }
-}
-
 /// [`leon::Values`] that gives `target-arch` from `target_arch` when it is
-/// set, and everything else from `values`.
+/// set, and everything else from `triple`.
 pub(crate) struct TargetArchOverride<'a> {
-    pub(crate) values: &'a dyn leon::Values,
-    /// The name `{ target-arch }` was rendered as in the package's URL, if
-    /// [`Fetcher::find`] picked an alias rather than the name from
-    /// [`TargetData::target_related_info`]. Templates rendered for the
-    /// package, such as `bin-dir`, use it too.
+    pub(crate) triple: &'a TargetTriple,
+    /// The name `{ target-arch }` was rendered as in the package's URL, if an
+    /// alias was picked rather than the name from `triple`. Templates
+    /// rendered for the package, such as `bin-dir`, use it too.
     pub(crate) target_arch: Option<&'a str>,
 }
 
@@ -192,7 +127,7 @@ impl leon::Values for TargetArchOverride<'_> {
     fn get_value<'s>(&'s self, key: &str) -> Option<Cow<'s, str>> {
         match (key, self.target_arch) {
             ("target-arch", Some(target_arch)) => Some(Cow::Borrowed(target_arch)),
-            _ => self.values.get_value(key),
+            _ => target_value(self.triple, key),
         }
     }
 }
@@ -220,83 +155,6 @@ pub enum SignaturePolicy {
 
     /// Require signatures to be present (and valid)
     Require,
-}
-
-/// Data required to fetch a package
-#[derive(Debug)]
-pub struct Data {
-    name: CompactString,
-    version: CompactString,
-    repo: Option<String>,
-    /// The target the hint was found for, and the hint.
-    pkg_url_hint: Option<(CompactString, PkgUrlHint)>,
-    /// See [`Data::with_bins`].
-    bins: Vec<BinInfo>,
-    /// See [`Data::with_pubtime`].
-    pubtime: Option<CompactString>,
-}
-
-/// A binary to install, see [`Data::with_bins`].
-#[derive(Clone, Debug)]
-pub struct BinInfo {
-    pub name: CompactString,
-    /// The binary's `required-features`: if any, it may be missing.
-    pub required_features: Vec<CompactString>,
-}
-
-impl BinInfo {
-    /// Whether the binary may be missing, as it has `required-features`.
-    pub fn optional(&self) -> bool {
-        !self.required_features.is_empty()
-    }
-}
-
-impl Data {
-    pub fn new(name: CompactString, version: CompactString, repo: Option<String>) -> Self {
-        Self {
-            name,
-            version,
-            repo,
-            pkg_url_hint: None,
-            bins: Vec::new(),
-            pubtime: None,
-        }
-    }
-
-    /// When the crate version was published, as `pubtime` in the registry
-    /// index (RFC 3339). OpenPGP checks the expiry of signatures and keys
-    /// then when the package's server doesn't say when it was uploaded.
-    pub fn with_pubtime(mut self, pubtime: Option<CompactString>) -> Self {
-        self.pubtime = pubtime;
-        self
-    }
-
-    /// The binaries to install.
-    ///
-    /// Fetchers that find one package per binary, like [`GhCrateMeta`] with
-    /// `{ bin }` in `pkg-url`, need them to know which packages to look for,
-    /// and find nothing without them. [`GhCrateMeta`] also looks for a
-    /// package named after the only one.
-    pub fn with_bins(mut self, bins: Vec<BinInfo>) -> Self {
-        self.bins = bins;
-        self
-    }
-
-    /// Have fetchers try how a previous version was found on `target` first,
-    /// before probing everything else.
-    ///
-    /// Only candidates rendered with the hint's name match it.
-    pub fn with_pkg_url_hint(mut self, target: CompactString, hint: PkgUrlHint) -> Self {
-        self.pkg_url_hint = Some((target, hint));
-        self
-    }
-
-    fn pkg_url_hint(&self, target: &str) -> Option<&PkgUrlHint> {
-        self.pkg_url_hint
-            .as_ref()
-            .filter(|(hint_target, _)| hint_target == target)
-            .map(|(_, hint)| hint)
-    }
 }
 
 /// Whether `url`'s server answers `HEAD` like `GET`, so a 404 to the `HEAD`
@@ -593,23 +451,10 @@ impl RepoInfo {
     }
 }
 
-/// Target specific data required to fetch a package
-#[derive(Clone, Debug)]
-pub struct TargetData<T: leon::Values + ?Sized> {
-    pub target: String,
-    pub meta: PkgMeta,
-    /// More target related info, it's recommend to provide the following keys:
-    ///  - target_family,
-    ///  - target_arch
-    ///  - target_libc
-    ///  - target_vendor
-    pub target_related_info: T,
-}
-
-pub type TargetDataErased = TargetData<dyn leon::Values + Send + Sync + 'static>;
-
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+
     use binstalk_downloader::{fake_remote::FakeRemote, test_server::client_with_404_mirror};
 
     use super::*;

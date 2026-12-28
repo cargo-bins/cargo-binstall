@@ -4,13 +4,14 @@ use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use binstalk_types::{
     downloader::Remote,
+    fetcher::Fetcher,
     fs::{Fs, WriteDir},
 };
 use compact_str::CompactString;
 use semver::Version;
 
 use crate::{
-    DesiredTargets, fetchers::Fetcher, helpers::jobserver_client::LazyJobserverClient,
+    DesiredTargets, helpers::jobserver_client::LazyJobserverClient,
     manifests::cargo_toml_binstall::PkgOverride, registry::ResolvedRegistry,
 };
 

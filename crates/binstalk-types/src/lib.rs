@@ -6,6 +6,8 @@ pub mod crate_info;
 pub mod downloader;
 #[cfg(feature = "exn")]
 pub mod errors;
+#[cfg(feature = "fetcher")]
+pub mod fetcher;
 pub mod fs;
 pub mod package_files;
 pub mod secrets;

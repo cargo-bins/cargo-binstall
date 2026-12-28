@@ -22,7 +22,7 @@ aws-lc-rs = { version = "=1.20.0", optional = true, default-features = false, fe
 ] }
 binstalk-bins = { version = "0.11.0", path = "../binstalk-bins" }
 binstalk-git-repo-api = { version = "0.7.0", path = "../binstalk-git-repo-api" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader", "fetcher"] }
 bytes = "1.11.1"
 compact_str = { version = "0.10.0" }
 der = { version = "0.8.3", optional = true, features = ["alloc"] }

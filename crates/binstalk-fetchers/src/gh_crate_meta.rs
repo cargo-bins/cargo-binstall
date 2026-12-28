@@ -3,8 +3,11 @@ use std::{borrow::Cow, fmt, iter, path::Path, sync::Arc};
 use binstalk_git_repo_api::gh_api_client::GhReleaseArtifactUrl;
 use binstalk_types::{
     bins::Bins,
-    cargo_toml_binstall::{GithubAttestations, PkgSigning, SigningAlgorithm, Strategy},
+    cargo_toml_binstall::{
+        GithubAttestations, PkgSigning, SigningAlgorithm, Strategy, TargetTriple,
+    },
     crate_info::{PkgUrlHint, RenderedWith},
+    fetcher::{Data, Fetcher, Found, TargetData},
 };
 use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
@@ -17,11 +20,11 @@ use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::{
-    Data, Fetched, Found, InvalidPkgFmtError, RepoInfo, SignaturePolicy, SignatureVerifier,
-    TargetDataErased,
+    Fetched, InvalidPkgFmtError, RepoInfo, SignaturePolicy, SignatureVerifier,
     bin_files::bin_files,
     common::*,
     fetch_context::{FetchContext, PackageId},
+    target_triple::target_value,
 };
 
 const FETCHER_GH_CRATE_META: &str = "GhCrateMeta";
@@ -63,7 +66,7 @@ struct PkgFetcher {
     gh_api_client: Arc<LazyGhApiClient>,
     context: Arc<FetchContext>,
     data: Arc<Data>,
-    target_data: Arc<TargetDataErased>,
+    target_data: Arc<TargetData>,
     signature_policy: SignaturePolicy,
 }
 
@@ -140,15 +143,14 @@ fn candidate_urls(
     name: Option<&str>,
     bin: Option<&str>,
     target: &str,
-    target_related_info: &dyn leon::Values,
+    triple: &TargetTriple,
     pkg_fmt: PkgFmt,
     pkg_url: &Template<'_>,
     repo: Option<&str>,
     subcrate: Option<&str>,
 ) -> Vec<(Url, Option<&'static str>, Option<&'static str>)> {
     let render_url = |ext, target_arch| {
-        let mut ctx =
-            Context::from_data_with_repo(data, target, target_related_info, ext, repo, subcrate);
+        let mut ctx = Context::from_data_with_repo(data, target, triple, ext, repo, subcrate);
         ctx.target_arch = target_arch;
         if let Some(name) = name {
             ctx.name = name;
@@ -167,7 +169,7 @@ fn candidate_urls(
     let target_arches = iter::once(None).chain(
         pkg_url
             .has_key("target-arch")
-            .then(|| target_related_info.get_value("target-arch"))
+            .then(|| target_value(triple, "target-arch"))
             .flatten()
             .map(|target_arch| target_arch_aliases(&target_arch))
             .unwrap_or_default()
@@ -195,11 +197,11 @@ fn candidate_urls(
         .collect()
 }
 
-impl super::Fetcher for GhCrateMeta {
+impl Fetcher for GhCrateMeta {
     fn find(
         self: Arc<Self>,
         data: Arc<Data>,
-        target_data: Arc<TargetDataErased>,
+        target_data: Arc<TargetData>,
     ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>> {
         Arc::new(PkgFetcher {
             client: self.client.clone(),
@@ -421,7 +423,7 @@ impl PkgFetcher {
                     name,
                     bin,
                     &self.target_data.target,
-                    &self.target_data.target_related_info,
+                    &self.target_data.triple,
                     pkg_fmt,
                     pkg_url,
                     repo,
@@ -463,7 +465,9 @@ impl PkgFetcher {
         //
         // Only a hint that is still one of the crate's templates is used,
         // and only if it agrees with the crate's pkg-fmt, if any.
-        if let Some(hint) = self.data.pkg_url_hint(&self.target_data.target) {
+        if let Some((target, hint)) = &self.data.pkg_url_hint
+            && *target == self.target_data.target
+        {
             if let Some(resolved) = probe.resolve_hint(hint, &self.data.name).await? {
                 debug!(
                     url = %redact_url(resolved.url.as_str()),
@@ -485,7 +489,7 @@ impl PkgFetcher {
         Ok(resolved)
     }
 
-    /// Find the package of each binary of [`Data::with_bins`], for a
+    /// Find the package of each binary of [`Data::bins`], for a
     /// `pkg-url` that contains key `bin`.
     ///
     /// Finds nothing if the package of a binary that isn't optional is
@@ -564,7 +568,7 @@ fn context<'c>(fetcher: &'c PkgFetcher, resolved: &'c Resolved) -> Context<'c> {
     let mut ctx = Context::from_data_with_repo(
         &fetcher.data,
         &fetcher.target_data.target,
-        &fetcher.target_data.target_related_info,
+        &fetcher.target_data.triple,
         resolved.archive_suffix.as_deref(),
         resolved.repo.as_deref(),
         resolved.subcrate.as_deref(),
@@ -881,7 +885,9 @@ impl GhCrateMetaFound {
         &self,
         download: Option<Box<dyn Download>>,
     ) -> impl Future<Output = Result<Vec<Fetched>>> {
-        let (bin, meta) = (self.resolved.bin.clone(), self.target_meta());
+        let bin = self.resolved.bin.clone();
+        let mut meta = self.fetcher.target_data.meta.clone();
+        meta.pkg_fmt = Some(self.resolved.pkg_fmt);
         self.extract(download)
             .map_ok(|files| vec![Fetched { bin, meta, files }])
     }
@@ -917,12 +923,6 @@ impl Found for GhCrateMetaFound {
             .boxed()
     }
 
-    fn target_meta(&self) -> PkgMeta {
-        let mut meta = self.fetcher.target_data.meta.clone();
-        meta.pkg_fmt = Some(self.resolved.pkg_fmt);
-        meta
-    }
-
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
         let resolved = &self.resolved;
         Some(PkgUrlHint {
@@ -941,10 +941,6 @@ impl Found for GhCrateMetaFound {
 
     fn is_third_party(&self) -> bool {
         false
-    }
-
-    fn target(&self) -> &str {
-        &self.fetcher.target_data.target
     }
 
     fn source_name(&self) -> CompactString {
@@ -1026,10 +1022,6 @@ impl Found for PerBinFound {
             .boxed()
     }
 
-    fn target_meta(&self) -> PkgMeta {
-        self.first().target_meta()
-    }
-
     /// The pkg-url is the same for all binaries, so the hint is too.
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
         self.first().pkg_url_hint()
@@ -1037,10 +1029,6 @@ impl Found for PerBinFound {
 
     fn is_third_party(&self) -> bool {
         false
-    }
-
-    fn target(&self) -> &str {
-        self.first().target()
     }
 
     fn source_name(&self) -> CompactString {
@@ -1073,10 +1061,10 @@ struct Context<'c> {
     /// Url of the file being downloaded (only for signing.file)
     url: Option<&'c Url>,
 
-    /// Replaces `target-arch` from `target_related_info`.
+    /// Replaces `target-arch` from `triple`.
     target_arch: Option<&'c str>,
 
-    target_related_info: &'c dyn leon::Values,
+    triple: &'c TargetTriple,
 }
 
 impl fmt::Debug for Context<'_> {
@@ -1133,7 +1121,7 @@ impl leon::Values for Context<'_> {
 
             "target-arch" if self.target_arch.is_some() => self.target_arch.map(Cow::Borrowed),
 
-            key => self.target_related_info.get_value(key),
+            key => target_value(self.triple, key),
         }
     }
 }
@@ -1142,7 +1130,7 @@ impl<'c> Context<'c> {
     fn from_data_with_repo(
         data: &'c Data,
         target: &'c str,
-        target_related_info: &'c dyn leon::Values,
+        triple: &'c TargetTriple,
         archive_suffix: Option<&'c str>,
         repo: Option<&'c str>,
         subcrate: Option<&'c str>,
@@ -1176,7 +1164,7 @@ impl<'c> Context<'c> {
             url: None,
             target_arch: None,
 
-            target_related_info,
+            triple,
         }
     }
 
@@ -1209,7 +1197,7 @@ impl<'c> Context<'c> {
 
 #[cfg(test)]
 mod test {
-    use super::{super::Data, Context, candidate_urls};
+    use super::{Context, Data, Fetcher, TargetData, candidate_urls};
     use binstalk_types::cargo_toml_binstall::PkgFmt;
     use compact_str::ToCompactString;
     use leon::Template;
@@ -1224,14 +1212,12 @@ mod test {
         template: &str,
         expected_url: &str,
     ) {
-        // The template provided doesn't need this, so just returning None
-        // is OK.
-        let target_info = leon::vals(|_| None);
+        let triple = target.parse().unwrap();
 
         let ctx = Context::from_data_with_repo(
             data,
             target,
-            &target_info,
+            &triple,
             Some(archive_format),
             data.repo.as_deref(),
             None,
@@ -1248,18 +1234,14 @@ mod test {
             "0.2.12".to_compact_string(),
             Some("https://github.com/drdo/redu".to_string()),
         );
-        let target_info = leon::vals(|key| match key {
-            "target-family" => Some("darwin".into()),
-            "target-arch" => Some("aarch64".into()),
-            _ => None,
-        });
+        let triple = "aarch64-apple-darwin".parse().unwrap();
         let urls = |template: &str| {
             candidate_urls(
                 &data,
                 None,
                 None,
                 "aarch64-apple-darwin",
-                &target_info,
+                &triple,
                 PkgFmt::Bin,
                 &Template::parse(template).unwrap(),
                 data.repo.as_deref(),
@@ -1374,11 +1356,11 @@ mod test {
             "0.142.0".to_compact_string(),
             Some("https://github.com/andrewdavidmackenzie/flow".to_string()),
         );
-        let target_info = leon::vals(|_| None);
+        let triple = "x86_64-unknown-linux-gnu".parse().unwrap();
         let mut ctx = Context::from_data_with_repo(
             &data,
             "x86_64-unknown-linux-gnu",
-            &target_info,
+            &triple,
             Some(".tgz"),
             data.repo.as_deref(),
             None,
@@ -1402,11 +1384,11 @@ mod test {
             "0.142.0".to_compact_string(),
             Some("https://github.com/andrewdavidmackenzie/flow".to_string()),
         );
-        let target_info = leon::vals(|_| None);
+        let triple = "x86_64-unknown-linux-gnu".parse().unwrap();
         let ctx = Context::from_data_with_repo(
             &data,
             "x86_64-unknown-linux-gnu",
-            &target_info,
+            &triple,
             Some(".tgz"),
             data.repo.as_deref(),
             None,
@@ -1557,7 +1539,7 @@ mod test {
         };
 
         use super::{GhCrateMetaFound, PkgFetcher, Resolved};
-        use crate::{SignaturePolicy, TargetData, common::LazyGhApiClient};
+        use crate::{SignaturePolicy, common::LazyGhApiClient};
 
         let client = Arc::new(binstalk_downloader::fake_remote::FakeRemote::default());
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
@@ -1584,7 +1566,7 @@ mod test {
                         signing: Some(signing),
                         ..Default::default()
                     },
-                    target_related_info: leon::vals(|_| None),
+                    triple: "x86_64-unknown-linux-musl".parse().unwrap(),
                 }),
                 signature_policy: SignaturePolicy::IfPresent,
             });
@@ -1624,18 +1606,15 @@ mod test {
     async fn bin_named_package() {
         use std::sync::Arc;
 
-        use binstalk_types::crate_info::PkgUrlHint;
+        use binstalk_types::{crate_info::PkgUrlHint, fetcher::BinInfo};
 
-        use crate::{
-            BinInfo, FetchContext, Fetcher, GhCrateMeta, SignaturePolicy, TargetData,
-            common::LazyGhApiClient,
-        };
+        use crate::{FetchContext, GhCrateMeta, SignaturePolicy, common::LazyGhApiClient};
 
         let client = super::probe::test::remote();
         let target_data = Arc::new(TargetData {
             target: "x86_64-unknown-linux-musl".into(),
             meta: Default::default(),
-            target_related_info: leon::vals(|_| None),
+            triple: "x86_64-unknown-linux-musl".parse().unwrap(),
         });
 
         // cargo-binstall's own releases, looked for as another crate's.
@@ -1644,18 +1623,17 @@ mod test {
                 "bin-named-package-test".into(),
                 "1.28.0".into(),
                 Some("https://github.com/cargo-bins/cargo-binstall".into()),
-            )
-            .with_bins(
-                bins.iter()
+            );
+            let data = Data {
+                bins: bins
+                    .iter()
                     .map(|&name| BinInfo {
                         name: name.into(),
                         required_features: Vec::new(),
                     })
                     .collect(),
-            );
-            let data = match hint {
-                Some(hint) => data.with_pkg_url_hint(target_data.target.as_str().into(), hint),
-                None => data,
+                pkg_url_hint: hint.map(|hint| (target_data.target.as_str().into(), hint)),
+                ..data
             };
             let fetcher = GhCrateMeta::new(
                 client.clone(),
@@ -1720,7 +1698,7 @@ mod test {
         use binstalk_types::cargo_toml_binstall::{PkgMeta, PkgSigning, SigningAlgorithm};
 
         use crate::{
-            Fetcher, GhCrateMeta, SignaturePolicy, TargetData,
+            GhCrateMeta, SignaturePolicy,
             common::{FrameExt, LazyGhApiClient},
         };
 
@@ -1774,7 +1752,7 @@ mod test {
                         }),
                         ..Default::default()
                     },
-                    target_related_info: leon::vals(|_| None),
+                    triple: "x86_64-unknown-linux-musl".parse().unwrap(),
                 }),
             )
         };

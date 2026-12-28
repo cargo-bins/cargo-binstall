@@ -722,7 +722,7 @@ jobs:
 
   # The unit-tests job runs on Linux only; this runs the tests that need it on Windows,
   # where files are locked, replaced and linked to in other ways. The default
-  # features have no such code, and about double the crates to build.
+  # features have no such code.
   binstalk-windows-test:
     needs: changed-files
     if: needs.changed-files.outputs.has_native_fs_changed == 'true'
