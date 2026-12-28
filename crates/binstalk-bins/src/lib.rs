@@ -23,6 +23,9 @@ use normalize_path::NormalizePath;
 use thiserror::Error as ThisError;
 use tracing::{debug, info, warn};
 
+mod rollback;
+use rollback::RollbackDir;
+
 mod shadow;
 use shadow::{DEFAULT_PATHEXT, shadowing_file};
 
@@ -587,18 +590,21 @@ impl Bins for BinFiles {
         }
     }
 
-    fn install(&self, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+    fn install(&self, fs: &dyn Fs, dir: &dyn WriteDir, overwrite: bool) -> Result<()> {
+        let dir = RollbackDir::new(fs, dir);
+
         // Bins that are links to another in the package are installed with it.
         for bin in &self.0 {
-            bin.install_bin(dir, overwrite)?;
+            bin.install_bin(&dir, overwrite)?;
         }
 
         // Generate symlinks: `link` is only set without `--no-symlinks`, but
         // the aliases are always created.
         for bin in &self.0 {
-            bin.install_link(dir, overwrite)?;
+            bin.install_link(&dir, overwrite)?;
         }
 
+        dir.keep();
         Ok(())
     }
 }
