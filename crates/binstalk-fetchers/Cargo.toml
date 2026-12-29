@@ -69,6 +69,7 @@ binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", fea
 ] }
 # The rand version rPGP takes, to make test keys.
 rand = "0.8.5"
+snap = "1.1.2"
 # To make test keys and signatures.
 ssh-key = { version = "0.7.0", default-features = false, features = [
     "std",

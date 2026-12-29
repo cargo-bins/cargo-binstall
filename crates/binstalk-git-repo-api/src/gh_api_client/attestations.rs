@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use binstalk_types::{
     downloader::{Remote, parse_url},
-    errors::{FrameExt, Result, ResultExt, bail},
+    errors::{Result, ResultExt, bail},
     message,
 };
 use compact_str::format_compact;
+use futures_util::TryFutureExt;
 use serde::{Deserialize, de::DeserializeOwned};
-use tracing::warn;
 
 use super::{
     GhRepo,
@@ -24,17 +24,35 @@ struct Attestations<T> {
     attestations: Vec<Attestation<T>>,
 }
 
+/// An artifact attestation, see [`GhApiClient::get_attestations`].
+///
+/// [`GhApiClient::get_attestations`]: super::GhApiClient::get_attestations
 #[derive(Deserialize)]
-struct Attestation<T> {
+pub struct Attestation<T> {
     /// Missing if it is only at `bundle_url`, e.g. as it is large.
-    bundle: Option<T>,
-    /// Where it is, compressed with snappy. The url is signed, so it is a
-    /// secret and needs no token.
-    bundle_url: Option<String>,
+    pub bundle: Option<T>,
+    /// Where [`GhApiClient::get_attestation_bundle`] gets it from. It is
+    /// signed, so it is a secret.
+    ///
+    /// [`GhApiClient::get_attestation_bundle`]: super::GhApiClient::get_attestation_bundle
+    pub bundle_url: Option<String>,
 }
 
-/// * `client` - One that doesn't have the token.
-async fn fetch_bundle<T: DeserializeOwned>(client: &dyn Remote, url: &str) -> Result<T> {
+pub(super) fn fetch_attestations_restful_api<T: DeserializeOwned>(
+    client: &Arc<GhRemote>,
+    GhRepo { owner, repo }: &GhRepo,
+    sha256: &str,
+) -> impl Future<Output = Result<Vec<Attestation<T>>>> + use<T> {
+    let subject_digest = format_compact!("sha256:{sha256}");
+    issue_restful_api(
+        client,
+        &["repos", owner, repo, "attestations", &subject_digest],
+    )
+    .map_ok(|Attestations { attestations }| attestations)
+}
+
+/// * `client` - One without the token, which the url doesn't need.
+pub(super) async fn fetch_bundle<T: DeserializeOwned>(client: &dyn Remote, url: &str) -> Result<T> {
     let download = client.get(parse_url(url)?, &[]).await?;
     let compressed = download.bytes(Some(MAX_BUNDLE_LEN as u64)).await?;
 
@@ -51,84 +69,25 @@ async fn fetch_bundle<T: DeserializeOwned>(client: &dyn Remote, url: &str) -> Re
     from_json(&bundle)
 }
 
-/// Fails if there are attestations, but none could be got.
-pub(super) async fn fetch_attestations_restful_api<T: DeserializeOwned>(
-    client: &Arc<GhRemote>,
-    GhRepo { owner, repo }: &GhRepo,
-    sha256: &str,
-) -> Result<Vec<T>> {
-    let subject_digest = format_compact!("sha256:{sha256}");
-    let Attestations { attestations } = issue_restful_api(
-        client,
-        &["repos", owner, repo, "attestations", &subject_digest],
-    )
-    .await?;
-
-    let mut bundles = Vec::with_capacity(attestations.len());
-    let mut failure = None;
-    for Attestation { bundle, bundle_url } in attestations {
-        if let Some(bundle) = bundle {
-            bundles.push(bundle);
-        } else if let Some(url) = bundle_url {
-            match fetch_bundle(&**client.inner(), &url).await {
-                Ok(bundle) => bundles.push(bundle),
-                // Another one may be enough.
-                Err(err) => {
-                    warn!("Failed to get an attestation: {}", err.display_chain());
-                    failure = Some(err);
-                }
-            }
-        }
-    }
-    match failure {
-        Some(err) if bundles.is_empty() => Err(err),
-        _ => Ok(bundles),
-    }
-}
-
 #[cfg(test)]
 mod test {
     use binstalk_downloader::fake_remote::FakeRemote;
 
     use super::*;
-    use crate::gh_api_client::GhApiClient;
-
-    const URL: &str = "https://example.com/bundle.json.sn?sig=SECRET";
-
-    fn compress(data: &[u8]) -> Vec<u8> {
-        snap::raw::Encoder::new().compress_vec(data).unwrap()
-    }
-
-    async fn get(attestations: &str, at_url: Option<Vec<u8>>) -> Result<Vec<u32>> {
-        let mut remote = FakeRemote::default().content(
-            "https://api.github.com/repos/o/r/attestations/sha256:00",
-            format!(r#"{{"attestations":[{attestations}]}}"#),
-        );
-        if let Some(content) = at_url {
-            remote = remote.content(URL, content);
-        }
-        let repo = GhRepo {
-            owner: "o".into(),
-            repo: "r".into(),
-        };
-        GhApiClient::new(Arc::new(remote), None)
-            .get_attestations(&repo, "00", false)
-            .await
-    }
 
     #[tokio::test]
-    async fn bundles_are_got_from_their_url_if_missing() {
-        let inline = format!(r#"{{"bundle":1,"bundle_url":"{URL}"}}"#);
-        let linked = format!(r#"{{"bundle":null,"bundle_url":"{URL}"}}"#);
-        let both = format!("{inline},{linked}");
-        let too_large = compress(&[&vec![b' '; MAX_BUNDLE_LEN][..], b"2"].concat());
+    async fn bundle_is_decompressed_up_to_a_length() {
+        const URL: &str = "https://example.com/bundle.json.sn";
+        let compress = |data: &[u8]| snap::raw::Encoder::new().compress_vec(data).unwrap();
+        let padded = |len| compress(&[&vec![b' '; len - 1][..], b"1"].concat());
 
-        assert_eq!(get(&both, Some(compress(b"2"))).await.unwrap(), [1, 2]);
-        for at_url in [None, Some(b"2".to_vec()), Some(too_large)] {
-            assert_eq!(get(&both, at_url.clone()).await.unwrap(), [1]);
-            // Not as if there was none.
-            get(&linked, at_url).await.unwrap_err();
+        for (content, expected) in [
+            (padded(MAX_BUNDLE_LEN), Some(1)),
+            (padded(MAX_BUNDLE_LEN + 1), None),
+            (b"1".to_vec(), None),
+        ] {
+            let remote = FakeRemote::default().content(URL, content);
+            assert_eq!(fetch_bundle::<u32>(&remote, URL).await.ok(), expected);
         }
-        assert!(get("", None).await.unwrap().is_empty());
     }
 }
