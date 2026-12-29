@@ -86,6 +86,11 @@ impl SignatureVerifier {
                 tracing::error!("Built without the `ssh-signing` feature");
                 Err(crate::unsupported_signing_algorithm(config.algorithm))
             }
+            #[cfg(not(feature = "sigstore-signing"))]
+            SigningAlgorithm::Sigstore => {
+                tracing::error!("Built without the `sigstore-signing` feature");
+                Err(crate::unsupported_signing_algorithm(config.algorithm))
+            }
             SigningAlgorithm::Unknown => Err(crate::unknown_signing_algorithm()),
             algorithm => Err(crate::unsupported_signing_algorithm(algorithm)),
         }

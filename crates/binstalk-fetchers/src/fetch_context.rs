@@ -32,7 +32,7 @@ use url::Url;
 use binstalk_types::fs::{Fs, WriteDir};
 use binstalk_types::{
     PackageFiles,
-    cargo_toml_binstall::{GithubAttestations, PkgFmt, SigningAlgorithm},
+    cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgSigning},
     errors::Result,
     fs::TempDir,
 };
@@ -207,9 +207,9 @@ impl FetchContext {
 pub(crate) struct PackageId {
     pub(crate) url: Url,
     pub(crate) pkg_fmt: PkgFmt,
-    /// The algorithm and public key its signature is checked with, if it is.
-    /// For Sigstore, the rendered identity and the issuer, on two lines.
-    pub(crate) signing: Option<(SigningAlgorithm, Box<str>)>,
+    /// What its signature is checked with, if it is, with `identity`
+    /// rendered.
+    pub(crate) signing: Option<PkgSigning>,
     /// Whether its GitHub attestations are checked too.
     pub(crate) github_attestations: GithubAttestations,
 }

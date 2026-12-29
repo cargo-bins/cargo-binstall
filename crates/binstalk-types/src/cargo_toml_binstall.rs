@@ -353,7 +353,7 @@ pub struct BinMeta {
     pub path: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PkgSigning {
     /// Signing algorithm supported by Binstall.
