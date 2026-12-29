@@ -48,6 +48,9 @@ pub(crate) mod test_utils;
 mod extract_fs;
 pub use extract_fs::{EntryName, ExtractDir, ExtractFs};
 
+#[cfg(test)]
+mod extract_spec;
+
 mod unpack_limit;
 use unpack_limit::UnpackBudget;
 pub use unpack_limit::UnpackLimit;
