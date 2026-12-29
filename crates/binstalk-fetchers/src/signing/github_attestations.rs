@@ -135,7 +135,7 @@ impl GithubAttestationsVerifier {
                         .get_attestation_bundle(&bundle_url.unwrap_or_default())
                         .await
                         .map_err(|err| {
-                            // Not if it was got but is malformed.
+                            // Not if it was got but is malformed, or broke off partway.
                             is_any_unavailable |= client.error_kind(&err).is_some();
                             err.display_chain().to_string()
                         })?,
