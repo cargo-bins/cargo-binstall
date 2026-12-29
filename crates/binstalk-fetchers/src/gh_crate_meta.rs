@@ -1622,7 +1622,7 @@ mod test {
             .unwrap()
             .unwrap();
         assert_eq!(found.pkg_url_hint().unwrap(), hint);
-        assert_eq!(context.release_assets_pages_len(), 0);
+        assert_eq!(context.asset_lists_len(), 0);
         assert_eq!(context.release_artifacts_len(), 0);
 
         // Not for a crate with more than one binary.

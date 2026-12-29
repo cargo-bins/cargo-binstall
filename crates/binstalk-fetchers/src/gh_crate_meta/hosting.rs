@@ -82,17 +82,17 @@ impl RepositoryHost {
     }
 
     /// How [`binstalk_git_repo_api::release_assets`] lists the release
-    /// assets of this host, `None` for GitHub, which has its own way, or an
-    /// unknown one.
+    /// assets of this host, `None` for an unknown one.
     pub fn forge(self) -> Option<Forge> {
         use RepositoryHost::*;
 
         match self {
+            GitHub => Some(Forge::GitHub),
             GitLab => Some(Forge::GitLab),
             BitBucket => Some(Forge::Bitbucket),
             SourceForge => Some(Forge::SourceForge),
             Codeberg => Some(Forge::Forgejo),
-            GitHub | Unknown => None,
+            Unknown => None,
         }
     }
 

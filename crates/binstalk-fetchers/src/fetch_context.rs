@@ -17,7 +17,7 @@ use std::{
 };
 
 use binstalk_git_repo_api::{
-    gh_api_client::{GhRelease, ReleaseAssetsPage},
+    gh_api_client::GhRelease,
     git_refs::RepoTags,
     release_assets::{AssetList, AssetListing},
 };
@@ -54,9 +54,8 @@ pub struct FetchContext {
     ///
     /// Locked while the git server is asked, so a tag is asked once.
     repo_tags: Cells<Url, Mutex<Tags>>,
-    release_assets_pages: Cells<GhRelease, OnceCell<ReleaseAssetsPage>>,
     release_artifacts: Cells<GhRelease, OnceCell<GhReleaseAssets>>,
-    /// The release asset lists of git hosting websites other than GitHub.
+    /// The release asset lists of the git hosting websites.
     asset_lists: Cells<AssetListing, OnceCell<AssetList>>,
     /// Packages extracted so far, so that crates in the same package
     /// download and extract it once.
@@ -94,7 +93,6 @@ impl FetchContext {
             temp_dir,
             repo_infos: Default::default(),
             repo_tags: Default::default(),
-            release_assets_pages: Default::default(),
             release_artifacts: Default::default(),
             asset_lists: Default::default(),
             packages: Default::default(),
@@ -143,21 +141,12 @@ impl FetchContext {
         self.repo_tags.get(repo)
     }
 
-    /// Where github.com's asset list of `release` is kept.
-    pub(crate) fn release_assets_page(
-        &self,
-        release: &GhRelease,
-    ) -> Arc<OnceCell<ReleaseAssetsPage>> {
-        self.release_assets_pages.get(release)
-    }
-
     /// Where the API's answer about the assets of `release` is kept.
     pub(crate) fn release_artifacts(&self, release: &GhRelease) -> Arc<OnceCell<GhReleaseAssets>> {
         self.release_artifacts.get(release)
     }
 
-    /// Where the assets listed at `listing`, on a git hosting website other
-    /// than GitHub, are kept.
+    /// Where the assets listed at `listing` are kept.
     pub(crate) fn asset_list(&self, listing: &AssetListing) -> Arc<OnceCell<AssetList>> {
         self.asset_lists.get(listing)
     }
@@ -177,9 +166,9 @@ impl FetchContext {
     }
 
     #[cfg(test)]
-    /// How many of github.com's asset lists were fetched.
-    pub(crate) fn release_assets_pages_len(&self) -> usize {
-        self.release_assets_pages
+    /// How many release asset lists were fetched.
+    pub(crate) fn asset_lists_len(&self) -> usize {
+        self.asset_lists
             .0
             .read()
             .unwrap()

@@ -5,242 +5,68 @@
 //! They only work for public repositories, github.com answers 404 for a
 //! private one without the user's cookies.
 
-use std::fmt;
+use std::collections::HashSet;
 
-use binstalk_types::{downloader::Remote, errors::FrameExt};
-use futures_util::FutureExt;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use tracing::debug;
+use compact_str::CompactString;
 use url::Url;
 
-use super::{GhApiErrorExt, GhRelease, GhRepo, classify};
+use super::{GhRelease, GhReleaseArtifact, GhRepo};
 
-fn release_url(
+fn github_com() -> Url {
+    Url::parse("https://github.com/").expect("Literal provided must be a valid url")
+}
+
+/// The page github.com loads the asset list of a release from when showing it.
+pub(crate) fn asset_list_url(
     GhRelease {
         repo: GhRepo { owner, repo },
         tag,
     }: &GhRelease,
-    page: &str,
 ) -> Url {
-    let mut url = Url::parse("https://github.com/").expect("Literal provided must be a valid url");
+    let mut url = github_com();
     url.path_segments_mut()
         .expect("https url can be a base")
-        .extend([owner.as_str(), repo, "releases", page, tag]);
+        .extend([owner.as_str(), repo, "releases", "expanded_assets", tag]);
     url
 }
 
-/// What github.com lists of some asset names of a release, from
-/// [`ReleaseAssetsPage::lists`].
-#[derive(Debug, Eq, PartialEq)]
-pub enum ReleaseAssets {
-    /// github.com has no such release.
-    NotFound,
-    /// The release has no assets, or it is a tag without a release.
-    NoAssets,
-    /// The indices of the names that are listed. github.com lists every
-    /// asset of the release on the page, so the others don't exist.
-    Listed(Vec<usize>),
-    /// The request failed, or the page doesn't look like an asset list:
-    /// github.com may have changed it.
-    Unknown,
-}
-
-/// The page github.com loads the asset list of a release from, without the
-/// API, see [`ReleaseAssetsPage::fetch`].
-#[derive(Debug)]
-pub struct ReleaseAssetsPage(Page);
-
-#[derive(Debug)]
-enum Page {
-    NotFound,
-    Found(ReleaseAssetList),
-    Unknown,
-}
-
-impl ReleaseAssetsPage {
-    /// Get the asset list of `release` from the page github.com loads it
-    /// from when showing the release, one request no matter how many assets.
-    ///
-    /// Only use it for a public repository, github.com answers 404 for a
-    /// private one. The page is not documented, so anything unexpected
-    /// gives [`ReleaseAssets::Unknown`] instead of hiding an asset.
-    pub fn fetch(client: &dyn Remote, release: &GhRelease) -> impl Future<Output = Self> {
-        fetch_release_assets(client, release).map(Self)
-    }
-
-    /// Which of the asset `names` it lists.
-    ///
-    /// github.com lists every asset of the release on the page, so one
-    /// missing from it doesn't exist. The page is meant for people, so a
-    /// listed one should still be checked before it is used.
-    pub fn lists<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> ReleaseAssets {
-        match &self.0 {
-            Page::NotFound => ReleaseAssets::NotFound,
-            Page::Found(assets) if assets.is_empty => ReleaseAssets::NoAssets,
-            Page::Found(assets) => ReleaseAssets::Listed(assets.lists(names)),
-            Page::Unknown => ReleaseAssets::Unknown,
-        }
-    }
-}
-
-/// The asset list github.com shows on the page of a release.
-struct ReleaseAssetList {
-    release: GhRelease,
-    html: String,
-    is_empty: bool,
-}
-
-/// Without the page, which is large.
-impl fmt::Debug for ReleaseAssetList {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReleaseAssetList")
-            .field("release", &self.release)
-            .field("is_empty", &self.is_empty)
-            .finish_non_exhaustive()
-    }
-}
-
-/// What github.com percent-encodes in a tag in a link: everything but
-/// letters, digits and `-._~`, e.g. `/` and `+`.
-const TAG: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
-/// `/releases/download/{tag}/` as github.com links to it.
+/// The names of all assets of `release`, from its [`asset_list_url`].
 ///
-/// Asset names are written as is, `+` included: GitHub renames an uploaded
-/// asset with other special characters in its name. If github.com writes a
-/// tag some other way, the page just doesn't look like the asset list of the
-/// release.
-fn release_download_path(tag: &str) -> String {
-    let mut path = String::from("/releases/download/");
-    path.extend(utf8_percent_encode(tag, TAG));
-    path.push('/');
-    path
-}
+/// The page is not documented, so `None` if it doesn't look like expected:
+/// github.com may have changed it.
+pub(crate) fn asset_names(release: &GhRelease, html: &str) -> Option<HashSet<CompactString>> {
+    let github_com = github_com();
+    let links = html
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|rest| github_com.join(rest.split_once('"')?.0).ok());
 
-/// Strip `suffix` from `s`, ignoring ASCII case.
-fn strip_suffix_ignore_case<'s>(s: &'s str, suffix: &str) -> Option<&'s str> {
-    let i = s.len().checked_sub(suffix.len())?;
-    let (rest, end) = (s.get(..i)?, &s[i..]);
-    end.eq_ignore_ascii_case(suffix).then_some(rest)
-}
+    let names: HashSet<_> = links
+        .clone()
+        .filter_map(|link| GhReleaseArtifact::try_extract_from_url(&link))
+        .filter(|artifact| artifact.release == *release)
+        .map(|artifact| artifact.artifact_name)
+        .collect();
 
-/// Whether `html` links to `path` in `repo`, i.e. has
-/// `href="/{owner}/{repo}{path}`, or with `https://github.com` before it.
-///
-/// GitHub ignores the case of owner and repository names.
-fn links_to(html: &str, GhRepo { owner, repo }: &GhRepo, path: &str) -> bool {
-    html.match_indices(path).any(|(i, _)| {
-        strip_suffix_ignore_case(&html[..i], repo)
-            .and_then(|s| s.strip_suffix('/'))
-            .and_then(|s| strip_suffix_ignore_case(s, owner))
-            .and_then(|s| s.strip_suffix('/'))
-            .map(|s| s.strip_suffix("https://github.com").unwrap_or(s))
-            .is_some_and(|s| s.ends_with("href=\""))
-    })
-}
-
-impl ReleaseAssetList {
-    /// Parse the page github.com loads the asset list of `release` from,
-    /// `None` if it doesn't look like one.
-    fn new(release: &GhRelease, html: String) -> Option<Self> {
-        let is_empty = if links_to(&html, &release.repo, &release_download_path(&release.tag)) {
-            false
-        } else if !html.contains("/releases/download/")
-            // github.com lists the source code archives for every release,
-            // and also for a tag without one.
-            && links_to(&html, &release.repo, "/archive/refs/tags/")
-        {
-            true
-        } else {
-            // It links to assets, but not the way expected for this release.
-            return None;
-        };
-
-        Some(Self {
-            release: release.clone(),
-            html,
-            is_empty,
-        })
-    }
-
-    /// The indices of `names` it lists, by searching for the link to each.
-    fn lists<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<usize> {
-        let mut path = release_download_path(&self.release.tag);
-        let prefix_len = path.len();
-
-        names
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, name)| {
-                path.truncate(prefix_len);
-                path.push_str(name);
-                // The end of the attribute, so that `a.tgz` doesn't match
-                // `a.tgz.sig`.
-                path.push('"');
-                links_to(&self.html, &self.release.repo, &path).then_some(i)
+    // github.com lists the source code archives for every release, and also
+    // for a tag without one. If it links to assets, it isn't the way expected
+    // for this release.
+    let has_no_assets = || {
+        !html.contains("/releases/download/")
+            && links.clone().any(|link| {
+                link.path().contains("/archive/refs/tags/")
+                    && GhRepo::try_extract_from_url(&link).as_ref() == Some(&release.repo)
             })
-            .collect()
-    }
-}
-
-async fn fetch_release_assets(client: &dyn Remote, release: &GhRelease) -> Page {
-    let url = release_url(release, "expanded_assets");
-
-    debug!("Getting release assets from: '{url}'");
-
-    let html = match client
-        .get(url.clone(), &[])
-        .await
-        .map_err(|err| classify(client, err))
-    {
-        Ok(download) => download.bytes(None).await,
-        // A mirror may 404 a page it doesn't serve.
-        Err(err) if err.is_not_found() && !client.is_mirrored(&url) => return Page::NotFound,
-        Err(err) => {
-            debug!(
-                "Failed to get release assets from {url}: {}",
-                err.display_chain()
-            );
-            return Page::Unknown;
-        }
     };
-    let html = match html {
-        // Without a copy, the response is not shared.
-        Ok(html) => String::from_utf8(html.into()),
-        Err(err) => {
-            debug!(
-                "Failed to get release assets from {url}: {}",
-                err.display_chain()
-            );
-            return Page::Unknown;
-        }
-    };
-
-    match html
-        .ok()
-        .and_then(|html| ReleaseAssetList::new(release, html))
-    {
-        Some(assets) => Page::Found(assets),
-        None => {
-            debug!("{url} does not look like a release asset list");
-            Page::Unknown
-        }
-    }
+    (!names.is_empty() || has_no_assets()).then_some(names)
 }
 
 #[cfg(test)]
 mod test {
-    use binstalk_downloader::test_server::client_with_404_mirror;
-    use compact_str::CompactString;
-
     use super::*;
 
     #[test]
-    fn test_release_url() {
+    fn test_asset_list_url() {
         let release = GhRelease {
             repo: GhRepo {
                 owner: CompactString::const_new("rustsec"),
@@ -250,8 +76,8 @@ mod test {
         };
 
         assert_eq!(
-            release_url(&release, "tag").as_str(),
-            "https://github.com/rustsec/rustsec/releases/tag/cargo-audit%2Fv0.17.6"
+            asset_list_url(&release).as_str(),
+            "https://github.com/rustsec/rustsec/releases/expanded_assets/cargo-audit%2Fv0.17.6"
         );
     }
 
@@ -265,31 +91,6 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_release_download_path() {
-        assert_eq!(
-            release_download_path("v0.17.6"),
-            "/releases/download/v0.17.6/"
-        );
-        assert_eq!(
-            release_download_path("cargo-audit/v0.17.6"),
-            "/releases/download/cargo-audit%2Fv0.17.6/"
-        );
-        // As github.com writes the tags of cargo-quickinstall.
-        assert_eq!(
-            release_download_path("cargo-c-0.10.26+cargo-0.100.0"),
-            "/releases/download/cargo-c-0.10.26%2Bcargo-0.100.0/"
-        );
-        assert_eq!(
-            release_download_path("v1.0_rc~1"),
-            "/releases/download/v1.0_rc~1/"
-        );
-        assert_eq!(
-            release_download_path("a b\"<>%@é"),
-            "/releases/download/a%20b%22%3C%3E%25%40%C3%A9/"
-        );
-    }
-
     fn gh_release(owner: &'static str, repo: &'static str, tag: &'static str) -> GhRelease {
         GhRelease {
             repo: GhRepo {
@@ -298,6 +99,13 @@ mod test {
             },
             tag: CompactString::const_new(tag),
         }
+    }
+
+    /// [`asset_names`], sorted.
+    fn listed(release: &GhRelease, html: &str) -> Option<Vec<CompactString>> {
+        let mut names: Vec<_> = asset_names(release, html)?.into_iter().collect();
+        names.sort();
+        Some(names)
     }
 
     /// An asset list item as github.com writes it.
@@ -323,15 +131,12 @@ mod test {
         ]
         .map(asset_link)
         .concat();
-        let assets = ReleaseAssetList::new(&release, html).unwrap();
         assert_eq!(
-            assets.lists([
-                "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-gnu.tar.gz",
+            listed(&release, &html).unwrap(),
+            [
                 "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz",
                 "cargo-c-0.10.26+cargo-0.100.0-x86_64-unknown-linux-musl.tar.gz.sig",
-                "cargo-c-0.10.26%2Bcargo-0.100.0-x86_64-unknown-linux-musl.tar.gz",
-            ]),
-            [1, 2]
+            ]
         );
 
         // A tag that is a prefix of another one.
@@ -343,13 +148,9 @@ mod test {
         ]
         .map(asset_link)
         .concat();
-        let assets = ReleaseAssetList::new(&release, html).unwrap();
         assert_eq!(
-            assets.lists([
-                "ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz",
-                "ripgrep-14.1.10-x86_64-unknown-linux-musl.tar.gz",
-            ]),
-            [0]
+            listed(&release, &html).unwrap(),
+            ["ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz",]
         );
     }
 
@@ -366,18 +167,14 @@ mod test {
         ]
         .map(asset_link)
         .concat();
-        let assets = ReleaseAssetList::new(&release, html).unwrap();
         assert_eq!(
-            assets.lists([
-                // Only `.full.zip` is there.
-                "cargo-binstall-aarch64-apple-darwin.zip",
+            listed(&release, &html).unwrap(),
+            [
                 "cargo-binstall-aarch64-apple-darwin.full.zip",
+                "cargo-binstall-aarch64-apple-darwin.full.zip.sig",
                 "cargo-binstall-x86_64-unknown-linux-musl.tgz",
-                "cargo-binstall-x86_64-unknown-linux-musl.tar.gz",
-                "cargo-binstall-x86_64-unknown-linux-musl",
                 "minisign.pub",
-            ]),
-            [1, 2, 5]
+            ]
         );
 
         // The repository in `Cargo.toml` in other case.
@@ -391,10 +188,9 @@ mod test {
         let html = asset_link(
             "/cargo-bins/cargo-binstall/releases/download/v1.28.0/cargo-binstall-x86_64-unknown-linux-musl.tgz",
         );
-        let assets = ReleaseAssetList::new(&other_case, html).unwrap();
         assert_eq!(
-            assets.lists(["cargo-binstall-x86_64-unknown-linux-musl.tgz"]),
-            [0]
+            listed(&other_case, &html).unwrap(),
+            ["cargo-binstall-x86_64-unknown-linux-musl.tgz",]
         );
     }
 
@@ -408,7 +204,7 @@ mod test {
         ]
         .map(asset_link)
         .concat();
-        assert!(ReleaseAssetList::new(&moved, html).is_none());
+        assert!(asset_names(&moved, &html).is_none());
 
         // Only the assets of another release.
         let release = gh_release("cargo-bins", "cargo-binstall", "v1.28.0");
@@ -418,21 +214,11 @@ mod test {
         ]
         .map(asset_link)
         .concat();
-        assert!(ReleaseAssetList::new(&release, html).is_none());
+        assert!(asset_names(&release, &html).is_none());
 
         // An error page, or a login page.
         let html = r#"<html><body><a href="/login">Sign in</a></body></html>"#;
-        assert!(ReleaseAssetList::new(&release, html.into()).is_none());
-    }
-
-    #[test]
-    fn test_strip_suffix_ignore_case() {
-        assert_eq!(strip_suffix_ignore_case("/RustSec", "rustsec"), Some("/"));
-        assert_eq!(strip_suffix_ignore_case("rustsec", "rustsec"), Some(""));
-        assert_eq!(strip_suffix_ignore_case("sec", "rustsec"), None);
-        assert_eq!(strip_suffix_ignore_case("/other", "rustsec"), None);
-        // Not a char boundary.
-        assert_eq!(strip_suffix_ignore_case("é", "a"), None);
+        assert!(asset_names(&release, html).is_none());
     }
 
     #[test]
@@ -454,25 +240,15 @@ mod test {
 <span>/rustsec/rustsec/releases/download/cargo-audit%2Fv0.17.6/not-a-link.tgz"</span>
 "#;
 
-        let assets = ReleaseAssetList::new(&release, html.into()).unwrap();
-        assert!(!assets.is_empty);
-
-        let names = [
-            "cargo-audit-x86_64-unknown-linux-musl-v0.17.6.tgz",
-            "other-case.zip",
-            "absolute.tgz",
-            "signed.tgz.sig",
-            // Only a prefix of the listed name.
-            "cargo-audit-x86_64-unknown-linux-musl-v0.17.6",
-            "signed.tgz",
-            "other-tag.tgz",
-            "other-repo.tgz",
-            "other-owner.tgz",
-            "longer-owner.tgz",
-            "not-a-link.tgz",
-            "missing.tgz",
-        ];
-        assert_eq!(assets.lists(names), [0, 1, 2, 3]);
+        assert_eq!(
+            listed(&release, html).unwrap(),
+            [
+                "absolute.tgz",
+                "cargo-audit-x86_64-unknown-linux-musl-v0.17.6.tgz",
+                "other-case.zip",
+                "signed.tgz.sig",
+            ]
+        );
     }
 
     #[test]
@@ -484,19 +260,14 @@ mod test {
 <a href="/rustsec/rustsec/archive/refs/tags/cargo-audit/v0.17.6.zip" rel="nofollow">
 <a href="/rustsec/rustsec/archive/refs/tags/cargo-audit/v0.17.6.tar.gz" rel="nofollow">
 "#;
-        let assets = ReleaseAssetList::new(&release, html.into()).unwrap();
-        assert!(assets.is_empty);
-        assert_eq!(
-            ReleaseAssetsPage(Page::Found(assets)).lists(["a.tgz"]),
-            ReleaseAssets::NoAssets
-        );
+        assert_eq!(asset_names(&release, html), Some(HashSet::new()));
 
         // Not an asset list: github.com may have changed it.
-        assert!(ReleaseAssetList::new(&release, String::new()).is_none());
+        assert!(asset_names(&release, "").is_none());
         assert!(
-            ReleaseAssetList::new(
+            asset_names(
                 &release,
-                r#"<a href="/rustsec/other/archive/refs/tags/cargo-audit/v0.17.6.tar.gz">"#.into()
+                r#"<a href="/rustsec/other/archive/refs/tags/cargo-audit/v0.17.6.tar.gz">"#
             )
             .is_none()
         );
@@ -504,31 +275,12 @@ mod test {
         // Asset links not the way expected for this release, e.g. the tag
         // encoded differently: they may be its assets.
         assert!(
-            ReleaseAssetList::new(
+            asset_names(
                 &release,
                 r#"<a href="/rustsec/rustsec/releases/download/cargo-audit/v0.17.6/a.tgz">
 <a href="/rustsec/rustsec/archive/refs/tags/cargo-audit/v0.17.6.tar.gz">"#
-                    .into()
             )
             .is_none()
         );
-    }
-
-    /// A 404 from a mirror doesn't mean the release is missing.
-    #[tokio::test]
-    async fn test_mirror_404_is_unknown() {
-        let release = GhRelease {
-            repo: GhRepo {
-                owner: CompactString::const_new("o"),
-                repo: CompactString::const_new("r"),
-            },
-            tag: CompactString::const_new("v1"),
-        };
-        let page = ReleaseAssetsPage::fetch(
-            &*client_with_404_mirror(&["https://github.com/"]).await,
-            &release,
-        )
-        .await;
-        assert_eq!(page.lists(["a.tgz"]), ReleaseAssets::Unknown);
     }
 }
