@@ -67,7 +67,8 @@ pub trait Remote: fmt::Debug + Send + Sync {
     /// Each call returns another [`Git`], and cancelling one doesn't cancel the others.
     fn git(&self) -> Option<Arc<dyn Git>>;
 
-    /// Get `url`, or `None` if the server answered that it can't be had.
+    /// Get `url`, or `None` if the server answered that it isn't there, or refused it. It is
+    /// an error if that doesn't tell whether it exists, e.g. the server fails.
     ///
     /// Read the content instead of asking again, or drop it if only whether `url` exists
     /// matters.
@@ -75,8 +76,12 @@ pub trait Remote: fmt::Debug + Send + Sync {
         Box::pin(async move {
             match self.get(url, &[]).await {
                 Ok(download) => Ok(Some(download)),
-                Err(err) if self.error_kind(&err).is_some_and(ErrorKind::is_answer) => Ok(None),
-                Err(err) => Err(err),
+                Err(err) => match self.error_kind(&err) {
+                    Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Forbidden) => {
+                        Ok(None)
+                    }
+                    _ => Err(err),
+                },
             }
         })
     }
@@ -115,20 +120,6 @@ pub enum ErrorKind {
     RateLimit { retry_after: Option<Duration> },
     /// The server answered with any other failure.
     Other,
-}
-
-impl ErrorKind {
-    /// Whether the server that was asked for answered.
-    pub fn is_answer(self) -> bool {
-        match self {
-            Self::Connect | Self::Timeout | Self::MirrorUnauthorized => false,
-            Self::NotFound
-            | Self::Unauthorized
-            | Self::Forbidden
-            | Self::RateLimit { .. }
-            | Self::Other => true,
-        }
-    }
 }
 
 /// The content of a url, read as it arrives.

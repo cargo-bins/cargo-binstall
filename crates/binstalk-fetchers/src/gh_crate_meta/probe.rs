@@ -306,7 +306,7 @@ impl Probe {
 
         while let Some(i) = self.candidates.iter().position(is_hinted) {
             let candidate = self.candidates.swap_remove(i);
-            let resolved = self.shared.check_with_get(candidate).await?;
+            let resolved = self.shared.check_alone(candidate).await?;
             if resolved.is_some() {
                 return Ok(resolved);
             }
@@ -394,7 +394,7 @@ impl Probe {
         }
 
         let candidate = candidates.pop().expect("one candidate");
-        shared.check_with_get(candidate).await.map(Some)
+        shared.check_alone(candidate).await.map(Some)
     }
 
     /// Find out which release tags of the candidates exist, with one request
@@ -513,7 +513,7 @@ impl Probe {
                         .enumerate()
                         .filter(|(i, _)| listed.contains(i));
                     for (_, candidate) in listed {
-                        if let Some(resolved) = self.shared.check_with_get(candidate).await? {
+                        if let Some(resolved) = self.shared.check_alone(candidate).await? {
                             return Ok(Some(resolved));
                         }
                     }
@@ -565,7 +565,7 @@ impl Probe {
             }
             // Normally only one is listed, the others are other formats.
             for candidate in listed {
-                if let Some(resolved) = self.shared.check_with_get(candidate).await? {
+                if let Some(resolved) = self.shared.check_alone(candidate).await? {
                     return Ok(Some(resolved));
                 }
             }
@@ -665,6 +665,18 @@ impl Shared {
         }
     }
 
+    /// [`Shared::check_with_get`] for when no others are checked at the same time:
+    /// some servers answer 400 or 500 for what they don't have, so go on then.
+    async fn check_alone(&self, candidate: Candidate) -> Result<Option<Resolved>> {
+        match self.check_with_get(candidate).await {
+            Err(err) if self.client.error_kind(&err) == Some(ErrorKind::Other) => {
+                warn!("Failed to check for a package: {}", err.display_chain());
+                Ok(None)
+            }
+            res => res,
+        }
+    }
+
     /// Check `candidate` with the API if it is a GitHub release asset, with
     /// GET otherwise or if the API can't tell.
     ///
@@ -693,9 +705,7 @@ impl Shared {
             GhAsset::Unknown => match self.client.get(candidate.url.clone(), &[]).await {
                 Ok(download) => Ok(Some(self.resolved(candidate, None, Some(download)))),
                 Err(err) => match self.client.error_kind(&err) {
-                    Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Other) => {
-                        Ok(None)
-                    }
+                    Some(ErrorKind::NotFound | ErrorKind::Unauthorized) => Ok(None),
                     _ => Err(err),
                 },
             },
@@ -1356,11 +1366,16 @@ pub(super) mod test {
     }
 
     /// Once the API can't tell, github.com refusing an asset is an error,
-    /// which stops the other checks. A missing one isn't.
+    /// which stops the other checks. Failing is one too, but doesn't. A
+    /// missing one isn't.
     #[tokio::test]
     async fn test_refused_asset_is_error() {
         let api = "https://api.github.com/repos/cargo-bins/cargo-binstall/releases/tags/v1.0.0";
-        for (kind, is_error) in [(ErrorKind::Forbidden, true), (ErrorKind::NotFound, false)] {
+        for (kind, is_error, is_fatal) in [
+            (ErrorKind::Forbidden, true, true),
+            (ErrorKind::Other, true, false),
+            (ErrorKind::NotFound, false, false),
+        ] {
             let candidate = new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE);
             let asset = candidate.url.to_string();
             let client = Arc::new(
@@ -1378,9 +1393,84 @@ pub(super) mod test {
 
             match shared.check(candidate).await {
                 Ok(found) => assert!(!is_error && found.is_none()),
-                Err(err) => assert!(is_error && is_refused(&*shared.client, &err)),
+                Err(err) => {
+                    assert!(is_error);
+                    assert_eq!(is_refused(&*shared.client, &err), is_fatal);
+                }
             }
             assert_eq!(client.requests(), [api, &asset]);
+        }
+    }
+
+    /// The others are still checked after one whose GET fails, however it was
+    /// picked, unless the server refuses more requests.
+    #[tokio::test]
+    async fn test_goes_on_after_failing_asset() {
+        let [failing, other] = ["v1.0.0/a.tgz", "v1.0.0/b.tgz"];
+        let client = |kind| {
+            let releases = &[("v1.0.0", &["a.tgz", "b.tgz"][..])];
+            let url = format!("{BINSTALL}/releases/download/{failing}");
+            Arc::new(add_github_repo(FakeRemote::default(), BINSTALL, releases).error(url, kind))
+        };
+        let candidates = || {
+            vec![
+                new_candidate(BINSTALL, failing, TEMPLATE),
+                new_candidate(BINSTALL, other, OTHER_TEMPLATE),
+            ]
+        };
+        let hint = hint(PkgFmt::Tgz, None);
+
+        for is_hinted in [false, true] {
+            let client = client(ErrorKind::Other);
+            let mut probe = new_probe(client, None, BINSTALL, candidates()).await;
+            if is_hinted {
+                assert!(probe.resolve_hint(&hint, "test").await.unwrap().is_none());
+            }
+            assert_eq!(
+                asset(probe.resolve().await.unwrap()).as_deref(),
+                Some(other)
+            );
+        }
+
+        let only = vec![new_candidate(BINSTALL, failing, TEMPLATE)];
+        let probe = new_probe(client(ErrorKind::Other), None, BINSTALL, only).await;
+        assert!(probe.resolve().await.unwrap().is_none());
+
+        let rate_limit = ErrorKind::RateLimit { retry_after: None };
+        let mut probe = new_probe(client(rate_limit), None, BINSTALL, candidates()).await;
+        assert!(probe.resolve_hint(&hint, "test").await.is_err());
+    }
+
+    /// The same for the assets of a GitLab release.
+    #[tokio::test]
+    async fn test_goes_on_after_failing_listed_asset() {
+        let url = |name| format!("{GLAB}/-/releases/v1.0.0/downloads/{name}");
+        let [failing, other] = ["a.tgz", "b.tgz"].map(url);
+        let links = format!(
+            r#"{{"assets":{{"links":[{{"direct_asset_url":"{failing}"}},{{"direct_asset_url":"{other}"}}]}}}}"#
+        );
+        for (kind, is_found) in [
+            (ErrorKind::Other, true),
+            (ErrorKind::RateLimit { retry_after: None }, false),
+        ] {
+            let client = add_tags(FakeRemote::default(), GLAB, ["v1.0.0"])
+                .content(GLAB, "")
+                .content(
+                    "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases/v1.0.0",
+                    links.clone(),
+                )
+                .content(&other, "")
+                .error(&failing, kind);
+            let candidates = [&failing, &other].map(|url| {
+                let url = Url::parse(url).unwrap();
+                Candidate::new(url, PkgFmt::Tgz, Some(".tgz"), None, OTHER_TEMPLATE.into())
+            });
+            let mut probe = new_probe(Arc::new(client), None, GLAB, candidates.into()).await;
+            let found = probe.check_listed().await;
+            assert_eq!(
+                found.ok().flatten().map(|found| found.url.to_string()),
+                is_found.then(|| other.clone())
+            );
         }
     }
 

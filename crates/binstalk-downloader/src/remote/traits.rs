@@ -198,12 +198,14 @@ mod tests {
 
             let err = Remote::get(&client(), url.clone(), &[]).await.unwrap_err();
             assert_eq!(client().error_kind(&err), Some(kind), "{err:?}");
-            assert!(
-                Remote::get_if_exists(&client(), url)
-                    .await
-                    .unwrap()
-                    .is_none()
+            // Whether it is an error, or else `None`.
+            let is_err = !matches!(
+                kind,
+                ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Forbidden
             );
+            let res = Remote::get_if_exists(&client(), url).await;
+            assert_eq!(res.as_ref().is_err(), is_err);
+            assert!(!res.is_ok_and(|download| download.is_some()));
             server.requests().await;
         }
 
