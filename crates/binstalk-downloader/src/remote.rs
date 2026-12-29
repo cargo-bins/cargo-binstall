@@ -436,7 +436,12 @@ impl Inner {
                 );
                 Ok(ControlFlow::Break(response))
             } else if status.is_success()
-                || matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
+                || matches!(
+                    status,
+                    StatusCode::NOT_FOUND
+                        | StatusCode::GONE
+                        | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+                )
             {
                 // E.g. the last request GitHub allows before the reset: it was
                 // answered, only further requests have to wait.
@@ -1318,7 +1323,11 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_not_found_with_rate_limit_headers() {
-        for status in ["404 Not Found", "410 Gone"] {
+        for status in [
+            "404 Not Found",
+            "410 Gone",
+            "451 Unavailable For Legal Reasons",
+        ] {
             let server = TestServer::bind().await;
             let url = server.url("/");
             let server = server.serve([empty_response(&format!(
