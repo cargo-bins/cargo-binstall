@@ -85,6 +85,7 @@ impl<'v1> CratesToml<'v1> {
             .push((package_id(metadata).into(), Cow::Borrowed(&metadata.bins)));
     }
 
+    /// No two of `crates` can have the same bin.
     pub fn append_to_file(file: &mut File, crates: &[CrateInfo]) -> Result<()> {
         Self::append_to_file_and_get(file, crates).map(drop)
     }
@@ -109,9 +110,9 @@ impl<'v1> CratesToml<'v1> {
         c1.v1.reserve_exact(crates.len());
 
         // As cargo does: a file is only of the crate that installed it last.
-        let installed: HashSet<_> = crates.iter().flat_map(|metadata| &metadata.bins).collect();
+        let new_bins: HashSet<_> = crates.iter().flat_map(|metadata| &metadata.bins).collect();
         c1.v1.retain_mut(|(_, bins)| {
-            bins.to_mut().retain(|bin| !installed.contains(bin));
+            bins.to_mut().retain(|bin| !new_bins.contains(bin));
             !bins.is_empty()
         });
         for metadata in crates.iter().filter(|metadata| !metadata.bins.is_empty()) {
