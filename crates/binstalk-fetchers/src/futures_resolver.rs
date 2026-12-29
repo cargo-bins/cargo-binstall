@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 /// Given multiple futures with output = `Result<Option<T>>`,
 /// returns the first `Ok(Some(_))`, or the first `Err(_)` that
 /// [`FuturesResolver::resolve`] is told is fatal, warning about the first of
-/// the other errors.
+/// the other errors if there is neither.
 pub struct FuturesResolver<T> {
     rx: mpsc::Receiver<Result<T>>,
     tx: mpsc::Sender<Result<T>>,
@@ -72,20 +72,22 @@ impl<T: Send + 'static> FuturesResolver<T> {
         drop(self.tx);
 
         async move {
-            let mut has_warned = false;
+            let mut first_err = None;
             loop {
                 match rx.recv().await {
                     Some(Ok(ret)) => return Ok(Some(ret)),
                     Some(Err(err)) if is_fatal(&err) => return Err(err),
-                    // Normally all fail for the same reason.
-                    Some(Err(err)) if has_warned => {
-                        debug!("Failed to check for a package: {}", err.display_chain())
-                    }
                     Some(Err(err)) => {
-                        has_warned = true;
-                        warn!("Failed to check for a package: {}", err.display_chain())
+                        debug!("Failed to check for a package: {}", err.display_chain());
+                        first_err.get_or_insert(err);
                     }
-                    None => return Ok(None),
+                    None => {
+                        // Normally all fail for the same reason.
+                        if let Some(err) = first_err {
+                            warn!("Failed to check for a package: {}", err.display_chain());
+                        }
+                        return Ok(None);
+                    }
                 }
             }
         }

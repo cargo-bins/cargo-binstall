@@ -78,7 +78,7 @@ with HttpsServer(serve_dir, routes) as server:
     # and say why.
     result = install("down.tar", check=False, capture=True)
     assert result.returncode == 94
-    assert "Error while checking fetcher GhCrateMeta: could not GET " in result.stdout
+    assert "Failed to check for a package: could not GET " in result.stdout
     down_requests = len(requests_for("down.tar"))
     print(f"down.tar was requested {down_requests} times")
     assert 2 <= down_requests <= 6
