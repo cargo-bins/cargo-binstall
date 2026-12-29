@@ -38,7 +38,7 @@ pub use lazy::{GitHubToken, LazyGhApiClient};
 pub use release_artifacts::Artifacts as ReleaseArtifacts;
 use remote::GhRemote;
 pub use repo_info::RepoInfo;
-pub use web::{ReleaseAssets, ReleaseAssetsPage};
+pub(crate) use web::{asset_list_url, asset_names};
 
 /// A GitHub repository.
 ///
@@ -394,6 +394,7 @@ impl GhApiClient {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::release_assets::{AssetList, Forge, locate_url};
     use binstalk_types::{
         downloader::{BoxFuture, Bytes, ErrorKind, Git, Headers},
         errors::{Exn, FrameExt, bail},
@@ -859,24 +860,30 @@ mod test {
 
         let client = create_remote_client();
         let lists = async |release: &GhRelease, names: &[&str]| {
-            ReleaseAssetsPage::fetch(&*client, release)
-                .await
-                .lists(names.iter().copied())
+            let GhRelease { repo, tag } = release;
+            let url = format!(
+                "https://github.com/{}/{}/releases/download/{}/a",
+                repo.owner, repo.repo, tag
+            );
+            let asset = locate_url(Forge::GitHub, &Url::parse(&url).unwrap()).unwrap();
+            let page = AssetList::fetch(&*client, &asset.listing).await;
+            // `None` if it can't tell.
+            names
+                .iter()
+                .map(|name| page.lists(name))
+                .collect::<Option<Vec<bool>>>()
         };
         let release = cargo_binstall_v0_20_1::RELEASE;
 
         let names = cargo_binstall_v0_20_1::ARTIFACTS;
-        assert_eq!(
-            lists(&release, names).await,
-            ReleaseAssets::Listed((0..names.len()).collect())
-        );
+        assert_eq!(lists(&release, names).await, Some(vec![true; names.len()]));
         assert_eq!(
             lists(
                 &release,
                 &["cargo-binstall-x86_64-unknown-linux-musl.tgz.sig", "a.tgz"]
             )
             .await,
-            ReleaseAssets::Listed(vec![])
+            Some(vec![false, false])
         );
 
         // The owner and repository name are case insensitive.
@@ -893,7 +900,7 @@ mod test {
                 &["a.tgz", "cargo-binstall-x86_64-unknown-linux-musl.tgz"]
             )
             .await,
-            ReleaseAssets::Listed(vec![1])
+            Some(vec![false, true])
         );
 
         // The latest release, with `.full` builds, signatures and a key.
@@ -914,7 +921,7 @@ mod test {
                 ]
             )
             .await,
-            ReleaseAssets::Listed(vec![0, 1, 2, 4, 5])
+            Some(vec![true, true, true, false, true, true])
         );
 
         // cargo-quickinstall: a release per crate version, a tag with `+`.
@@ -936,7 +943,7 @@ mod test {
                 ]
             )
             .await,
-            ReleaseAssets::Listed(vec![1, 2])
+            Some(vec![false, true, true])
         );
         let ripgrep = GhRelease {
             repo: quickinstall,
@@ -951,7 +958,7 @@ mod test {
                 ]
             )
             .await,
-            ReleaseAssets::Listed(vec![0])
+            Some(vec![true, false])
         );
 
         // A tag without a release.
@@ -959,7 +966,7 @@ mod test {
             repo: release.repo.clone(),
             tag: CompactString::const_new("detect-targets-v0.1.0"),
         };
-        assert_eq!(lists(&tag_only, &["a.tgz"]).await, ReleaseAssets::NoAssets);
+        assert_eq!(lists(&tag_only, &["a.tgz"]).await, Some(vec![false]));
 
         // A private repository is not found without the user's cookies.
         let private = GhRelease {
@@ -969,13 +976,13 @@ mod test {
             },
             tag: CompactString::const_new("0.12.0"),
         };
-        assert_eq!(lists(&private, &["a.tgz"]).await, ReleaseAssets::NotFound);
+        assert_eq!(lists(&private, &["a.tgz"]).await, Some(vec![false]));
 
         let release = GhRelease {
             repo: release.repo,
             tag: CompactString::const_new("v0.18.2"),
         };
-        assert_eq!(lists(&release, &["a.tgz"]).await, ReleaseAssets::NotFound);
+        assert_eq!(lists(&release, &["a.tgz"]).await, Some(vec![false]));
     }
 
     #[tokio::test]

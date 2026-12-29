@@ -1,8 +1,9 @@
-//! The release assets of a repository on a git hosting website other than
-//! GitHub, with one request per release instead of one per asset name the
-//! package may have: GitLab, Codeberg (Forgejo), Bitbucket and SourceForge.
+//! The release assets of a repository on a git hosting website, with one
+//! request per release instead of one per asset name the package may have:
+//! GitHub, GitLab, Codeberg (Forgejo), Bitbucket and SourceForge.
 //!
-//! GitHub has its own way, see [`crate::gh_api_client::ReleaseAssetsPage`].
+//! github.com itself is asked instead of its API, which allows 60 requests
+//! an hour without a token.
 //!
 //! All of them are asked without a token, so they only work for a public
 //! repository. Each answer either lists every asset of the release, or says
@@ -18,13 +19,17 @@ use tracing::debug;
 use url::Url;
 
 use crate::{
-    gh_api_client::{GhApiErrorExt, classify},
+    gh_api_client::{
+        GhApiErrorExt, GhRelease, GhReleaseArtifact, asset_list_url, asset_names, classify,
+    },
     percent_decode,
 };
 
 /// A git hosting website [`AssetList::fetch`] knows how to ask.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Forge {
+    /// github.com
+    GitHub,
     /// gitlab.com, or a GitLab instance of its own.
     GitLab,
     /// codeberg.org, also Gitea.
@@ -45,6 +50,7 @@ pub struct AssetListing {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum Kind {
+    GitHub(GhRelease),
     GitLab,
     Forgejo {
         /// Whether a 404 means there is no such release, and not that the
@@ -73,6 +79,8 @@ pub struct ListedAsset {
 /// The release asset on `forge` that `url` downloads, if it is one and the
 /// website lists the assets of its release, in the repository the URL is in:
 ///
+/// - GitHub: `{repo}/releases/download/{tag}/{name}`, from the page
+///   github.com loads the asset list of a release from.
 /// - GitLab: `{repo}/-/releases/{tag}/downloads/{filepath}`, a release link
 ///   with a `filepath`, from `/api/v4/projects/{id}/releases/{tag}`.
 /// - Forgejo: `{repo}/releases/download/{tag}/{name}`, from
@@ -87,7 +95,7 @@ pub fn locate_url(forge: Forge, url: &Url) -> Option<ListedAsset> {
     let path = url.path();
     let repo_path = match forge {
         Forge::GitLab => path.split_once("/-/releases/")?.0,
-        Forge::Forgejo => path.split_once("/releases/download/")?.0,
+        Forge::GitHub | Forge::Forgejo => path.split_once("/releases/download/")?.0,
         // `/{workspace}/{slug}`, `/projects/{project}`
         Forge::Bitbucket | Forge::SourceForge => {
             let mut ends = path.match_indices('/').map(|(i, _)| i);
@@ -120,6 +128,12 @@ fn locate(forge: Forge, repo: &str, url: &Url) -> Option<ListedAsset> {
     };
 
     let (kind, url, name) = match forge {
+        Forge::GitHub => {
+            let release = GhReleaseArtifact::try_extract_from_url(url)?.release;
+            let (_, name) = rest.rsplit_once('/')?;
+            let url = asset_list_url(&release);
+            (Kind::GitHub(release), url, name)
+        }
         Forge::GitLab => {
             let (tag, rest) = rest.strip_prefix("/-/releases/")?.split_once('/')?;
             let name = rest.strip_prefix("downloads/")?;
@@ -330,6 +344,7 @@ const SOURCEFORGE_FEED_LEN: usize = 100;
 
 fn parse(kind: &Kind, body: &[u8]) -> Option<List> {
     let (names, complete) = match kind {
+        Kind::GitHub(release) => (asset_names(release, std::str::from_utf8(body).ok()?)?, true),
         Kind::GitLab => {
             let release: GitLabRelease = serde_json::from_slice(body).ok()?;
             let names = release
