@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    env,
+    env, mem,
     num::NonZeroI32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -48,6 +48,7 @@ use crate::{
     gh_token, git_credentials,
     initialise::Init,
     mirror_credentials,
+    old_bins::{Installed, remove_old_bins},
     registry_auth::{get_registry_env_var, resolve_registry_auth},
     ui::{TimeInPrompts, confirm},
 };
@@ -675,10 +676,15 @@ fn do_install_fetches(
             return Err(Exn::from(Exit::UserAbort));
         };
 
-        let mut metadata_vec = Vec::with_capacity(resolution_fetches.len());
-        for fetch in resolution_fetches {
+        // Once cancelled, the old files of the crates installed before that would look gone.
+        let fs = &*binstall_opts.fs.uncancellable().or_raise_io()?;
+        let uncancellable_dir = &*install_dir.uncancellable().or_raise_io()?;
+
+        let mut installed = Vec::with_capacity(resolution_fetches.len());
+        for mut fetch in resolution_fetches {
+            let all_names = mem::take(&mut fetch.all_names);
             match fetch.install(install_root) {
-                Ok(crate_info) => metadata_vec.push(crate_info),
+                Ok(info) => installed.push(Installed { info, all_names }),
                 Err(err) => {
                     errors.push(err);
                     if !continue_on_failure {
@@ -690,7 +696,9 @@ fn do_install_fetches(
 
         // Also after a failure: the crates before it are installed.
         if let Some(manifests) = manifests {
-            manifests.update(metadata_vec).inspect_err(|err| {
+            remove_old_bins(fs, uncancellable_dir, &manifests, &mut installed);
+            let crate_infos = installed.into_iter().map(|krate| krate.info).collect();
+            manifests.update(crate_infos).inspect_err(|err| {
                 // After Ctrl-C the error is returned to nobody.
                 if binstall_opts.fs.uncancellable().is_err() {
                     warn!(
@@ -744,26 +752,31 @@ pub fn self_install(mut args: Args) -> Result<()> {
 
     // `cargo uninstall` fails with "corrupt metadata" if a recorded binary does not
     // exist, so record the file name as written: with `.exe` on Windows.
-    let bin_file_name = if cfg!(windows) {
+    const BIN_FILE_NAME: &str = if cfg!(windows) {
         "cargo-binstall.exe"
     } else {
         "cargo-binstall"
     };
-    let dest = install_path.join(bin_file_name);
+    let dest = install_path.join(BIN_FILE_NAME);
 
     let current_exe = env::current_exe().or_raise_io()?;
     install_dir.move_file(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
-        manifests.update(vec![CrateInfo {
-            name: CompactString::const_new("cargo-binstall"),
-            version_req: CompactString::const_new("*"),
-            current_version: binstall_version(),
-            source: CrateSource::cratesio_registry(),
-            target: CompactString::const_new(TARGET),
-            bins: vec![CompactString::from(bin_file_name)],
-            pkg_url_hint: None,
-        }])?;
+        let mut installed = [Installed {
+            info: CrateInfo {
+                name: CompactString::const_new("cargo-binstall"),
+                version_req: CompactString::const_new("*"),
+                current_version: binstall_version(),
+                source: CrateSource::cratesio_registry(),
+                target: CompactString::const_new(TARGET),
+                bins: vec![CompactString::const_new(BIN_FILE_NAME)],
+                pkg_url_hint: None,
+            },
+            all_names: vec![CompactString::const_new("cargo-binstall")],
+        }];
+        remove_old_bins(fs, &install_dir, &manifests, &mut installed);
+        manifests.update(installed.map(|krate| krate.info).into())?;
     }
 
     Ok(())

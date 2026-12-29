@@ -236,6 +236,18 @@ async fn resolve_inner(
 
         match ret {
             Ok(bins) => {
+                let aliases = target_data
+                    .meta
+                    .binary
+                    .values()
+                    .flat_map(|bin| &bin.aliases);
+                let all_names = package_info
+                    .binaries
+                    .iter()
+                    .map(|bin| bin.name.as_str().into())
+                    .chain(aliases.cloned())
+                    .collect();
+
                 return Ok(Resolution::Fetch(Box::new(ResolutionFetch {
                     found,
                     target: target_data.target.clone(),
@@ -245,6 +257,7 @@ async fn resolve_inner(
                     version_req: version_req_str,
                     source: package_info.source,
                     bins,
+                    all_names,
                 })));
             }
             Err(err) if is_user_abort(err.frame()) => return Err(err),

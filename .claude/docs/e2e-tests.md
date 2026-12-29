@@ -36,8 +36,8 @@ older, `rustup toolchain install stable` (or the pinned version) first.
 Tests that serve the packages from a local HTTPS server (`HttpsServer` in
 `lib/e2e.py`, needs python3) are quick to run while iterating, e.g.
 `http-faults`, `target-arch`, `signing`, `unpack-limit`, `mirror`,
-`per-bin-pkg-url`, `multicall-bins`, `host-compat` (Linux); `shared-package`
-and `candidate-repos` still resolve crates on crates.io. The rest hit crates.io /
+`per-bin-pkg-url`, `multicall-bins`, `old-bins`, `host-compat` (Linux);
+`shared-package` and `candidate-repos` still resolve crates on crates.io. The rest hit crates.io /
 GitHub and may need `GITHUB_TOKEN` to avoid rate limits. `artifactory-mirror`
 needs docker and only runs in CI.
 

@@ -32,6 +32,9 @@ pub struct ResolutionFetch {
     pub name: CompactString,
     pub version_req: CompactString,
     pub bins: Box<dyn Bins>,
+    /// The names of all bins of the crate and their aliases, without `.exe`, also of those
+    /// that are not in `bins`: not asked for, or optional and not in the package.
+    pub all_names: Vec<CompactString>,
     pub source: CrateSource,
 }
 
