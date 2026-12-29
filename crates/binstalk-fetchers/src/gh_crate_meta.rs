@@ -15,7 +15,7 @@ use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use itertools::Itertools;
 use leon::Template;
 use strum::IntoEnumIterator;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 use url::Url;
 
 use crate::{
@@ -224,24 +224,8 @@ impl Fetcher for GhCrateMeta {
 impl PkgFetcher {
     async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>> {
         let meta = &self.target_data.meta;
-        // Signed with an algorithm, or asking for GitHub attestations in a
-        // way, from a newer Binstall: refuse before any request.
-        if self.signature_policy == SignaturePolicy::Require
-            && meta
-                .signing
-                .as_ref()
-                .is_some_and(|signing| signing.algorithm == SigningAlgorithm::Unknown)
-        {
-            return Err(crate::unknown_signing_algorithm());
-        }
-        if self.signature_policy != SignaturePolicy::Ignore
-            && meta
-                .signing
-                .as_ref()
-                .is_some_and(|signing| signing.github_attestations == GithubAttestations::Unknown)
-        {
-            return Err(crate::unknown_github_attestations());
-        }
+        // Refuse what only a newer Binstall can verify before any request.
+        verification(self.signature_policy, meta.signing.as_ref())?;
         let pkg_url = meta.pkg_url.as_deref().map(parse_template).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
@@ -616,31 +600,31 @@ fn download_signature<'a>(
     })
 }
 
-/// The verifier of the GitHub attestations a signing section requires.
-fn github_attestations(
-    fetcher: &PkgFetcher,
-    gh_api_client: &GhApiClient,
-    resolved: &Resolved,
-) -> Result<SignatureVerifier> {
-    if !cfg!(feature = "github-attestations") {
-        error!("Built without the `github-attestations` feature");
-        return Err(crate::unsupported_signing_algorithm(
-            SigningAlgorithm::GithubAttestations,
-        ));
-    }
-    SignatureVerifier::github_attestations(
-        &resolved.url,
-        resolved.is_repo_private,
-        gh_api_client,
-        &fetcher.context,
-        true,
-    )
-    .ok_or_else(|| {
-        error!(
-            url = %redact_url(resolved.url.as_str()),
-            "Only GitHub release assets can have GitHub attestations"
-        );
-        crate::missing_signature()
+/// What a package is verified with: the signing section, if its signature is
+/// checked, and whether its GitHub attestations are.
+///
+/// Fails if only a newer Binstall can verify it.
+fn verification(
+    policy: SignaturePolicy,
+    signing: Option<&PkgSigning>,
+) -> Result<(Option<&PkgSigning>, GithubAttestations)> {
+    use GithubAttestations as Attestations;
+    use SignaturePolicy::*;
+    use SigningAlgorithm as Algorithm;
+
+    Ok(match (policy, signing) {
+        (Ignore, _) | (IfPresent, None) => (None, Attestations::No),
+        // Without a signing section, a GitHub release asset can still be
+        // attested by its repository.
+        (Require, None) => (None, Attestations::Required),
+        (_, Some(signing)) => match (signing.algorithm, signing.github_attestations) {
+            (Algorithm::Unknown, _) if policy == Require => {
+                return Err(crate::unknown_signing_algorithm());
+            }
+            (_, Attestations::Unknown) => return Err(crate::unknown_github_attestations()),
+            (Algorithm::GithubAttestations, _) => (None, Attestations::Required),
+            (_, attestations) => (Some(signing), attestations),
+        },
     })
 }
 
@@ -655,133 +639,81 @@ impl GhCrateMetaFound {
     /// it verifies it.
     fn package_id(&self) -> Result<PackageId> {
         let Self { fetcher, resolved } = self;
-        // The same verifier as `download_and_extract`.
-        let signing = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
-            (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => None,
-            (SignaturePolicy::Require, None) => {
-                if !SignatureVerifier::has_github_attestations(&resolved.url) {
-                    return Err(crate::missing_signature());
-                }
-                Some((SigningAlgorithm::GithubAttestations, "".into()))
-            }
-            (SignaturePolicy::IfPresent, Some(config))
-                if config.algorithm == SigningAlgorithm::Unknown =>
-            {
-                None
-            }
+        let (signing, github_attestations) = verification(
+            fetcher.signature_policy,
+            fetcher.target_data.meta.signing.as_ref(),
+        )?;
+        let signing = match signing {
+            None => None,
             // A Sigstore signature is checked against an identity and an
             // issuer instead of a public key.
-            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+            Some(config) if config.algorithm == SigningAlgorithm::Sigstore => {
                 let (identity, issuer) = sigstore_signer(fetcher, resolved, config)?;
                 Some((config.algorithm, format!("{identity}\n{issuer}").into()))
             }
-            (_, Some(config)) => Some((config.algorithm, config.pubkey.as_ref().into())),
+            Some(config) => Some((config.algorithm, config.pubkey.as_ref().into())),
         };
         Ok(PackageId {
             url: resolved.url.clone(),
             pkg_fmt: resolved.pkg_fmt,
             signing,
-            github_attestations: self.github_attestations(),
+            github_attestations,
         })
     }
 
-    /// Whether the signing section also checks GitHub attestations, on top
-    /// of its own signature.
-    fn github_attestations(&self) -> GithubAttestations {
-        match &self.fetcher.target_data.meta.signing {
-            Some(config)
-                if self.fetcher.signature_policy != SignaturePolicy::Ignore
-                    && config.algorithm != SigningAlgorithm::GithubAttestations =>
-            {
-                config.github_attestations
-            }
-            _ => GithubAttestations::No,
-        }
-    }
-
-    async fn download_and_extract(
-        &self,
-        download: Option<Box<dyn Download>>,
-    ) -> Result<Arc<dyn PackageFiles>> {
-        let gh_api_client = self.fetcher.gh_api_client.get().await?;
-        let attestations = match self.github_attestations() {
-            GithubAttestations::No => None,
-            // Only GitHub release assets can have any.
-            GithubAttestations::IfPresent => {
-                let verifier = SignatureVerifier::github_attestations(
-                    &self.resolved.url,
-                    self.resolved.is_repo_private,
-                    gh_api_client,
-                    &self.fetcher.context,
-                    false,
-                );
-                if verifier.is_none() {
-                    debug!(
-                        url = %redact_url(self.resolved.url.as_str()),
-                        "Not checking GitHub attestations: {}",
-                        if cfg!(feature = "github-attestations") {
-                            "not a GitHub release asset"
-                        } else {
-                            "built without the `github-attestations` feature"
-                        }
-                    );
-                }
-                verifier
-            }
-            // `find` refuses `Unknown`.
-            GithubAttestations::Required | GithubAttestations::Unknown => Some(
-                github_attestations(&self.fetcher, gh_api_client, &self.resolved)?,
-            ),
-        };
+    /// The verifier of what [`verification`] says, checking what can be
+    /// before the package is downloaded.
+    async fn verifier(&self, gh_api_client: &GhApiClient) -> Result<SignatureVerifier> {
         let Self { fetcher, resolved } = self;
+        let (signing, attestations) = verification(
+            fetcher.signature_policy,
+            fetcher.target_data.meta.signing.as_ref(),
+        )?;
 
-        let verifier = match (fetcher.signature_policy, &fetcher.target_data.meta.signing) {
-            (SignaturePolicy::Ignore, _) | (SignaturePolicy::IfPresent, None) => {
-                SignatureVerifier::Noop
-            }
-            // Without a signing section, a GitHub release asset can still be
-            // attested by its repository.
-            (SignaturePolicy::Require, None) => {
-                match SignatureVerifier::github_attestations(
-                    &resolved.url,
-                    resolved.is_repo_private,
-                    gh_api_client,
-                    &fetcher.context,
-                    true,
-                ) {
-                    Some(verifier) => verifier,
-                    None => return Err(crate::missing_signature()),
+        let attestations = if attestations.is_no() {
+            SignatureVerifier::Noop
+        } else {
+            let required = attestations != GithubAttestations::IfPresent;
+            match SignatureVerifier::github_attestations(
+                &resolved.url,
+                resolved.is_repo_private,
+                gh_api_client,
+                &fetcher.context,
+                required,
+            ) {
+                Ok(verifier) => verifier,
+                Err(reason) if required => return Err(crate::missing_github_attestations(reason)),
+                Err(reason) => {
+                    debug!(
+                        url = %redact_url(resolved.url.as_str()),
+                        "Not checking GitHub attestations: {reason}"
+                    );
+                    SignatureVerifier::Noop
                 }
             }
-            // Signed with an algorithm from a newer Binstall; `find` refuses
-            // it under `Require`.
-            (SignaturePolicy::IfPresent, Some(config))
-                if config.algorithm == SigningAlgorithm::Unknown =>
-            {
+        };
+
+        let verifier = match signing.map(|config| (config.algorithm, config)) {
+            None => SignatureVerifier::Noop,
+            // Signed with an algorithm from a newer Binstall; `verification`
+            // refuses it under `Require`.
+            Some((SigningAlgorithm::Unknown, _)) => {
                 warn!(
                     "Package is signed with an algorithm this version of Binstall doesn't know, skipping signature verification"
                 );
                 SignatureVerifier::Noop
             }
-            (_, Some(config)) if config.algorithm == SigningAlgorithm::GithubAttestations => {
-                github_attestations(fetcher, gh_api_client, resolved)?
-            }
             #[cfg(not(feature = "sigstore-signing"))]
-            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
-                error!("Built without the `sigstore-signing` feature");
-                return Err(crate::unsupported_signing_algorithm(config.algorithm));
+            Some((algorithm @ SigningAlgorithm::Sigstore, _)) => {
+                tracing::error!("Built without the `sigstore-signing` feature");
+                return Err(crate::unsupported_signing_algorithm(algorithm));
             }
             #[cfg(feature = "sigstore-signing")]
-            (_, Some(config)) if config.algorithm == SigningAlgorithm::Sigstore => {
+            Some((SigningAlgorithm::Sigstore, config)) => {
                 // Check the configuration before downloading anything.
                 let (identity, issuer) = sigstore_signer(fetcher, resolved, config)?;
-                let bundle = download_signature(
-                    fetcher,
-                    resolved,
-                    config,
-                    leon_macros::template!("{ url }.sigstore.json"),
-                )?
-                .await?;
+                let default = leon_macros::template!("{ url }.sigstore.json");
+                let bundle = download_signature(fetcher, resolved, config, default)?.await?;
                 SignatureVerifier::sigstore(
                     &bundle,
                     identity,
@@ -791,22 +723,24 @@ impl GhCrateMetaFound {
                 )
                 .await?
             }
-            (_, Some(config)) => {
-                let signature = download_signature(
-                    fetcher,
-                    resolved,
-                    config,
-                    leon_macros::template!("{ url }.sig"),
-                )?
-                .await?;
+            Some((_, config)) => {
+                let default = leon_macros::template!("{ url }.sig");
+                let signature = download_signature(fetcher, resolved, config, default)?.await?;
                 SignatureVerifier::new(config, &signature)?
                     .with_pubtime(fetcher.data.pubtime.as_deref())
             }
         };
-        let verifier = match attestations {
-            Some(attestations) => verifier.and(attestations),
-            None => verifier,
-        };
+
+        Ok(verifier.and(attestations))
+    }
+
+    async fn download_and_extract(
+        &self,
+        download: Option<Box<dyn Download>>,
+    ) -> Result<Arc<dyn PackageFiles>> {
+        let Self { fetcher, resolved } = self;
+        let gh_api_client = fetcher.gh_api_client.get().await?;
+        let verifier = self.verifier(gh_api_client).await?;
 
         debug!(
             url = %redact_url(resolved.url.as_str()),
@@ -1496,6 +1430,62 @@ mod test {
                 )
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn verification() {
+        use super::{
+            GithubAttestations::{self as Attestations, IfPresent, No, Required},
+            SignaturePolicy as Policy,
+            SigningAlgorithm::{self as Algorithm, Minisign, Sigstore},
+        };
+        use binstalk_types::cargo_toml_binstall::PkgSigning;
+
+        // The algorithm whose signature is checked and the attestations, with
+        // `IfPresent` and with `Require`.
+        let verification = |signing: Option<(Algorithm, Attestations)>| {
+            let signing = signing.map(|(algorithm, github_attestations)| PkgSigning {
+                algorithm,
+                pubkey: "".into(),
+                file: None,
+                identity: None,
+                issuer: None,
+                github_attestations,
+            });
+            let verification = |policy| match super::verification(policy, signing.as_ref()) {
+                Ok((s, attestations)) => format!("{:?} {attestations:?}", s.map(|s| s.algorithm)),
+                Err(err) => err.to_string(),
+            };
+            assert_eq!(verification(Policy::Ignore), "None No");
+            [Policy::IfPresent, Policy::Require].map(verification)
+        };
+
+        assert_eq!(verification(None), ["None No", "None Required"]);
+        for attestations in [No, IfPresent, Required] {
+            for algorithm in [Minisign, Sigstore] {
+                assert_eq!(
+                    verification(Some((algorithm, attestations))),
+                    [(); 2].map(|()| format!("Some({algorithm:?}) {attestations:?}"))
+                );
+            }
+            // They are the signature.
+            assert_eq!(
+                verification(Some((Algorithm::GithubAttestations, attestations))),
+                ["None Required"; 2]
+            );
+        }
+        // From a newer Binstall.
+        assert_eq!(
+            verification(Some((Algorithm::Unknown, Required))),
+            [
+                "Some(Unknown) Required",
+                &crate::unknown_signing_algorithm().to_string()
+            ]
+        );
+        assert_eq!(
+            verification(Some((Minisign, Attestations::Unknown))),
+            [(); 2].map(|()| crate::unknown_github_attestations().to_string())
         );
     }
 
