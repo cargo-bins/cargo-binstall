@@ -1453,12 +1453,12 @@ mod test {
                 issuer: None,
                 github_attestations,
             });
-            let verification = |policy| match super::verification(policy, signing.as_ref()) {
+            let outcome = |policy| match super::verification(policy, signing.as_ref()) {
                 Ok((s, attestations)) => format!("{:?} {attestations:?}", s.map(|s| s.algorithm)),
                 Err(err) => err.to_string(),
             };
-            assert_eq!(verification(Policy::Ignore), "None No");
-            [Policy::IfPresent, Policy::Require].map(verification)
+            assert_eq!(outcome(Policy::Ignore), "None No");
+            [Policy::IfPresent, Policy::Require].map(outcome)
         };
 
         assert_eq!(verification(None), ["None No", "None Required"]);
