@@ -90,6 +90,9 @@ pub(crate) fn load(
 
     if let Some(path) = &args.install_path {
         settings.install_path = Some(path.clone());
+    } else if args.root.is_some() {
+        // Installs to its `bin` directory, whatever the settings file says.
+        settings.install_path = None;
     }
     if args.no_confirm {
         settings.confirm = false;

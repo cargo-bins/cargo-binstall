@@ -132,3 +132,44 @@ fn executable_dir() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
         .or_else(|| env::home_dir().map(|home| home.join(".local/bin")))
 }
+
+#[cfg(test)]
+mod test {
+    use std::fs;
+
+    use clap::Parser;
+
+    use super::*;
+
+    #[test]
+    fn install_path_precedence() {
+        let home = tempfile::TempDir::new().unwrap();
+        // SAFETY: nextest runs each test in its own process.
+        unsafe {
+            env::set_var("CARGO_HOME", home.path());
+            env::remove_var("CARGO_INSTALL_ROOT");
+        }
+        fs::write(
+            home.path().join("binstall.toml"),
+            "install_path = 'from-settings'",
+        )
+        .unwrap();
+
+        let check = |args: &[&str], install_path: &str, manifests_root: Option<&str>| {
+            let mut args = Args::try_parse_from(
+                ["cargo-binstall", "--disable-telemetry", "ripgrep"]
+                    .iter()
+                    .chain(args),
+            )
+            .unwrap();
+            let init =
+                initialise(&NativeFs::default(), &mut args, &TimeInPrompts::default()).unwrap();
+            assert_eq!(init.install_path, PathBuf::from(install_path));
+            assert_eq!(init.manifests_root, manifests_root.map(PathBuf::from));
+        };
+        check(&[], "from-settings", None);
+        check(&["--root", "root"], "root/bin", Some("root"));
+        check(&["--root", "root", "--no-track"], "root/bin", None);
+        check(&["--root", "root", "--install-path", "path"], "path", None);
+    }
+}

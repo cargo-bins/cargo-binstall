@@ -427,7 +427,8 @@ pub struct Args {
     /// Specifying another path here would install the binaries and update
     /// the metadata files inside the path you specified.
     ///
-    /// NOTE that `--install-path` takes precedence over this option.
+    /// NOTE that `--install-path` takes precedence over this option, and this option
+    /// takes precedence over `install_path` in the settings file.
     #[clap(help_heading = "Options", long, alias = "roots")]
     pub(crate) root: Option<PathBuf>,
 
