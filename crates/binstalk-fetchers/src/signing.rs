@@ -1,6 +1,8 @@
 use std::time::SystemTime;
 
-use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhReleaseArtifact};
+use binstalk_git_repo_api::gh_api_client::GhApiClient;
+#[cfg(feature = "github-attestations")]
+use binstalk_git_repo_api::gh_api_client::GhReleaseArtifact;
 use binstalk_types::{
     cargo_toml_binstall::{PkgSigning, SigningAlgorithm},
     downloader::DataVerifier,
@@ -84,15 +86,21 @@ impl SignatureVerifier {
                 tracing::error!("Built without the `ssh-signing` feature");
                 Err(crate::unsupported_signing_algorithm(config.algorithm))
             }
+            #[cfg(not(feature = "sigstore-signing"))]
+            SigningAlgorithm::Sigstore => {
+                tracing::error!("Built without the `sigstore-signing` feature");
+                Err(crate::unsupported_signing_algorithm(config.algorithm))
+            }
             SigningAlgorithm::Unknown => Err(crate::unknown_signing_algorithm()),
+            // GitHub attestations and Sigstore have constructors of their own.
             algorithm => Err(crate::unsupported_signing_algorithm(algorithm)),
         }
     }
 
-    /// A verifier of the GitHub attestations of the package at `url`, if it
-    /// is a GitHub release asset of a repository private or not, which looks
-    /// them up with `gh_api_client`. Unless `required`, they are only checked
-    /// if it has any.
+    /// A verifier of the GitHub attestations of the package at `url`, a
+    /// GitHub release asset of a repository private or not, which looks them
+    /// up with `gh_api_client`, or why they can't be checked. Unless
+    /// `required`, they are only checked if it has any.
     #[cfg(feature = "github-attestations")]
     pub fn github_attestations(
         url: &url::Url,
@@ -100,9 +108,10 @@ impl SignatureVerifier {
         gh_api_client: &GhApiClient,
         context: &FetchContext,
         required: bool,
-    ) -> Option<Self> {
-        let artifact = GhReleaseArtifact::try_extract_from_url(url)?;
-        Some(Self::GithubAttestations(Box::new(
+    ) -> Result<Self, &'static str> {
+        let artifact = GhReleaseArtifact::try_extract_from_url(url)
+            .ok_or("only GitHub release assets can have GitHub attestations")?;
+        Ok(Self::GithubAttestations(Box::new(
             GithubAttestationsVerifier::new(
                 artifact.release,
                 is_repo_private,
@@ -122,8 +131,8 @@ impl SignatureVerifier {
         _gh_api_client: &GhApiClient,
         _context: &FetchContext,
         _required: bool,
-    ) -> Option<Self> {
-        None
+    ) -> Result<Self, &'static str> {
+        Err("built without the `github-attestations` feature")
     }
 
     /// A verifier of the Sigstore `bundle` of a package, made by `identity`
@@ -143,13 +152,6 @@ impl SignatureVerifier {
     /// A verifier that requires both `self` and `other` to verify.
     pub fn and(self, other: Self) -> Self {
         Self::And(Box::new([self, other]))
-    }
-
-    /// Whether [`SignatureVerifier::github_attestations`] has a verifier for
-    /// the package at `url`.
-    pub fn has_github_attestations(url: &url::Url) -> bool {
-        cfg!(feature = "github-attestations")
-            && GhReleaseArtifact::try_extract_from_url(url).is_some()
     }
 
     /// When the crate version was published, `pubtime` in the registry

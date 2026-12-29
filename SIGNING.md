@@ -271,7 +271,7 @@ A package from another release that also has provenance from the repository's wo
 Use `true` to require them.
 It costs one GitHub API request per install (60 an hour without a token); if that is rate limited for over 2 minutes, the attestations are skipped.
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
-A build without it treats `algorithm = "github-attestations"`, and `github-attestations = true`, as an unsupported algorithm, and ignores `github-attestations = "if-present"`.
+A build without it refuses packages with `algorithm = "github-attestations"` or `github-attestations = true`, and ignores `github-attestations = "if-present"`.
 
 ## Just-in-time signing
 

@@ -83,9 +83,15 @@ fn invalid_signature(reason: &dyn fmt::Display) -> Exn {
     Exn::from(InvalidSignature(reason.to_string().into()))
 }
 
+#[cfg(any(feature = "quickinstall", feature = "github-attestations"))]
 #[track_caller]
 fn missing_signature() -> Exn {
     Exn::from(message!("No signature present"))
+}
+
+#[track_caller]
+fn missing_github_attestations(reason: &str) -> Exn {
+    Exn::from(message!("No signature present: {reason}"))
 }
 
 #[track_caller]
