@@ -64,7 +64,10 @@ struct PkgFetcher {
     context: Arc<FetchContext>,
     data: Arc<Data>,
     target_data: Arc<TargetData>,
-    signature_policy: SignaturePolicy,
+    /// See [`verification`].
+    signing: Option<PkgSigning>,
+    /// See [`verification`].
+    github_attestations: GithubAttestations,
 }
 
 struct Resolved {
@@ -200,15 +203,22 @@ impl Fetcher for GhCrateMeta {
         data: Arc<Data>,
         target_data: Arc<TargetData>,
     ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>> {
-        Arc::new(PkgFetcher {
-            client: self.client.clone(),
-            gh_api_client: self.gh_api_client.clone(),
-            context: self.context.clone(),
-            data,
-            target_data,
-            signature_policy: self.signature_policy,
-        })
-        .find()
+        async move {
+            // Refuse what only a newer Binstall can verify before any request.
+            let (signing, github_attestations) =
+                verification(self.signature_policy, target_data.meta.signing.as_ref())?;
+            Arc::new(PkgFetcher {
+                client: self.client.clone(),
+                gh_api_client: self.gh_api_client.clone(),
+                context: self.context.clone(),
+                data,
+                target_data,
+                signing,
+                github_attestations,
+            })
+            .find()
+            .await
+        }
         .boxed()
     }
 
@@ -224,8 +234,6 @@ impl Fetcher for GhCrateMeta {
 impl PkgFetcher {
     async fn find(self: Arc<Self>) -> Result<Option<Box<dyn Found>>> {
         let meta = &self.target_data.meta;
-        // Refuse what only a newer Binstall can verify before any request.
-        verification(self.signature_policy, meta.signing.as_ref())?;
         let pkg_url = meta.pkg_url.as_deref().map(parse_template).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
@@ -593,7 +601,7 @@ fn download_signature(
 fn verification(
     policy: SignaturePolicy,
     signing: Option<&PkgSigning>,
-) -> Result<(Option<&PkgSigning>, GithubAttestations)> {
+) -> Result<(Option<PkgSigning>, GithubAttestations)> {
     use GithubAttestations as Attestations;
     use SignaturePolicy::*;
     use SigningAlgorithm as Algorithm;
@@ -608,8 +616,9 @@ fn verification(
                 return Err(crate::unknown_signing_algorithm());
             }
             (_, Attestations::Unknown) => return Err(crate::unknown_github_attestations()),
+            // They are the signature.
             (Algorithm::GithubAttestations, _) => (None, Attestations::Required),
-            (_, attestations) => (Some(signing), attestations),
+            (_, attestations) => (Some(signing.clone()), attestations),
         },
     })
 }
@@ -625,11 +634,7 @@ impl GhCrateMetaFound {
     /// it verifies it.
     fn package_id(&self) -> Result<PackageId> {
         let Self { fetcher, resolved } = self;
-        let (signing, github_attestations) = verification(
-            fetcher.signature_policy,
-            fetcher.target_data.meta.signing.as_ref(),
-        )?;
-        let mut signing = signing.cloned();
+        let mut signing = fetcher.signing.clone();
         if let Some(signing) = &mut signing
             && signing.algorithm == SigningAlgorithm::Sigstore
         {
@@ -646,7 +651,7 @@ impl GhCrateMetaFound {
             url: resolved.url.clone(),
             pkg_fmt: resolved.pkg_fmt,
             signing,
-            github_attestations,
+            github_attestations: fetcher.github_attestations,
         })
     }
 
@@ -683,6 +688,7 @@ impl GhCrateMetaFound {
         };
 
         let verifier = match &id.signing {
+            // GitHub attestations, which may be all there is, are above.
             None => SignatureVerifier::Noop,
             // Signed with an algorithm from a newer Binstall; `verification`
             // refuses it under `Require`.
@@ -1480,11 +1486,11 @@ mod test {
 
         use binstalk_types::cargo_toml_binstall::{
             GithubAttestations::{self, IfPresent, No, Required},
-            PkgMeta, PkgSigning, SigningAlgorithm,
+            PkgSigning, SigningAlgorithm,
         };
 
         use super::{GhCrateMetaFound, PkgFetcher, Resolved};
-        use crate::{SignaturePolicy, common::LazyGhApiClient};
+        use crate::common::LazyGhApiClient;
 
         let client = Arc::new(binstalk_downloader::fake_remote::FakeRemote::default());
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
@@ -1507,13 +1513,11 @@ mod test {
                 data: Arc::new(Data::new(name.into(), "1.0.0".into(), None)),
                 target_data: Arc::new(TargetData {
                     target: "x86_64-unknown-linux-musl".into(),
-                    meta: PkgMeta {
-                        signing: Some(signing),
-                        ..Default::default()
-                    },
+                    meta: Default::default(),
                     triple: "x86_64-unknown-linux-musl".parse().unwrap(),
                 }),
-                signature_policy: SignaturePolicy::IfPresent,
+                signing: Some(signing),
+                github_attestations,
             });
             let resolved = Resolved {
                 url: url.clone(),

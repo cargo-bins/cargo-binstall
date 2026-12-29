@@ -92,6 +92,7 @@ impl SignatureVerifier {
                 Err(crate::unsupported_signing_algorithm(config.algorithm))
             }
             SigningAlgorithm::Unknown => Err(crate::unknown_signing_algorithm()),
+            // GitHub attestations and Sigstore have constructors of their own.
             algorithm => Err(crate::unsupported_signing_algorithm(algorithm)),
         }
     }
