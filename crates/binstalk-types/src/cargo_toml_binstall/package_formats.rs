@@ -105,7 +105,14 @@ impl PkgFmt {
 
     /// Given the pkg-url template, guess the possible pkg-fmt.
     pub fn guess_pkg_format(pkg_url: &str) -> Option<Self> {
-        let mut it = pkg_url.rsplitn(3, '.');
+        // The file name is normally in the path, but it can also be in the
+        // query, like `/download?file=a.tar.gz`.
+        let path = pkg_url.split(['?', '#']).next()?;
+        Self::guess_from_file_name(path).or_else(|| Self::guess_from_file_name(pkg_url))
+    }
+
+    fn guess_from_file_name(name: &str) -> Option<Self> {
+        let mut it = name.rsplitn(3, '.');
 
         let ext = it.next()?;
         // A bare extension with nothing before it isn't a file name.
@@ -237,6 +244,16 @@ mod test {
             ("tar.gz", None),
             ("{ name }-{ target }", None),
             ("{ name }-{ target }.7z", None),
+            // The query and fragment aren't part of the file name.
+            ("{ name }-{ target }.tar.gz?raw=true", Some(PkgFmt::Tgz)),
+            ("{ name }-{ target }.zip#{ version }", Some(PkgFmt::Zip)),
+            ("{ name }-{ target }.exe?a=b.c#d.e", Some(PkgFmt::Bin)),
+            ("{ name }-{ target }?raw=true", None),
+            // Unless only they have one.
+            (
+                "https://dl.example/get?file={ name }-{ target }.tar.gz",
+                Some(PkgFmt::Tgz),
+            ),
         ];
 
         for (pkg_url, expected) in cases {
