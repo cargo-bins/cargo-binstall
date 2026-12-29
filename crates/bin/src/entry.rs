@@ -345,6 +345,7 @@ pub fn install_crates(
             ))),
             Strategy::QuickInstall => fetchers.push(Arc::new(QuickInstall::new(
                 client.clone(),
+                gh_api_client.clone(),
                 fetch_context.clone(),
                 signature_policy,
                 settings.telemetry.enabled,
