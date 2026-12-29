@@ -50,6 +50,8 @@ pub struct AssetListing {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum Kind {
+    /// The release that the links of the page must be to: it is HTML with
+    /// whole links, not a list of names.
     GitHub(GhRelease),
     GitLab,
     Forgejo {
