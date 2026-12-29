@@ -18,19 +18,46 @@ use binstalk_types::fs::{Cancelled, FileLock, Fs, NamedTempFile, TempDir, TempPa
 use futures_executor::block_on;
 use normalize_path::NormalizePath;
 use tokio::{runtime::Handle, sync::oneshot};
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
 use tracing::info;
 
 /// The file system of the OS, until it is [cancelled](Self::cancel_on_drop).
 #[derive(Clone, Debug, Default)]
-pub struct NativeFs(CancellationToken);
+pub struct NativeFs {
+    cancel: CancellationToken,
+    /// The [uncancellable](Fs::uncancellable) ones made of it.
+    uncancellable: TaskTracker,
+    /// Set if this is one of them.
+    _token: Option<TaskTrackerToken>,
+}
 
 impl NativeFs {
     /// Once the guard is dropped, every operation of this and its clones fails, also
     /// one that is waiting for another process.
     #[must_use = "it is cancelled at once if the guard is dropped"]
     pub fn cancel_on_drop(&self) -> DropGuard {
-        self.0.clone().drop_guard()
+        self.cancel.clone().drop_guard()
+    }
+
+    /// Wait until every [uncancellable](Fs::uncancellable) one is dropped. Once this is
+    /// cancelled, no more are made.
+    pub async fn wait_for_uncancellable(&self) {
+        self.uncancellable.close();
+        self.uncancellable.wait().await
+    }
+
+    /// Counted before the check, so that waiting after cancelling can't miss it.
+    fn to_uncancellable(&self) -> io::Result<Self> {
+        let token = self.uncancellable.token();
+        self.run(|| Ok(()))?;
+        Ok(Self {
+            cancel: CancellationToken::new(),
+            uncancellable: self.uncancellable.clone(),
+            _token: Some(token),
+        })
     }
 
     /// What can write to `dir`, until this is cancelled.
@@ -44,7 +71,7 @@ impl NativeFs {
     /// Every operation is done by this: it is not started once cancelled, and one
     /// that a signal interrupts is only done again if that didn't cancel it.
     fn run<T>(&self, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        while !self.0.is_cancelled() {
+        while !self.cancel.is_cancelled() {
             match op() {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 res => return res,
@@ -65,7 +92,7 @@ impl NativeFs {
         thread::Builder::new().spawn(move || {
             let _ = sender.send(fs.run(op));
         })?;
-        match block_on(self.0.run_until_cancelled(done)) {
+        match block_on(self.cancel.run_until_cancelled(done)) {
             Some(res) => res.expect("only dropped by a panic"),
             None => Err(cancelled()),
         }
@@ -168,7 +195,7 @@ impl Fs for NativeFs {
     }
 
     fn uncancellable(&self) -> io::Result<Box<dyn Fs>> {
-        self.run(|| Ok(Box::new(Self::default()) as _))
+        self.to_uncancellable().map(|fs| Box::new(fs) as _)
     }
 }
 
@@ -285,8 +312,8 @@ impl WriteDir for NativeWriteDir {
     }
 
     fn uncancellable(&self) -> io::Result<Box<dyn WriteDir>> {
-        self.fs
-            .run(|| Ok(Box::new(NativeFs::default().write_dir(&self.dir)) as _))
+        let fs = self.fs.to_uncancellable()?;
+        Ok(Box::new(fs.write_dir(&self.dir)))
     }
 }
 
@@ -367,6 +394,7 @@ mod tests {
     use std::{io::Write, sync::mpsc, time::Duration};
 
     use binstalk_types::errors::is_cancelled;
+    use futures_util::FutureExt;
     use tokio::runtime::Runtime;
 
     use super::*;
@@ -386,7 +414,7 @@ mod tests {
         receiver
             .recv_timeout(Duration::from_millis(100))
             .unwrap_err();
-        fs.0.cancel();
+        fs.cancel.cancel();
         let res = receiver.recv_timeout(Duration::from_secs(10));
         drop(held);
         assert!(is_cancelled(&res.unwrap().unwrap_err().into()));
@@ -398,7 +426,7 @@ mod tests {
         let path = dir.path().join("new");
         let fs = NativeFs::default();
         let write_dir = fs.write_dir(dir.path());
-        fs.0.cancel();
+        fs.cancel.cancel();
 
         for res in [
             write_dir.create_dir_all(&path),
@@ -421,7 +449,7 @@ mod tests {
         let err = fs
             .run(|| {
                 count += 1;
-                fs.0.cancel();
+                fs.cancel.cancel();
                 interrupted()
             })
             .unwrap_err();
@@ -456,7 +484,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         write_dir.install_file(replacing.path(), &to, true).unwrap();
         assert_eq!(fs.read(&to).unwrap(), b"new");
-        fs.0.cancel();
+        fs.cancel.cancel();
         drop((removed, installed, replacing));
 
         let mut left: Vec<_> = fs::read_dir(dir.path())
@@ -610,5 +638,12 @@ mod tests {
         write_dir.remove_file(&path).unwrap_err();
         write_dir.uncancellable().unwrap_err();
         uncancellable_dir.remove_file(&path).unwrap();
+
+        // Waits for both.
+        assert!(fs.wait_for_uncancellable().now_or_never().is_none());
+        drop(uncancellable);
+        assert!(fs.wait_for_uncancellable().now_or_never().is_none());
+        drop(uncancellable_dir);
+        fs.wait_for_uncancellable().now_or_never().unwrap();
     }
 }
