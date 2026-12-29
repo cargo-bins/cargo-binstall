@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Seek,
     path::Path,
 };
@@ -228,17 +228,16 @@ impl Manifests {
     pub fn update(mut self, mut metadata_vec: Vec<CrateInfo>) -> Result<()> {
         // A file that several of them have is only of the last one.
         let mut owners = HashMap::new();
-        for CrateInfo { name, bins, .. } in metadata_vec.iter_mut().rev() {
-            bins.retain(|bin| match owners.entry(bin.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(name.clone());
-                    true
+        for CrateInfo { name, bins, .. } in &metadata_vec {
+            for bin in bins {
+                if let Some(old) = owners.insert(bin.clone(), name.clone()) {
+                    warn!("{bin} of {old} was replaced by the one of {name}");
                 }
-                Entry::Occupied(owner) => {
-                    warn!("{bin} of {name} was replaced by the one of {}", owner.get());
-                    false
-                }
-            });
+            }
+        }
+        // One that has none left stays in here, for its older entries to be removed.
+        for CrateInfo { name, bins, .. } in &mut metadata_vec {
+            bins.retain(|bin| owners[bin] == *name);
         }
 
         self.rewind_cargo_crates_v1()?;
@@ -433,6 +432,8 @@ mod tests {
         };
         for crates in [
             vec![install("foo", &["x"])],
+            // `old` isn't in the next `bar`, so its entry has to go with it.
+            vec![install("bar", &["old"])],
             vec![
                 install("bar", &["x"]),
                 install("both", &["x", "y"]),
