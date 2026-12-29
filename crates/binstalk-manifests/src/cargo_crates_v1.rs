@@ -7,7 +7,13 @@
 //! Binstall writes to this manifest when installing a crate, for interoperability with the Cargo
 //! ecosystem.
 
-use std::{borrow::Cow, collections::BTreeMap, fs::File, io, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    io,
+    str::FromStr,
+};
 
 use binstalk_types::errors::Result;
 use compact_str::CompactString;
@@ -102,14 +108,15 @@ impl<'v1> CratesToml<'v1> {
 
         c1.v1.reserve_exact(crates.len());
 
-        for metadata in crates {
-            // As cargo does: a file is only of the crate that installed it last.
-            for (_, bins) in &mut c1.v1 {
-                bins.to_mut().retain(|bin| !metadata.bins.contains(bin));
-            }
+        // As cargo does: a file is only of the crate that installed it last.
+        let installed: HashSet<_> = crates.iter().flat_map(|metadata| &metadata.bins).collect();
+        c1.v1.retain_mut(|(_, bins)| {
+            bins.to_mut().retain(|bin| !installed.contains(bin));
+            !bins.is_empty()
+        });
+        for metadata in crates.iter().filter(|metadata| !metadata.bins.is_empty()) {
             c1.add_crate(metadata);
         }
-        c1.v1.retain(|(_, bins)| !bins.is_empty());
 
         c1.write_to_file(file)?;
 
@@ -248,11 +255,8 @@ mod tests {
 
         CratesToml::append_to_file(&mut file, &[install("foo", &["a", "b"])]).unwrap();
         file.rewind().unwrap();
-        CratesToml::append_to_file(
-            &mut file,
-            &[install("bar", &["b", "c"]), install("baz", &["c"])],
-        )
-        .unwrap();
+        CratesToml::append_to_file(&mut file, &[install("bar", &["b"]), install("baz", &["c"])])
+            .unwrap();
         assert_eq!(recorded(&mut file), ["foo a", "bar b", "baz c"]);
 
         file.rewind().unwrap();

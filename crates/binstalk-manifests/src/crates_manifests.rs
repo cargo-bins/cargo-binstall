@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     io::Seek,
     path::Path,
 };
@@ -224,7 +224,23 @@ impl Manifests {
             .flat_map(|(_, bins)| bins)
     }
 
-    pub fn update(mut self, metadata_vec: Vec<CrateInfo>) -> Result<()> {
+    /// Record `metadata_vec`, in the order in which they were installed.
+    pub fn update(mut self, mut metadata_vec: Vec<CrateInfo>) -> Result<()> {
+        // A file that several of them have is only of the last one.
+        let mut owners = HashMap::new();
+        for CrateInfo { name, bins, .. } in metadata_vec.iter_mut().rev() {
+            bins.retain(|bin| match owners.entry(bin.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(name.clone());
+                    true
+                }
+                Entry::Occupied(owner) => {
+                    warn!("{bin} of {name} was replaced by the one of {}", owner.get());
+                    false
+                }
+            });
+        }
+
         self.rewind_cargo_crates_v1()?;
 
         let v1 = CratesToml::append_to_file_and_get(&mut self.cargo_crates_v1, &metadata_vec)
@@ -406,16 +422,23 @@ mod tests {
     #[test]
     fn a_crate_that_lost_all_its_files_is_in_no_record() {
         let tempdir = TempDir::new().unwrap();
-        let install = |name: &str| CrateInfo {
+        let install = |name: &str, bins: &[&str]| CrateInfo {
             name: name.into(),
             version_req: "*".into(),
             current_version: Version::new(1, 0, 0),
             source: CrateSource::cratesio_registry(),
             target: "x86_64-unknown-linux-gnu".into(),
-            bins: vec!["x".into()],
+            bins: bins.iter().map(|bin| (*bin).into()).collect(),
             pkg_url_hint: None,
         };
-        for crates in [vec![install("foo")], vec![install("bar"), install("baz")]] {
+        for crates in [
+            vec![install("foo", &["x"])],
+            vec![
+                install("bar", &["x"]),
+                install("both", &["x", "y"]),
+                install("baz", &["x"]),
+            ],
+        ] {
             Manifests::open_exclusive(&NativeFs::default().write_dir(tempdir.path()))
                 .unwrap()
                 .update(crates)
@@ -424,10 +447,13 @@ mod tests {
 
         let records =
             BinstallCratesV1Records::load(&NativeFs::default().write_dir(tempdir.path())).unwrap();
-        let names: Vec<_> = records.into_iter().map(|r| &*r.crate_info.name).collect();
-        assert_eq!(names, ["baz"]);
+        let recorded: Vec<_> = records
+            .into_iter()
+            .map(|r| format!("{} {}", r.crate_info.name, r.crate_info.bins.join(" ")))
+            .collect();
+        assert_eq!(recorded, ["baz x", "both y"]);
         let v2 = fs::read_to_string(tempdir.path().join(".crates2.json")).unwrap();
-        assert_eq!(v2.matches("\"bins\":").count(), 1);
+        assert_eq!(v2.matches("\"bins\":").count(), 2);
         assert!(v2.contains("baz 1.0.0"));
     }
 
