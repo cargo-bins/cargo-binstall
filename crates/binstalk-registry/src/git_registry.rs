@@ -242,14 +242,14 @@ fn open_cargo_clone(
     // This closes the repository, Windows can't rename a directory with open
     // files.
     let cloned = remote.fetch_head(&new, true).map(drop);
+    // Not cancelled halfway through removing the new one, or replacing the old one. If
+    // cancelled already, the new one is left for the next clone to remove.
+    let cargo_home = &*cargo_home.uncancellable()?;
     if let Err(err) = cloned {
-        // Fails if cancelled, and leaves it for the next one to remove.
         let _ = cargo_home.remove_dir_all(&new);
         return Err(err);
     }
 
-    // Not cancelled halfway through replacing the old one.
-    let cargo_home = &*cargo_home.uncancellable()?;
     remove_dir_if_exists(cargo_home, &shallow)?;
     cargo_home.rename(&new, &shallow)?;
 

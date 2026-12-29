@@ -92,7 +92,7 @@ pub fn run_tokio_main(
         rt.block_on(async {
             let mut finished = pin!(fs.wait_for_uncancellable());
             if timeout(PATIENCE, &mut finished).await.is_err() {
-                warn!("Finishing what is being installed, so that it is complete and recorded");
+                warn!("Finishing what can't be stopped halfway, such as installing a crate and recording it");
                 finished.await
             }
         });
