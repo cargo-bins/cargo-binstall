@@ -81,6 +81,18 @@ impl InstalledCrates {
         self.details.get(name).map(|(version, ..)| version)
     }
 
+    /// Whether all of `bins`, named without `.exe`, are recorded for the crate `name`.
+    pub fn has_bins(&self, name: &str, bins: &[CompactString]) -> bool {
+        let recorded = |bin: &CompactString| {
+            self.details.get(name).is_some_and(|(.., recorded)| {
+                recorded
+                    .iter()
+                    .any(|file| file.strip_suffix(".exe").unwrap_or(file) == bin)
+            })
+        };
+        bins.iter().all(recorded)
+    }
+
     /// The binstall record of an installed crate, if it was installed by
     /// binstall.
     pub fn binstall_record(&self, name: &str) -> Option<&CrateInfo> {

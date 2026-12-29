@@ -71,5 +71,6 @@ with HttpsServer(serve_dir) as server:
     assert_installed(a="0.2.0", c="0.2.0")
 
     install(old, "--bin", "a")
-    install(old, "--bin", "b", "--force")
+    # Not "already installed".
+    install(old, "--bin", "b")
     assert_installed(a="0.1.0", b="0.1.0")
