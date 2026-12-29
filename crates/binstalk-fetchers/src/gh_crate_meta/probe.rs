@@ -1311,6 +1311,37 @@ pub(super) mod test {
         assert!(client.requests().is_empty());
     }
 
+    /// A release's list only tells about its own assets, and one that can't
+    /// be read keeps its candidates, without asking for them.
+    #[tokio::test]
+    async fn test_check_listed_other_release() {
+        let page = |tag: &str| format!("{BINSTALL}/releases/expanded_assets/{tag}");
+        let client = Arc::new(
+            FakeRemote::default()
+                .content(
+                    page("v1"),
+                    r#"<a href="/cargo-bins/cargo-binstall/archive/refs/tags/v1.zip">"#,
+                )
+                .content(page("v2"), "changed"),
+        );
+        let mut probe = Probe {
+            shared: Shared {
+                context: Default::default(),
+                gh_api_client: GhApiClient::new(client.clone(), None),
+                client: client.clone(),
+                repo: None,
+                subcrate: None,
+            },
+            candidates: ["v1/a.tgz", "v2/a.tgz"]
+                .map(|path| new_candidate(BINSTALL, path, OTHER_TEMPLATE))
+                .into(),
+        };
+
+        assert!(probe.check_listed().await.unwrap().is_none());
+        assert_eq!(probe.candidates.len(), 1);
+        assert_eq!(client.requests(), [page("v1"), page("v2")]);
+    }
+
     /// Once the API can't tell, github.com refusing an asset is an error,
     /// which stops the other checks. Failing is one too, but doesn't. A
     /// missing one isn't.
