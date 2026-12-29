@@ -350,6 +350,9 @@ impl Netrc {
 }
 
 #[cfg(test)]
+mod differential;
+
+#[cfg(test)]
 mod test {
     use std::fs;
 
