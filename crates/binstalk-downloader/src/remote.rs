@@ -435,9 +435,11 @@ impl Inner {
                     "Received status code {status}, rate-limited for {duration:#?}, will not retry"
                 );
                 Ok(ControlFlow::Break(response))
-            } else if status.is_success() {
-                // E.g. the last request GitHub allows before the reset: the
-                // response is fine, only further requests have to wait.
+            } else if status.is_success()
+                || matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
+            {
+                // E.g. the last request GitHub allows before the reset: it was
+                // answered, only further requests have to wait.
                 self.service
                     .add_urls_to_delay(&[url, response.url()], duration);
                 Ok(ControlFlow::Break(response))
@@ -1312,6 +1314,22 @@ mod tests {
             .unwrap();
         assert_eq!(&body[..], b"ok");
         assert_eq!(server.requests().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn keeps_not_found_with_rate_limit_headers() {
+        for status in ["404 Not Found", "410 Gone"] {
+            let server = TestServer::bind().await;
+            let url = server.url("/");
+            let server = server.serve([empty_response(&format!(
+                "{status}\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1"
+            ))]);
+
+            let client = test_client(true);
+            let err = client.get(url).send().await.unwrap_err();
+            assert_eq!(client.error_kind(&err), Some(ErrorKind::NotFound));
+            assert_eq!(server.requests().await.len(), 1);
+        }
     }
 
     #[tokio::test]
