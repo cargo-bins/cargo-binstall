@@ -38,8 +38,7 @@ Tests that serve the packages from a local HTTPS server (`HttpsServer` in
 `http-faults`, `target-arch`, `signing`, `unpack-limit`, `mirror`,
 `per-bin-pkg-url`, `multicall-bins`, `host-compat` (Linux); `shared-package`
 and `candidate-repos` still resolve crates on crates.io. The rest hit crates.io /
-GitHub and may need `GITHUB_TOKEN` to avoid rate limits. `artifactory-mirror`
-needs docker and only runs in CI.
+GitHub and may need `GITHUB_TOKEN` to avoid rate limits.
 
 ## What they assert on
 
