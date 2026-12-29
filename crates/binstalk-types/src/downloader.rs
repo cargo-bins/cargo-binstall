@@ -8,6 +8,7 @@ use std::{
 };
 
 use tokio::io::AsyncRead;
+use tracing::warn;
 
 pub use bytes::Bytes;
 pub use futures_core::future::BoxFuture;
@@ -16,7 +17,7 @@ pub use url::Url;
 use crate::{
     PackageFiles,
     cargo_toml_binstall::PkgFmt,
-    errors::{Error, Result, ResultExt},
+    errors::{Error, FrameExt, Result, ResultExt},
     fs::TempDir,
     redact_url,
 };
@@ -67,7 +68,8 @@ pub trait Remote: fmt::Debug + Send + Sync {
     /// Each call returns another [`Git`], and cancelling one doesn't cancel the others.
     fn git(&self) -> Option<Arc<dyn Git>>;
 
-    /// Get `url`, or `None` if the server answered that it can't be had.
+    /// Get `url`, or `None` if the server answered that it can't be had, with a warning if
+    /// that doesn't tell whether it exists.
     ///
     /// Read the content instead of asking again, or drop it if only whether `url` exists
     /// matters.
@@ -75,8 +77,14 @@ pub trait Remote: fmt::Debug + Send + Sync {
         Box::pin(async move {
             match self.get(url, &[]).await {
                 Ok(download) => Ok(Some(download)),
-                Err(err) if self.error_kind(&err).is_some_and(ErrorKind::is_answer) => Ok(None),
-                Err(err) => Err(err),
+                Err(err) => match self.error_kind(&err) {
+                    Some(ErrorKind::RateLimit { .. } | ErrorKind::Other) => {
+                        warn!("Assuming that it doesn't exist: {}", err.display_chain());
+                        Ok(None)
+                    }
+                    Some(kind) if kind.is_answer() => Ok(None),
+                    _ => Err(err),
+                },
             }
         })
     }

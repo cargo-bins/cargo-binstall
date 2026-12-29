@@ -584,6 +584,7 @@ dependencies = [
  "strum_macros",
  "target-lexicon",
  "tokio",
+ "tracing",
  "url",
  "zeroize",
 ]

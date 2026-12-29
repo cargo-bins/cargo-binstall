@@ -693,9 +693,7 @@ impl Shared {
             GhAsset::Unknown => match self.client.get(candidate.url.clone(), &[]).await {
                 Ok(download) => Ok(Some(self.resolved(candidate, None, Some(download)))),
                 Err(err) => match self.client.error_kind(&err) {
-                    Some(ErrorKind::NotFound | ErrorKind::Unauthorized | ErrorKind::Other) => {
-                        Ok(None)
-                    }
+                    Some(ErrorKind::NotFound | ErrorKind::Unauthorized) => Ok(None),
                     _ => Err(err),
                 },
             },
