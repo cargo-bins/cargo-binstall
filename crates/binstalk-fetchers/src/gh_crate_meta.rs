@@ -688,7 +688,7 @@ impl GhCrateMetaFound {
         };
 
         let verifier = match &id.signing {
-            // GitHub attestations, which may be all there is, are above.
+            // No signature file to check, GitHub attestations are handled above.
             None => SignatureVerifier::Noop,
             // Signed with an algorithm from a newer Binstall; `verification`
             // refuses it under `Require`.
@@ -1504,7 +1504,8 @@ mod test {
                         .into(),
                 ),
                 issuer: Some(issuer.into()),
-                github_attestations,
+                // `PkgFetcher::github_attestations` is what counts.
+                github_attestations: No,
             };
             let fetcher = Arc::new(PkgFetcher {
                 client: client.clone(),
