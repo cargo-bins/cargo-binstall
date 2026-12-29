@@ -147,7 +147,7 @@ mod test {
         // SAFETY: nextest runs each test in its own process.
         unsafe {
             env::set_var("CARGO_HOME", home.path());
-            env::remove_var("CARGO_INSTALL_ROOT");
+            env::set_var("CARGO_INSTALL_ROOT", "from-env");
         }
         fs::write(
             home.path().join("binstall.toml"),
