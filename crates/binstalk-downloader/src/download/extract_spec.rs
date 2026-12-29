@@ -22,10 +22,11 @@ use std::{
 use binstalk_types::{LinkKind, PackageFiles};
 use bytes::Bytes;
 use futures_util::stream;
+use tar_framing::BLOCK_SIZE;
 
 use super::{
     ExtractDir, ExtractedFiles, PkgFmt, UnpackLimit,
-    test_utils::{extract, temp_dir_in},
+    test_utils::{Rng, extract, header, push, temp_dir_in},
 };
 
 /// An entry name, as its components, empty for the root.
@@ -208,52 +209,40 @@ impl Spec {
     }
 }
 
-/// `entries` as a tar, each file holding its index.
+/// `entries` as a GNU tar, each file holding its index.
 fn tar(entries: &[Entry]) -> Vec<u8> {
-    let mut builder = tar::Builder::new(Vec::new());
+    let mut tar = Vec::new();
     for (id, entry) in entries.iter().enumerate() {
-        let (entry_type, name, target) = match entry {
-            Entry::Dir(name) => (tar::EntryType::Directory, name, ""),
-            Entry::File(name) => (tar::EntryType::Regular, name, ""),
-            Entry::Symlink(name, target) => (tar::EntryType::Symlink, name, &**target),
-            Entry::HardLink(name, target) => (tar::EntryType::Link, name, &**target),
+        let (typeflag, name, target) = match entry {
+            Entry::Dir(name) => (b'5', name, ""),
+            Entry::File(name) => (b'0', name, ""),
+            Entry::Symlink(name, target) => (b'2', name, &**target),
+            Entry::HardLink(name, target) => (b'1', name, &**target),
         };
         let data = match entry {
             Entry::File(_) => id.to_string(),
             _ => String::new(),
         };
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(entry_type);
-        header.set_size(data.len() as u64);
-        // Set by hand, as the builder refuses some of these.
-        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
-        header.as_old_mut().linkname[..target.len()].copy_from_slice(target.as_bytes());
-        header.set_cksum();
-        builder.append(&header, data.as_bytes()).unwrap();
+        let header = header(
+            typeflag,
+            name.as_bytes(),
+            target.as_bytes(),
+            data.len(),
+            true,
+        );
+        push(&mut tar, header, data.as_bytes());
     }
-    builder.into_inner().unwrap()
+    // The end-of-archive marker.
+    tar.resize(tar.len() + 2 * BLOCK_SIZE, 0);
+    tar
 }
 
-/// A xorshift generator, so that a run is the same on every platform.
-struct Rng(u64);
-
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-
-    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
-        items[self.below(items.len())]
-    }
-
     /// A name of up to 3 components from a few names, so that they often
     /// lead to the same entries, sometimes with `.`, `..`, `//`, a trailing
     /// `/`, or absolute.
     fn name(&mut self) -> String {
-        let mut name = String::from(self.pick(&["", "", "", "", "", "./", "/"]));
+        let mut name = String::from(*self.pick(&["", "", "", "", "", "./", "/"]));
         let components = self.below(3) + 1;
         for _ in 1..components {
             name.push_str(self.pick(&["a", "a", "b", "b", "..", "."]));
@@ -511,7 +500,7 @@ async fn extraction_refines_the_spec() {
     let mut reached = Reached::default();
     for seed in 1..=2000u64 {
         let seed = Seed(seed);
-        let mut rng = Rng(seed.0.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng = Rng::new(seed.0);
         let len = rng.below(16) + 1;
         let mut entries = Vec::new();
         for _ in 0..len {
