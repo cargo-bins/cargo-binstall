@@ -243,8 +243,8 @@ async fn resolve_inner(
                     .flat_map(|bin| &bin.aliases);
                 let all_names = package_info
                     .binaries
-                    .iter()
-                    .map(|bin| bin.name.as_str().into())
+                    .into_iter()
+                    .map(|bin| bin.name.into())
                     .chain(aliases.cloned())
                     .collect();
 

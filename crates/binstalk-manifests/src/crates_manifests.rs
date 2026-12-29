@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Seek,
     path::Path,
 };
@@ -81,16 +81,15 @@ impl InstalledCrates {
         self.details.get(name).map(|(version, ..)| version)
     }
 
-    /// Whether all of `bins`, named without `.exe`, are recorded for the crate `name`.
+    /// Whether the crate `name` is installed with all of `bins`, named without `.exe`.
     pub fn has_bins(&self, name: &str, bins: &[CompactString]) -> bool {
-        let recorded = |bin: &CompactString| {
-            self.details.get(name).is_some_and(|(.., recorded)| {
+        self.details.get(name).is_some_and(|(.., recorded)| {
+            bins.iter().all(|bin| {
                 recorded
                     .iter()
                     .any(|file| file.strip_suffix(".exe").unwrap_or(file) == bin)
             })
-        };
-        bins.iter().all(recorded)
+        })
     }
 
     /// The binstall record of an installed crate, if it was installed by
@@ -224,7 +223,22 @@ impl Manifests {
             .flat_map(|(_, bins)| bins)
     }
 
-    pub fn update(mut self, metadata_vec: Vec<CrateInfo>) -> Result<()> {
+    /// Record `metadata_vec`, in the order in which they were installed.
+    pub fn update(mut self, mut metadata_vec: Vec<CrateInfo>) -> Result<()> {
+        // A file that several of them have is only of the last one.
+        let mut owners = HashMap::new();
+        for CrateInfo { name, bins, .. } in &metadata_vec {
+            for bin in bins {
+                if let Some(old) = owners.insert(bin.clone(), name.clone()) {
+                    warn!("{bin} of {old} was replaced by the one of {name}");
+                }
+            }
+        }
+        // One that has none left stays in here, for its older entries to be removed.
+        for CrateInfo { name, bins, .. } in &mut metadata_vec {
+            bins.retain(|bin| owners[bin] == *name);
+        }
+
         self.rewind_cargo_crates_v1()?;
 
         let v1 = CratesToml::append_to_file_and_get(&mut self.cargo_crates_v1, &metadata_vec)
@@ -406,16 +420,25 @@ mod tests {
     #[test]
     fn a_crate_that_lost_all_its_files_is_in_no_record() {
         let tempdir = TempDir::new().unwrap();
-        let install = |name: &str| CrateInfo {
+        let install = |name: &str, bins: &[&str]| CrateInfo {
             name: name.into(),
             version_req: "*".into(),
             current_version: Version::new(1, 0, 0),
             source: CrateSource::cratesio_registry(),
             target: "x86_64-unknown-linux-gnu".into(),
-            bins: vec!["x".into()],
+            bins: bins.iter().map(|bin| (*bin).into()).collect(),
             pkg_url_hint: None,
         };
-        for crates in [vec![install("foo")], vec![install("bar"), install("baz")]] {
+        for crates in [
+            vec![install("foo", &["x"])],
+            // `old` isn't in the next `bar`, so its entry has to go with it.
+            vec![install("bar", &["old"])],
+            vec![
+                install("bar", &["x"]),
+                install("both", &["x", "y"]),
+                install("baz", &["x"]),
+            ],
+        ] {
             Manifests::open_exclusive(&NativeFs::default().write_dir(tempdir.path()))
                 .unwrap()
                 .update(crates)
@@ -424,10 +447,13 @@ mod tests {
 
         let records =
             BinstallCratesV1Records::load(&NativeFs::default().write_dir(tempdir.path())).unwrap();
-        let names: Vec<_> = records.into_iter().map(|r| &*r.crate_info.name).collect();
-        assert_eq!(names, ["baz"]);
+        let recorded: Vec<_> = records
+            .into_iter()
+            .map(|r| format!("{} {}", r.crate_info.name, r.crate_info.bins.join(" ")))
+            .collect();
+        assert_eq!(recorded, ["baz x", "both y"]);
         let v2 = fs::read_to_string(tempdir.path().join(".crates2.json")).unwrap();
-        assert_eq!(v2.matches("\"bins\":").count(), 1);
+        assert_eq!(v2.matches("\"bins\":").count(), 2);
         assert!(v2.contains("baz 1.0.0"));
     }
 
