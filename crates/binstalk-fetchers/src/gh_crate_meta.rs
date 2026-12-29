@@ -13,7 +13,7 @@ use compact_str::{CompactString, ToCompactString};
 use either::Either;
 use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use itertools::Itertools;
-use leon::Template;
+use leon::{Item, Template};
 use strum::IntoEnumIterator;
 use tracing::{debug, info, trace, warn};
 use url::Url;
@@ -583,7 +583,7 @@ fn download_signature(
         None if signing.algorithm == SigningAlgorithm::Sigstore => SIGSTORE_BUNDLE.cast(),
         None => SIGNATURE_FILE.cast(),
     };
-    let sign_url = context(fetcher, resolved).render_url_with(&template)?;
+    let sign_url = render_signature_url(context(fetcher, resolved), &template)?;
 
     debug!(url = %redact_url(sign_url.as_str()), "Downloading signature");
     let client = fetcher.client.clone();
@@ -592,6 +592,36 @@ fn download_signature(
         trace!(?signature, "got signature contents");
         Ok(signature)
     })
+}
+
+/// Renders the url of a signature of the package at `ctx.url`. `{ url }.sig`
+/// is a file next to the package, so its suffix goes on the path, before the
+/// query of the package's url, as in `a.tgz.sig?raw=true`.
+///
+/// Any other template has the whole url as `{ url }`, and so does a package
+/// whose file name isn't in the path, like `/download?file=a.tgz`.
+fn render_signature_url(ctx: Context<'_>, template: &Template<'_>) -> Result<Url> {
+    let Some(package) = ctx.url.filter(|package| {
+        matches!(
+            &template.items[..],
+            [Item::Key(key), Item::Text(suffix), ..] if *key == "url" && suffix.starts_with('.')
+        ) && PkgFmt::guess_pkg_format(package.path()).is_some()
+    }) else {
+        return ctx.render_url_with(template);
+    };
+
+    let mut file = package.clone();
+    file.set_query(None);
+    file.set_fragment(None);
+    let ctx = Context {
+        url: Some(&file),
+        ..ctx
+    };
+    let mut url = ctx.render_url_with(template)?;
+    if url.query().is_none() {
+        url.set_query(package.query());
+    }
+    Ok(url)
 }
 
 /// What a package is verified with: the signing section, if its signature is
@@ -1092,7 +1122,9 @@ impl<'c> Context<'c> {
 
 #[cfg(test)]
 mod test {
-    use super::{Context, Data, Fetcher, TargetData, candidate_urls};
+    use super::{
+        Context, Data, Fetcher, TargetData, candidate_urls, parse_template, render_signature_url,
+    };
     use binstalk_types::cargo_toml_binstall::PkgFmt;
     use compact_str::ToCompactString;
     use leon::Template;
@@ -1690,6 +1722,80 @@ mod test {
         let packages = found.fetch().await.unwrap();
         let arches: Vec<_> = packages.iter().map(|p| p.target_arch.as_deref()).collect();
         assert_eq!(arches, [Some("amd64"), None]);
+    }
+
+    #[test]
+    fn signature_url_keeps_the_query_of_the_package() {
+        let data = Data::new("a".into(), "1.0.0".into(), None);
+        let target = "x86_64-unknown-linux-gnu";
+        let triple = target.parse().unwrap();
+        let render = |package: &str, template: &str| {
+            let package = Url::parse(package).unwrap();
+            let mut ctx = Context::from_data_with_repo(&data, target, &triple, None, None, None);
+            ctx.with_url(&package);
+            render_signature_url(ctx, &parse_template(template).unwrap())
+                .unwrap()
+                .to_string()
+        };
+
+        let cases = [
+            (
+                "https://a.co/a.tgz?raw=true",
+                "{ url }.sig",
+                "https://a.co/a.tgz.sig?raw=true",
+            ),
+            (
+                "https://a.co/a.tgz#x",
+                "{ url }.minisig2",
+                "https://a.co/a.tgz.minisig2",
+            ),
+            (
+                "https://a.co/a.tgz?b=c#x",
+                "{ url }.sig",
+                "https://a.co/a.tgz.sig?b=c",
+            ),
+            (
+                "https://a.co/a.tgz",
+                "{ url }.sig",
+                "https://a.co/a.tgz.sig",
+            ),
+            // The file name is in the query.
+            (
+                "https://a.co/get?file=a.tgz",
+                "{ url }.sig",
+                "https://a.co/get?file=a.tgz.sig",
+            ),
+            // Not a suffix of the file name.
+            (
+                "https://a.co/a.tgz?b=c",
+                "{ url }&sig=1",
+                "https://a.co/a.tgz?b=c&sig=1",
+            ),
+            (
+                "https://a.co/a.tgz?b=c",
+                "https://b.co/?for={ url }",
+                "https://b.co/?for=https://a.co/a.tgz?b=c",
+            ),
+            (
+                "https://a.co/a.tgz?b=c",
+                "https://a.co/a.tgz.sig",
+                "https://a.co/a.tgz.sig",
+            ),
+            // A url of its own keeps its query, or has none.
+            (
+                "https://a.co/a.tgz?raw=true",
+                "{ url }.sig?d",
+                "https://a.co/a.tgz.sig?d",
+            ),
+            (
+                "https://a.co/a.tgz?raw=true",
+                "https://b.co/a.sig",
+                "https://b.co/a.sig",
+            ),
+        ];
+        for (package, template, expected) in cases {
+            assert_eq!(render(package, template), expected, "{package} {template}");
+        }
     }
 
     /// The credentials and the query of a `pkg-url` or of a signature file are
