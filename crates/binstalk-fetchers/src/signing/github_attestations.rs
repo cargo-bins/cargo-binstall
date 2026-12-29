@@ -14,7 +14,7 @@
 //! [immutable release]: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases
 //! [`actions/attest`]: https://github.com/actions/attest
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use aws_lc_rs::digest;
 use binstalk_git_repo_api::gh_api_client::{Attestation, GhApiClient, GhRelease};
@@ -24,7 +24,8 @@ use sigstore_verify::{
     trust_root::{SigstoreInstance, TrustedRoot},
     types::{Bundle, Sha256Hash, SignatureContent, Statement},
 };
-use tracing::{debug, error, warn};
+use tokio::time::{Instant, error::Elapsed, timeout_at};
+use tracing::{debug, error, info, warn};
 
 use super::{
     Verified,
@@ -41,6 +42,10 @@ const RELEASES_IDENTITY: &str = "https://dotcom.releases.github.com";
 
 const RELEASE_PREDICATE_PREFIX: &str = "https://in-toto.io/attestation/release/";
 
+/// How long looking up a package's attestations may take if they aren't
+/// required, retries and waiting out rate limits included.
+const OPTIONAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
     is_repo_private: bool,
@@ -55,6 +60,17 @@ pub struct GithubAttestationsVerifier {
 fn parse_bundle(bundle: &RawValue) -> Result<Bundle, String> {
     serde_json::from_slice(bundle.get().as_bytes())
         .map_err(|err| format!("malformed bundle: {err}"))
+}
+
+/// What `lookup` returns, or an error if that takes until after `deadline`.
+async fn before<T>(
+    deadline: Option<Instant>,
+    lookup: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match deadline {
+        Some(deadline) => timeout_at(deadline, lookup).await?,
+        None => lookup.await,
+    }
 }
 
 impl GithubAttestationsVerifier {
@@ -86,14 +102,22 @@ impl GithubAttestationsVerifier {
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
-        let attestations = gh_api_client
-            .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
-            .await;
+        let deadline = (!self.required).then(|| Instant::now() + OPTIONAL_LOOKUP_TIMEOUT);
+
+        let attestations = before(
+            deadline,
+            gh_api_client.get_attestations::<Box<RawValue>>(
+                repo,
+                &digest.to_hex(),
+                self.is_repo_private,
+            ),
+        )
+        .await;
         let mut attestations = match attestations {
             Ok(attestations) => attestations,
             Err(err) if !self.required => {
-                warn!(
-                    "Failed to look up the GitHub attestations of the package, so they are not checked: {}",
+                info!(
+                    "Failed to look up the GitHub attestations of the package, so only its signature is checked: {}",
                     err.display_chain()
                 );
                 return Ok(None);
@@ -131,14 +155,17 @@ impl GithubAttestationsVerifier {
             let attested_by = async {
                 let bundle = match bundle {
                     Some(bundle) => bundle,
-                    None => gh_api_client
-                        .get_attestation_bundle(&bundle_url.unwrap_or_default())
-                        .await
-                        .map_err(|err| {
-                            // Not if it was got but is malformed, or broke off partway.
-                            is_any_unavailable |= client.error_kind(&err).is_some();
-                            err.display_chain().to_string()
-                        })?,
+                    None => before(
+                        deadline,
+                        gh_api_client.get_attestation_bundle(&bundle_url.unwrap_or_default()),
+                    )
+                    .await
+                    .map_err(|err| {
+                        // Not if it was got but is malformed, or broke off partway.
+                        is_any_unavailable |=
+                            client.error_kind(&err).is_some() || err.contains::<Elapsed>();
+                        err.display_chain().to_string()
+                    })?,
                 };
                 let bundle = parse_bundle(&bundle)?;
                 let root = self.roots.get(&bundle, client.clone()).await?;
