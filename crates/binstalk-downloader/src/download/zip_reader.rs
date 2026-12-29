@@ -576,7 +576,7 @@ mod tests {
             ExtractFs,
             mem::{MemFs, Node},
         },
-        test_utils::{extract, temp_dir, temp_dir_in},
+        test_utils::{Rng, extract, temp_dir, temp_dir_in},
     };
 
     const MODE_FILE: u32 = 0o100_644;
@@ -1296,16 +1296,9 @@ mod tests {
     fn extracts_archives_of_another_writer() {
         use zip::CompressionMethod::*;
 
-        // Not compressible (xorshift), so that it is large in the archive too.
-        let mut x = 1u32;
-        let big: Vec<u8> = (0..300_000)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                x as u8
-            })
-            .collect();
+        // Not compressible, so that it is large in the archive too.
+        let mut rng = Rng::new(1);
+        let big: Vec<u8> = (0..300_000).map(|_| rng.below(256) as u8).collect();
         for method in [Stored, Deflated, Bzip2, Zstd, Xz] {
             for zip64 in [false, true] {
                 for stream in [false, true] {

@@ -279,7 +279,7 @@ mod tests {
 
     use binstalk_types::downloader::{Remote, Url};
 
-    use crate::test_server::TestServer;
+    use crate::{download::test_utils::Rng, test_server::TestServer};
 
     fn header(value: &str) -> HeaderValue {
         HeaderValue::from_str(value).unwrap()
@@ -603,17 +603,7 @@ mod tests {
         }
     }
 
-    /// A xorshift generator, so that a run is the same on every platform.
-    struct Rng(u64);
-
     impl Rng {
-        fn below(&mut self, n: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % n as u64) as usize
-        }
-
         /// Where a body of `len` bytes is cut, often before its first byte,
         /// so that the download does not move.
         fn cut(&mut self, len: usize) -> usize {
@@ -693,9 +683,7 @@ mod tests {
     async fn a_resumed_download_is_the_body_or_an_error() {
         use futures_util::StreamExt;
 
-        let cases: Vec<_> = (1..=500u64)
-            .map(|seed| Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)).case())
-            .collect();
+        let cases: Vec<_> = (1..=500u64).map(|seed| Rng::new(seed).case()).collect();
         // A few at once, few enough for macOS's limit of 256 open files.
         let results: Vec<_> = futures_util::stream::iter(cases.iter().map(download))
             .buffered(64)

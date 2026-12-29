@@ -73,7 +73,7 @@ fn fill<W: Write + Seek>(
         methods.push(CompressionMethod::Stored);
     }
     // `async_zip` refuses an empty archive, which has no binary anyway.
-    for index in 0..1 + rng.below(7) as usize {
+    for index in 0..1 + rng.below(7) {
         let options = SimpleFileOptions::default()
             .compression_method(*rng.pick(&methods))
             .large_file(rng.one_in(4))
@@ -127,10 +127,10 @@ fn corrupt(rng: &mut Rng, zip: &mut Vec<u8>) {
     if records.is_empty() || rng.one_in(4) {
         match rng.below(3) {
             0 if !zip.is_empty() => {
-                let at = rng.below(zip.len() as u64) as usize;
+                let at = rng.below(zip.len());
                 zip[at] = rng.below(256) as u8;
             }
-            1 => zip.truncate(rng.below(zip.len() as u64 + 1) as usize),
+            1 => zip.truncate(rng.below(zip.len() + 1)),
             _ => zip.extend_from_slice(&rng.bytes(100)),
         }
         return;
@@ -166,7 +166,7 @@ fn corrupt(rng: &mut Rng, zip: &mut Vec<u8>) {
         }
         // A byte of the fixed part of a record, or of its name.
         _ => {
-            let Some(byte) = zip.get_mut(record + 4 + rng.below(56) as usize) else {
+            let Some(byte) = zip.get_mut(record + 4 + rng.below(56)) else {
                 return;
             };
             *byte = match rng.below(4) {
@@ -245,7 +245,7 @@ impl ArchiveVisitor for Visitor {
         if kind == Kind::Regular {
             let mut take = (&mut entry.content).take(limit);
             loop {
-                let mut buf = vec![0; 1 + self.rng.below(5000) as usize];
+                let mut buf = vec![0; 1 + self.rng.below(5000)];
                 let n = take.read(&mut buf).await.into_exn()?;
                 if n == 0 {
                     break;
@@ -262,7 +262,7 @@ impl ArchiveVisitor for Visitor {
 /// Read `zip` here, fed in random pieces that are ready only on their second
 /// poll.
 async fn read_here(rng: &mut Rng, zip: &[u8]) -> Result<Vec<(Entry, u64)>> {
-    let stream = slow_pieces(zip, 1 + rng.below(5000) as usize);
+    let stream = slow_pieces(zip, 1 + rng.below(5000));
     let reader = stream.map_err(IntoIo::into_io).into_async_read();
     let mut visitor = Visitor {
         rng: Rng(rng.0 | 1),
@@ -276,7 +276,7 @@ async fn read_here(rng: &mut Rng, zip: &[u8]) -> Result<Vec<(Entry, u64)>> {
 /// corrupted one read here at all is read as the `zip` crate reads it too.
 #[tokio::test]
 async fn zip_reads_like_the_zip_crate() {
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut rng = Rng::new(1);
     let (mut whole, mut corrupted_read, mut corrupted_rejected) = (0, 0, 0);
 
     for case in 0..1000 {

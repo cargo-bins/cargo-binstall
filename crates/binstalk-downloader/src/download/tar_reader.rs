@@ -664,7 +664,7 @@ mod tests {
         async fn visit(&mut self, entry: &mut ArchiveEntry<'_>) -> Result<()> {
             let mut content = Vec::new();
             loop {
-                let mut buf = vec![0xff; 1 + self.0.below(3000) as usize];
+                let mut buf = vec![0xff; 1 + self.0.below(3000)];
                 let n = entry.content.read(&mut buf).await.into_exn()?;
                 if n == 0 {
                     break;
@@ -708,7 +708,7 @@ mod tests {
                 // Then, for one in eight, made likely invalid.
                 if rng.below(8) == 0 {
                     mutated = true;
-                    let i = rng.below(regions.len() as u64) as usize;
+                    let i = rng.below(regions.len());
                     match rng.below(3) {
                         0 => regions[i].0 = rng.below(real_size + 1),
                         1 => regions[i].1 = rng.below(2000),
@@ -736,7 +736,7 @@ mod tests {
                 .collect();
             let tar = sparse_members(&members);
 
-            let stream = slow_pieces(&tar, 1 + rng.below(1000) as usize);
+            let stream = slow_pieces(&tar, 1 + rng.below(1000));
             let mut visitor = SmallReads(Rng(rng.0 | 1), Vec::new());
             let ours = read_tar(stream, TarBasedFmt::Tar, &mut visitor)
                 .await
