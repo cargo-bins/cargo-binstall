@@ -10,6 +10,7 @@ use std::{
 use binstalk_types::{
     downloader::{self, BoxFuture, Bytes, ErrorKind, Git, Headers, PostRemote, Remote, Url},
     errors::{Error, Exn, FrameExt, Result},
+    redact_url,
 };
 use futures_util::stream;
 use thiserror::Error as ThisError;
@@ -23,8 +24,9 @@ enum Answer {
     Error(ErrorKind),
 }
 
+/// Without the url's credentials, like the errors of `Client`.
 #[derive(Debug, ThisError)]
-#[error("{url}: {kind:?}")]
+#[error("{}: {kind:?}", redact_url(url.as_str()))]
 struct FakeError {
     url: Url,
     kind: ErrorKind,
