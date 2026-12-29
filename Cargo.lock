@@ -6403,9 +6403,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple-git"
-version = "0.3.5"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb2dfc1e39226e3d5d46da1199636be4a1c5c0e5808199193c343a6bc4eab5b1"
+checksum = "928607b77ec1566a3ea3e5b9ae2df07b916bf7100d99e1a8cfc9d0d0876f2110"
 dependencies = [
  "compact_str",
  "gix",

@@ -45,7 +45,7 @@ reqwest = { version = "0.13.1", features = [
     "deflate",
     "socks",
 ], default-features = false }
-simple-git = { version = "0.3.4", optional = true, default-features = false }
+simple-git = { version = "0.3.6", optional = true, default-features = false }
 tar-framing = "0.0.21"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [
