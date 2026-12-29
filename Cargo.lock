@@ -519,6 +519,7 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "home",
+ "itertools",
  "normalize-path",
  "rustix",
  "semver",

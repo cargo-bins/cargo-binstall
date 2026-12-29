@@ -30,6 +30,7 @@ use binstalk_manifests::{
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::{CrateInfo, CrateSource, PkgUrlHint},
     crates_manifests::{InstalledCrates, Manifests},
+    old_bins::{Installed, remove_old_bins},
 };
 use binstalk_types::{
     fetcher::Fetcher,
@@ -48,7 +49,6 @@ use crate::{
     gh_token, git_credentials,
     initialise::Init,
     mirror_credentials,
-    old_bins::{Installed, remove_old_bins},
     registry_auth::{get_registry_env_var, resolve_registry_auth},
     ui::{TimeInPrompts, confirm},
 };

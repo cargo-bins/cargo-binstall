@@ -13,7 +13,6 @@ mod initialise;
 mod logging;
 mod main_impl;
 mod mirror_credentials;
-mod old_bins;
 mod registry_auth;
 mod report;
 mod settings;
