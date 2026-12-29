@@ -189,6 +189,8 @@ maintainers to specify a signing public key and where to find package
 signatures. With this enabled, Binstall will download and verify signatures for
 that package.
 
+QuickInstall signs all of its packages, so Binstall refuses one that isn't signed.
+
 You can use `--only-signed` to refuse to install packages if they're not signed.
 
 If you like to live dangerously (please don't use this outside testing), you can

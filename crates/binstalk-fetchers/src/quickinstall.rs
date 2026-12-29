@@ -6,7 +6,7 @@ use binstalk_types::{
 };
 use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
-use tracing::{error, info, trace};
+use tracing::{info, trace};
 use url::Url;
 
 use crate::{
@@ -115,47 +115,35 @@ impl PkgFetcher {
             .is_ok())
     }
 
+    /// All packages of quickinstall are signed, so one without a signature is
+    /// refused unless signatures are ignored.
     fn download_signature(self: Arc<Self>) -> AutoAbortJoinHandle<Result<SignatureVerifier>> {
         AutoAbortJoinHandle::spawn(async move {
             if self.quickinstall.signature_policy == SignaturePolicy::Ignore {
-                Ok(SignatureVerifier::Noop)
-            } else {
-                debug!(url=%self.signature_url, "Downloading signature");
-                let signature = self
-                    .quickinstall
-                    .client
-                    .get(self.signature_url.clone(), &[])
-                    .and_then(|download| download.bytes(None))
-                    .await;
-                match signature {
-                    Ok(signature) => {
-                        trace!(?signature, "got signature contents");
-                        let config = PkgSigning {
-                            algorithm: SigningAlgorithm::Minisign,
-                            pubkey: QUICKINSTALL_SIGN_KEY,
-                            file: None,
-                            identity: None,
-                            issuer: None,
-                            github_attestations: GithubAttestations::No,
-                        };
-                        let verifier = SignatureVerifier::new(&config, &signature)?;
-                        self.check_signed_file_name(&verifier)?;
-                        Ok(verifier)
-                    }
-                    Err(err) => {
-                        if self.quickinstall.signature_policy == SignaturePolicy::Require {
-                            error!("Failed to download signature: {}", err.display_chain());
-                            Err(crate::missing_signature())
-                        } else {
-                            debug!(
-                                "Failed to download signature, skipping verification: {}",
-                                err.display_chain()
-                            );
-                            Ok(SignatureVerifier::Noop)
-                        }
-                    }
-                }
+                return Ok(SignatureVerifier::Noop);
             }
+
+            debug!(url=%self.signature_url, "Downloading signature");
+            let signature = self
+                .quickinstall
+                .client
+                .get(self.signature_url.clone(), &[])
+                .and_then(|download| download.bytes(None))
+                .await
+                .or_raise_simple_msg("Failed to download the package's signature")?;
+            trace!(?signature, "got signature contents");
+
+            let config = PkgSigning {
+                algorithm: SigningAlgorithm::Minisign,
+                pubkey: QUICKINSTALL_SIGN_KEY,
+                file: None,
+                identity: None,
+                issuer: None,
+                github_attestations: GithubAttestations::No,
+            };
+            let verifier = SignatureVerifier::new(&config, &signature)?;
+            self.check_signed_file_name(&verifier)?;
+            Ok(verifier)
         })
     }
 
@@ -427,8 +415,8 @@ fn signed_file_name(trusted_comment: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod test {
-    use super::{CompactString, get_quickinstall_supported_targets, signed_file_name};
-    use binstalk_downloader::remote::Client;
+    use super::*;
+    use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
     use std::num::NonZeroU16;
 
     /// Mark this as an async fn so that you won't accidentally use it in
@@ -470,6 +458,42 @@ mod test {
                 .binary_search(&CompactString::new(known_supported_target))
                 .unwrap();
         });
+    }
+
+    /// A package without a signature is refused, unless signatures are ignored.
+    #[tokio::test]
+    async fn requires_signature() {
+        const TARGET: &str = "x86_64-unknown-linux-gnu";
+
+        let url = format!("{BASE_URL}/foo-1.0.0/foo-1.0.0-{TARGET}.tar.gz");
+        let find = async |policy, has_package| {
+            let mut client =
+                FakeRemote::default().content(QUICKINSTALL_SUPPORTED_TARGETS_URL, TARGET);
+            if has_package {
+                client = client.content(&url, "");
+            }
+            Arc::new(QuickInstall::new(
+                Arc::new(client),
+                Default::default(),
+                policy,
+                false,
+            ))
+            .find(
+                Arc::new(Data::new("foo".into(), "1.0.0".into(), None)),
+                Arc::new(TargetData {
+                    target: TARGET.into(),
+                    triple: TARGET.parse().unwrap(),
+                    meta: Default::default(),
+                }),
+            )
+            .await
+        };
+
+        for policy in [SignaturePolicy::IfPresent, SignaturePolicy::Require] {
+            assert!(find(policy, true).await.is_err());
+            assert!(find(policy, false).await.unwrap().is_none());
+        }
+        assert!(find(SignaturePolicy::Ignore, true).await.unwrap().is_some());
     }
 
     #[test]
