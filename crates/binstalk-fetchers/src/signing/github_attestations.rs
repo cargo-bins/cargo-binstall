@@ -135,7 +135,8 @@ impl GithubAttestationsVerifier {
                         .get_attestation_bundle(&bundle_url.unwrap_or_default())
                         .await
                         .map_err(|err| {
-                            is_any_unavailable = true;
+                            // Not if it was got but is malformed.
+                            is_any_unavailable |= client.error_kind(&err).is_some();
                             err.display_chain().to_string()
                         })?,
                 };
@@ -156,7 +157,7 @@ impl GithubAttestationsVerifier {
 
         if is_any_unavailable && !self.required {
             warn!(
-                "Failed to get all GitHub attestations of the package, so they are not checked: {reasons}"
+                "None of the {count} GitHub attestations of the package verifies, but some couldn't be downloaded, so only its signature is checked: {reasons}"
             );
             return Ok(None);
         }
@@ -360,6 +361,8 @@ mod tests {
             .compress_vec(provenance.get().as_bytes())
             .unwrap();
 
+        let malformed = b"{}".to_vec();
+
         let release = inline(&release);
         // Whether it is accepted, or `None` if it isn't checked, then whether `URL` is asked.
         for (attestations, at_url, required, expected, is_asked) in [
@@ -367,6 +370,7 @@ mod tests {
             ([&linked, &sbom], Some(&provenance), true, Some(true), true),
             ([&linked, &sbom], None, true, Some(false), true),
             ([&linked, &sbom], None, false, None, true),
+            ([&linked, &sbom], Some(&malformed), false, Some(false), true),
             ([&sbom, &sbom], None, false, Some(false), false),
         ] {
             let mut remote = FakeRemote::default().content(
