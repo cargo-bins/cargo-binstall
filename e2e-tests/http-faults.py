@@ -75,10 +75,10 @@ with HttpsServer(serve_dir, routes) as server:
     assert len(requests_for("ratelimit.tar")) >= 2
 
     # 503 every time: give up after a bounded number of attempts, don't hang,
-    # and say that the package may exist.
+    # and say why.
     result = install("down.tar", check=False, capture=True)
     assert result.returncode == 94
-    assert "Assuming that it doesn't exist: " in result.stdout
+    assert "Error while checking fetcher GhCrateMeta: could not GET " in result.stdout
     down_requests = len(requests_for("down.tar"))
     print(f"down.tar was requested {down_requests} times")
     assert 2 <= down_requests <= 6

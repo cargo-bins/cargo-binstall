@@ -1354,11 +1354,16 @@ pub(super) mod test {
     }
 
     /// Once the API can't tell, github.com refusing an asset is an error,
-    /// which stops the other checks. A missing one isn't.
+    /// which stops the other checks. Failing is one too, but doesn't. A
+    /// missing one isn't.
     #[tokio::test]
     async fn test_refused_asset_is_error() {
         let api = "https://api.github.com/repos/cargo-bins/cargo-binstall/releases/tags/v1.0.0";
-        for (kind, is_error) in [(ErrorKind::Forbidden, true), (ErrorKind::NotFound, false)] {
+        for (kind, is_error, is_fatal) in [
+            (ErrorKind::Forbidden, true, true),
+            (ErrorKind::Other, true, false),
+            (ErrorKind::NotFound, false, false),
+        ] {
             let candidate = new_candidate(BINSTALL, "v1.0.0/a.tgz", OTHER_TEMPLATE);
             let asset = candidate.url.to_string();
             let client = Arc::new(
@@ -1376,7 +1381,10 @@ pub(super) mod test {
 
             match shared.check(candidate).await {
                 Ok(found) => assert!(!is_error && found.is_none()),
-                Err(err) => assert!(is_error && is_refused(&*shared.client, &err)),
+                Err(err) => {
+                    assert!(is_error);
+                    assert_eq!(is_refused(&*shared.client, &err), is_fatal);
+                }
             }
             assert_eq!(client.requests(), [api, &asset]);
         }
