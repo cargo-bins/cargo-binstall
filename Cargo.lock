@@ -518,6 +518,7 @@ dependencies = [
  "binstalk-types",
  "compact_str",
  "detect-targets",
+ "fastrand",
  "home",
  "normalize-path",
  "rustix",
