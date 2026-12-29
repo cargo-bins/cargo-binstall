@@ -478,6 +478,7 @@ dependencies = [
  "serde_json",
  "sigstore-tuf",
  "sigstore-verify",
+ "snap",
  "ssh-key",
  "strum",
  "tempfile",
@@ -502,6 +503,7 @@ dependencies = [
  "serde",
  "serde-tuple-vec-map",
  "serde_json",
+ "snap",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
@@ -6477,6 +6479,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"

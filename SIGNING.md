@@ -263,7 +263,8 @@ Any other value makes Binstall refuse the crate's own package, unless `--skip-si
 Put values from newer Binstall versions in a `cfg(binstall_version_at_least)` override.
 
 With `github-attestations = "if-present"`, the attestations are checked only if the package has any: if it has none, or they can't be looked up, only the signature is checked.
-If it has some, one of them must verify, so the package is refused if it only has attestations Binstall doesn't accept, such as SBOMs, or ones its built-in trusted roots are too old for.
+The same goes if none of them verifies, but one couldn't be downloaded.
+Otherwise one of them must verify, so the package is refused if it only has attestations Binstall doesn't accept, such as SBOMs, or ones its built-in trusted roots are too old for.
 This does not protect against a forged package: attestations are looked up by the package's digest, so a forged one has none.
 It only catches a package swapped for another one whose attestations don't match this release, such as one from another immutable release that has only GitHub's release attestation.
 A package from another release that also has provenance from the repository's workflows still passes, as it would with `true`.

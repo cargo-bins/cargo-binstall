@@ -30,6 +30,7 @@ mod remote;
 mod repo_info;
 mod web;
 
+pub use attestations::Attestation;
 pub(crate) use common::classify;
 use common::get_api_endpoint;
 pub use error::{GhApiError, GhApiErrorExt, GhGraphQLErrors};
@@ -334,8 +335,8 @@ impl GhApiClient {
     /// Get the [sigstore bundles] of the [artifact attestations] that `repo`
     /// has for the artifact with the hex-encoded `sha256` digest.
     ///
-    /// Bundles GitHub only serves compressed from a separate URL are left
-    /// out.
+    /// The bundles GitHub only serves from a separate URL are left to
+    /// [`GhApiClient::get_attestation_bundle`].
     ///
     /// Fails with [`GhApiError::Unauthorized`] if `repo` `is_private` and there is no
     /// token, unless the API is mirrored: GitHub would answer as if there was no such
@@ -349,7 +350,7 @@ impl GhApiClient {
         repo: &GhRepo,
         sha256: &str,
         is_private: bool,
-    ) -> Result<Vec<T>> {
+    ) -> Result<Vec<Attestation<T>>> {
         if is_private {
             self.0.client.require_token(get_api_endpoint())?;
         }
@@ -362,10 +363,19 @@ impl GhApiClient {
         }
 
         match attestations::fetch_attestations_restful_api(&self.0.client, repo, sha256).await {
-            Ok(bundles) => Ok(bundles),
+            Ok(attestations) => Ok(attestations),
             Err(err) if err.is_not_found() => Ok(Vec::new()),
             Err(err) => Err(err).or_raise_simple_msg("Restful API"),
         }
+    }
+
+    /// Get the bundle at the [`Attestation::bundle_url`] `url`, which costs no
+    /// API quota.
+    pub async fn get_attestation_bundle<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<T> {
+        attestations::fetch_bundle(&**self.0.client.inner(), url).await
     }
 
     /// The artifact, left to be read.

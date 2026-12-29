@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
-use binstalk_git_repo_api::gh_api_client::{GhApiClient, GhRelease};
+use binstalk_git_repo_api::gh_api_client::{Attestation, GhApiClient, GhRelease};
 use serde_json::value::RawValue;
 use sigstore_verify::{
     SubjectAltName, VerificationPolicy,
@@ -86,11 +86,11 @@ impl GithubAttestationsVerifier {
         let client = gh_api_client.remote_client();
         let repo = &self.release.repo;
 
-        let bundles = gh_api_client
+        let attestations = gh_api_client
             .get_attestations::<Box<RawValue>>(repo, &digest.to_hex(), self.is_repo_private)
             .await;
-        let bundles = match bundles {
-            Ok(bundles) => bundles,
+        let mut attestations = match attestations {
+            Ok(attestations) => attestations,
             Err(err) if !self.required => {
                 warn!(
                     "Failed to look up the GitHub attestations of the package, so they are not checked: {}",
@@ -100,7 +100,7 @@ impl GithubAttestationsVerifier {
             }
             Err(err) => return Err(err),
         };
-        if bundles.is_empty() {
+        if attestations.is_empty() {
             if !self.required {
                 debug!(
                     "{}/{} has no GitHub attestation for this package",
@@ -124,8 +124,22 @@ impl GithubAttestationsVerifier {
         // Only reported if no bundle is accepted: a repository can have other
         // attestations of the package, an SBOM say, next to its provenance.
         let mut reasons = Vec::new();
-        for bundle in bundles {
+        let mut is_any_unavailable = false;
+        // The ones that take another request last, as they may not be needed.
+        attestations.sort_by_key(|attestation| attestation.bundle.is_none());
+        for Attestation { bundle, bundle_url } in attestations {
             let attested_by = async {
+                let bundle = match bundle {
+                    Some(bundle) => bundle,
+                    None => gh_api_client
+                        .get_attestation_bundle(&bundle_url.unwrap_or_default())
+                        .await
+                        .map_err(|err| {
+                            // Not if it was got but is malformed, or broke off partway.
+                            is_any_unavailable |= client.error_kind(&err).is_some();
+                            err.display_chain().to_string()
+                        })?,
+                };
                 let bundle = parse_bundle(&bundle)?;
                 let root = self.roots.get(&bundle, client.clone()).await?;
                 self.attested_by(&bundle, digest, &root)
@@ -138,13 +152,19 @@ impl GithubAttestationsVerifier {
                 }
             }
         }
+        let count = reasons.len();
+        let reasons = reasons.join("; ");
+
+        if is_any_unavailable && !self.required {
+            warn!(
+                "None of the {count} GitHub attestations of the package verifies, but some couldn't be downloaded, so only its signature is checked: {reasons}"
+            );
+            return Ok(None);
+        }
 
         Err(crate::invalid_signature(&format_args!(
-            "None of the {} GitHub attestations of the package is valid and made by {}/{}: {}",
-            reasons.len(),
-            repo.owner,
-            repo.repo,
-            reasons.join("; ")
+            "None of the {count} GitHub attestations of the package is valid and made by {}/{}: {reasons}",
+            repo.owner, repo.repo,
         )))
     }
 
@@ -260,7 +280,7 @@ mod tests {
         num::{NonZeroU16, NonZeroU64},
     };
 
-    use binstalk_downloader::remote::Client;
+    use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
     use binstalk_git_repo_api::gh_api_client::GhRepo;
 
     use serde_json::Value;
@@ -326,6 +346,54 @@ mod tests {
         let bundle = parse_bundle(&bundle).unwrap();
         let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
         verifier.attested_by(&bundle, &digest(), &root)
+    }
+
+    /// A bundle that is only at its url is got from there if no other one is
+    /// accepted.
+    #[tokio::test]
+    async fn linked_bundles() {
+        const URL: &str = "https://example.com/bundle.json.sn";
+        let [release, provenance] = bundles().try_into().unwrap();
+        let inline = |bundle: &RawValue| format!(r#"{{"bundle":{bundle}}}"#);
+        let linked = format!(r#"{{"bundle":null,"bundle_url":"{URL}"}}"#);
+        let sbom = inline(&RawValue::from_string("{}".into()).unwrap());
+        let provenance = snap::raw::Encoder::new()
+            .compress_vec(provenance.get().as_bytes())
+            .unwrap();
+
+        let malformed = b"{}".to_vec();
+
+        let release = inline(&release);
+        // Whether it is accepted, or `None` if it isn't checked, then whether `URL` is asked.
+        for (attestations, at_url, required, expected, is_asked) in [
+            ([&linked, &release], None, true, Some(true), false),
+            ([&linked, &sbom], Some(&provenance), true, Some(true), true),
+            ([&linked, &sbom], None, true, Some(false), true),
+            ([&linked, &sbom], None, false, None, true),
+            ([&linked, &sbom], Some(&malformed), false, Some(false), true),
+            ([&sbom, &sbom], None, false, Some(false), false),
+        ] {
+            let mut remote = FakeRemote::default().content(
+                format!("https://api.github.com/repos/cargo-bins/cargo-binstall/attestations/sha256:{DIGEST}"),
+                format!(r#"{{"attestations":[{},{}]}}"#, attestations[0], attestations[1]),
+            );
+            if let Some(content) = at_url {
+                remote = remote.content(URL, content.clone());
+            }
+            let remote = Arc::new(remote);
+            let verifier = GithubAttestationsVerifier {
+                gh_api_client: GhApiClient::new(remote.clone(), None),
+                required,
+                ..verifier("cargo-bins", "cargo-binstall", "v1.28.0")
+            };
+
+            let accepted = match verifier.verify(&digest()).await {
+                Ok(attested_by) => attested_by.map(|_| true),
+                Err(_) => Some(false),
+            };
+            assert_eq!(accepted, expected);
+            assert_eq!(remote.requests().iter().any(|url| url == URL), is_asked);
+        }
     }
 
     #[test]

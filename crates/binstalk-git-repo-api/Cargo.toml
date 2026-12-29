@@ -20,6 +20,8 @@ percent-encoding = "2.2.0"
 serde = { version = "1.0.163", features = ["derive"] }
 serde-tuple-vec-map = "1.0.1"
 serde_json = { version = "1.0.149" }
+# GitHub compresses large attestations with it.
+snap = "1.1.2"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = ["rt", "sync"], default-features = false }
 tracing = "0.1.43"
