@@ -10,7 +10,7 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use tracing::debug;
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) fn get() -> impl Future<Output = io::Result<Zeroizing<Box<str>>>> {
+pub fn get() -> impl Future<Output = io::Result<Zeroizing<Box<str>>>> {
     get_from("gh".as_ref(), "git".as_ref())
 }
 

@@ -1,4 +1,6 @@
 pub mod gh_api_client;
+pub mod gh_token;
+pub mod git_credentials;
 pub mod git_refs;
 pub mod release_assets;
 

@@ -4,13 +4,13 @@ use std::{
     process::{Command, Stdio},
 };
 
-use binstalk::registry::{Registry, RegistryAuth};
-use binstalk_manifests::{
+use binstalk_types::{SecretString, fs::Fs};
+use compact_str::CompactString;
+
+use crate::{
     cargo_config::{Config as CargoConfig, CredentialProvider},
     cargo_credentials::Credentials,
 };
-use binstalk_types::{SecretString, fs::Fs};
-use compact_str::CompactString;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SupportedRegistryCredentialProvider {
@@ -18,7 +18,7 @@ enum SupportedRegistryCredentialProvider {
     CargoTokenFromStdout(Vec<CompactString>),
 }
 
-pub(crate) fn normalize_registry_name(value: &str) -> String {
+pub fn normalize_registry_name(value: &str) -> String {
     value
         .chars()
         .map(|ch| match ch {
@@ -81,7 +81,7 @@ fn resolve_supported_provider(
     supports
 }
 
-pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
+pub fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
     let normalized_name = normalize_registry_name(name);
     let suffix = format!("_{}", suffix.to_ascii_uppercase());
 
@@ -175,7 +175,7 @@ fn resolve_provider_command_arg(arg: &str, index_url: &str) -> String {
 fn resolve_cargo_token_from_stdout(
     provider_args: &[CompactString],
     registry_name: Option<&str>,
-    registry: &Registry,
+    index_url: &str,
 ) -> io::Result<SecretString> {
     let Some(executable) = provider_args.first() else {
         return Err(io::Error::new(
@@ -183,20 +183,19 @@ fn resolve_cargo_token_from_stdout(
             "The first argument to `cargo:token-from-stdout` must be a command that prints a token on stdout",
         ));
     };
-    let index_url = registry.cargo_install_index_arg();
 
     let mut command = Command::new(executable.as_str());
     command
         .args(
             provider_args[1..]
                 .iter()
-                .map(|arg| resolve_provider_command_arg(arg, &index_url)),
+                .map(|arg| resolve_provider_command_arg(arg, index_url)),
         )
         .env(
             "CARGO",
             env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
         )
-        .env("CARGO_REGISTRY_INDEX_URL", &index_url)
+        .env("CARGO_REGISTRY_INDEX_URL", index_url)
         .stdout(Stdio::piped());
 
     if let Some(name) = registry_name {
@@ -241,25 +240,23 @@ fn resolve_cargo_token_from_stdout(
     Ok(buffer)
 }
 
-pub(crate) fn resolve_registry_auth(
+pub fn resolve_registry_token(
     fs: &dyn Fs,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     registry_name: Option<&str>,
-    registry: &Registry,
-) -> Option<RegistryAuth> {
+    index_url: &str,
+) -> Option<SecretString> {
     let provider = resolve_registry_credential_provider(cargo_config, registry_name)?;
-    let token = match provider {
+    match provider {
         SupportedRegistryCredentialProvider::CargoToken => {
             let cargo_credentials = Credentials::load_from_home(fs, cargo_home).ok()?;
-            resolve_cargo_token(&cargo_credentials, registry_name)?
+            resolve_cargo_token(&cargo_credentials, registry_name)
         }
         SupportedRegistryCredentialProvider::CargoTokenFromStdout(provider_args) => {
-            resolve_cargo_token_from_stdout(&provider_args, registry_name, registry).ok()?
+            resolve_cargo_token_from_stdout(&provider_args, registry_name, index_url).ok()
         }
-    };
-
-    RegistryAuth::new(registry_name.map(CompactString::from), token)
+    }
 }
 
 #[cfg(test)]
@@ -557,21 +554,18 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
-            .parse()
-            .unwrap();
+        let index_url = "sparse+https://registry.example.com/index/";
 
-        let auth = resolve_registry_auth(
+        let auth = resolve_registry_token(
             &NativeFs::default(),
             &config,
             tempdir.path(),
             Some("private-registry"),
-            &registry,
+            index_url,
         )
         .unwrap();
 
-        assert!(!auth.token().is_empty());
-        assert_eq!(auth.registry_name(), Some("private-registry"));
+        assert!(!auth.is_empty());
     }
 
     #[test]
@@ -598,21 +592,18 @@ token = "secret-token"
             "#,
         )
         .unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
-            .parse()
-            .unwrap();
+        let index_url = "sparse+https://registry.example.com/index/";
 
-        let auth = resolve_registry_auth(
+        let auth = resolve_registry_token(
             &NativeFs::default(),
             &config,
             tempdir.path(),
             Some("private-registry"),
-            &registry,
+            index_url,
         )
         .unwrap();
 
-        assert_eq!(auth.token().as_str(), "secret-token");
-        assert_eq!(auth.registry_name(), Some("private-registry"));
+        assert_eq!(auth.as_str(), "secret-token");
     }
 
     #[test]
@@ -635,21 +626,18 @@ credential-provider = "cargo:token"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
-            .parse()
-            .unwrap();
+        let index_url = "sparse+https://registry.example.com/index/";
 
-        let auth = resolve_registry_auth(
+        let auth = resolve_registry_token(
             &NativeFs::default(),
             &config,
             tempdir.path(),
             Some("private-registry"),
-            &registry,
+            index_url,
         )
         .unwrap();
 
-        assert_eq!(auth.token().as_str(), "secret-token");
-        assert_eq!(auth.registry_name(), Some("private-registry"));
+        assert_eq!(auth.as_str(), "secret-token");
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other
         // thread reads or writes the environment concurrently.
@@ -677,17 +665,15 @@ token = "secret-token"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
-            .parse()
-            .unwrap();
+        let index_url = "sparse+https://registry.example.com/index/";
 
         assert!(
-            resolve_registry_auth(
+            resolve_registry_token(
                 &NativeFs::default(),
                 &config,
                 tempdir.path(),
                 Some("private-registry"),
-                &registry,
+                index_url,
             )
             .is_none()
         );
@@ -717,17 +703,15 @@ credential-provider = "cargo:libsecret"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
-            .parse()
-            .unwrap();
+        let index_url = "sparse+https://registry.example.com/index/";
 
         assert!(
-            resolve_registry_auth(
+            resolve_registry_token(
                 &NativeFs::default(),
                 &config,
                 tempdir.path(),
                 Some("private-registry"),
-                &registry,
+                index_url,
             )
             .is_none()
         );

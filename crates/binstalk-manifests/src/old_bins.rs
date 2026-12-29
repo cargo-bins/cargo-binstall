@@ -1,15 +1,16 @@
 //! What to do with the files that a crate installed before it was installed again.
 
-use binstalk_manifests::{crate_info::CrateInfo, crates_manifests::Manifests};
 use binstalk_types::fs::{Fs, WriteDir};
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{info, warn};
 
+use crate::{crate_info::CrateInfo, crates_manifests::Manifests};
+
 /// A crate that was just installed.
 pub struct Installed {
     pub info: CrateInfo,
-    /// See [`ResolutionFetch::all_names`](binstalk::ops::resolve::ResolutionFetch::all_names).
+    /// See `ResolutionFetch::all_names` of `binstalk`.
     pub all_names: Vec<CompactString>,
 }
 
@@ -82,8 +83,8 @@ pub fn remove_old_bins(
 mod tests {
     use std::{fs, os::unix::fs::symlink};
 
+    use crate::crate_info::CrateSource;
     use binstalk::fs::NativeFs;
-    use binstalk_manifests::crate_info::CrateSource;
     use semver::Version;
 
     use super::*;

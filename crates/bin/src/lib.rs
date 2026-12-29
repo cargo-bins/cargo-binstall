@@ -7,14 +7,10 @@
 mod args;
 mod bin_util;
 mod entry;
-mod gh_token;
-mod git_credentials;
 mod initialise;
 mod logging;
 mod main_impl;
 mod mirror_credentials;
-mod old_bins;
-mod registry_auth;
 mod report;
 mod settings;
 mod signal;

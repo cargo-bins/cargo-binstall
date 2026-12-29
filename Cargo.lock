@@ -493,6 +493,7 @@ name = "binstalk-git-repo-api"
 version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
+ "binstalk",
  "binstalk-downloader",
  "binstalk-types",
  "compact_str",
@@ -502,6 +503,7 @@ dependencies = [
  "serde",
  "serde-tuple-vec-map",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
@@ -519,6 +521,7 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "home",
+ "itertools",
  "normalize-path",
  "rustix",
  "semver",

@@ -14,15 +14,20 @@
 
 use std::{cell::LazyCell, env, path::Path};
 
-use binstalk::{errors::FrameExt, registry::Registry};
+use binstalk::{
+    errors::FrameExt,
+    registry::{Registry, RegistryAuth},
+};
 use binstalk_downloader::remote::{Mirror, Url, header::HeaderValue, sensitive_header_value};
-use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
+use binstalk_manifests::{
+    cargo_config::Config as CargoConfig,
+    netrc::Netrc,
+    registry_auth::{get_registry_env_var, normalize_registry_name, resolve_registry_token},
+};
 use binstalk_types::fs::Fs;
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
-
-use crate::registry_auth::{get_registry_env_var, normalize_registry_name, resolve_registry_auth};
 
 /// * `default_registry` - The registry `--registry` or `registry.default`
 ///   names, whose token is preferred when several registries share a host.
@@ -131,7 +136,14 @@ fn registry_authorization(
         }
 
         let registry: Registry = index.parse().ok()?;
-        let auth = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)?;
+        let token = resolve_registry_token(
+            fs,
+            cargo_config,
+            cargo_home,
+            Some(name),
+            &registry.cargo_install_index_arg(),
+        )?;
+        let auth = RegistryAuth::new(Some(name.clone()), token)?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
         sensitive_header_value(auth.into_token()).ok()
     })
