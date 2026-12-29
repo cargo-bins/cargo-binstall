@@ -121,6 +121,11 @@ jobs:
                   ARGS="$ARGS --features $crate/git,$crate/hickory-dns"
               fi
           done
+          # binstalk's tests install a crate through most of the other
+          # crates, so they test changes to those too.
+          if [ -n "$ARGS" ] && [[ "$ARGS " != *" -p binstalk "* ]]; then
+              ARGS="$ARGS -p binstalk"
+          fi
           echo "CARGO_NEXTEST_ADDITIONAL_ARGS=$ARGS" | tee -a "$GITHUB_ENV"
 
       - run: just unit-tests
