@@ -181,7 +181,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
    Specifying another path here would install the binaries and update the metadata files inside the path you specified.
 
-   NOTE that `--install-path` takes precedence over this option, and this option takes precedence over `install_path` in the settings file.
+   NOTE that `--install-path`, or `install_path` in the settings file, takes precedence over this option.
 * `--index <INDEX>` — The URL of the registry index to use.
 
    Cannot be used with `--registry`.
