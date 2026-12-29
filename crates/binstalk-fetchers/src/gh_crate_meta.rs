@@ -630,14 +630,10 @@ impl GhCrateMetaFound {
             fetcher.target_data.meta.signing.as_ref(),
         )?;
         let mut signing = signing.cloned();
-        if let Some(PkgSigning {
-            algorithm: SigningAlgorithm::Sigstore,
-            identity,
-            issuer,
-            ..
-        }) = &mut signing
+        if let Some(signing) = &mut signing
+            && signing.algorithm == SigningAlgorithm::Sigstore
         {
-            let (Some(identity), Some(_)) = (identity, issuer) else {
+            let (Some(identity), Some(_)) = (&mut signing.identity, &signing.issuer) else {
                 return Err(crate::invalid_signature(
                     &"Sigstore signing requires both `identity` and `issuer`",
                 ));
@@ -698,14 +694,9 @@ impl GhCrateMetaFound {
             }
             Some(signing) => {
                 let signature = download_signature(fetcher, resolved, signing)?.await?;
-                match signing {
+                match (signing.algorithm, &signing.identity, &signing.issuer) {
                     #[cfg(feature = "sigstore-signing")]
-                    PkgSigning {
-                        algorithm: SigningAlgorithm::Sigstore,
-                        identity: Some(identity),
-                        issuer: Some(issuer),
-                        ..
-                    } => {
+                    (SigningAlgorithm::Sigstore, Some(identity), Some(issuer)) => {
                         SignatureVerifier::sigstore(
                             &signature,
                             identity.clone(),
@@ -1483,8 +1474,8 @@ mod test {
     /// Two crates sharing a package share its extraction only if their
     /// rendered Sigstore identity is the same, as that is what the bundle is
     /// checked against, and if both or neither require GitHub attestations.
-    #[test]
-    fn sigstore_package_id_uses_the_rendered_identity() {
+    #[tokio::test]
+    async fn sigstore_package_id_uses_the_rendered_identity() {
         use std::sync::Arc;
 
         use binstalk_types::cargo_toml_binstall::{
@@ -1497,7 +1488,7 @@ mod test {
 
         let client = Arc::new(binstalk_downloader::fake_remote::FakeRemote::default());
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
-        let package_id = |name: &str, issuer: &str, github_attestations: GithubAttestations| {
+        let found = |name: &str, issuer: &str, github_attestations: GithubAttestations| {
             let signing = PkgSigning {
                 algorithm: SigningAlgorithm::Sigstore,
                 pubkey: "".into(),
@@ -1538,7 +1529,12 @@ mod test {
                 bin: None,
                 name: None,
             };
-            GhCrateMetaFound { fetcher, resolved }.package_id().unwrap()
+            GhCrateMetaFound { fetcher, resolved }
+        };
+        let package_id = |name: &str, issuer: &str, github_attestations| {
+            found(name, issuer, github_attestations)
+                .package_id()
+                .unwrap()
         };
 
         let issuer = "https://token.actions.githubusercontent.com";
@@ -1552,6 +1548,10 @@ mod test {
         assert_ne!(a, package_id("a", "https://accounts.google.com", No));
         assert_ne!(a, package_id("a", issuer, Required));
         assert_ne!(a, package_id("a", issuer, IfPresent));
+
+        // The bundle isn't there, it's only about where it is looked for.
+        assert!(found("a", issuer, No).extract(None).await.is_err());
+        assert_eq!(client.requests(), [format!("{url}.sigstore.json")]);
     }
 
     /// A crate whose packages are named after its binary, not after it, is
