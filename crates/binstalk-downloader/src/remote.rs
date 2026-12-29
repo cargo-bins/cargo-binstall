@@ -855,9 +855,8 @@ mod tests {
         // Nothing listens there any more.
         errors.push(client.get(url(addr)).send().await.unwrap_err());
 
-        // Git sends its requests with this client too. Here it is redirected to
-        // a url with a query, which then fails. (The url asked for has no query
-        // yet: simple-git logs it with its query.)
+        // Git sends its requests with this client too. Its url has a query, and
+        // it is redirected to another one with a query, which then fails.
         #[cfg(feature = "git")]
         {
             let server = TestServer::bind().await;
@@ -866,7 +865,7 @@ mod tests {
                 Content-Length: 0\r\nConnection: close\r\n\r\n";
             let served = server.serve([moved.as_bytes().to_vec(), empty_response("404 Not Found")]);
             // gix sends no credentials over plain http.
-            let git_url = Url::parse(&format!("http://{git_addr}/repo")).unwrap();
+            let git_url = Url::parse(&format!("http://{git_addr}/repo?CANARY-QUERY")).unwrap();
             let client = client.clone();
             // The logs of this thread are recorded too.
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -882,6 +881,10 @@ mod tests {
             .unwrap();
             errors.push(err);
             served.requests().await;
+            // Else the check of the logs below would pass without them.
+            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let fetching = format!("Fetching HEAD of http://{git_addr}/repo?<redacted>");
+            assert!(logs.contains(&fetching), "{logs}");
         }
 
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
