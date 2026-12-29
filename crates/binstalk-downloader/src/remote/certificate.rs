@@ -2,12 +2,15 @@ use std::path::Path;
 
 #[cfg(feature = "__tls")]
 use binstalk_types::errors::ResultExt;
-use binstalk_types::{errors::Result, fs::Fs};
+use binstalk_types::{
+    errors::{Result, bail},
+    fs::Fs,
+    message,
+};
 #[cfg(feature = "__tls")]
 use reqwest::tls;
 #[cfg(feature = "__tls")]
 use rustls_pki_types::{CertificateDer, pem::PemObject};
-use tracing::warn;
 
 #[derive(Clone, Debug)]
 pub struct Certificate {
@@ -55,7 +58,7 @@ impl Certificate {
             .collect()
     }
 
-    /// The certificates of a PEM bundle or a DER file, none if it is neither.
+    /// The certificates of a PEM bundle or a DER file, an error if it is neither.
     pub fn load(fs: &dyn Fs, path: &Path) -> Result<Vec<Self>> {
         use std::io::{BufRead, BufReader, Read};
 
@@ -78,12 +81,7 @@ impl Certificate {
             while !buffer.starts_with(PEM) {
                 buffer.clear();
                 if preamble.read_until(b'\n', &mut buffer)? == 0 {
-                    warn!(
-                        "Unable to load {}: Expected pem or der certificate",
-                        path.display()
-                    );
-
-                    return Ok(Vec::new());
+                    bail!(message!("expected a PEM or DER certificate"));
                 }
             }
         }
@@ -167,18 +165,18 @@ mod tests {
         let libressl = b"### ISRG\n\n=== /C=US/O=ISRG/CN=ISRG Root X2\nCertificate:\n    Data:\n";
         assert_eq!(read(&[&libressl[..], PEM].concat()).unwrap(), 1);
 
-        // Other files are skipped.
-        assert_eq!(read(b"").unwrap(), 0);
-        assert_eq!(read(b"hello\n").unwrap(), 0);
-        assert_eq!(read(b"# only a comment").unwrap(), 0);
-        assert_eq!(read(&PEM[..20]).unwrap(), 0);
-        assert_eq!(read(&[&b"   "[..], PEM].concat()).unwrap(), 0);
-        assert_eq!(read(&[&b"\n"[..], DER].concat()).unwrap(), 0);
+        // Other files are an error.
+        read(b"").unwrap_err();
+        read(b"hello\n").unwrap_err();
+        read(b"# only a comment").unwrap_err();
+        read(&PEM[..20]).unwrap_err();
+        read(&[&b"   "[..], PEM].concat()).unwrap_err();
+        read(&[&b"\n"[..], DER].concat()).unwrap_err();
         // So is a certificate after more text than a bundle starts with:
         // its armor line must start within the first 64 KiB.
         let preamble = |len| [&vec![b'#'; len][..], b"\n", PEM].concat();
         assert_eq!(read(&preamble(64 * 1024 - 1 - 27)).unwrap(), 1);
-        assert_eq!(read(&preamble(64 * 1024 - 1)).unwrap(), 0);
+        read(&preamble(64 * 1024 - 1)).unwrap_err();
 
         // Broken base64 is an error, even after a good certificate.
         let broken = String::from_utf8(PEM.to_vec())
