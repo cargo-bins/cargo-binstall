@@ -43,7 +43,8 @@ pub trait Fs: fmt::Debug + Send + Sync {
 
     /// The same file system, but not cancelled with this one, for operations that are
     /// only right together. It fails if this one is cancelled already, so one to clean up
-    /// with is made before what it cleans up.
+    /// with is made before what it cleans up. Exiting waits for it to be dropped, so
+    /// don't wait for the network or another process with it.
     fn uncancellable(&self) -> io::Result<Box<dyn Fs>>;
 
     /// `false` also if it fails, such as once cancelled.

@@ -239,11 +239,12 @@ fn open_cargo_clone(
     let new = index_root.join(format!("{name}-shallow.new"));
     // Left by a process that was killed: the lock is held, so nobody uses it.
     remove_dir_if_exists(cargo_home, &new)?;
-    // Not cancelled halfway through replacing the old one, or removing the new one.
-    let cargo_home = &*cargo_home.uncancellable()?;
     // This closes the repository, Windows can't rename a directory with open
     // files.
     let cloned = remote.fetch_head(&new, true).map(drop);
+    // Not cancelled halfway through removing the new one, or replacing the old one. If
+    // cancelled already, the new one is left for the next clone to remove.
+    let cargo_home = &*cargo_home.uncancellable()?;
     if let Err(err) = cloned {
         let _ = cargo_home.remove_dir_all(&new);
         return Err(err);
@@ -566,7 +567,9 @@ mod tests {
     use std::{
         fs,
         num::{NonZeroU16, NonZeroU64},
+        pin::pin,
         sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Waker},
     };
 
     use binstalk_downloader::{
@@ -892,9 +895,10 @@ mod tests {
         assert!(is_cancelled(&err), "{err:?}");
     }
 
-    /// Ctrl-C while a new clone is made: it is removed.
+    /// Ctrl-C while a new clone is made: exiting doesn't wait for the server, and what is
+    /// left of the clone is removed by the next one.
     #[tokio::test(flavor = "multi_thread")]
-    async fn cancelled_clone_is_removed() {
+    async fn cancelled_clone_is_not_waited_for() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url: Url = format!("http://{}/git", server.local_addr().unwrap())
             .parse()
@@ -904,16 +908,20 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let home: Arc<dyn WriteDir> = Arc::new(native.write_dir(dir.path()));
         let index = dir.path().join("registry/index");
-        let new = index.join(format!(
-            "{}-shallow.new",
-            cargo_index_dir_name(url.clone()).unwrap()
-        ));
+        let new = format!("{}-shallow.new", cargo_index_dir_name(url.clone()).unwrap());
         let answer = std::thread::spawn({
-            let new = new.clone();
+            let new = index.join(&new);
+            let native = native.clone();
             move || {
                 let (mut stream, _) = server.accept().unwrap();
                 assert!(new.exists());
                 drop(cancel);
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(
+                    pin!(native.wait_for_uncancellable())
+                        .poll(&mut context)
+                        .is_ready()
+                );
                 let _ = io::Read::read(&mut stream, &mut [0; 4096]);
                 io::Write::write_all(&mut stream, &empty_response("404 Not Found")).unwrap();
             }
@@ -927,7 +935,7 @@ mod tests {
             .unwrap();
         answer.join().unwrap();
         assert!(is_cancelled(&err), "{err:?}");
-        assert_eq!(index_entries(dir.path()), [""; 0]);
+        assert_eq!(index_entries(dir.path()), [new]);
     }
 
     /// A full clone made the way cargo makes one is used, and kept full.

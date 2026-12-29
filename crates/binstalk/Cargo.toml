@@ -39,7 +39,7 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
 ], default-features = false }
-tokio-util = { version = "0.7.13", default-features = false }
+tokio-util = { version = "0.7.13", default-features = false, features = ["rt"] }
 tracing = "0.1.43"
 url = { version = "2.5.8", features = ["serde"] }
 
