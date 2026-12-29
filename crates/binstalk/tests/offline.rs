@@ -56,12 +56,16 @@ fn pages(target: &str, bin: &str) -> FakeRemote {
         &manifest("https://github.com/o/demo", ""),
     )
     .content("https://github.com/o/demo", "")
+    .content("https://github.com/o/demo.git/git-upload-pack", TAGS)
     .content(
         "https://github.com/o/demo/releases/expanded_assets/v1.2.3",
         assets,
     )
     .content(format!("https://github.com{asset}"), tgz(bin, BIN))
 }
+
+/// The answer of a git server to listing the tags: only `v1.2.3`.
+const TAGS: &str = "003e0000000000000000000000000000000000000000 refs/tags/v1.2.3\n0000";
 
 /// The manifest of `demo` 1.2.3 in `repo`, with `metadata`.
 fn manifest(repo: &str, metadata: &str) -> String {
@@ -105,17 +109,37 @@ fn registry(index: &str, dl: &str, manifest: &str) -> FakeRemote {
 async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>) {
     let client = Arc::new(pages(target, bin));
     let registry = Registry::crates_io_sparse_registry();
-    let (installed, info) = install(client, registry, target, bin, bins).await.unwrap();
+    let (installed, info) = install(client.clone(), None, registry, &[target], bin, bins)
+        .await
+        .unwrap();
     assert_eq!(installed, BIN);
     assert_eq!(info.bins, [bin]);
+
+    // No more requests than these, so that a change can't quietly add one.
+    let asset =
+        format!("https://github.com/o/demo/releases/download/v1.2.3/demo-{target}-v1.2.3.tgz");
+    assert_eq!(client.requests(), [&RELEASE[..], &[&asset]].concat());
 }
 
-/// Resolves and installs `bins` of `demo` for `target` from `registry`, and
-/// returns what is installed as `bin` and the record.
+/// The requests up to the assets of the release of `demo` 1.2.3.
+const RELEASE: [&str; 6] = [
+    "https://index.crates.io/config.json",
+    "https://index.crates.io/de/mo/demo",
+    "https://static.crates.io/crates/demo/1.2.3/download",
+    // The repository exists, its tags, and the assets of the release.
+    "https://github.com/o/demo",
+    "https://github.com/o/demo.git/git-upload-pack",
+    "https://github.com/o/demo/releases/expanded_assets/v1.2.3",
+];
+
+/// Resolves and installs `bins` of `demo` for the first of `targets` with a package
+/// from `registry`, with the GitHub `token`, and returns what is installed as `bin` and
+/// the record.
 async fn install(
     client: Arc<FakeRemote>,
+    token: Option<&str>,
     registry: Registry,
-    target: &str,
+    targets: &[&str],
     bin: &str,
     bins: Option<Vec<CompactString>>,
 ) -> Result<(Vec<u8>, CrateInfo)> {
@@ -129,9 +153,10 @@ async fn install(
         install_path: install_path.clone(),
         versioned: false,
     };
+    let token = token.map(|token| Box::<str>::from(token).into());
     let fetcher = GhCrateMeta::new(
         client.clone(),
-        Arc::new(LazyGhApiClient::new(client.clone(), None)),
+        Arc::new(LazyGhApiClient::new(client.clone(), token)),
         Arc::new(FetchContext::new(Arc::new(root))),
         SignaturePolicy::IfPresent,
     );
@@ -146,7 +171,7 @@ async fn install(
         cargo_toml_fetch_override: None,
         cli_overrides: Default::default(),
         binstall_version: "1.0.0".parse().unwrap(),
-        desired_targets: get_desired_targets(Some(vec![target.into()])),
+        desired_targets: get_desired_targets(Some(targets.iter().map(|&t| t.into()).collect())),
         fetchers: vec![Arc::new(fetcher)],
         find_bins: Arc::new(bin_finder),
         cargo_install_fallback: false,
@@ -174,6 +199,64 @@ async fn install(
     let info = fetch.install(InstallRoot::new(&opts, &install_dir).unwrap())?;
 
     Ok((opts.fs.read(&install_path.join(bin)).unwrap(), info))
+}
+
+/// For targets without a package in the release, the list of its assets is
+/// the last request, and they share all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_requests_past_the_assets_without_a_package() {
+    let client = Arc::new(pages("x86_64-unknown-linux-gnu", "demo"));
+    let registry = Registry::crates_io_sparse_registry();
+    let targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
+    install(client.clone(), None, registry, &targets, "demo", None)
+        .await
+        .unwrap_err();
+    assert_eq!(client.requests(), RELEASE);
+}
+
+/// A private repository takes two API queries, whatever the number of targets, and the
+/// download from the API.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_for_a_private_repository() {
+    const GRAPHQL: &str = "https://api.github.com/graphql";
+    const ASSET: &str = "https://api.github.com/repos/o/demo/releases/assets/1";
+
+    let targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"];
+    // Answers both queries: whether it is private, and the assets of the release.
+    let answer = format!(
+        r#"{{"data":{{"repository":{{"owner":{{"login":"o"}},"name":"demo","private":true,
+        "release":{{"releaseAssets":{{
+            "nodes":[{{"name":"demo-{}-v1.2.3.tgz","url":"{ASSET}"}}],
+            "pageInfo":{{"endCursor":null,"hasNextPage":false}}}}}}}}}}}}"#,
+        targets[1]
+    );
+    // github.com has no page of it.
+    let client = registry(
+        "https://index.crates.io",
+        "https://static.crates.io/crates",
+        &manifest("https://github.com/o/demo", ""),
+    )
+    .content("https://github.com/o/demo.git/git-upload-pack", TAGS)
+    .content(GRAPHQL, answer)
+    .content(ASSET, tgz("demo", BIN));
+    let client = Arc::new(client);
+
+    let registry = Registry::crates_io_sparse_registry();
+    install(
+        client.clone(),
+        Some("token"),
+        registry,
+        &targets,
+        "demo",
+        None,
+    )
+    .await
+    .unwrap();
+    let [index, entry, krate, page, tags, _] = RELEASE;
+    assert_eq!(
+        client.requests(),
+        [index, entry, krate, page, GRAPHQL, tags, GRAPHQL, ASSET]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -235,7 +318,7 @@ bin-dir = "{ bin }{ binary-ext }"
     );
     let asset = format!("{repo}/releases/download/v1.2.3/demo-{target}.tgz?CANARY-QUERY");
     let client = Arc::new(remote(&with_pkg_url).content(&asset, tgz("demo", BIN)));
-    let (installed, _) = install(client.clone(), sparse(), target, "demo", None)
+    let (installed, _) = install(client.clone(), None, sparse(), &[target], "demo", None)
         .await
         .unwrap();
     assert_eq!(installed, BIN);
@@ -265,7 +348,7 @@ pkg-url = "https://{creds}dl.example/{{ name }}-{{ target }}.tgz"
         remote(&manifest(&repo, "")),
         FakeRemote::default(),
     ] {
-        let err = install(Arc::new(client), sparse(), target, "demo", None)
+        let err = install(Arc::new(client), None, sparse(), &[target], "demo", None)
             .await
             .unwrap_err();
         shown.push(format!("{err}\n{err:?}"));

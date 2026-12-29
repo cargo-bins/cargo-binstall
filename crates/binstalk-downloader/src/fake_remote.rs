@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    future::ready,
     sync::{Arc, Mutex},
 };
 
@@ -90,10 +89,12 @@ impl Remote for FakeRemote {
         url: Url,
         _: Headers<'_>,
     ) -> BoxFuture<'_, Result<Box<dyn downloader::Download>>> {
-        Box::pin(ready(self.request(url).map(|(_, content)| {
+        // Like `Client`, sent only once awaited.
+        Box::pin(async move {
+            let (_, content) = self.request(url)?;
             let content = stream::iter([Ok(content)]);
-            Box::new(Download::new(content, UnpackLimit::DEFAULT)) as _
-        })))
+            Ok(Box::new(Download::new(content, UnpackLimit::DEFAULT)) as _)
+        })
     }
 
     fn error_kind(&self, err: &Error) -> Option<ErrorKind> {
@@ -105,7 +106,7 @@ impl Remote for FakeRemote {
     }
 
     fn get_redirected_final_url(&self, url: Url, _: bool) -> BoxFuture<'_, Result<Url>> {
-        Box::pin(ready(self.request(url).map(|(url, _)| url)))
+        Box::pin(async move { Ok(self.request(url)?.0) })
     }
 
     fn git(&self) -> Option<Arc<dyn Git>> {
