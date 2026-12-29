@@ -30,13 +30,18 @@ def release(version, bins):
     return manifest_dir
 
 
-def assert_installed(**versions):
-    """These bins, and no others, are installed in these versions, and recorded."""
+def assert_installed(versioned=False, **versions):
+    """These bins, and no others, are installed in these versions, and recorded.
+
+    With VERSIONED, each also under a name with its version.
+    """
     installed = {}
     for name in os.listdir(bin_dir):
         with open(os.path.join(bin_dir, name)) as f:
             installed[name] = f.read()
     expected = {bin + EXE: version for bin, version in versions.items()}
+    if versioned:
+        expected |= {f"{bin}-v{version}{EXE}": version for bin, version in versions.items()}
     assert installed == expected, f"{installed} != {expected}"
 
     # Fails if a recorded bin doesn't exist, and leaves those not recorded.
@@ -74,3 +79,16 @@ with HttpsServer(serve_dir) as server:
     # Not "already installed".
     install(old, "--bin", "b")
     assert_installed(a="0.1.0", b="0.1.0")
+
+    install(old, "--versioned")
+    install(new, "--versioned")
+    assert_installed(versioned=True, a="0.2.0", c="0.2.0")
+
+    # `a` still links to the one with its version.
+    install(old, "--versioned")
+    install(new, "--versioned", "--bin", "c")
+    assert_installed(versioned=True, a="0.1.0", c="0.2.0")
+
+    install(old, "--versioned")
+    install(new)
+    assert_installed(a="0.2.0", c="0.2.0")
