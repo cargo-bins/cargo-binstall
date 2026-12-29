@@ -84,11 +84,11 @@ impl InstalledCrates {
     /// Whether the crate `name` is installed with all of `bins`, named without `.exe`.
     pub fn has_bins(&self, name: &str, bins: &[CompactString]) -> bool {
         self.details.get(name).is_some_and(|(.., recorded)| {
-            let recorded = recorded
-                .iter()
-                .map(|file| file.strip_suffix(".exe").unwrap_or(file));
-            bins.iter()
-                .all(|bin| recorded.clone().any(|name| name == bin))
+            bins.iter().all(|bin| {
+                recorded
+                    .iter()
+                    .any(|file| file.strip_suffix(".exe").unwrap_or(file) == bin)
+            })
         })
     }
 
