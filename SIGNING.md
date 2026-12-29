@@ -233,7 +233,7 @@ algorithm = "github-attestations"
 ```
 
 Only packages downloaded from a GitHub release can be verified this way.
-After downloading a package, Binstall looks up the [attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) that the repository hosting the release has for its SHA-256 digest, with one GitHub API request, and accepts the package if one of them verifies and is either:
+After downloading a package, Binstall looks up the [attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) that the repository hosting the release has for its SHA-256 digest, with one GitHub API request (and a download of each attestation that is too large for its answer), and accepts the package if one of them verifies and is either:
 
 - the release attestation GitHub makes for every asset of an [immutable release](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases), for this repository and release tag, or
 - [SLSA provenance](https://slsa.dev/provenance/v1) signed by a GitHub Actions workflow of this repository, for example with [`actions/attest`](https://github.com/actions/attest) (`actions/attest-build-provenance`). Other attestations, such as SBOMs, are not accepted, as `gh attestation verify` does by default.

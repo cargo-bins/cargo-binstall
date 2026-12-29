@@ -334,8 +334,8 @@ impl GhApiClient {
     /// Get the [sigstore bundles] of the [artifact attestations] that `repo`
     /// has for the artifact with the hex-encoded `sha256` digest.
     ///
-    /// Bundles GitHub only serves compressed from a separate URL are left
-    /// out.
+    /// Bundles GitHub only serves from a separate URL take a request each,
+    /// which costs no API quota.
     ///
     /// Fails with [`GhApiError::Unauthorized`] if `repo` `is_private` and there is no
     /// token, unless the API is mirrored: GitHub would answer as if there was no such
