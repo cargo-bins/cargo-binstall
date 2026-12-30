@@ -53,11 +53,15 @@ use crate::FetchContext;
 /// A signature only covers the contents, so one of another crate, version or
 /// target by the same signer would verify too.
 fn is_name_of(name: &str, url: &Url) -> bool {
-    let name = name.rsplit('/').next().unwrap_or(name);
-    // Not always the last one, e.g. `.../package.tgz/download`.
+    // `rsign` writes the path it was given, with `\` on Windows.
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    // Not always the last one, e.g. `.../package.tgz/download`, but no
+    // directory further up, which can have the name of another signed file.
     url.path_segments()
         .into_iter()
         .flatten()
+        .rev()
+        .take(2)
         .any(|segment| percent_decode_str(segment).eq(name.bytes()))
 }
 
@@ -215,25 +219,6 @@ impl SignatureVerifier {
             }
         }
     }
-
-    /// The file the signature names, if any. It is only authenticated once the
-    /// data verifier has validated the data.
-    #[cfg(feature = "quickinstall")]
-    pub fn signed_file_name(&self) -> Option<&str> {
-        match self {
-            Self::Noop => None,
-            Self::Minisign(v) => v.signed_file_name(),
-            #[cfg(feature = "openpgp-signing")]
-            Self::OpenPgp(_) => None,
-            #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(_) => None,
-            #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(_) => None,
-            #[cfg(feature = "ssh-signing")]
-            Self::Ssh(_) => None,
-            Self::And(v) => v.iter().find_map(Self::signed_file_name),
-        }
-    }
 }
 
 /// What verified a package.
@@ -363,7 +348,13 @@ mod tests {
             ("a+1.tgz", "https://example.com/v1/a%2B1.tgz?raw=true", true),
             ("dist/a.tgz", "https://example.com/v1/a.tgz", true),
             ("a.tgz", "https://example.com/v1/a.tgz/download", true),
+            (r"dist\a.tgz", "https://example.com/v1/a.tgz", true),
             ("b.tgz", "https://example.com/v1/a.tgz", false),
+            (
+                "a",
+                "https://github.com/o/a/releases/download/v1/a-x86_64",
+                false,
+            ),
             ("a.tgz", "https://example.com/v1/aa.tgz", false),
         ] {
             let url = Url::parse(url).unwrap();

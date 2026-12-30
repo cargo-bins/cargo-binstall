@@ -10,8 +10,8 @@ use tracing::{info, trace};
 use url::Url;
 
 use crate::{
-    FetchContext, InvalidSignature, SignaturePolicy, SignatureVerifier, SigningAlgorithm, Verified,
-    common::*,
+    FetchContext, InvalidSignature, MinisignVerifier, SignaturePolicy, SignatureVerifier,
+    SigningAlgorithm, Verified, common::*,
 };
 
 const FETCHER_QUICKINSTALL: &str = "QuickInstall";
@@ -146,12 +146,12 @@ impl PkgFetcher {
                 issuer: None,
                 github_attestations: GithubAttestations::No,
             };
-            let verifier = SignatureVerifier::new(&config, &signature, &self.package_url)?;
+            let verifier = MinisignVerifier::new(&config, &signature, &self.package_url)?;
             // It says so if it is another file.
             if verifier.signed_file_name().is_none() {
                 return Err(crate::invalid_signature(&"Signature names no file"));
             }
-            Ok(verifier)
+            Ok(SignatureVerifier::Minisign(Box::new(verifier)))
         })
     }
 
@@ -500,6 +500,20 @@ mod test {
         }
         let found = find(unsigned(), SignaturePolicy::Ignore).await.unwrap();
         assert!(found.is_some());
+    }
+
+    /// A signature must name the package's file.
+    #[tokio::test]
+    async fn requires_file_name() {
+        // Made for this test.
+        const SIGN_KEY: &str = "RWSimxnrrDynwxZIt+A0ARdqImL4P9OJw1lI3+DQfREDZPc5B3V2lsas";
+        const SIGNATURE: &str = "untrusted comment: test\nRUSimxnrrDynw8TgiCb4tHT+KgqmZ10sJBevqT+uvV4RZ3KHMra5jds2VQUFsF57Pco9J38sY8agNZPzcSr6zeRQpH71xGFHhQc=\ntrusted comment: no file\nmRRIkFLT0ctDrT6yEoJQk2U03fS85fPaQlYVqQ0Z653+wV4TcUrHMVWODketIjmWyl8fApP3sNR/T8lyb6MeAw==\n";
+        let client = FakeRemote::default()
+            .content(package_url(), "")
+            .content(format!("{}.sig", package_url()), SIGNATURE);
+        let err = find(client, SignaturePolicy::IfPresent, SIGN_KEY).await;
+        let err = err.err().unwrap().display_chain().to_string();
+        assert!(err.contains("Signature names no file"), "{err}");
     }
 
     /// The signature and an attestation must both verify, unless signatures

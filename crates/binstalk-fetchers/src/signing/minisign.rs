@@ -51,8 +51,10 @@ impl MinisignVerifier {
         Ok(Self { pubkey, signature })
     }
 
+    /// The file the signature names, if any. It is only authenticated once
+    /// the data verifier has validated the data.
     #[cfg(feature = "quickinstall")]
-    pub(super) fn signed_file_name(&self) -> Option<&str> {
+    pub fn signed_file_name(&self) -> Option<&str> {
         signed_file_name(self.signature.trusted_comment())
     }
 

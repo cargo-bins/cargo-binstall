@@ -423,7 +423,7 @@ pub(super) fn verify_bundle(
 }
 
 /// Checks that the verified `statement`, which is about the package at `url`
-/// with this `digest`, gives it that name, or none.
+/// with this `digest`, gives it that name, or none: unset or `_`, says the in-toto spec.
 pub(super) fn check_subject(
     statement: &Statement,
     digest: &Sha256Hash,
@@ -437,7 +437,7 @@ pub(super) fn check_subject(
         .collect();
     if names
         .iter()
-        .any(|name| name.is_empty() || is_name_of(name, url))
+        .any(|name| matches!(*name, "" | "_") || is_name_of(name, url))
     {
         Ok(())
     } else {
@@ -465,6 +465,22 @@ mod tests {
     use binstalk_downloader::test_server::{TestServer, empty_response};
 
     use super::*;
+
+    #[test]
+    fn subject_names() {
+        let digest = Sha256Hash::new([0; 32]);
+        let url = Url::parse("https://example.com/a.tgz").unwrap();
+        for (name, is_ok) in [("a.tgz", true), ("", true), ("_", true), ("b.tgz", false)] {
+            let statement: Statement = serde_json::from_value(serde_json::json!({
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{"name": name, "digest": {"sha256": digest.to_hex()}}],
+                "predicateType": SLSA_PROVENANCE,
+            }))
+            .unwrap();
+            let res = check_subject(&statement, &digest, &url);
+            assert_eq!(res.is_ok(), is_ok, "{name:?}");
+        }
+    }
 
     fn cache(files: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
