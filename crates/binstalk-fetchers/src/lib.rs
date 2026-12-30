@@ -83,7 +83,7 @@ fn invalid_signature(reason: &dyn fmt::Display) -> Exn {
     Exn::from(InvalidSignature(reason.to_string().into()))
 }
 
-#[cfg(any(feature = "quickinstall", feature = "github-attestations"))]
+#[cfg(feature = "github-attestations")]
 #[track_caller]
 fn missing_signature() -> Exn {
     Exn::from(message!("No signature present"))
@@ -132,6 +132,9 @@ pub enum SignaturePolicy {
     Ignore,
 
     /// Verify and fail if a signature is found, but pass a signature-less package
+    ///
+    /// Except from QuickInstall, which signs all of its packages: there it is
+    /// the same as [`Require`](Self::Require).
     IfPresent,
 
     /// Require signatures to be present (and valid)

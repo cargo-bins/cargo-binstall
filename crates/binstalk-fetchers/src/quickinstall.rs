@@ -6,7 +6,7 @@ use binstalk_types::{
 };
 use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
-use tracing::{error, info, trace};
+use tracing::{info, trace};
 use url::Url;
 
 use crate::{
@@ -20,8 +20,7 @@ const BASE_URL: &str = "https://github.com/cargo-bins/cargo-quickinstall/release
 pub const QUICKINSTALL_STATS_URL: &str =
     "https://cargo-quickinstall-stats-server.fly.dev/record-install";
 
-const QUICKINSTALL_SIGN_KEY: Cow<'static, str> =
-    Cow::Borrowed("RWTdnnab2pAka9OdwgCMYyOE66M/BlQoFWaJ/JjwcPV+f3n24IRTj97t");
+const QUICKINSTALL_SIGN_KEY: &str = "RWTdnnab2pAka9OdwgCMYyOE66M/BlQoFWaJ/JjwcPV+f3n24IRTj97t";
 const QUICKINSTALL_SUPPORTED_TARGETS_URL: &str =
     "https://raw.githubusercontent.com/cargo-bins/cargo-quickinstall/main/supported-targets";
 
@@ -49,6 +48,8 @@ pub struct QuickInstall {
     gh_api_client: Arc<LazyGhApiClient>,
     context: Arc<FetchContext>,
     signature_policy: SignaturePolicy,
+    /// [`QUICKINSTALL_SIGN_KEY`], but for the tests.
+    sign_key: &'static str,
     /// Send [`Status`] to quickinstall's stats server.
     telemetry: bool,
     /// The targets it builds packages for, sorted.
@@ -70,6 +71,7 @@ impl QuickInstall {
             gh_api_client,
             context,
             signature_policy,
+            sign_key: QUICKINSTALL_SIGN_KEY,
             telemetry,
             supported_targets: OnceCell::new(),
         }
@@ -118,47 +120,35 @@ impl PkgFetcher {
             .is_ok())
     }
 
+    /// All packages of quickinstall are signed, so one without a signature is
+    /// refused unless signatures are ignored.
     fn download_signature(self: Arc<Self>) -> AutoAbortJoinHandle<Result<SignatureVerifier>> {
         AutoAbortJoinHandle::spawn(async move {
             if self.quickinstall.signature_policy == SignaturePolicy::Ignore {
-                Ok(SignatureVerifier::Noop)
-            } else {
-                debug!(url=%self.signature_url, "Downloading signature");
-                let signature = self
-                    .quickinstall
-                    .client
-                    .get(self.signature_url.clone(), &[])
-                    .and_then(|download| download.bytes(None))
-                    .await;
-                match signature {
-                    Ok(signature) => {
-                        trace!(?signature, "got signature contents");
-                        let config = PkgSigning {
-                            algorithm: SigningAlgorithm::Minisign,
-                            pubkey: QUICKINSTALL_SIGN_KEY,
-                            file: None,
-                            identity: None,
-                            issuer: None,
-                            github_attestations: GithubAttestations::No,
-                        };
-                        let verifier = SignatureVerifier::new(&config, &signature)?;
-                        self.check_signed_file_name(&verifier)?;
-                        Ok(verifier)
-                    }
-                    Err(err) => {
-                        if self.quickinstall.signature_policy == SignaturePolicy::Require {
-                            error!("Failed to download signature: {}", err.display_chain());
-                            Err(crate::missing_signature())
-                        } else {
-                            debug!(
-                                "Failed to download signature, skipping verification: {}",
-                                err.display_chain()
-                            );
-                            Ok(SignatureVerifier::Noop)
-                        }
-                    }
-                }
+                return Ok(SignatureVerifier::Noop);
             }
+
+            debug!(url=%self.signature_url, "Downloading signature");
+            let signature = self
+                .quickinstall
+                .client
+                .get(self.signature_url.clone(), &[])
+                .and_then(|download| download.bytes(None))
+                .await
+                .or_raise_simple_msg("Failed to download the package's signature")?;
+            trace!(?signature, "got signature contents");
+
+            let config = PkgSigning {
+                algorithm: SigningAlgorithm::Minisign,
+                pubkey: Cow::Borrowed(self.quickinstall.sign_key),
+                file: None,
+                identity: None,
+                issuer: None,
+                github_attestations: GithubAttestations::No,
+            };
+            let verifier = SignatureVerifier::new(&config, &signature)?;
+            self.check_signed_file_name(&verifier)?;
+            Ok(verifier)
         })
     }
 
@@ -447,7 +437,7 @@ fn signed_file_name(trusted_comment: &str) -> Option<&str> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use binstalk_downloader::remote::Client;
+    use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
     use std::num::NonZeroU16;
 
     /// Mark this as an async fn so that you won't accidentally use it in
@@ -491,56 +481,80 @@ mod test {
         });
     }
 
+    const TARGET: &str = "x86_64-unknown-linux-gnu";
+
+    fn package_url() -> String {
+        format!("{BASE_URL}/hyperfine-1.20.0/hyperfine-1.20.0-{TARGET}.tar.gz")
+    }
+
+    /// Find [`package_url`], signed with `sign_key`.
+    async fn find(
+        client: FakeRemote,
+        policy: SignaturePolicy,
+        sign_key: &'static str,
+    ) -> Result<Option<Box<dyn Found>>> {
+        let client = Arc::new(client.content(QUICKINSTALL_SUPPORTED_TARGETS_URL, TARGET));
+        let mut fetcher = QuickInstall::new(
+            client.clone(),
+            Arc::new(LazyGhApiClient::new(client, None)),
+            Default::default(),
+            policy,
+            false,
+        );
+        fetcher.sign_key = sign_key;
+        Arc::new(fetcher)
+            .find(
+                Arc::new(Data::new("hyperfine".into(), "1.20.0".into(), None)),
+                Arc::new(TargetData {
+                    target: TARGET.into(),
+                    triple: TARGET.parse().unwrap(),
+                    meta: Default::default(),
+                }),
+            )
+            .await
+    }
+
+    /// A package without a signature is refused, unless signatures are ignored.
+    #[tokio::test]
+    async fn requires_signature() {
+        let find = |client, policy| find(client, policy, QUICKINSTALL_SIGN_KEY);
+        let unsigned = || FakeRemote::default().content(package_url(), "");
+
+        for policy in [SignaturePolicy::IfPresent, SignaturePolicy::Require] {
+            assert!(find(unsigned(), policy).await.is_err());
+            assert!(find(Default::default(), policy).await.unwrap().is_none());
+        }
+        let found = find(unsigned(), SignaturePolicy::Ignore).await.unwrap();
+        assert!(found.is_some());
+    }
+
     /// The signature and any attestation must both verify, unless signatures
     /// are skipped.
     #[cfg(feature = "github-attestations")]
     #[tokio::test(flavor = "multi_thread")]
     async fn github_attestations() {
-        use binstalk_downloader::fake_remote::FakeRemote;
-
-        const TARGET: &str = "x86_64-unknown-linux-gnu";
         // An empty tarball.
         const PACKAGE: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x63\x60\x18\x05\xa3\x60\x14\x8c\x54\x00\x00\x2e\xaf\xb5\xef\x00\x04\x00\x00";
-        // Of the real hyperfine, not of `PACKAGE`.
-        const SIGNATURE: &str = "untrusted comment: signature from minisign secret key\nRUTdnnab2pAka9ojKL29xy1A0/uoEs/8SPfnWBeMocK4Xzzf8YeSzbhb5v4VKUoFGeEkPf9iRKIb17uLQPdBPDaeS7TP8rWqxQs=\ntrusted comment: timestamp:1797306132\tfile:hyperfine-1.20.0-x86_64-unknown-linux-gnu.tar.gz\thashed\nSHd+kpLw0zEXsPWgPA+9lNIwKQvjqwoIoZikHTJUbc3iozzyiKj7uGoWbZDdEtgGRCYJyWFFkTIMqxZlGdkIBQ==\n";
+        // Made for this test.
+        const SIGN_KEY: &str = "RWQZRPvWHIuyRagEsyqq12hTSeXDgUDTQ6tLkzWrI1M/COqPAwBr+dRL";
+        const SIGNATURE: &str = "untrusted comment: test\nRUQZRPvWHIuyRYfF9YJOm4crj16QwbvR5eReyhv4e79rkHr7uMzVkvEDKEJM7L5SF+9amiDh5u4Gvp0fZK6iZmTNBVO1stGuBQk=\ntrusted comment: file:hyperfine-1.20.0-x86_64-unknown-linux-gnu.tar.gz\n1kYgiZxDUmZxd/yRvwhBh3DOHhRbs+w1QNj0bDDKs21T3BVwuD6TL9FTP1rzezKvwDlLUTRmbo8mxQg1B7OGCQ==\n";
+        // By the same key, of another content.
+        const OTHER_SIGNATURE: &str = "untrusted comment: test\nRUQZRPvWHIuyRViZtuoXScX86ekL0O8Gxq520NY5/jWheSAnvRuQYrgFJB28oAaxic0Tw+G6gBDcrlHbOy3wvHrU9yNGaaR9aQk=\ntrusted comment: file:hyperfine-1.20.0-x86_64-unknown-linux-gnu.tar.gz\ne6e7Vq5NK+pc7l0JzRNM+YEymz66N5Vz6zh7x9LSMkaw8K4q44+YRBjcZJig6W5lc0WXTwIbkBhccSHoQ26sCA==\n";
         const ATTESTATIONS: &str = "https://api.github.com/repos/cargo-bins/cargo-quickinstall/attestations/sha256:a1b1b81d3d1afdb8fe119b002318c12c20934713b9754a40f702adb18a2540b9";
         const NONE: &str = r#"{"attestations":[]}"#;
         const INVALID: &str = r#"{"attestations":[{"bundle":{}}]}"#;
 
-        let url = format!("{BASE_URL}/hyperfine-1.20.0/hyperfine-1.20.0-{TARGET}.tar.gz");
         for (policy, signature, attestations, is_accepted) in [
-            (SignaturePolicy::IfPresent, None, NONE, true),
-            (SignaturePolicy::IfPresent, None, INVALID, false),
-            (SignaturePolicy::IfPresent, Some(SIGNATURE), NONE, false),
-            (SignaturePolicy::Ignore, Some(SIGNATURE), INVALID, true),
+            (SignaturePolicy::IfPresent, SIGNATURE, NONE, true),
+            (SignaturePolicy::IfPresent, SIGNATURE, INVALID, false),
+            (SignaturePolicy::IfPresent, OTHER_SIGNATURE, NONE, false),
+            (SignaturePolicy::Ignore, OTHER_SIGNATURE, INVALID, true),
         ] {
-            let mut client = FakeRemote::default()
-                .content(QUICKINSTALL_SUPPORTED_TARGETS_URL, TARGET)
-                .content(&url, PACKAGE)
+            let client = FakeRemote::default()
+                .content(package_url(), PACKAGE)
+                .content(format!("{}.sig", package_url()), signature)
                 .content(ATTESTATIONS, attestations);
-            if let Some(signature) = signature {
-                client = client.content(format!("{url}.sig"), signature);
-            }
-            let client = Arc::new(client);
-            let fetcher = QuickInstall::new(
-                client.clone(),
-                Arc::new(LazyGhApiClient::new(client, None)),
-                Default::default(),
-                policy,
-                false,
-            );
-            let mut found = Arc::new(fetcher)
-                .find(
-                    Arc::new(Data::new("hyperfine".into(), "1.20.0".into(), None)),
-                    Arc::new(TargetData {
-                        target: TARGET.into(),
-                        triple: TARGET.parse().unwrap(),
-                        meta: Default::default(),
-                    }),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+            let mut found = find(client, policy, SIGN_KEY).await.unwrap().unwrap();
 
             match found.fetch().await {
                 Ok(_) => assert!(is_accepted),
