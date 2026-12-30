@@ -75,6 +75,10 @@ For just-in-time or "keyless" schemes, securely generating and passing the ephem
 
 The legacy signature format is not supported.
 
+A trusted comment with a tab-separated `file:NAME` field, as `minisign` and `rsign` write by default, must name the package's file: sign it under the name it is published with.
+The name is looked for in the last two parts of the download URL's path; if it isn't there (`/get?file=NAME`), sign with a comment of your own (`-t`).
+Without this field, a valid signature of another version's or target's package is accepted too, and with it, one of a package with the same file name.
+
 The `pubkey` must be in the same format as minisign generates.
 It may or may not include the untrusted comment; it's ignored by Binstall so we recommend not.
 
@@ -200,7 +204,7 @@ cosign sign-blob --new-bundle-format --bundle package-name.tar.zst.sigstore.json
 ```
 
 `package-name.tar.zst.sigstore.json` is the default signature file name for this algorithm.
-DSSE bundles of [SLSA provenance](https://slsa.dev/provenance/v1), as made by `actions/attest-build-provenance` or `cosign attest-blob --new-bundle-format --type slsaprovenance1`, work too; other attestations, such as SBOMs, are refused, as `gh attestation verify` does by default.
+DSSE bundles of [SLSA provenance](https://slsa.dev/provenance/v1), as made by `actions/attest-build-provenance` or `cosign attest-blob --new-bundle-format --type slsaprovenance1`, work too; other attestations, such as SBOMs, are refused, as `gh attestation verify` does by default. If provenance names the file, it must be the package's, compared as for [Minisign](#minisign); a signature by `cosign sign-blob` can't name it.
 
 ```toml
 [package.metadata.binstall.signing]
@@ -238,6 +242,8 @@ After downloading a package, Binstall looks up the [attestations](https://docs.g
 - the release attestation GitHub makes for every asset of an [immutable release](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases), for this repository and release tag, or
 - [SLSA provenance](https://slsa.dev/provenance/v1) signed by a GitHub Actions workflow of this repository, for example with [`actions/attest`](https://github.com/actions/attest) (`actions/attest-build-provenance`). Other attestations, such as SBOMs, are not accepted, as `gh attestation verify` does by default.
 
+If either names the file, as `actions/attest` and GitHub do, it must be the package's, so another version's or target's package isn't accepted in its place unless it has the same name.
+
 Bundles are verified against the GitHub or Sigstore public-good trusted root, kept up to date as for [Sigstore](#sigstore).
 For private repositories, a GitHub token is needed, as for downloading the package itself.
 
@@ -266,14 +272,14 @@ With `github-attestations = "if-present"`, the attestations are checked only if 
 The same goes if none of them verifies, but one couldn't be downloaded.
 Otherwise one of them must verify, so the package is refused if it only has attestations Binstall doesn't accept, such as SBOMs, or ones its built-in trusted roots are too old for.
 This does not protect against a forged package: attestations are looked up by the package's digest, so a forged one has none.
-It only catches a package swapped for another one whose attestations don't match this release, such as one from another immutable release that has only GitHub's release attestation.
-A package from another release that also has provenance from the repository's workflows still passes, as it would with `true`.
+It only catches a package swapped for another one whose attestations don't match this release or file name, such as one from another immutable release that has only GitHub's release attestation.
+A package with the same file name from another release still passes if it has provenance from the repository's workflows, as it would with `true`.
 Use `true` to require them.
 It costs one GitHub API request per install (60 an hour without a token); if that takes over 10 seconds, such as when rate limited, the attestations are skipped.
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
 A build without it refuses packages with `algorithm = "github-attestations"` or `github-attestations = true`, and ignores `github-attestations = "if-present"`.
 
-Packages from [QuickInstall](./SUPPORT.md#quickinstall) are checked as with `true`, on top of QuickInstall's own signature, and the attestation must also name the package's file.
+Packages from [QuickInstall](./SUPPORT.md#quickinstall) are checked as with `true`, on top of QuickInstall's own signature.
 Behind a [mirror](./README.md#can-i-use-it-without-access-to-github) of `https://github.com/`, only the signature is checked.
 
 ## Just-in-time signing

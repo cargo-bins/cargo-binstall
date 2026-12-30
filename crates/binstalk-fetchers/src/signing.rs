@@ -11,6 +11,8 @@ use binstalk_types::{
 use bytes::Bytes;
 #[cfg(feature = "sigstore-signing")]
 use futures_util::TryFutureExt;
+use percent_encoding::percent_decode_str;
+use url::Url;
 
 #[cfg(feature = "github-attestations")]
 mod github_attestations;
@@ -46,6 +48,23 @@ mod weak_key;
 
 use crate::FetchContext;
 
+/// Whether `name`, a file's in a signature, is that of the package at `url`.
+///
+/// A signature only covers the contents, so one of another crate, version or
+/// target by the same signer would verify too.
+fn is_name_of(name: &str, url: &Url) -> bool {
+    // `rsign` writes the path it was given, with `\` on Windows.
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    // Not always the last one, e.g. `.../package.tgz/download`, but no
+    // directory further up, which can have the name of another signed file.
+    url.path_segments()
+        .into_iter()
+        .flatten()
+        .rev()
+        .take(2)
+        .any(|segment| percent_decode_str(segment).eq(name.bytes()))
+}
+
 pub enum SignatureVerifier {
     Noop,
     Minisign(Box<MinisignVerifier>),
@@ -63,9 +82,10 @@ pub enum SignatureVerifier {
 }
 
 impl SignatureVerifier {
-    pub fn new(config: &PkgSigning, signature: &[u8]) -> Result<Self> {
+    /// A verifier of the `signature` of the package at `url`.
+    pub fn new(config: &PkgSigning, signature: &[u8], url: &Url) -> Result<Self> {
         match config.algorithm {
-            SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature)
+            SigningAlgorithm::Minisign => MinisignVerifier::new(config, signature, url)
                 .map(Box::new)
                 .map(Self::Minisign),
             #[cfg(feature = "openpgp-signing")]
@@ -100,27 +120,25 @@ impl SignatureVerifier {
     /// A verifier of the GitHub attestations of the package at `url`, a
     /// GitHub release asset of a repository private or not, which looks them
     /// up with `gh_api_client`, or why they can't be checked. Unless
-    /// `required`, they are only checked if it has any. They must name
-    /// `file_name`, if given: a repository can attest other packages too.
+    /// `required`, they are only checked if it has any.
     #[cfg(feature = "github-attestations")]
     pub fn github_attestations(
-        url: &url::Url,
+        url: &Url,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
         context: &FetchContext,
         required: bool,
-        file_name: Option<String>,
     ) -> Result<Self, &'static str> {
         let artifact = GhReleaseArtifact::try_extract_from_url(url)
             .ok_or("only GitHub release assets can have GitHub attestations")?;
         Ok(Self::GithubAttestations(Box::new(
             GithubAttestationsVerifier::new(
                 artifact.release,
+                url.clone(),
                 is_repo_private,
                 gh_api_client,
                 context.trusted_roots().clone(),
                 required,
-                file_name,
             ),
         )))
     }
@@ -129,28 +147,36 @@ impl SignatureVerifier {
     /// `github-attestations` feature.
     #[cfg(not(feature = "github-attestations"))]
     pub fn github_attestations(
-        _url: &url::Url,
+        _url: &Url,
         _is_repo_private: bool,
         _gh_api_client: &GhApiClient,
         _context: &FetchContext,
         _required: bool,
-        _file_name: Option<String>,
     ) -> Result<Self, &'static str> {
         Err("built without the `github-attestations` feature")
     }
 
-    /// A verifier of the Sigstore `bundle` of a package, made by `identity`
-    /// as issued by `issuer`, updating its trusted root through `client`.
+    /// A verifier of the Sigstore `bundle` of the package at `url`, made by
+    /// `identity` as issued by `issuer`, updating its trusted root through
+    /// `client`.
     #[cfg(feature = "sigstore-signing")]
     pub fn sigstore(
         bundle: &[u8],
+        url: Url,
         identity: String,
         issuer: String,
         client: std::sync::Arc<dyn binstalk_types::downloader::Remote>,
         context: &FetchContext,
     ) -> impl Future<Output = Result<Self>> {
-        SigstoreVerifier::new(bundle, identity, issuer, client, context.trusted_roots())
-            .map_ok(|verifier| Self::Sigstore(Box::new(verifier)))
+        SigstoreVerifier::new(
+            bundle,
+            url,
+            identity,
+            issuer,
+            client,
+            context.trusted_roots(),
+        )
+        .map_ok(|verifier| Self::Sigstore(Box::new(verifier)))
     }
 
     /// A verifier that requires both `self` and `other` to verify.
@@ -191,25 +217,6 @@ impl SignatureVerifier {
             Self::And(v) => {
                 SignatureDataVerifier::And(Box::new(v.each_ref().map(Self::data_verifier)))
             }
-        }
-    }
-
-    /// The signature's trusted comment. It is only authenticated once the
-    /// data verifier has validated the data.
-    #[cfg(feature = "quickinstall")]
-    pub fn trusted_comment(&self) -> Option<&str> {
-        match self {
-            Self::Noop => None,
-            Self::Minisign(v) => Some(v.trusted_comment()),
-            #[cfg(feature = "openpgp-signing")]
-            Self::OpenPgp(_) => None,
-            #[cfg(feature = "github-attestations")]
-            Self::GithubAttestations(_) => None,
-            #[cfg(feature = "sigstore-signing")]
-            Self::Sigstore(_) => None,
-            #[cfg(feature = "ssh-signing")]
-            Self::Ssh(_) => None,
-            Self::And(v) => v.iter().find_map(Self::trusted_comment),
         }
     }
 }
@@ -332,5 +339,26 @@ mod tests {
         assert_eq!(both(None, verified("b", None)).unwrap().info, "b");
         assert_eq!(both(verified("a", None), None).unwrap().info, "a");
         assert!(both(None, None).is_none());
+    }
+
+    #[test]
+    fn name_of_url() {
+        for (name, url, is_name) in [
+            ("a+1.tgz", "https://example.com/v1/a+1.tgz", true),
+            ("a+1.tgz", "https://example.com/v1/a%2B1.tgz?raw=true", true),
+            ("dist/a.tgz", "https://example.com/v1/a.tgz", true),
+            ("a.tgz", "https://example.com/v1/a.tgz/download", true),
+            (r"dist\a.tgz", "https://example.com/v1/a.tgz", true),
+            ("b.tgz", "https://example.com/v1/a.tgz", false),
+            (
+                "a",
+                "https://github.com/o/a/releases/download/v1/a-x86_64",
+                false,
+            ),
+            ("a.tgz", "https://example.com/v1/aa.tgz", false),
+        ] {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(is_name_of(name, &url), is_name, "{name} {url}");
+        }
     }
 }

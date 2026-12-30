@@ -10,8 +10,8 @@ use tracing::{info, trace};
 use url::Url;
 
 use crate::{
-    FetchContext, InvalidSignature, SignaturePolicy, SignatureVerifier, SigningAlgorithm, Verified,
-    common::*,
+    FetchContext, InvalidSignature, MinisignVerifier, SignaturePolicy, SignatureVerifier,
+    SigningAlgorithm, Verified, common::*,
 };
 
 const FETCHER_QUICKINSTALL: &str = "QuickInstall";
@@ -120,10 +120,6 @@ impl PkgFetcher {
             .is_ok())
     }
 
-    fn file_name(&self) -> String {
-        format!("{}.tar.gz", self.package)
-    }
-
     /// All packages of quickinstall are signed, so one without a signature is
     /// refused unless signatures are ignored.
     fn download_signature(self: Arc<Self>) -> AutoAbortJoinHandle<Result<SignatureVerifier>> {
@@ -150,31 +146,13 @@ impl PkgFetcher {
                 issuer: None,
                 github_attestations: GithubAttestations::No,
             };
-            let verifier = SignatureVerifier::new(&config, &signature)?;
-            self.check_signed_file_name(&verifier)?;
-            Ok(verifier)
+            let verifier = MinisignVerifier::new(&config, &signature, &self.package_url)?;
+            // It says so if it is another file.
+            if verifier.signed_file_name().is_none() {
+                return Err(crate::invalid_signature(&"Signature names no file"));
+            }
+            Ok(SignatureVerifier::Minisign(Box::new(verifier)))
         })
-    }
-
-    /// The signature only covers the file's contents, so a valid signature
-    /// for another crate, version or target would verify too. quickinstall
-    /// signs with `minisign -S`, which puts the file name in the trusted
-    /// comment, and that comment is covered by the signature: check it.
-    ///
-    /// The comment is only authenticated once the download is verified,
-    /// which happens before the package is used.
-    fn check_signed_file_name(&self, verifier: &SignatureVerifier) -> Result<()> {
-        let expected = self.file_name();
-        let signed = verifier.trusted_comment().and_then(signed_file_name);
-
-        if signed == Some(expected.as_str()) {
-            Ok(())
-        } else {
-            Err(crate::invalid_signature(&format_args!(
-                "Signature is for a different file: {}, expected {expected}",
-                signed.unwrap_or("<none>")
-            )))
-        }
     }
 
     async fn find_package(self: Arc<Self>) -> Result<Option<Box<dyn Found>>> {
@@ -206,7 +184,6 @@ impl PkgFetcher {
                 quickinstall.gh_api_client.get().await?,
                 &quickinstall.context,
                 true,
-                Some(self.file_name()),
             )
             .map_err(crate::missing_github_attestations)?;
             verifier = verifier.and(attestations);
@@ -431,14 +408,6 @@ impl PkgFetcher {
     }
 }
 
-/// Returns the `file:` field of a trusted comment written by `minisign -S`,
-/// such as `timestamp:1757327413\tfile:ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz\thashed`.
-fn signed_file_name(trusted_comment: &str) -> Option<&str> {
-    trusted_comment
-        .split('\t')
-        .find_map(|field| field.strip_prefix("file:"))
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -533,6 +502,20 @@ mod test {
         assert!(found.is_some());
     }
 
+    /// A signature must name the package's file.
+    #[tokio::test]
+    async fn requires_file_name() {
+        // Made for this test.
+        const SIGN_KEY: &str = "RWSimxnrrDynwxZIt+A0ARdqImL4P9OJw1lI3+DQfREDZPc5B3V2lsas";
+        const SIGNATURE: &str = "untrusted comment: test\nRUSimxnrrDynw8TgiCb4tHT+KgqmZ10sJBevqT+uvV4RZ3KHMra5jds2VQUFsF57Pco9J38sY8agNZPzcSr6zeRQpH71xGFHhQc=\ntrusted comment: no file\nmRRIkFLT0ctDrT6yEoJQk2U03fS85fPaQlYVqQ0Z653+wV4TcUrHMVWODketIjmWyl8fApP3sNR/T8lyb6MeAw==\n";
+        let client = FakeRemote::default()
+            .content(package_url(), "")
+            .content(format!("{}.sig", package_url()), SIGNATURE);
+        let err = find(client, SignaturePolicy::IfPresent, SIGN_KEY).await;
+        let err = err.err().unwrap().display_chain().to_string();
+        assert!(err.contains("Signature names no file"), "{err}");
+    }
+
     /// The signature and an attestation must both verify, unless signatures
     /// are skipped.
     #[cfg(feature = "github-attestations")]
@@ -588,21 +571,5 @@ mod test {
             assert_eq!(err.is_empty(), expected.is_empty(), "{err}");
             assert!(err.contains(expected), "{err}");
         }
-    }
-
-    #[test]
-    fn test_signed_file_name() {
-        assert_eq!(
-            signed_file_name(
-                "timestamp:1757327413\tfile:ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz\thashed"
-            ),
-            Some("ripgrep-14.1.1-x86_64-unknown-linux-gnu.tar.gz")
-        );
-        assert_eq!(
-            signed_file_name("timestamp:1555779966\tfile:test"),
-            Some("test")
-        );
-        assert_eq!(signed_file_name("timestamp:1555779966"), None);
-        assert_eq!(signed_file_name("my file:x.tar.gz"), None);
     }
 }

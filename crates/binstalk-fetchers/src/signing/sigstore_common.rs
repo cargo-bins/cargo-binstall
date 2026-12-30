@@ -24,10 +24,12 @@ use sigstore_tuf::{MetadataStore, Repository, StoreRepository, Updater, transpor
 use sigstore_verify::{
     VerificationPolicy, VerificationResult,
     trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET, TrustedRoot},
-    types::{Bundle, Sha256Hash},
+    types::{Bundle, Sha256Hash, Statement},
 };
 use tokio::{sync::OnceCell, task::spawn_blocking, time::timeout};
 use tracing::{debug, warn};
+
+use super::is_name_of;
 
 /// The only in-toto predicate accepted, as `gh attestation verify` does by
 /// default: an SBOM, say, is about a file but doesn't vouch for it.
@@ -420,6 +422,29 @@ pub(super) fn verify_bundle(
         .map_err(|err| format!("{instance:?} instance: {err}"))
 }
 
+/// Checks that the verified `statement`, which is about the package at `url`
+/// with this `digest`, gives it that name, or none: unset or `_`, says the in-toto spec.
+pub(super) fn check_subject(
+    statement: &Statement,
+    digest: &Sha256Hash,
+    url: &Url,
+) -> Result<(), String> {
+    let names: Vec<_> = statement
+        .subject
+        .iter()
+        .filter(|file| file.digest.sha256 == Some(*digest))
+        .map(|file| file.name.as_str())
+        .collect();
+    if names
+        .iter()
+        .any(|name| matches!(*name, "" | "_") || is_name_of(name, url))
+    {
+        Ok(())
+    } else {
+        Err(format!("it is for a different file: {}", names.join(", ")))
+    }
+}
+
 pub(super) fn sha256(digest: digest::Digest) -> Sha256Hash {
     Sha256Hash::new(
         digest
@@ -440,6 +465,22 @@ mod tests {
     use binstalk_downloader::test_server::{TestServer, empty_response};
 
     use super::*;
+
+    #[test]
+    fn subject_names() {
+        let digest = Sha256Hash::new([0; 32]);
+        let url = Url::parse("https://example.com/a.tgz").unwrap();
+        for (name, is_ok) in [("a.tgz", true), ("", true), ("_", true), ("b.tgz", false)] {
+            let statement: Statement = serde_json::from_value(serde_json::json!({
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{"name": name, "digest": {"sha256": digest.to_hex()}}],
+                "predicateType": SLSA_PROVENANCE,
+            }))
+            .unwrap();
+            let res = check_subject(&statement, &digest, &url);
+            assert_eq!(res.is_ok(), is_ok, "{name:?}");
+        }
+    }
 
     fn cache(files: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

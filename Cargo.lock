@@ -474,6 +474,7 @@ dependencies = [
  "leon",
  "leon-macros",
  "minisign-verify",
+ "percent-encoding",
  "pgp",
  "rand 0.8.8",
  "serde_json",

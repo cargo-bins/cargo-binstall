@@ -26,11 +26,12 @@ use sigstore_verify::{
 };
 use tokio::time::{Instant, error::Elapsed, timeout_at};
 use tracing::{debug, error, info, warn};
+use url::Url;
 
 use super::{
     Verified,
     hashing::Hashing,
-    sigstore_common::{SLSA_PROVENANCE, TrustedRoots, sha256, verify_bundle},
+    sigstore_common::{SLSA_PROVENANCE, TrustedRoots, check_subject, sha256, verify_bundle},
 };
 use binstalk_types::errors::{FrameExt, Result};
 
@@ -48,14 +49,13 @@ const OPTIONAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct GithubAttestationsVerifier {
     release: GhRelease,
+    url: Url,
     is_repo_private: bool,
     gh_api_client: GhApiClient,
     roots: Arc<TrustedRoots>,
     /// Whether the package must have an attestation. If not, it is only
     /// checked if it has any.
     required: bool,
-    /// The file the attestation must name, if any.
-    file_name: Option<String>,
 }
 
 /// Parse `bundle` from bytes, as `sigstore` does: one copy of the parser.
@@ -76,21 +76,22 @@ async fn before<T>(
 }
 
 impl GithubAttestationsVerifier {
+    /// A verifier of the package at `url`, an asset of `release`.
     pub fn new(
         release: GhRelease,
+        url: Url,
         is_repo_private: bool,
         gh_api_client: &GhApiClient,
         roots: Arc<TrustedRoots>,
         required: bool,
-        file_name: Option<String>,
     ) -> Self {
         Self {
             release,
+            url,
             is_repo_private,
             gh_api_client: gh_api_client.clone(),
             roots,
             required,
-            file_name,
         }
     }
 
@@ -217,7 +218,7 @@ impl GithubAttestationsVerifier {
         };
         let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
             .map_err(|err| format!("malformed in-toto statement: {err}"))?;
-        self.check_file_name(digest, &statement)?;
+        check_subject(&statement, digest, &self.url)?;
         self.attester(
             instance,
             result.identity().map(SubjectAltName::as_str),
@@ -227,18 +228,6 @@ impl GithubAttestationsVerifier {
                 .and_then(|cert| cert.ci_claims.source_repository_uri.as_deref()),
             &statement,
         )
-    }
-
-    fn check_file_name(&self, digest: &Sha256Hash, statement: &Statement) -> Result<(), String> {
-        let Some(file_name) = &self.file_name else {
-            return Ok(());
-        };
-        statement
-            .subject
-            .iter()
-            .any(|file| file.name == *file_name && file.digest.sha256 == Some(*digest))
-            .then_some(())
-            .ok_or_else(|| format!("attestation is for a different file than {file_name}"))
     }
 
     /// Who made the verified `statement`, if they may attest this release:
@@ -370,11 +359,11 @@ mod tests {
                 },
                 tag: tag.into(),
             },
+            Url::parse(&format!("https://github.com/{owner}/{repo}/releases/download/{tag}/cargo-binstall-x86_64-unknown-linux-musl.tgz")).unwrap(),
             false,
             &GhApiClient::new(Arc::new(client), None),
             Default::default(),
             true,
-            None,
         )
     }
 
@@ -441,42 +430,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn file_name() {
-        let statement: Statement = serde_json::from_value(serde_json::json!({
-            "_type": "https://in-toto.io/Statement/v1",
-            "subject": [
-                {"name": "x.tgz", "digest": {"sha256": DIGEST}},
-                {"name": "y.tgz", "digest": {"sha256": "00".repeat(32)}},
-            ],
-            "predicateType": SLSA_PROVENANCE,
-        }))
-        .unwrap();
-        for (file_name, is_accepted) in [
-            (None, true),
-            (Some("x.tgz"), true),
-            (Some("y.tgz"), false),
-            (Some("z.tgz"), false),
-        ] {
-            let verifier = GithubAttestationsVerifier {
-                file_name: file_name.map(Into::into),
-                ..verifier("cargo-bins", "cargo-quickinstall", "x")
-            };
-            let res = verifier.check_file_name(&digest(), &statement);
-            assert_eq!(res.is_ok(), is_accepted, "{file_name:?}");
-        }
-    }
-
-    /// The name is checked with everything else.
+    /// Both kinds must name the package's file.
     #[test]
     fn other_file_name() {
         for bundle in bundles() {
-            let verifier = GithubAttestationsVerifier {
-                file_name: Some("x.tgz".into()),
-                ..verifier("cargo-bins", "cargo-binstall", "v1.28.0")
-            };
+            let mut verifier = verifier("cargo-bins", "cargo-binstall", "v1.28.0");
+            // An asset of the same release.
+            verifier
+                .url
+                .set_path("/cargo-binstall-aarch64-unknown-linux-musl.tgz");
             let err = attested_by(verifier, bundle).unwrap_err();
-            assert!(err.contains("different file"), "{err}");
+            assert!(
+                err.ends_with("different file: cargo-binstall-x86_64-unknown-linux-musl.tgz"),
+                "{err}"
+            );
         }
     }
 
