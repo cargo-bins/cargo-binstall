@@ -620,9 +620,9 @@ fn render_signature_url(ctx: Context<'_>, template: &Template<'_>) -> Result<Url
     let mut url = ctx.render_url_with(template)?;
     // The package's query goes first, then the signature's own.
     if let Some(query) = package.query() {
-        let query = match url.query() {
-            Some(own) => format!("{query}&{own}"),
-            None => query.to_owned(),
+        let query: Cow<'_, str> = match url.query() {
+            Some(own) => format!("{query}&{own}").into(),
+            None => query.into(),
         };
         url.set_query(Some(&query));
     }
