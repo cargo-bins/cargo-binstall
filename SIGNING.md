@@ -273,7 +273,7 @@ It costs one GitHub API request per install (60 an hour without a token); if tha
 Attestation verification is part of the `github-attestations` cargo feature of cargo-binstall, which is on by default and turns on `sigstore-signing` too.
 A build without it refuses packages with `algorithm = "github-attestations"` or `github-attestations = true`, and ignores `github-attestations = "if-present"`.
 
-Packages from [QuickInstall](./SUPPORT.md#quickinstall) are checked as with `"if-present"`, on top of QuickInstall's own signature, unless `https://github.com/` has a [mirror](./README.md#can-i-use-it-without-access-to-github).
+Packages from [QuickInstall](./SUPPORT.md#quickinstall) are checked as with `true`, on top of QuickInstall's own signature, and the attestation must also name the package's file. They aren't if `https://github.com/` has a [mirror](./README.md#can-i-use-it-without-access-to-github).
 
 ## Just-in-time signing
 

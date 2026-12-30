@@ -100,7 +100,8 @@ impl SignatureVerifier {
     /// A verifier of the GitHub attestations of the package at `url`, a
     /// GitHub release asset of a repository private or not, which looks them
     /// up with `gh_api_client`, or why they can't be checked. Unless
-    /// `required`, they are only checked if it has any.
+    /// `required`, they are only checked if it has any. They must name
+    /// `file_name`, if given: a repository can attest other packages too.
     #[cfg(feature = "github-attestations")]
     pub fn github_attestations(
         url: &url::Url,
@@ -108,6 +109,7 @@ impl SignatureVerifier {
         gh_api_client: &GhApiClient,
         context: &FetchContext,
         required: bool,
+        file_name: Option<String>,
     ) -> Result<Self, &'static str> {
         let artifact = GhReleaseArtifact::try_extract_from_url(url)
             .ok_or("only GitHub release assets can have GitHub attestations")?;
@@ -118,6 +120,7 @@ impl SignatureVerifier {
                 gh_api_client,
                 context.trusted_roots().clone(),
                 required,
+                file_name,
             ),
         )))
     }
@@ -131,6 +134,7 @@ impl SignatureVerifier {
         _gh_api_client: &GhApiClient,
         _context: &FetchContext,
         _required: bool,
+        _file_name: Option<String>,
     ) -> Result<Self, &'static str> {
         Err("built without the `github-attestations` feature")
     }

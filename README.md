@@ -189,7 +189,10 @@ maintainers to specify a signing public key and where to find package
 signatures. With this enabled, Binstall will download and verify signatures for
 that package.
 
-QuickInstall signs all of its packages, so Binstall refuses one that isn't signed.
+QuickInstall signs and attests all of its packages, so Binstall refuses one
+without a valid signature and [GitHub attestation](https://github.com/cargo-bins/cargo-binstall/blob/main/SIGNING.md#github-artifact-attestations).
+Looking up the attestation takes a request to GitHub's API, which allows 60 an
+hour without a token (`GITHUB_TOKEN`).
 
 You can use `--only-signed` to refuse to install packages if they're not signed.
 
