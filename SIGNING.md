@@ -67,7 +67,7 @@ For just-in-time or "keyless" schemes, securely generating and passing the ephem
   Binstall 1.30 and newer skip the signature of an algorithm they don't know, or refuse the package with `--only-signed`.
   A misspelled algorithm is unknown too, so after adding the section, install the package once with `--only-signed` to check that the signature is verified.
 - `pubkey`: required, must be the public key.
-- `file`: optional, a template to specify the URL of the signature file. Defaults to `{ url }.sig` where `{ url }` is the download URL of the package. A suffix like `.sig` goes before the URL's query: the signature of `a.tgz?raw=true` is `a.tgz.sig?raw=true`.
+- `file`: optional, a template to specify the URL of the signature file. Defaults to `{ url }.sig` where `{ url }` is the download URL of the package. A suffix like `.sig` goes before the URL's query and fragment: the signature of `a.tgz?raw=true` is `a.tgz.sig?raw=true`.
 
 ### Minisign
 

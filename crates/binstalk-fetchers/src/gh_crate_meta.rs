@@ -596,7 +596,7 @@ fn download_signature(
 
 /// Renders the url of a signature of the package at `ctx.url`. `{ url }.sig`
 /// is a file next to the package, so its suffix goes on the path, before the
-/// query of the package's url, as in `a.tgz.sig?raw=true`.
+/// query and fragment of the package's url, as in `a.tgz.sig?raw=true`.
 ///
 /// Any other template has the whole url as `{ url }`, and so does a package
 /// whose file name isn't in the path, like `/download?file=a.tgz`.
@@ -618,8 +618,16 @@ fn render_signature_url(ctx: Context<'_>, template: &Template<'_>) -> Result<Url
         ..ctx
     };
     let mut url = ctx.render_url_with(template)?;
-    if url.query().is_none() {
-        url.set_query(package.query());
+    // The package's query goes first, then the signature's own.
+    if let Some(query) = package.query() {
+        let query = match url.query() {
+            Some(own) => format!("{query}&{own}"),
+            None => query.to_owned(),
+        };
+        url.set_query(Some(&query));
+    }
+    if url.fragment().is_none() {
+        url.set_fragment(package.fragment());
     }
     Ok(url)
 }
@@ -1747,12 +1755,12 @@ mod test {
             (
                 "https://a.co/a.tgz#x",
                 "{ url }.minisig2",
-                "https://a.co/a.tgz.minisig2",
+                "https://a.co/a.tgz.minisig2#x",
             ),
             (
                 "https://a.co/a.tgz?b=c#x",
                 "{ url }.sig",
-                "https://a.co/a.tgz.sig?b=c",
+                "https://a.co/a.tgz.sig?b=c#x",
             ),
             (
                 "https://a.co/a.tgz",
@@ -1781,11 +1789,17 @@ mod test {
                 "https://a.co/a.tgz.sig",
                 "https://a.co/a.tgz.sig",
             ),
-            // A url of its own keeps its query, or has none.
+            // The signature's own query goes after the package's, and its own
+            // fragment wins.
             (
                 "https://a.co/a.tgz?raw=true",
                 "{ url }.sig?d",
-                "https://a.co/a.tgz.sig?d",
+                "https://a.co/a.tgz.sig?raw=true&d",
+            ),
+            (
+                "https://a.co/a.tgz#x",
+                "{ url }.sig#y",
+                "https://a.co/a.tgz.sig#y",
             ),
             (
                 "https://a.co/a.tgz?raw=true",
