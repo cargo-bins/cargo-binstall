@@ -131,6 +131,7 @@ We provide a first-party, minimal action that installs Binstall:
 Before running the downloaded Binstall, the action checks it with [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) against the provenance attested by Binstall's release workflow, so a tampered release asset is caught without trusting Binstall to check itself.
 With the default `auto`, the check is skipped with a warning when `gh` isn't installed (it is on GitHub-hosted runners), the job runs on GitHub Enterprise Server or GHE.com (its token is not for github.com), or the version predates attestations (before 1.19.0); `true` fails instead, and `false` turns the check off.
 Only `gh` gets the job's token, not the installed Binstall.
+Set `GITHUB_TOKEN: ${{ github.token }}` in the `env` of the steps that run it, as runners share the few requests GitHub's API allows without a token.
 
 For more features, we recommend the excellent
 [taiki-e/install-action](https://github.com/marketplace/actions/install-development-tools),
@@ -189,7 +190,11 @@ maintainers to specify a signing public key and where to find package
 signatures. With this enabled, Binstall will download and verify signatures for
 that package.
 
-QuickInstall signs all of its packages, so Binstall refuses one that isn't signed.
+QuickInstall signs and attests all of its packages, so Binstall refuses one
+without a valid signature and [GitHub attestation](https://github.com/cargo-bins/cargo-binstall/blob/main/SIGNING.md#github-artifact-attestations).
+Looking up the attestation takes a request to GitHub's API, which allows 60 an
+hour without a token (`GITHUB_TOKEN`). If it can't be looked up, the package is
+refused too, and the crate is usually built from source.
 
 You can use `--only-signed` to refuse to install packages if they're not signed.
 

@@ -268,7 +268,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
    If none of them are present, then binstall will try to get a github token from `$HOME/.git-credentials`, `$XDG_CONFIG_HOME/git/credentials`, `gh auth token` or `git credential fill`, unless `--no-discover-github-token` is specified.
 * `--only-signed` — Only install packages that are signed
 
-   The default is to verify signatures if they are available, but to allow unsigned packages as well, except from QuickInstall, which signs all of its packages.
+   The default is to verify signatures if they are available, but to allow unsigned packages as well, except from QuickInstall, whose packages must be signed and attested.
 
    Packages of crates without signing information are accepted if they were downloaded from a GitHub release and have a valid GitHub artifact attestation from the repository.
 * `--skip-signatures` — Don't check any signatures

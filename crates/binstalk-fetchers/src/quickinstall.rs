@@ -120,6 +120,10 @@ impl PkgFetcher {
             .is_ok())
     }
 
+    fn file_name(&self) -> String {
+        format!("{}.tar.gz", self.package)
+    }
+
     /// All packages of quickinstall are signed, so one without a signature is
     /// refused unless signatures are ignored.
     fn download_signature(self: Arc<Self>) -> AutoAbortJoinHandle<Result<SignatureVerifier>> {
@@ -160,7 +164,7 @@ impl PkgFetcher {
     /// The comment is only authenticated once the download is verified,
     /// which happens before the package is used.
     fn check_signed_file_name(&self, verifier: &SignatureVerifier) -> Result<()> {
-        let expected = format!("{}.tar.gz", self.package);
+        let expected = self.file_name();
         let signed = verifier.trusted_comment().and_then(signed_file_name);
 
         if signed == Some(expected.as_str()) {
@@ -192,18 +196,19 @@ impl PkgFetcher {
         let mut verifier = download_signature_task.await??;
 
         let quickinstall = &self.quickinstall;
-        // Not required: older packages have none. A mirror's user may not
-        // reach GitHub's API.
+        // A mirror's user may not reach GitHub's API.
         if quickinstall.signature_policy != SignaturePolicy::Ignore
             && !quickinstall.client.is_mirrored(&self.package_url)
-            && let Ok(attestations) = SignatureVerifier::github_attestations(
+        {
+            let attestations = SignatureVerifier::github_attestations(
                 &self.package_url,
                 false,
                 quickinstall.gh_api_client.get().await?,
                 &quickinstall.context,
-                false,
+                true,
+                Some(self.file_name()),
             )
-        {
+            .map_err(crate::missing_github_attestations)?;
             verifier = verifier.and(attestations);
         }
 
@@ -528,7 +533,7 @@ mod test {
         assert!(found.is_some());
     }
 
-    /// The signature and any attestation must both verify, unless signatures
+    /// The signature and an attestation must both verify, unless signatures
     /// are skipped.
     #[cfg(feature = "github-attestations")]
     #[tokio::test(flavor = "multi_thread")]
@@ -544,27 +549,44 @@ mod test {
         const NONE: &str = r#"{"attestations":[]}"#;
         const INVALID: &str = r#"{"attestations":[{"bundle":{}}]}"#;
 
-        for (policy, signature, attestations, is_accepted) in [
-            (SignaturePolicy::IfPresent, SIGNATURE, NONE, true),
-            (SignaturePolicy::IfPresent, SIGNATURE, INVALID, false),
-            (SignaturePolicy::IfPresent, OTHER_SIGNATURE, NONE, false),
-            (SignaturePolicy::Ignore, OTHER_SIGNATURE, INVALID, true),
+        for (policy, signature, attestations, expected) in [
+            (
+                SignaturePolicy::IfPresent,
+                SIGNATURE,
+                Some(NONE),
+                "No signature present",
+            ),
+            (
+                SignaturePolicy::IfPresent,
+                SIGNATURE,
+                Some(INVALID),
+                "None of the 1 GitHub attestations",
+            ),
+            (SignaturePolicy::IfPresent, SIGNATURE, None, "Restful API"),
+            (
+                SignaturePolicy::IfPresent,
+                OTHER_SIGNATURE,
+                Some(NONE),
+                "Failed to verify signature",
+            ),
+            (SignaturePolicy::Ignore, OTHER_SIGNATURE, Some(INVALID), ""),
         ] {
             let client = FakeRemote::default()
                 .content(package_url(), PACKAGE)
-                .content(format!("{}.sig", package_url()), signature)
-                .content(ATTESTATIONS, attestations);
+                .content(format!("{}.sig", package_url()), signature);
+            let client = match attestations {
+                Some(attestations) => client.content(ATTESTATIONS, attestations),
+                None => client.error(
+                    ATTESTATIONS,
+                    binstalk_types::downloader::ErrorKind::Forbidden,
+                ),
+            };
             let mut found = find(client, policy, SIGN_KEY).await.unwrap().unwrap();
 
-            match found.fetch().await {
-                Ok(_) => assert!(is_accepted),
-                Err(err) => {
-                    assert!(
-                        !is_accepted && err.contains::<InvalidSignature>(),
-                        "{err:?}"
-                    )
-                }
-            }
+            let err = found.fetch().await.err();
+            let err = err.map_or(String::new(), |err| err.display_chain().to_string());
+            assert_eq!(err.is_empty(), expected.is_empty(), "{err}");
+            assert!(err.contains(expected), "{err}");
         }
     }
 

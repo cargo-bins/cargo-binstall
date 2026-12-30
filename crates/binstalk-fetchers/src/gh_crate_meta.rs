@@ -712,6 +712,7 @@ impl GhCrateMetaFound {
                 gh_api_client,
                 &fetcher.context,
                 required,
+                None,
             ) {
                 Ok(verifier) => verifier,
                 Err(reason) if required => return Err(crate::missing_github_attestations(reason)),
