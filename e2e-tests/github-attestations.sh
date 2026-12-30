@@ -93,3 +93,8 @@ if [ "$exit_code" != 94 ]; then
     exit 1
 fi
 grep -F "setting is misspelled or from a newer Binstall" "$log"
+
+# QuickInstall's packages need both too.
+"$1" binstall --force --no-confirm --root "$root" --strategies quick-install \
+    --targets x86_64-unknown-linux-musl b3sum@1.3.3 2>&1 | tee "$log"
+grep -F "Verified signature for package 'b3sum-1.3.3-" "$log" | grep -F ", GitHub attestation by"

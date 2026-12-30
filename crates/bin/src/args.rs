@@ -673,8 +673,8 @@ pub struct Args {
     /// Only install packages that are signed
     ///
     /// The default is to verify signatures if they are available, but to allow
-    /// unsigned packages as well, except from QuickInstall, which signs all of
-    /// its packages.
+    /// unsigned packages as well, except from QuickInstall, whose packages must
+    /// be signed and attested.
     ///
     /// Packages of crates without signing information are accepted if they
     /// were downloaded from a GitHub release and have a valid GitHub artifact

@@ -443,7 +443,6 @@ fn signed_file_name(trusted_comment: &str) -> Option<&str> {
 mod test {
     use super::*;
     use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
-    use binstalk_types::downloader::ErrorKind;
     use std::num::NonZeroU16;
 
     /// Mark this as an async fn so that you won't accidentally use it in
@@ -577,7 +576,10 @@ mod test {
                 .content(format!("{}.sig", package_url()), signature);
             let client = match attestations {
                 Some(attestations) => client.content(ATTESTATIONS, attestations),
-                None => client.error(ATTESTATIONS, ErrorKind::Forbidden),
+                None => client.error(
+                    ATTESTATIONS,
+                    binstalk_types::downloader::ErrorKind::Forbidden,
+                ),
             };
             let mut found = find(client, policy, SIGN_KEY).await.unwrap().unwrap();
 
