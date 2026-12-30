@@ -10,17 +10,20 @@ import tempfile
 
 from lib.e2e import HttpsServer, binstall
 
-# signing/signing-test.tar, signed by signing/minisign.key, plus two broken
-# copies of it: one whose signature no longer matches, one without a
-# signature at all.
+# signing/signing-test.tar, signed by signing/minisign.key, plus three broken
+# copies of it: one whose signature no longer matches, one that isn't the file
+# its signature names, and one without a signature at all.
 serve_dir = tempfile.mkdtemp(prefix="signing-serve")
 shutil.copy("signing/signing-test.tar", serve_dir)
 shutil.copy("signing/signing-test.tar.sig", serve_dir)
 with open("signing/signing-test.tar", "rb") as f:
     package = f.read()
-with open(os.path.join(serve_dir, "tampered.tar"), "wb") as f:
+os.mkdir(os.path.join(serve_dir, "tampered"))
+with open(os.path.join(serve_dir, "tampered/signing-test.tar"), "wb") as f:
     f.write(package + b"tampered")
-shutil.copy("signing/signing-test.tar.sig", os.path.join(serve_dir, "tampered.tar.sig"))
+shutil.copy("signing/signing-test.tar.sig", os.path.join(serve_dir, "tampered"))
+shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "renamed.tar"))
+shutil.copy("signing/signing-test.tar.sig", os.path.join(serve_dir, "renamed.tar.sig"))
 shutil.copy("signing/signing-test.tar", os.path.join(serve_dir, "unsigned.tar"))
 # The same package signed with `ssh-keygen -Y sign -n file` by the key in
 # signing/ssh.pub.
@@ -62,9 +65,13 @@ with HttpsServer(serve_dir) as server:
 
     # The manifest has a signing section, so a bad signature is an error
     # whether or not --only-signed is passed.
-    expect_failure("Failed to verify signature", "tampered.tar")
-    expect_failure("Failed to verify signature", "tampered.tar", "--only-signed")
-    install("tampered.tar", "--skip-signatures")
+    tampered = "tampered/signing-test.tar"
+    expect_failure("Minisign signature does not match the package", tampered)
+    expect_failure("Minisign signature does not match the package", tampered, "--only-signed")
+    install(tampered, "--skip-signatures")
+
+    expect_failure("Signature is for a different file: signing-test.tar", "renamed.tar")
+    install("renamed.tar", "--skip-signatures")
 
     not_found = "unsigned.tar.sig: HTTP status client error (404"
     expect_failure(not_found, "unsigned.tar")

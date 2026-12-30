@@ -24,10 +24,12 @@ use sigstore_tuf::{MetadataStore, Repository, StoreRepository, Updater, transpor
 use sigstore_verify::{
     VerificationPolicy, VerificationResult,
     trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET, TrustedRoot},
-    types::{Bundle, Sha256Hash},
+    types::{Bundle, Sha256Hash, Statement},
 };
 use tokio::{sync::OnceCell, task::spawn_blocking, time::timeout};
 use tracing::{debug, warn};
+
+use super::is_name_of;
 
 /// The only in-toto predicate accepted, as `gh attestation verify` does by
 /// default: an SBOM, say, is about a file but doesn't vouch for it.
@@ -418,6 +420,29 @@ pub(super) fn verify_bundle(
     sigstore_verify::verify(digest, bundle, &policy, root)
         .map(|result| (instance, result))
         .map_err(|err| format!("{instance:?} instance: {err}"))
+}
+
+/// Checks that the verified `statement`, which is about the package at `url`
+/// with this `digest`, gives it that name, or none.
+pub(super) fn check_subject(
+    statement: &Statement,
+    digest: &Sha256Hash,
+    url: &Url,
+) -> Result<(), String> {
+    let names: Vec<_> = statement
+        .subject
+        .iter()
+        .filter(|file| file.digest.sha256 == Some(*digest))
+        .map(|file| file.name.as_str())
+        .collect();
+    if names
+        .iter()
+        .any(|name| name.is_empty() || is_name_of(name, url))
+    {
+        Ok(())
+    } else {
+        Err(format!("it is for a different file: {}", names.join(", ")))
+    }
 }
 
 pub(super) fn sha256(digest: digest::Digest) -> Sha256Hash {

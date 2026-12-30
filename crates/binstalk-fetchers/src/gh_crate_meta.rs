@@ -712,7 +712,6 @@ impl GhCrateMetaFound {
                 gh_api_client,
                 &fetcher.context,
                 required,
-                None,
             ) {
                 Ok(verifier) => verifier,
                 Err(reason) if required => return Err(crate::missing_github_attestations(reason)),
@@ -744,6 +743,7 @@ impl GhCrateMetaFound {
                     (SigningAlgorithm::Sigstore, Some(identity), Some(issuer)) => {
                         SignatureVerifier::sigstore(
                             &signature,
+                            resolved.url.clone(),
                             identity.clone(),
                             issuer.clone(),
                             fetcher.client.clone(),
@@ -751,7 +751,7 @@ impl GhCrateMetaFound {
                         )
                         .await?
                     }
-                    _ => SignatureVerifier::new(signing, &signature)?
+                    _ => SignatureVerifier::new(signing, &signature, &resolved.url)?
                         .with_pubtime(fetcher.data.pubtime.as_deref()),
                 }
             }

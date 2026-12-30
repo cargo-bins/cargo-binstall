@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
-use binstalk_types::downloader::Remote;
+use binstalk_types::downloader::{Remote, Url};
 use sigstore_verify::{
     VerificationPolicy,
     trust_root::TrustedRoot,
@@ -21,27 +21,32 @@ use sigstore_verify::{
 use super::{
     Verified,
     hashing::Hashing,
-    sigstore_common::{SLSA_PROVENANCE, TrustedRoots, sha256, verify_bundle},
+    sigstore_common::{SLSA_PROVENANCE, TrustedRoots, check_subject, sha256, verify_bundle},
 };
 use binstalk_types::errors::Result;
 
 pub struct SigstoreVerifier {
     bundle: Bundle,
+    /// The provenance in `bundle`, if it has one instead of a signature.
+    statement: Option<Statement>,
+    url: Url,
     identity: String,
     issuer: String,
     root: Arc<TrustedRoot>,
 }
 
 impl SigstoreVerifier {
-    /// A verifier of `bundle`, with its trusted root of `roots`, updated through `client`.
+    /// A verifier of the `bundle` of the package at `url`, with its trusted
+    /// root of `roots`, updated through `client`.
     pub async fn new(
         bundle: &[u8],
+        url: Url,
         identity: String,
         issuer: String,
         client: Arc<dyn Remote>,
         roots: &TrustedRoots,
     ) -> Result<Self> {
-        let bundle = Self::parse(bundle)?;
+        let (bundle, statement) = Self::parse(bundle)?;
         let root = roots.get(&bundle, client).await.map_err(|err| {
             crate::invalid_signature(&format_args!(
                 "No trusted root for the Sigstore bundle: {err}"
@@ -49,33 +54,38 @@ impl SigstoreVerifier {
         })?;
         Ok(Self {
             bundle,
+            statement,
+            url,
             identity,
             issuer,
             root,
         })
     }
 
-    fn parse(bundle: &[u8]) -> Result<Bundle> {
+    fn parse(bundle: &[u8]) -> Result<(Bundle, Option<Statement>)> {
         let bundle: Bundle = serde_json::from_slice(bundle).map_err(|err| {
             crate::invalid_signature(&format_args!(
                 "Signature file is not a valid Sigstore bundle: {err}"
             ))
         })?;
-        if let SignatureContent::DsseEnvelope(envelope) = &bundle.content {
+        let statement = if let SignatureContent::DsseEnvelope(envelope) = &bundle.content {
             let statement: Statement = serde_json::from_slice(envelope.payload.as_bytes())
                 .map_err(|err| {
                     crate::invalid_signature(&format_args!(
                         "Sigstore bundle has a malformed in-toto statement: {err}"
                     ))
                 })?;
-            let predicate_type = statement.predicate_type;
+            let predicate_type = &statement.predicate_type;
             if predicate_type != SLSA_PROVENANCE {
                 return Err(crate::invalid_signature(&format_args!(
                     "Sigstore bundle is an attestation of {predicate_type:?}, not SLSA provenance ({SLSA_PROVENANCE})"
                 )));
             }
-        }
-        Ok(bundle)
+            Some(statement)
+        } else {
+            None
+        };
+        Ok((bundle, statement))
     }
 
     pub fn data_verifier(&self) -> SigstoreDataVerifier<'_> {
@@ -89,7 +99,10 @@ impl SigstoreVerifier {
     fn verify(&self, digest: &Sha256Hash) -> Result<()> {
         let policy = VerificationPolicy::new(&self.identity, &self.issuer);
         verify_bundle(&self.bundle, digest, policy, &self.root)
-            .map(|_| ())
+            .and_then(|_| match &self.statement {
+                Some(statement) => check_subject(statement, digest, &self.url),
+                None => Ok(()),
+            })
             .map_err(|err| {
                 crate::invalid_signature(&format_args!("Sigstore bundle does not verify: {err}"))
             })
@@ -137,10 +150,15 @@ mod tests {
 
     /// A verifier with the trusted root embedded in Binstall.
     fn verifier(bundle: &[u8], identity: &str, issuer: &str) -> Result<SigstoreVerifier> {
-        let bundle = SigstoreVerifier::parse(bundle)?;
+        let (bundle, statement) = SigstoreVerifier::parse(bundle)?;
         let root = TrustedRoot::from_embedded(instance(&bundle)).unwrap();
         Ok(SigstoreVerifier {
             bundle,
+            statement,
+            url: Url::parse(
+                "https://example.com/v1.28.0/cargo-binstall-x86_64-unknown-linux-musl.tgz",
+            )
+            .unwrap(),
             identity: identity.into(),
             issuer: issuer.into(),
             root: Arc::new(root),
@@ -175,7 +193,7 @@ mod tests {
         let issuer = "https://token.actions.githubusercontent.com";
         let bundle = attestation(1);
         // The digest is all that's checked, not the bytes behind it.
-        let verifier = verifier(&bundle, identity, issuer).unwrap();
+        let mut verifier = verifier(&bundle, identity, issuer).unwrap();
         let digest = Sha256Hash::from_hex(
             "dad3d904258f50b0cc5ac34e6a6e8cefbada8bf65ab3da063faa1d6b534ad28a",
         )
@@ -183,6 +201,12 @@ mod tests {
         assert!(verifier.verify(&digest).is_ok());
         assert!(verifier.verify(&Sha256Hash::new([0; 32])).is_err());
         assert!(!verify(&bundle, identity, issuer, b"tampered"));
+
+        // Attested by another name.
+        verifier
+            .url
+            .set_path("/cargo-binstall-aarch64-unknown-linux-musl.tgz");
+        assert!(verifier.verify(&digest).is_err());
     }
 
     /// Only SLSA provenance is accepted from DSSE bundles.
