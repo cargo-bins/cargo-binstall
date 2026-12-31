@@ -136,10 +136,14 @@ impl<S: AsRef<str>> fmt::Debug for RedactUrl<S> {
 /// Where the user name and password are in `url`.
 ///
 /// After a valid `scheme://`, they end at the last `@` before the authority
-/// ends at a `/`, `?` or `#`, which [`Url`] percent-encodes in them. Without
-/// one, they are kept as written, e.g. by `Url` for `user:to/ken@host/` (where
-/// `user` is the scheme), so they end at the last `@` anywhere: redacting too
-/// much is better than leaking.
+/// ends at a `/`, `?` or `#`, which [`Url`] percent-encodes in them. If the
+/// host is then followed by something other than a port, as in
+/// `https://user:to/ken@host/`, [`Url`] refuses it, and they end at the last `@`
+/// anywhere.
+///
+/// Without a scheme, they are kept as written, e.g. by `Url` for
+/// `user:to/ken@host/` (where `user` is the scheme), so they end at the last
+/// `@` anywhere too: redacting too much is better than leaking.
 fn userinfo_range(url: &str) -> Option<Range<usize>> {
     match url.find("://") {
         Some(i)
@@ -151,7 +155,19 @@ fn userinfo_range(url: &str) -> Option<Range<usize>> {
             let start = i + "://".len();
             let rest = &url[start..];
             let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let at = rest[..authority_len].rfind('@')?;
+            let authority = &rest[..authority_len];
+            let at = authority.rfind('@');
+            let host = &authority[at.map_or(0, |at| at + 1)..];
+            let at = match host.rsplit_once(':') {
+                // An IPv6 address without a port also has a `:`.
+                Some((_, port))
+                    if port.parse::<u16>().is_err()
+                        && !(host.starts_with('[') && host.ends_with(']')) =>
+                {
+                    rest.rfind('@')
+                }
+                _ => at,
+            }?;
             Some(start..start + at)
         }
         _ => url.rfind('@').map(|at| 0..at),
@@ -184,6 +200,15 @@ mod test {
                 "sparse+https://<redacted>@registry.example.com:8080/index/?<redacted>",
             ),
             ("https://user:pa@ss@host", "https://<redacted>@host"),
+            // Refused by `Url`, so only in errors.
+            ("https://user:to/ken@host:1/", "https://<redacted>@host:1/"),
+            ("https://user:to?ken@host/", "https://<redacted>@host/"),
+            ("https://user:to#ken@host/", "https://<redacted>@host/"),
+            (
+                "https://me@corp.com:to/ken@host/",
+                "https://<redacted>@host/",
+            ),
+            ("https://user:pw@[::1]/a@b", "https://<redacted>@[::1]/a@b"),
             // Without `scheme://`, as `Url` parses `user:` as the scheme and
             // keeps the rest as written.
             (
@@ -220,6 +245,8 @@ mod test {
         for url in [
             "https://github.com/owner/repo",
             "https://example.com/a@b/c",
+            "https://example.com:8080/a@b/c",
+            "https://[::1]/a@b/c",
             "https://example.com/?",
             "https://example.com/#",
             "cargo-binstall",
