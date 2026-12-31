@@ -10,6 +10,7 @@ use binstalk_types::{
     downloader::{ArchiveEntry, ArchiveVisitor},
     errors::{Result, ResultExt, bail},
     message,
+    registry::{Bin, CrateManifest},
 };
 
 use crate::{cargo_manifest_error, vfs::Vfs};
@@ -84,19 +85,39 @@ impl ArchiveVisitor for ManifestVisitor {
 
 impl ManifestVisitor {
     /// Load binstall metadata using the extracted information stored in memory.
-    pub(super) fn load_manifest(self) -> Result<Manifest<Meta>> {
+    pub(super) fn load_manifest(self) -> Result<CrateManifest> {
         debug!("Loading manifest directly from extracted file");
 
         // Load and parse manifest
-        let mut manifest = Manifest::from_slice_with_metadata(&self.cargo_toml_content)
+        let mut manifest = Manifest::<Meta>::from_slice_with_metadata(&self.cargo_toml_content)
             .or_raise_else(cargo_manifest_error)?;
         // Checks vfs for binary output names
         manifest
             .complete_from_abstract_filesystem::<Value, _>(&self.vfs, None)
             .or_raise_else(cargo_manifest_error)?;
 
-        // Return metadata
-        Ok(manifest)
+        let Some(package) = &mut manifest.package else {
+            bail!(message!("Cargo.toml has no `package` section"));
+        };
+        Ok(CrateManifest {
+            version: package.version().clone(),
+            repository: package.repository().map(Into::into),
+            meta: package
+                .metadata
+                .take()
+                .and_then(|meta| meta.binstall)
+                .unwrap_or_default(),
+            bins: manifest
+                .bin
+                .into_iter()
+                .filter_map(|bin| {
+                    Some(Bin {
+                        name: bin.name?,
+                        required_features: bin.required_features,
+                    })
+                })
+                .collect(),
+        })
     }
 }
 

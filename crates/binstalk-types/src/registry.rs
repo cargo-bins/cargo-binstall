@@ -2,11 +2,10 @@
 
 use std::{fmt, time::Duration};
 
-use cargo_toml::Manifest;
 use futures_core::future::BoxFuture;
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 
-use crate::{cargo_toml_binstall::Meta, crate_info::CrateSource, errors::Result};
+use crate::{cargo_toml_binstall::PkgMeta, crate_info::CrateSource, errors::Result};
 
 /// A registry, shared by all crates resolved together.
 pub trait Registry: fmt::Debug + Send + Sync {
@@ -39,5 +38,22 @@ pub trait FoundCrate: fmt::Debug + Send + Sync {
     fn pubtime(&self) -> Option<&str>;
 
     /// Download the crate and read its manifest, inferring all its bins.
-    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<Manifest<Meta>>>;
+    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>>;
+}
+
+/// What is used of the `Cargo.toml` of a crate.
+#[derive(Debug)]
+pub struct CrateManifest {
+    pub version: Version,
+    pub repository: Option<String>,
+    /// `package.metadata.binstall`
+    pub meta: PkgMeta,
+    pub bins: Vec<Bin>,
+}
+
+/// A bin a crate declares, or that cargo infers from its files.
+#[derive(Debug)]
+pub struct Bin {
+    pub name: String,
+    pub required_features: Vec<String>,
 }

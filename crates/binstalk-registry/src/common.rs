@@ -3,13 +3,12 @@ use std::{borrow::Cow, sync::Arc};
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     SecretString,
-    cargo_toml_binstall::{Meta, PkgFmt},
+    cargo_toml_binstall::PkgFmt,
     downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url},
     errors::{Exn, Result, ResultExt, bail},
     message, redact_url,
-    registry::FoundCrate,
+    registry::{CrateManifest, FoundCrate},
 };
-use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString, format_compact};
 use jiff::Timestamp;
 use leon::{Template, Values};
@@ -48,7 +47,7 @@ async fn parse_manifest(
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
     token: Option<&SecretString>,
-) -> Result<Manifest<Meta>> {
+) -> Result<CrateManifest> {
     debug!(
         "Fetching crate from: {} and extracting Cargo.toml from it",
         redact_url(crate_url.as_str())
@@ -114,7 +113,7 @@ impl FoundCrate for MatchedCrate {
         self.matched_version.pubtime.as_deref()
     }
 
-    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<Manifest<Meta>>> {
+    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>> {
         Box::pin(async move {
             parse_manifest(
                 self.client,

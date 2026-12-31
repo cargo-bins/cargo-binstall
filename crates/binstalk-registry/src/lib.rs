@@ -280,9 +280,8 @@ mod test {
         assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
         let manifest = matched.fetch_manifest().await.unwrap();
 
-        let package = manifest.package();
-        assert_eq!(package.name(), "cargo-binstall");
-        assert_eq!(package.version(), &semver::Version::new(1, 0, 0));
+        assert_eq!(manifest.version.to_string(), "1.0.0");
+        assert_eq!(manifest.bins[0].name, "cargo-binstall");
     }
 
     /// Make a git index of the crate `demo` 1.2.3, downloaded from `dl`, with
@@ -375,10 +374,10 @@ mod test {
             .unwrap();
         assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
         let manifest = matched.fetch_manifest().await.unwrap();
-        assert_eq!(manifest.package().version().to_string(), "1.2.3");
+        assert_eq!(manifest.version.to_string(), "1.2.3");
         // Inferred from the files of the crate.
-        assert_eq!(manifest.bin.len(), 1);
-        assert_eq!(manifest.bin[0].name.as_deref(), Some("demo"));
+        assert_eq!(manifest.bins.len(), 1);
+        assert_eq!(manifest.bins[0].name, "demo");
 
         let requests = served.requests().await;
         assert!(

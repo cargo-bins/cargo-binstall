@@ -9,6 +9,7 @@ use binstalk_types::{
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
     fs::Fs,
     redact_url,
+    registry::{Bin, CrateManifest},
 };
 use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
@@ -374,11 +375,6 @@ struct PackageInfo {
     overrides: PkgOverrides,
 }
 
-struct Bin {
-    name: String,
-    required_features: Vec<String>,
-}
-
 impl PackageInfo {
     /// Return `None` if already up-to-date.
     async fn resolve(
@@ -398,7 +394,8 @@ impl PackageInfo {
 
                     move || load_manifest_path(manifest_path, &name)
                 })
-                .await?,
+                .await
+                .and_then(|manifest| crate_manifest(manifest, &name))?,
                 CrateSource {
                     source_type: SourceType::Path,
                     url: MaybeOwned::Owned(path_source_url(&*opts.fs, manifest_path)?),
@@ -414,7 +411,7 @@ impl PackageInfo {
                 // Cancel git operation if the future is cancelled (dropped).
                 let _cancel = git.clone().cancel_on_drop();
 
-                let (ret, commit_hash) = spawn_blocking({
+                let (manifest, commit_hash) = spawn_blocking({
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
@@ -435,7 +432,7 @@ impl PackageInfo {
                 .await?;
 
                 (
-                    ret,
+                    crate_manifest(manifest, &name)?,
                     CrateSource::new(
                         SourceType::Git,
                         git_source_url(git_url.clone(), reference, commit_hash),
@@ -470,30 +467,27 @@ impl PackageInfo {
             }
         };
 
-        let Some(mut package) = manifest.package else {
-            return Err(Exit::CargoTomlMissingPackage.with(message!(
-                "Cargo.toml of crate {name} does not have section \"Package\""
-            )));
-        };
+        let CrateManifest {
+            version: manifest_version,
+            repository: repo,
+            mut meta,
+            bins: binaries,
+        } = manifest;
 
-        let manifest_version_str = package.version().to_compact_string();
-        let (new_version_str, new_version) = if opts.cargo_toml_fetch_override.is_some() {
-            if let Some(version) = exact_version_req(version_req) {
-                (version.to_compact_string(), version)
-            } else {
-                let (version_str, version) = parse_package_version(manifest_version_str)?;
-                // `--git` and `--manifest-path` give one manifest, so there is
-                // no other version to pick.
-                if !version_req.matches(&version) {
-                    warn!(
-                        "{name}: ignoring version requirement {version_req}, \
-                         the manifest found has version {version}"
-                    );
-                }
-                (version_str, version)
-            }
+        let new_version = if opts.cargo_toml_fetch_override.is_none() {
+            manifest_version
+        } else if let Some(version) = exact_version_req(version_req) {
+            version
         } else {
-            parse_package_version(manifest_version_str)?
+            // `--git` and `--manifest-path` give one manifest, so there is
+            // no other version to pick.
+            if !version_req.matches(&manifest_version) {
+                warn!(
+                    "{name}: ignoring version requirement {version_req}, \
+                     the manifest found has version {manifest_version}"
+                );
+            }
+            manifest_version
         };
 
         if let Some(curr_version) = curr_version
@@ -505,24 +499,6 @@ impl PackageInfo {
             );
             return Ok(None);
         }
-
-        let (mut meta, binaries): (_, Vec<Bin>) = (
-            package
-                .metadata
-                .take()
-                .and_then(|m| m.binstall)
-                .unwrap_or_default(),
-            manifest
-                .bin
-                .into_iter()
-                .filter_map(|p| {
-                    p.name.map(|name| Bin {
-                        name,
-                        required_features: p.required_features,
-                    })
-                })
-                .collect(),
-        );
 
         // Bin names come from the crate publisher and are later joined onto
         // the install path, so reject anything that is not a plain file name
@@ -544,26 +520,40 @@ impl PackageInfo {
                 binaries,
                 name,
                 source,
-                version_str: new_version_str,
+                version_str: new_version.to_compact_string(),
                 version: new_version,
                 pubtime,
-                repo: package.repository().map(ToString::to_string),
+                repo,
             }))
         }
     }
 }
 
-fn parse_package_version(version_str: CompactString) -> Result<(CompactString, Version)> {
-    let version = match Version::parse(&version_str) {
-        Ok(version) => version,
-        Err(err) => {
-            return Err(Exit::VersionParse.with(message!(
-                "version string '{version_str}' is not semver: {err}"
-            )));
-        }
+fn crate_manifest(mut manifest: Manifest<Meta>, name: &str) -> Result<CrateManifest> {
+    let Some(package) = &mut manifest.package else {
+        bail!(Exit::CargoTomlMissingPackage.with(message!(
+            "Cargo.toml of crate {name} does not have section \"Package\""
+        )));
     };
-
-    Ok((version_str, version))
+    Ok(CrateManifest {
+        version: package.version().clone(),
+        repository: package.repository().map(Into::into),
+        meta: package
+            .metadata
+            .take()
+            .and_then(|meta| meta.binstall)
+            .unwrap_or_default(),
+        bins: manifest
+            .bin
+            .into_iter()
+            .filter_map(|bin| {
+                Some(Bin {
+                    name: bin.name?,
+                    required_features: bin.required_features,
+                })
+            })
+            .collect(),
+    })
 }
 
 fn exact_version_req(version_req: &VersionReq) -> Option<Version> {

@@ -575,7 +575,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "cargo-platform",
- "cargo_toml",
  "castaway",
  "compact_str",
  "exn",
