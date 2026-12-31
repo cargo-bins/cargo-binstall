@@ -6,6 +6,7 @@ use binstalk_types::{
         BinaryMeta, PkgMeta, PkgOverrides, Strategy, TargetTriple, host_glibc_has,
     },
     crate_info::{CrateSource, PkgUrlHint, SourceType},
+    downloader::CloneFailed,
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
     redact_url,
     registry::CrateManifest,
@@ -70,9 +71,13 @@ async fn resolve_inner(
 
     let version_req_str = version_req.to_compact_string();
 
+    let name = crate_name.name;
     let Some(package_info) =
-        PackageInfo::resolve(&opts, crate_name.name, curr_version, &version_req).await?
+        PackageInfo::resolve(&opts, name.clone(), curr_version.as_ref(), &version_req).await?
     else {
+        if let Some(curr_version) = curr_version {
+            info!("{name} v{curr_version} is already installed, use --force to override");
+        }
         return Ok(Resolution::AlreadyUpToDate);
     };
 
@@ -374,42 +379,29 @@ impl PackageInfo {
     async fn resolve(
         opts: &Options,
         name: CompactString,
-        curr_version: Option<Version>,
+        curr_version: Option<&Version>,
         version_req: &VersionReq,
     ) -> Result<Option<Self>> {
         let source_type = opts.registry.source_type();
-        let (find_exit, manifest_exit) = match source_type {
-            SourceType::Git => (Exit::Git, Exit::LoadManifestFromWorkspace),
-            SourceType::Path => (
-                Exit::LoadManifestFromWorkspace,
-                Exit::LoadManifestFromWorkspace,
-            ),
-            SourceType::Registry | SourceType::Sparse => (Exit::Registry, Exit::Registry),
-        };
-        let found = opts
+        let Some(found) = opts
             .registry
-            .find_crate(&name, version_req)
+            .find_crate(&name, version_req, curr_version)
             .await
-            .or_raise_err(find_exit)?;
-
-        // The registry index already says which version would be
-        // installed, so don't download the crate just to find out
-        // it is up to date.
-        if let Some(curr_version) = &curr_version
-            && let Some(version) = &found.version
-            && Version::parse(version).is_ok_and(|v| v == *curr_version)
-        {
-            info!(
-                "{} v{curr_version} is already installed, use --force to override",
-                name
-            );
+            .map_err(|err| {
+                let exit = match source_type {
+                    SourceType::Git if err.contains::<CloneFailed>() => Exit::Git,
+                    SourceType::Git | SourceType::Path => Exit::LoadManifestFromWorkspace,
+                    SourceType::Registry | SourceType::Sparse => Exit::Registry,
+                };
+                err.raise(exit)
+            })?
+        else {
             return Ok(None);
-        }
+        };
 
         // `--git` and `--manifest-path` give one manifest, so there is
         // no other version to pick.
         let is_workspace = matches!(source_type, SourceType::Git | SourceType::Path);
-        let manifest = found.manifest.await.or_raise_err(manifest_exit)?;
 
         let CrateManifest {
             version: manifest_version,
@@ -417,7 +409,7 @@ impl PackageInfo {
             mut meta,
             bins: binaries,
             mut dir,
-        } = manifest;
+        } = found.manifest;
 
         let new_version = if !is_workspace {
             manifest_version
@@ -437,13 +429,7 @@ impl PackageInfo {
             manifest_version
         };
 
-        if let Some(curr_version) = curr_version
-            && new_version == curr_version
-        {
-            info!(
-                "{} v{curr_version} is already installed, use --force to override",
-                name
-            );
+        if curr_version == Some(&new_version) {
             return Ok(None);
         }
 

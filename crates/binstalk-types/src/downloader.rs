@@ -22,7 +22,7 @@ use crate::{
 };
 
 mod git;
-pub use git::{CancelGitOnDrop, FETCHED_HEAD, Git, GitReference, GitRepository};
+pub use git::{CancelGitOnDrop, CloneFailed, FETCHED_HEAD, Git, GitReference, GitRepository};
 
 /// The longest rate limit a [`Remote`] waits for before it sends a request again. A longer
 /// one is an error right away.

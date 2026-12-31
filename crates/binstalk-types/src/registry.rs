@@ -15,34 +15,33 @@ use crate::{
 
 /// A registry, shared by all crates resolved together.
 pub trait Registry: fmt::Debug + Send + Sync {
-    /// Find the latest version of the crate `name` matching `version_req`,
-    /// without downloading the crate.
+    /// Find the latest version of the crate `name` matching `version_req` and
+    /// read its manifest.
+    ///
+    /// Returns `None`, without downloading the crate, if that version is
+    /// `installed`.
     ///
     /// A workspace, a local one or from git, has one version, so it ignores
-    /// `version_req`, and [`FoundCrate::manifest`] checks the `name`.
+    /// `version_req` and `installed`.
     fn find_crate<'a>(
         &'a self,
         name: &'a str,
         version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<FoundCrate>>;
+        installed: Option<&'a Version>,
+    ) -> BoxFuture<'a, Result<Option<FoundCrate>>>;
 
     /// What kind of [`FoundCrate::source`] its crates have.
     fn source_type(&self) -> SourceType;
 }
 
 /// A crate version [`Registry::find_crate`] found.
+#[derive(Debug)]
 pub struct FoundCrate {
-    /// As written in the registry, if known without the manifest.
-    pub version: Option<CompactString>,
     /// When it was published (RFC 3339), if the registry records it.
     pub pubtime: Option<CompactString>,
     /// The source to record for it.
     pub source: CrateSource,
-    /// Downloads the crate and reads its manifest, inferring all its bins.
-    ///
-    /// It does nothing until awaited, so the version can be checked first, e.g.
-    /// to skip a crate that is already installed without downloading it.
-    pub manifest: BoxFuture<'static, Result<CrateManifest>>,
+    pub manifest: CrateManifest,
 }
 
 /// What is used of the `Cargo.toml` of a crate.

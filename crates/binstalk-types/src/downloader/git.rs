@@ -8,12 +8,24 @@ use crate::errors::Result;
 /// The reference that [`Git::fetch_head`] fetches to.
 pub const FETCHED_HEAD: &str = "refs/remotes/origin/HEAD";
 
+/// Tells a failed [`Git::shallow_clone`] from other errors.
+#[derive(Clone, Copy, Debug)]
+pub struct CloneFailed;
+
+impl fmt::Display for CloneFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("git clone failed")
+    }
+}
+
+impl std::error::Error for CloneFailed {}
+
 /// The operations of git, all of which block. Once cancelled, those that have to receive
 /// objects fail.
 pub trait Git: fmt::Debug + Send + Sync {
     /// Clone only the commit of `reference` and check it out in `path`, an empty directory.
     ///
-    /// Returns its hash.
+    /// Returns its hash, or an error with a [`CloneFailed`].
     fn shallow_clone(
         &self,
         url: &Url,

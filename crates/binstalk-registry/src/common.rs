@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
@@ -48,11 +48,11 @@ impl DataVerifier for Sha256Digest {
     ),
 )]
 async fn parse_manifest(
-    client: Arc<dyn Remote>,
-    crate_name: CompactString,
+    client: &dyn Remote,
+    crate_name: &str,
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
-    token: Option<SecretString>,
+    token: Option<&SecretString>,
 ) -> Result<CrateManifest> {
     debug!(
         "Fetching crate from: {} and extracting Cargo.toml from it",
@@ -65,7 +65,7 @@ async fn parse_manifest(
         .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
-    get(&*client, crate_url, token.as_ref())
+    get(client, crate_url, token)
         .await?
         .visit(PkgFmt::Tgz, &mut manifest_visitor, Some(&mut digest))
         .await
@@ -118,35 +118,36 @@ impl RegistryBuilder {
         Ok(self.token.as_ref().filter(|_| config.auth_required))
     }
 
-    /// Find the version of the crate `name` in `index_file`, its file in the index.
-    pub(super) fn find_version(
+    /// See [`Registry::find_crate`](binstalk_types::registry::Registry::find_crate).
+    ///
+    /// * `index_file` - the file of the crate `name` in the index.
+    pub(super) async fn find_version(
         &self,
-        client: Arc<dyn Remote>,
+        client: &dyn Remote,
         config: &RegistryConfig,
         name: &str,
         version_req: &VersionReq,
+        installed: Option<&Version>,
         index_file: &[u8],
-    ) -> Result<FoundCrate> {
+    ) -> Result<Option<FoundCrate>> {
         let cutoff = self
             .min_publish_age
             .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let matched_version = MatchedVersion::find(index_file, name, version_req, cutoff)?;
+        if installed.is_some_and(|installed| {
+            Version::parse(&matched_version.version).is_ok_and(|v| v == *installed)
+        }) {
+            return Ok(None);
+        }
 
         let crate_url = parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?;
-        let token = self.token(config)?.cloned();
+        let token = self.token(config)?;
 
-        Ok(FoundCrate {
-            version: Some(matched_version.version.clone()),
+        Ok(Some(FoundCrate {
             pubtime: matched_version.pubtime.clone(),
             source: self.crate_source(),
-            manifest: Box::pin(parse_manifest(
-                client,
-                name.into(),
-                crate_url,
-                matched_version,
-                token,
-            )),
-        })
+            manifest: parse_manifest(client, name, crate_url, matched_version, token).await?,
+        }))
     }
 }
 

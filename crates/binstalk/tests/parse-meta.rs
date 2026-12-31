@@ -12,10 +12,11 @@ async fn parse_meta() {
 
     let registry = WorkspaceRegistry::new(manifest_dir, Arc::new(NativeFs::default()));
     let found = registry
-        .find_crate("cargo-binstall-test", &VersionReq::STAR)
+        .find_crate("cargo-binstall-test", &VersionReq::STAR, None)
         .await
+        .expect("Error parsing metadata")
         .unwrap();
-    let manifest = found.manifest.await.expect("Error parsing metadata");
+    let manifest = found.manifest;
 
     assert_eq!(
         manifest.meta.pkg_url.as_deref().unwrap(),

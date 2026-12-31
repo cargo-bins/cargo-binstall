@@ -13,7 +13,7 @@ use binstalk_types::{
 use cargo_toml_workspace::find_manifest_in_workspace;
 use compact_str::CompactString;
 use normalize_path::NormalizePath;
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 use tokio::task::spawn_blocking;
 
 use crate::common::to_crate_manifest;
@@ -37,14 +37,14 @@ impl Registry for WorkspaceRegistry {
         &'a self,
         name: &'a str,
         _version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<FoundCrate>> {
+        _installed: Option<&'a Version>,
+    ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
         Box::pin(async move {
-            Ok(FoundCrate {
-                version: None,
+            Ok(Some(FoundCrate {
                 pubtime: None,
                 source: CrateSource::new(SourceType::Path, path_source_url(&*self.fs, &self.path)?),
-                manifest: Box::pin(load_manifest(name.into(), self.path.clone(), None)),
-            })
+                manifest: load_manifest(name.into(), self.path.clone(), None).await?,
+            }))
         })
     }
 
@@ -83,7 +83,8 @@ impl Registry for GitWorkspaceRegistry {
         &'a self,
         name: &'a str,
         _version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<FoundCrate>> {
+        _installed: Option<&'a Version>,
+    ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
         Box::pin(async move {
             let git = self
                 .client
@@ -103,12 +104,11 @@ impl Registry for GitWorkspaceRegistry {
             })
             .await??;
 
-            Ok(FoundCrate {
-                version: None,
+            Ok(Some(FoundCrate {
                 pubtime: None,
                 source,
-                manifest: Box::pin(load_manifest(name.into(), dir.path().into(), Some(dir))),
-            })
+                manifest: load_manifest(name.into(), dir.path().into(), Some(dir)).await?,
+            }))
         })
     }
 
