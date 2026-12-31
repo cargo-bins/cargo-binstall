@@ -710,7 +710,7 @@ pub(super) mod test {
         num::{NonZeroU16, NonZeroU64},
     };
 
-    use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
+    use binstalk_downloader::{fake_remote::FakeRemote, remote::ClientBuilder};
     use binstalk_types::crate_info::RenderedWith;
 
     use super::*;
@@ -1868,15 +1868,13 @@ pub(super) mod test {
             return;
         };
         let client: Arc<dyn PostRemote> = Arc::new(
-            Client::new(
-                concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(300).unwrap(),
-                NonZeroU64::new(1).unwrap(),
-                [],
-            )
+            ClientBuilder::new(concat!(
+                env!("CARGO_PKG_NAME"),
+                "/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .rate_limit(NonZeroU16::new(300).unwrap(), NonZeroU64::new(1).unwrap())
+            .build()
             .unwrap(),
         );
         let token = Some(&*auth_token);

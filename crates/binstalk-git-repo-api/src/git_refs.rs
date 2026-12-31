@@ -332,15 +332,16 @@ mod test {
 
     #[tokio::test]
     async fn test_list_tags() {
-        let client = binstalk_downloader::remote::Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
+        let client = binstalk_downloader::remote::ClientBuilder::new(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .rate_limit(
             std::num::NonZeroU16::new(300).unwrap(),
             1.try_into().unwrap(),
-            [],
         )
+        .build()
         .unwrap();
         let list_tags = |repo: &str, tags: &[&str]| {
             let repo = Url::parse(repo).unwrap();

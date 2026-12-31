@@ -566,7 +566,6 @@ impl GitRegistry {
 mod tests {
     use std::{
         fs,
-        num::{NonZeroU16, NonZeroU64},
         pin::pin,
         sync::atomic::{AtomicBool, Ordering},
         task::{Context, Waker},
@@ -601,14 +600,8 @@ mod tests {
     }
 
     fn client(configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Client {
-        let builder = Client::default_builder(
-            "cargo-binstall-test",
-            None,
-            true,
-            Default::default(),
-            &mut std::iter::empty(),
-        );
-        Client::from_builder(configure(builder), NonZeroU16::MIN, NonZeroU64::MIN).unwrap()
+        let builder = ClientBuilder::new("cargo-binstall-test").allow_insecure_http(true);
+        configure(builder).build().unwrap()
     }
 
     /// Look a crate up in the index at `url`, which answers with a 404, with the

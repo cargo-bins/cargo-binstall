@@ -409,8 +409,6 @@ fn unescape_xml(s: &str) -> String {
 
 #[cfg(test)]
 mod test {
-    use std::num::{NonZeroU16, NonZeroU64};
-
     use binstalk_downloader::test_server::client_with_404_mirror;
 
     use super::*;
@@ -719,15 +717,12 @@ mod test {
     }
 
     fn client() -> binstalk_downloader::remote::Client {
-        binstalk_downloader::remote::Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            NonZeroU64::new(1).unwrap(),
-            [],
-        )
+        binstalk_downloader::remote::ClientBuilder::new(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
         .unwrap()
     }
 

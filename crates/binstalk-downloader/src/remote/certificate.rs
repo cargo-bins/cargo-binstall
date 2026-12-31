@@ -85,16 +85,13 @@ impl Certificate {
 
 #[cfg(all(test, feature = "__tls"))]
 mod tests {
-    use std::{
-        fs,
-        num::{NonZeroU16, NonZeroU64},
-    };
+    use std::fs;
 
     use binstalk::fs::NativeFs;
     use binstalk_types::errors::Exn;
 
     use super::*;
-    use crate::remote::Client;
+    use crate::remote::ClientBuilder;
 
     const PEM: &[u8] = include_bytes!("../../tests/root-certificates/isrg-root-x2.pem");
     const DER: &[u8] = include_bytes!("../../tests/root-certificates/isrg-root-x2.der");
@@ -125,16 +122,10 @@ mod tests {
             let certs = Certificate::load(&NativeFs::default(), &path)?;
             let count = certs.len();
             // With rustls, certificates are only parsed here.
-            Client::new(
-                "binstall-test",
-                None,
-                false,
-                Default::default(),
-                NonZeroU16::new(1).unwrap(),
-                NonZeroU64::new(1).unwrap(),
-                certs,
-            )
-            .unwrap();
+            ClientBuilder::new("binstall-test")
+                .root_certificates(certs)
+                .build()
+                .unwrap();
             Ok::<_, Exn>(count)
         };
         let crlf = String::from_utf8(PEM.to_vec())

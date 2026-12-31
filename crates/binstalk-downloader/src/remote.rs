@@ -1,6 +1,6 @@
 use std::{
     error::Error as StdError,
-    num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    num::NonZeroU32,
     ops::ControlFlow,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -74,7 +74,6 @@ const RETRY_DURATION_FOR_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a request waits before its third and further retries. Not longer:
 /// binstall gives up on a package after 15s by default, retries included.
 const BACKOFF: Duration = Duration::from_secs(1);
-#[allow(dead_code)]
 const DEFAULT_MIN_TLS: TLSVersion = TLSVersion::TLS_1_2;
 
 /// Inspect the [`HttpError`] in an error tree.
@@ -210,6 +209,7 @@ struct Inner {
     max_attempts: NonZeroU32,
 }
 
+/// The HTTP client, made with a [`ClientBuilder`].
 #[derive(Clone, Debug)]
 pub struct Client(Arc<Inner>);
 
@@ -238,125 +238,7 @@ fn dns_resolver(
     }
 }
 
-#[cfg_attr(not(feature = "__tls"), allow(unused_variables, unused_mut))]
 impl Client {
-    /// Construct a new downloader client
-    ///
-    /// * `per_millis` - The duration (in millisecond) for which at most
-    ///   `num_request` can be sent to each host. Increase it if rate-limit
-    ///   errors happen.
-    /// * `num_request` - maximum number of requests to be processed for
-    ///   each `per_millis` duration, for each host.
-    ///
-    /// The rate limit is kept per host, so a host that rate-limits us only
-    /// slows down requests to itself.
-    ///
-    /// The [`reqwest::Client`] constructed has secure defaults, such as allowing
-    /// only TLS v1.2 and above, and disallowing plaintext HTTP altogether. Set
-    /// `allow_insecure_http` to `true` to permit plaintext HTTP requests, which
-    /// is useful for talking to a registry served over HTTP (e.g. in tests).
-    /// `dns` selects the resolver used to look up hostnames, see [`DnsResolver`].
-    /// If you need more control, use the `from_builder` variant.
-    pub fn new(
-        user_agent: impl AsRef<str>,
-        min_tls: Option<TLSVersion>,
-        allow_insecure_http: bool,
-        dns: DnsResolver,
-        per_millis: NonZeroU16,
-        num_request: NonZeroU64,
-        certificates: impl IntoIterator<Item = Certificate>,
-    ) -> Result<Self> {
-        Self::from_builder(
-            Self::default_builder(
-                user_agent.as_ref(),
-                min_tls,
-                allow_insecure_http,
-                dns,
-                &mut certificates.into_iter(),
-            ),
-            per_millis,
-            num_request,
-        )
-    }
-
-    /// Constructs a default [`ClientBuilder`].
-    ///
-    /// This may be used alongside [`Client::from_builder`] to start from reasonable
-    /// defaults, but still be able to customise the reqwest instance. Arguments are
-    /// as [`Client::new`], but without generic parameters.
-    pub fn default_builder(
-        user_agent: &str,
-        min_tls: Option<TLSVersion>,
-        allow_insecure_http: bool,
-        dns: DnsResolver,
-        certificates: &mut dyn Iterator<Item = Certificate>,
-    ) -> ClientBuilder {
-        let mut builder = reqwest::ClientBuilder::new()
-            .user_agent(user_agent)
-            .https_only(!allow_insecure_http)
-            .tcp_nodelay(false);
-
-        let min_tls = min_tls
-            .map(|tls| tls.max(DEFAULT_MIN_TLS))
-            .unwrap_or(DEFAULT_MIN_TLS);
-        let certificates: Vec<_> = certificates.collect();
-
-        if let Some(resolver) = dns_resolver(dns, min_tls, &certificates) {
-            builder = builder.dns_resolver(resolver);
-        }
-
-        #[cfg(feature = "__tls")]
-        {
-            builder = builder
-                .min_tls_version(min_tls.into())
-                .tls_certs_merge(certificates.into_iter().map(|cert| cert.reqwest));
-        }
-
-        #[cfg(all(reqwest_unstable, feature = "http3"))]
-        {
-            builder = builder.http3_congestion_bbr().tls_early_data(true);
-        }
-
-        builder.into()
-    }
-
-    /// Construct a custom client from a [`ClientBuilder`], or a
-    /// [`reqwest::ClientBuilder`].
-    ///
-    /// You may want to also use [`Client::default_builder`].
-    pub fn from_builder(
-        builder: impl Into<ClientBuilder>,
-        per_millis: NonZeroU16,
-        num_request: NonZeroU64,
-    ) -> Result<Self> {
-        Self::from_client_builder(builder.into(), per_millis, num_request)
-    }
-
-    fn from_client_builder(
-        ClientBuilder {
-            inner,
-            mirrors,
-            unpack_limit,
-            max_attempts,
-        }: ClientBuilder,
-        per_millis: NonZeroU16,
-        num_request: NonZeroU64,
-    ) -> Result<Self> {
-        let client = inner.build()?;
-
-        Ok(Client(Arc::new(Inner {
-            client: client.clone(),
-            service: DelayRequest::new(
-                num_request,
-                Duration::from_millis(per_millis.get() as u64),
-                client,
-            ),
-            mirrors: mirrors.into(),
-            unpack_limit,
-            max_attempts,
-        })))
-    }
-
     /// The limit set by [`ClientBuilder::unpack_limit`].
     pub fn unpack_limit(&self) -> UnpackLimit {
         self.0.unpack_limit
@@ -690,33 +572,18 @@ mod tests {
 
     /// A client allowing plaintext HTTP, with `mirrors`.
     fn test_client_with_mirrors(mirrors: impl IntoIterator<Item = Mirror>) -> Client {
-        let builder = Client::default_builder(
-            "cargo-binstall-test",
-            None,
-            true,
-            DnsResolver::default(),
-            &mut std::iter::empty(),
-        )
-        .mirrors(mirrors);
-        Client::from_builder(
-            builder,
-            NonZeroU16::new(10).unwrap(),
-            NonZeroU64::new(1).unwrap(),
-        )
-        .unwrap()
+        ClientBuilder::new("cargo-binstall-test")
+            .allow_insecure_http(true)
+            .mirrors(mirrors)
+            .build()
+            .unwrap()
     }
 
     fn test_client(allow_insecure_http: bool) -> Client {
-        Client::new(
-            "cargo-binstall-test",
-            None,
-            allow_insecure_http,
-            DnsResolver::default(),
-            NonZeroU16::new(10).unwrap(),
-            NonZeroU64::new(1).unwrap(),
-            [],
-        )
-        .unwrap()
+        ClientBuilder::new("cargo-binstall-test")
+            .allow_insecure_http(allow_insecure_http)
+            .build()
+            .unwrap()
     }
 
     /// Every log line of a request shows what `Debug` prints for it.
@@ -945,16 +812,10 @@ mod tests {
         let resolvers = [DnsResolver::System];
 
         for dns in resolvers {
-            Client::new(
-                "cargo-binstall-test",
-                None,
-                false,
-                dns,
-                NonZeroU16::new(10).unwrap(),
-                NonZeroU64::new(1).unwrap(),
-                [],
-            )
-            .unwrap();
+            ClientBuilder::new("cargo-binstall-test")
+                .dns(dns)
+                .build()
+                .unwrap();
         }
     }
 
@@ -1192,20 +1053,11 @@ mod tests {
             let requests = max_retries as usize + 1;
             let server = server.serve(vec![empty_response("502 Bad Gateway"); requests]);
 
-            let builder = Client::default_builder(
-                "cargo-binstall-test",
-                None,
-                true,
-                DnsResolver::default(),
-                &mut std::iter::empty(),
-            )
-            .max_retries(max_retries);
-            let client = Client::from_builder(
-                builder,
-                NonZeroU16::new(10).unwrap(),
-                NonZeroU64::new(1).unwrap(),
-            )
-            .unwrap();
+            let client = ClientBuilder::new("cargo-binstall-test")
+                .allow_insecure_http(true)
+                .max_retries(max_retries)
+                .build()
+                .unwrap();
 
             let start = Instant::now();
             let err = client.get(url).send().await.unwrap_err();

@@ -273,29 +273,23 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 mod tests {
     use super::*;
 
-    use std::{cell::Cell, iter, num::NonZeroU16, pin::pin};
+    use std::{cell::Cell, iter, pin::pin};
 
     use futures_util::future::{self, Either};
 
     use binstalk_types::downloader::{Remote, Url};
 
-    use crate::{download::test_utils::Rng, test_server::TestServer};
+    use crate::{download::test_utils::Rng, remote::ClientBuilder, test_server::TestServer};
 
     fn header(value: &str) -> HeaderValue {
         HeaderValue::from_str(value).unwrap()
     }
 
     fn test_client() -> Client {
-        Client::new(
-            "cargo-binstall-test",
-            None,
-            true,
-            Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            1.try_into().unwrap(),
-            [],
-        )
-        .unwrap()
+        ClientBuilder::new("cargo-binstall-test")
+            .allow_insecure_http(true)
+            .build()
+            .unwrap()
     }
 
     async fn read(url: Url) -> Result<Bytes> {

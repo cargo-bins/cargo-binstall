@@ -582,15 +582,13 @@ mod test {
     }
 
     fn create_remote_client() -> Arc<dyn PostRemote> {
-        let client = binstalk_downloader::remote::Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(300).unwrap(),
-            1.try_into().unwrap(),
-            [],
-        );
+        let client = binstalk_downloader::remote::ClientBuilder::new(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .rate_limit(NonZeroU16::new(300).unwrap(), 1.try_into().unwrap())
+        .build();
         Arc::new(client.unwrap())
     }
 

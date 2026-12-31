@@ -149,24 +149,19 @@ mod tests {
 
     use super::*;
 
-    use std::{
-        num::{NonZeroU16, NonZeroU64},
-        path::Path,
-        time::Duration,
-    };
+    use std::{path::Path, time::Duration};
 
     use crate::{
         download::test_utils::temp_dir,
+        remote::ClientBuilder,
         test_server::{Served, TestServer, client_with_mirror, empty_response},
     };
 
     fn client() -> Client {
-        Client::from_builder(
-            reqwest::ClientBuilder::new(),
-            NonZeroU16::MIN,
-            NonZeroU64::MIN,
-        )
-        .unwrap()
+        ClientBuilder::new("binstall-test")
+            .allow_insecure_http(true)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]

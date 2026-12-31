@@ -403,21 +403,20 @@ impl PkgFetcher {
 #[cfg(test)]
 mod test {
     use super::*;
-    use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
-    use std::num::NonZeroU16;
+    use binstalk_downloader::{
+        fake_remote::FakeRemote,
+        remote::{Client, ClientBuilder},
+    };
 
     /// Mark this as an async fn so that you won't accidentally use it in
     /// sync context.
     async fn create_client() -> Client {
-        Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            1.try_into().unwrap(),
-            [],
-        )
+        ClientBuilder::new(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
         .unwrap()
     }
 
