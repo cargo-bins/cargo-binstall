@@ -23,6 +23,9 @@ mod visitor;
 mod common;
 use common::*;
 
+mod index_registry;
+use index_registry::{Index, IndexRegistry};
+
 mod publish_age;
 pub use publish_age::{InvalidMinPublishAge, parse_min_publish_age};
 

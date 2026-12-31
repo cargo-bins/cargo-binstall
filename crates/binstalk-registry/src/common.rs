@@ -1,14 +1,14 @@
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     SecretString,
     cargo_toml_binstall::{Meta, PkgFmt},
-    downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url, parse_url},
-    errors::{Exn, OptionExt, Result, ResultExt, bail},
+    downloader::{Bytes, DataVerifier, Download, Remote, Url},
+    errors::{Exn, Result, ResultExt, bail},
     fetcher::BinInfo,
     message, redact_url,
-    registry::{CrateManifest, FoundCrate, Registry},
+    registry::CrateManifest,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, format_compact};
@@ -20,13 +20,8 @@ use serde_json::Deserializer as JsonDeserializer;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, instrument};
 
-#[cfg(feature = "git")]
-use crate::git_registry::LazyGitIndex;
 use crate::{
-    RegistryBuilder, auth_required, not_found,
-    publish_age::{is_too_new, publish_cutoff},
-    sparse_registry::SparseIndex,
-    visitor::ManifestVisitor,
+    RegistryBuilder, auth_required, not_found, publish_age::is_too_new, visitor::ManifestVisitor,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -50,7 +45,7 @@ impl DataVerifier for Sha256Digest {
         crate_url = format_args!("{}", redact_url(crate_url.as_str())),
     ),
 )]
-async fn parse_manifest(
+pub(super) async fn parse_manifest(
     client: &dyn Remote,
     crate_name: &str,
     crate_url: Url,
@@ -131,83 +126,6 @@ impl RegistryBuilder {
     }
 }
 
-/// A registry with an index, git or sparse.
-#[derive(Debug)]
-pub(super) struct IndexRegistry {
-    pub(super) builder: RegistryBuilder,
-    pub(super) client: Arc<dyn Remote>,
-    pub(super) index: Index,
-}
-
-/// How the index is read, what was read of it is kept.
-#[derive(Debug)]
-pub(super) enum Index {
-    Sparse(SparseIndex),
-    #[cfg(feature = "git")]
-    Git(LazyGitIndex),
-}
-
-impl IndexRegistry {
-    #[instrument(
-        skip(self, version_req, installed),
-        fields(
-            registry_url = format_args!("{}", redact_url(self.builder.url.as_str())),
-            version_req = format_args!("{version_req}"),
-        )
-    )]
-    async fn find_crate_matched(
-        &self,
-        name: &str,
-        version_req: &VersionReq,
-        installed: Option<&Version>,
-    ) -> Result<Option<FoundCrate>> {
-        let Self {
-            builder,
-            client,
-            index,
-        } = self;
-        let client = &**client;
-
-        let path = index_path(name)?;
-        let (config, index_file) = match index {
-            Index::Sparse(index) => index.read(builder, client, &path).await?,
-            #[cfg(feature = "git")]
-            Index::Git(index) => index.read(builder, client, path).await?,
-        };
-        let index_file = index_file.ok_or_raise_else(|| not_found(name))?;
-
-        let cutoff = builder
-            .min_publish_age
-            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
-        let matched_version = MatchedVersion::find(&index_file, name, version_req, cutoff)?;
-        // It can be large, so don't keep it during the download.
-        drop(index_file);
-        if is_installed(name, &matched_version.version.parse()?, installed) {
-            return Ok(None);
-        }
-
-        let crate_url = parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?;
-        let token = builder.token(&config)?;
-
-        Ok(Some(FoundCrate {
-            pubtime: matched_version.pubtime.clone(),
-            source: builder.crate_source(),
-            manifest: parse_manifest(client, name, crate_url, matched_version, token).await?,
-        }))
-    }
-}
-
-impl Registry for IndexRegistry {
-    fn find_crate<'a>(
-        &'a self,
-        name: &'a str,
-        version_req: &'a VersionReq,
-        installed: Option<&'a Version>,
-    ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
-        Box::pin(self.find_crate_matched(name, version_req, installed))
-    }
-}
-
 /// Get `url` of a registry, with `token` if any: as it is, like cargo sends it,
 /// neither as `Bearer` nor as `Basic`.
 pub(super) async fn get(
@@ -243,7 +161,7 @@ pub(super) fn index_path(crate_name: &str) -> Result<CompactString> {
     Ok(format_compact!("{}/{crate_name}", crate_prefix(crate_name)?).to_lowercase())
 }
 
-fn render_dl_template(
+pub(super) fn render_dl_template(
     dl_template: &str,
     crate_name: &str,
     MatchedVersion { version, cksum, .. }: &MatchedVersion,
@@ -299,19 +217,19 @@ struct RegistryIndexEntry {
 }
 
 #[derive(Debug)]
-struct MatchedVersion {
-    version: CompactString,
+pub(super) struct MatchedVersion {
+    pub(super) version: CompactString,
     /// sha256 checksum encoded in base16
     cksum: String,
     /// Publish time (RFC 3339), if the registry index records it
-    pubtime: Option<CompactString>,
+    pub(super) pubtime: Option<CompactString>,
 }
 
 impl MatchedVersion {
     /// Find the highest version of `crate_name` matching `version_req` that
     /// is not yanked and, if `cutoff` is set, was not published after
     /// `cutoff`.
-    fn find(
+    pub(super) fn find(
         index_file: &[u8],
         crate_name: &str,
         version_req: &VersionReq,
