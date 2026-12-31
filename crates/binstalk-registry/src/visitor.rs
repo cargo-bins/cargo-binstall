@@ -9,8 +9,9 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     downloader::{ArchiveEntry, ArchiveVisitor},
     errors::{Result, ResultExt, bail},
+    fetcher::BinInfo,
     message,
-    registry::{Bin, CrateManifest},
+    registry::CrateManifest,
 };
 
 use crate::{cargo_manifest_error, vfs::Vfs};
@@ -111,9 +112,13 @@ impl ManifestVisitor {
                 .bin
                 .into_iter()
                 .filter_map(|bin| {
-                    Some(Bin {
-                        name: bin.name?,
-                        required_features: bin.required_features,
+                    Some(BinInfo {
+                        name: bin.name?.into(),
+                        required_features: bin
+                            .required_features
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
                     })
                 })
                 .collect(),

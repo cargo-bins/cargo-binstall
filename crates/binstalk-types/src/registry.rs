@@ -5,7 +5,9 @@ use std::{fmt, time::Duration};
 use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
 
-use crate::{cargo_toml_binstall::PkgMeta, crate_info::CrateSource, errors::Result};
+use crate::{
+    cargo_toml_binstall::PkgMeta, crate_info::CrateSource, errors::Result, fetcher::BinInfo,
+};
 
 /// A registry, shared by all crates resolved together.
 pub trait Registry: fmt::Debug + Send + Sync {
@@ -48,12 +50,6 @@ pub struct CrateManifest {
     pub repository: Option<String>,
     /// `package.metadata.binstall`
     pub meta: PkgMeta,
-    pub bins: Vec<Bin>,
-}
-
-/// A bin a crate declares, or that cargo infers from its files.
-#[derive(Debug)]
-pub struct Bin {
-    pub name: String,
-    pub required_features: Vec<String>,
+    /// The bins it declares, or that cargo infers from its files.
+    pub bins: Vec<BinInfo>,
 }

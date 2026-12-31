@@ -42,7 +42,7 @@ downloader = [
 # The interface to find and fetch packages, see `binstalk_types::fetcher`.
 fetcher = ["exn", "dep:futures-core"]
 # The interface to find crates, see `binstalk_types::registry`.
-registry = ["exn", "dep:futures-core"]
+registry = ["fetcher"]
 
 [dev-dependencies]
 serde_json = "1"

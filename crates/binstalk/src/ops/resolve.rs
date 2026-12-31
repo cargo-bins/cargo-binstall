@@ -9,7 +9,7 @@ use binstalk_types::{
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
     fs::Fs,
     redact_url,
-    registry::{Bin, CrateManifest},
+    registry::CrateManifest,
 };
 use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
@@ -167,18 +167,11 @@ async fn resolve_inner(
 
     // The binaries the user asked for, for a `pkg-url` with one package per
     // binary, or packages named after them.
-    let bin_infos: Vec<BinInfo> = package_info
+    let bin_infos = package_info
         .binaries
         .iter()
         .filter(|bin| is_requested(&opts.bins, bin))
-        .map(|bin| BinInfo {
-            name: bin.name.as_str().into(),
-            required_features: bin
-                .required_features
-                .iter()
-                .map(|feature| feature.as_str().into())
-                .collect(),
-        })
+        .cloned()
         .collect();
 
     let data = Arc::new(Data {
@@ -239,7 +232,7 @@ async fn resolve_inner(
                 let all_names = package_info
                     .binaries
                     .into_iter()
-                    .map(|bin| bin.name.into())
+                    .map(|bin| bin.name)
                     .chain(aliases.cloned())
                     .collect();
 
@@ -357,14 +350,13 @@ async fn download_extract_and_verify(
 }
 
 /// Whether the user asked for `bin`, with `--bin`.
-fn is_requested(bins: &Option<Vec<CompactString>>, bin: &Bin) -> bool {
-    bins.as_ref()
-        .is_none_or(|bins| bins.iter().any(|b| b == bin.name))
+fn is_requested(bins: &Option<Vec<CompactString>>, bin: &BinInfo) -> bool {
+    bins.as_ref().is_none_or(|bins| bins.contains(&bin.name))
 }
 
 struct PackageInfo {
     meta: PkgMeta,
-    binaries: Vec<Bin>,
+    binaries: Vec<BinInfo>,
     name: CompactString,
     version_str: CompactString,
     source: CrateSource,
@@ -544,9 +536,9 @@ fn crate_manifest(mut manifest: Manifest<Meta>, name: &str) -> Result<CrateManif
             .bin
             .into_iter()
             .filter_map(|bin| {
-                Some(Bin {
-                    name: bin.name?,
-                    required_features: bin.required_features,
+                Some(BinInfo {
+                    name: bin.name?.into(),
+                    required_features: bin.required_features.into_iter().map(Into::into).collect(),
                 })
             })
             .collect(),
