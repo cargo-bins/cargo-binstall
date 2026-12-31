@@ -20,8 +20,8 @@ pub use binstalk_types::{errors::*, message};
 /// Exit codes of cargo-binstall.
 ///
 /// The first [`Exit`] found in the error tree (depth-first) decides the exit
-/// code, unless the tree has an error for which cargo-binstall knows a more
-/// specific one, e.g. [`Exit::Http`].
+/// code, unless there is an error below it for which cargo-binstall knows a
+/// more specific one, e.g. [`Exit::Http`].
 ///
 /// This will never be:
 /// - 0 (success)
@@ -105,9 +105,9 @@ pub enum Exit {
     /// The crate, or a version of it that matches, can't be found in its
     /// registry or read from it.
     ///
-    /// It is [`Exit::Http`] instead if that is because of a request, and with
-    /// `--git` and `--manifest-path` mostly [`Exit::Git`] or
-    /// [`Exit::LoadManifestFromWorkspace`].
+    /// It is mostly [`Exit::Http`] instead if that is because of a request, and
+    /// [`Exit::Git`] or [`Exit::LoadManifestFromWorkspace`] with `--git` and
+    /// `--manifest-path`.
     ///
     /// - Code: `binstall::cargo_registry`
     /// - Exit: 76

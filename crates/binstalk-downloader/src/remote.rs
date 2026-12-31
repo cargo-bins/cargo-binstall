@@ -156,6 +156,18 @@ impl HttpError {
         self.status
     }
 
+    /// Whether the server answered that there is nothing at the url.
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self.status,
+            Some(
+                StatusCode::NOT_FOUND
+                    | StatusCode::GONE
+                    | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+            )
+        )
+    }
+
     /// `Err` unless `response` is a success.
     ///
     /// Unlike [`reqwest::Response::error_for_status`], a status that is

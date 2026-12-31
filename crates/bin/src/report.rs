@@ -2,8 +2,8 @@
 
 use std::{error::Error as StdError, fmt, process::ExitCode};
 
-use binstalk::errors::{Error, Exit, Frame, FrameExt, Message};
-use binstalk_downloader::remote::{CloneFailed, HttpError, StatusCode};
+use binstalk::errors::{Error, Exit, Frame, Message};
+use binstalk_downloader::remote::{CloneFailed, HttpError};
 use cargo_toml_workspace::Error as WorkspaceError;
 use miette::{Diagnostic, LabeledSpan, Severity, SourceCode};
 use ref_cast::RefCast;
@@ -17,7 +17,7 @@ fn specific_exit(frame: &Frame) -> Option<Exit> {
     } else if err.is::<WorkspaceError>() {
         Some(Exit::LoadManifestFromWorkspace)
     } else if let Some(err) = err.downcast_ref::<HttpError>()
-        && err.status() != Some(StatusCode::NOT_FOUND)
+        && !err.is_not_found()
     {
         Some(Exit::Http)
     } else {
@@ -25,17 +25,22 @@ fn specific_exit(frame: &Frame) -> Option<Exit> {
     }
 }
 
-/// The exit code of `err`: the first [`specific_exit`] in the tree, otherwise
-/// the first [`Exit`], or 16 if there is none.
+/// The exit code of `err`: the first [`Exit`] in the tree, i.e. the first crate
+/// that failed when multiple crates failed, or the [`specific_exit`] below it if
+/// there is one, or 16 if there is no [`Exit`].
 pub fn exit_code(err: &Error) -> ExitCode {
     fn find_specific(frame: &Frame) -> Option<Exit> {
         specific_exit(frame).or_else(|| frame.children().iter().find_map(find_specific))
     }
 
-    find_specific(err.frame())
-        .or_else(|| err.find::<Exit>().copied())
-        .map_or(16, Exit::code)
-        .into()
+    fn find(frame: &Frame) -> Option<Exit> {
+        match frame.error().downcast_ref::<Exit>() {
+            Some(exit) => find_specific(frame).or(Some(*exit)),
+            None => frame.children().iter().find_map(find),
+        }
+    }
+
+    find(err.frame()).map_or(16, Exit::code).into()
 }
 
 /// The [`Diagnostic`] of `err`, every frame of the tree becoming one.
@@ -221,7 +226,7 @@ impl Diagnostic for FrameDiagnostic {
 
 #[cfg(test)]
 mod tests {
-    use binstalk::errors::{ErrorExt, ResultExt, message};
+    use binstalk::errors::{ErrorExt, ResultExt, crate_errors, message};
     use miette::{GraphicalReportHandler, GraphicalTheme};
 
     use super::*;
@@ -238,12 +243,21 @@ mod tests {
     #[test]
     fn exit_codes() {
         let failed = || Err::<(), _>(message!("failed"));
-        let clone = failed().or_raise_err(CloneFailed);
+        let clone = || failed().or_raise_err(CloneFailed);
 
         for (res, code) in [
             (failed().or_raise_simple_msg("no exit"), 16),
             (failed().or_raise_err(Exit::Registry), 76),
-            (clone.or_raise_err(Exit::Registry), 98),
+            (clone().or_raise_err(Exit::Registry), 98),
+            // The first crate that failed decides.
+            (
+                Err(crate_errors(vec![
+                    Exit::UnspecifiedBinaries.with(message!("first")),
+                    clone().or_raise_err(Exit::Registry).unwrap_err(),
+                ])
+                .unwrap()),
+                86,
+            ),
         ] {
             let err = res.unwrap_err();
             assert_eq!(exit_code(&err), ExitCode::from(code), "{err:?}");
