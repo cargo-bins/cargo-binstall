@@ -29,7 +29,10 @@ pub fn load_manifest_from_workspace<Metadata: DeserializeOwned>(
 }
 
 /// Like [`load_manifest_from_workspace`], but also gives the path of the
-/// `Cargo.toml` it found.
+/// manifest it read.
+///
+/// It is always a file, never a directory, and named `Cargo.toml`, unless it is
+/// the file given as `workspace_path`, which can have any name.
 ///
 /// WARNING: This is a blocking operation.
 pub fn find_manifest_in_workspace<Metadata: DeserializeOwned>(

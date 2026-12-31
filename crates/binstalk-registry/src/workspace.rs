@@ -147,14 +147,12 @@ impl FoundCrate for WorkspaceCrate {
                 let mut manifest = to_crate_manifest(manifest)?;
                 // Cargo only accepts this name. Compared in any case, as some file
                 // systems ignore it; on others cargo gives a clear error.
-                // A clone is removed before cargo would build it.
                 let is_cargo_toml = path
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
-                if self.clone.is_none() && is_cargo_toml {
-                    path.pop();
-                    manifest.dir = Some(path);
-                }
+                path.pop();
+                // A clone is removed before cargo would build it.
+                manifest.dir = (self.clone.is_none() && is_cargo_toml).then_some(path);
                 Ok(manifest)
             })
             .await?
