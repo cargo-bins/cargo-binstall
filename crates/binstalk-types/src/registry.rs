@@ -17,7 +17,7 @@ pub trait Registry: fmt::Debug + Send + Sync {
     /// Find the latest version of the crate `name` matching `version_req`,
     /// without downloading the crate.
     ///
-    /// `--manifest-path` and `--git` have one version, so they ignore
+    /// A workspace, a local one or from git, has one version, so it ignores
     /// `version_req`, and [`FoundCrate::fetch_manifest`] checks the `name`.
     fn find_crate<'a>(
         &'a self,
