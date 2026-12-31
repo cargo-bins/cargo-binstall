@@ -566,7 +566,6 @@ impl GitRegistry {
 mod tests {
     use std::{
         fs,
-        num::{NonZeroU16, NonZeroU64},
         pin::pin,
         sync::atomic::{AtomicBool, Ordering},
         task::{Context, Waker},
@@ -601,9 +600,7 @@ mod tests {
     }
 
     fn client(configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Client {
-        let builder = ClientBuilder::new("cargo-binstall-test")
-            .allow_insecure_http(true)
-            .rate_limit(NonZeroU16::MIN, NonZeroU64::MIN);
+        let builder = ClientBuilder::new("cargo-binstall-test").allow_insecure_http(true);
         configure(builder).build().unwrap()
     }
 

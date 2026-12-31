@@ -149,11 +149,7 @@ mod tests {
 
     use super::*;
 
-    use std::{
-        num::{NonZeroU16, NonZeroU64},
-        path::Path,
-        time::Duration,
-    };
+    use std::{path::Path, time::Duration};
 
     use crate::{
         download::test_utils::temp_dir,
@@ -164,7 +160,6 @@ mod tests {
     fn client() -> Client {
         ClientBuilder::new("binstall-test")
             .allow_insecure_http(true)
-            .rate_limit(NonZeroU16::MIN, NonZeroU64::MIN)
             .build()
             .unwrap()
     }

@@ -173,11 +173,7 @@ impl HttpClient for Inner {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        num::{NonZeroU16, NonZeroU64},
-        process::Command,
-    };
+    use std::{fs, process::Command};
 
     use binstalk_types::{
         downloader::{FETCHED_HEAD, Remote as _},
@@ -188,11 +184,7 @@ mod tests {
     use crate::remote::{Client, ClientBuilder};
 
     fn client() -> Client {
-        ClientBuilder::new("binstall-test")
-            .allow_insecure_http(true)
-            .rate_limit(NonZeroU16::MIN, NonZeroU64::MIN)
-            .build()
-            .unwrap()
+        ClientBuilder::new("binstall-test").build().unwrap()
     }
 
     #[test]

@@ -29,12 +29,13 @@ pub(crate) fn new(
     let http = cargo_config.http.as_ref();
 
     let min_tls_version = match args.min_tls_version {
-        Some(version) => Some(version.into()),
-        None => non_empty_env("CARGO_HTTP_SSL_VERSION")
-            .as_deref()
-            .or_else(|| http?.min_ssl_version.as_deref())
-            .map(parse_cargo_ssl_version)
-            .transpose()?,
+        Some(version) => version.into(),
+        None => parse_cargo_ssl_version(
+            non_empty_env("CARGO_HTTP_SSL_VERSION")
+                .as_deref()
+                .or_else(|| http?.min_ssl_version.as_deref())
+                .unwrap_or("default"),
+        )?,
     };
 
     let mut client_builder = ClientBuilder::new(concat!(
@@ -42,6 +43,7 @@ pub(crate) fn new(
         "/",
         env!("CARGO_PKG_VERSION")
     ))
+    .min_tls_version(min_tls_version)
     .allow_insecure_http(args.allow_insecure_http)
     .dns(args.dns.into())
     .root_certificates(read_root_certs(
@@ -54,10 +56,6 @@ pub(crate) fn new(
     ))
     .rate_limit(args.rate_limit.duration, args.rate_limit.request_count)
     .unpack_limit(UnpackLimit::new(args.max_unpack_size));
-
-    if let Some(min_tls_version) = min_tls_version {
-        client_builder = client_builder.min_tls_version(min_tls_version);
-    }
 
     // As in Cargo, `CARGO_HTTP_PROXY` and then `http.proxy` take precedence
     // over the proxy environment variables reqwest reads otherwise.

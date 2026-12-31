@@ -94,6 +94,9 @@ impl ClientBuilder {
     }
 
     /// Apply `f` to the [`reqwest::ClientBuilder`].
+    ///
+    /// [`ClientBuilder::build`] sets the minimum TLS version and the DNS resolver
+    /// afterwards, so `f` can't.
     pub fn map(mut self, f: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
         self.inner = f(self.inner);
         self
@@ -138,7 +141,7 @@ impl ClientBuilder {
     /// Cap how much extracting what the client downloads may write to disk,
     /// [`UnpackLimit::DEFAULT`] unless set, for the
     /// [`ExtractDir`](crate::download::ExtractDir)s made with
-    /// [`Client::unpack_limit`](Client::unpack_limit).
+    /// [`Client::unpack_limit`].
     ///
     /// Extraction fails with
     /// [`UnpackLimitExceeded`](crate::download::UnpackLimitExceeded)
