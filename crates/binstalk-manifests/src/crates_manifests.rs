@@ -19,7 +19,7 @@ use crate::{
     },
     cargo_crates_v1::{CARGO_CRATES_V1, CratesDetailsMap, CratesToml, Source},
     cargo_crates_v2::{CratesV2, CratesV2ParseError},
-    crate_info::CrateInfo,
+    crate_info::{CrateInfo, Installed},
     old_bins::remove_old_bins,
 };
 
@@ -130,14 +130,6 @@ impl InstalledCrates {
             })
             .collect()
     }
-}
-
-/// A crate that was just installed.
-pub struct Installed {
-    pub info: CrateInfo,
-    /// The names of all its bins and their aliases, without `.exe`, also of those that were
-    /// not installed.
-    pub all_names: Vec<CompactString>,
 }
 
 /// The manifests, locked to record installed crates in them.
@@ -298,7 +290,7 @@ mod tests {
     use super::*;
     use crate::binstall_crates_v1::append;
     use binstalk::fs::NativeFs;
-    use binstalk_types::crate_info::{CrateInfo, CrateSource};
+    use binstalk_types::crate_info::CrateSource;
     use std::fs::{self, File};
     use std::io::Write;
     use tempfile::TempDir;

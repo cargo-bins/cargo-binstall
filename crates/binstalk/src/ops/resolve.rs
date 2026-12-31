@@ -270,7 +270,7 @@ async fn resolve_inner(
         }
     }
 
-    if !opts.cargo_install_fallback {
+    if opts.cargo_install.is_none() {
         bail!(Exit::NoFallbackToCargoInstall);
     }
 
