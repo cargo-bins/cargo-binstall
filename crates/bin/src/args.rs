@@ -432,6 +432,8 @@ pub struct Args {
 
     /// The URL of the registry index to use.
     ///
+    /// Cargo `[source]` `replace-with` configuration is honored.
+    ///
     /// Cannot be used with `--registry`.
     #[clap(help_heading = "Options", long)]
     pub(crate) index: Option<Registry>,
@@ -446,6 +448,8 @@ pub struct Args {
     /// If a registry name is provided, Cargo first checks the environment variable
     /// `CARGO_REGISTRIES_{registry_name}_INDEX` for the index URL. If that is not
     /// set, it falls back to the `registries.<name>.index` key in `.cargo/config.toml`.
+    ///
+    /// Cargo `[source]` `replace-with` configuration is honored.
     ///
     /// Cannot be combined with `--index`.
     #[clap(

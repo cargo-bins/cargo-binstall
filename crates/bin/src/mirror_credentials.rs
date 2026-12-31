@@ -86,7 +86,7 @@ fn fill_with(
 
 /// The names of the registries cargo knows, from its config and from
 /// `CARGO_REGISTRIES_<NAME>_INDEX`, `default_registry` first.
-fn registry_names(
+pub(crate) fn registry_names(
     cargo_config: &CargoConfig,
     default_registry: Option<&str>,
 ) -> Vec<CompactString> {

@@ -74,6 +74,7 @@ enum Index {
 pub struct Registry {
     index: Index,
     token: Option<SecretString>,
+    crate_source_override: Option<CrateSource>,
     min_publish_age: Option<Duration>,
 }
 
@@ -112,6 +113,7 @@ impl Registry {
         Self {
             index,
             token: None,
+            crate_source_override: None,
             min_publish_age: None,
         }
     }
@@ -142,6 +144,14 @@ impl Registry {
     /// The whole `Authorization` header, only sent if the registry asks for it.
     pub fn with_token(self, token: Option<SecretString>) -> Self {
         Self { token, ..self }
+    }
+
+    /// Use `crate_source` in install records while continuing to read this registry.
+    pub fn with_crate_source(self, crate_source: CrateSource) -> Self {
+        Self {
+            crate_source_override: Some(crate_source),
+            ..self
+        }
     }
 
     /// Skip versions published less than `min_publish_age` ago, like Cargo's
@@ -219,6 +229,10 @@ impl Registry {
 
     /// Get crate source of this registry
     pub fn crate_source(&self) -> CrateSource {
+        if let Some(source) = &self.crate_source_override {
+            return source.clone();
+        }
+
         let registry = self.url();
         let source_type = match self.index {
             #[cfg(feature = "git")]
@@ -297,6 +311,16 @@ mod test {
             "{err}"
         );
         assert!(!err.contains("fake-secret"), "{err}");
+    }
+
+    #[test]
+    fn crate_source_override_does_not_change_cargo_install_index_arg() {
+        let registry: Registry = "sparse+https://mirror.example.com/index/".parse().unwrap();
+        let index_arg = registry.cargo_install_index_arg();
+        let registry = registry.with_crate_source(CrateSource::cratesio_registry());
+
+        assert_eq!(registry.crate_source(), CrateSource::cratesio_registry());
+        assert_eq!(registry.cargo_install_index_arg(), index_arg);
     }
 
     fn create_client() -> Arc<dyn Remote> {

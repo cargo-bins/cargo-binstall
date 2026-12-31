@@ -32,7 +32,7 @@ use crate::{
     args::Args,
     gh_token, git_credentials, http_client,
     initialise::Init,
-    registry_auth::{get_registry_env_var, resolve_registry_auth},
+    registry_resolution::{RegistrySelection, resolve_registry},
     ui::{TimeInPrompts, confirm},
 };
 
@@ -155,54 +155,17 @@ pub fn install_crates(
         });
 
     let cargo_home_dir = Arc::new(fs.write_dir(cargo_home));
-    let (registry, cargo_install_registry, cargo_install_index) = {
-        if let Some(index) = args.index.clone() {
-            let cargo_install_index = index.cargo_install_index_arg().into();
-
-            (index, None, Some(cargo_install_index))
-        } else {
-            let registry = if let Some(registry_name) = registry_name.as_deref() {
-                let index = get_registry_env_var(registry_name, "INDEX");
-
-                let index = index
-                    .as_deref()
-                    .or_else(|| cargo_config.get_registry_index(registry_name));
-
-                if let Some(index) = index {
-                    index
-                        .parse::<binstalk::registry::Registry>()
-                        .or_raise_err(Exit::RegistryParse)?
-                } else if registry_name.eq_ignore_ascii_case("crates-io") {
-                    Default::default()
-                } else {
-                    return Err(Exit::UnknownRegistryName.with(message!(
-                        "Unknown registry name {registry_name}, env `CARGO_REGISTRIES_{registry_name}_INDEX` nor is it in .cargo/config.toml"
-                    )));
-                }
-            } else {
-                Default::default()
-            };
-
-            // Only for a named registry, as before: a global
-            // `cargo:token-from-stdout` would otherwise run for crates.io too,
-            // whose token is never sent.
-            let token = registry_name.as_deref().and_then(|registry_name| {
-                resolve_registry_auth(
-                    &fs,
-                    &cargo_config,
-                    cargo_home,
-                    Some(registry_name),
-                    &registry,
-                )
-            });
-
-            (
-                registry.with_token(token),
-                registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),
-                None,
-            )
-        }
-    };
+    let RegistrySelection {
+        registry,
+        cargo_install_registry,
+        cargo_install_index,
+    } = resolve_registry(
+        &fs,
+        args.index.as_ref(),
+        args.registry.as_deref(),
+        &cargo_config,
+        cargo_home,
+    )?;
     let registry = registry
         .with_cargo_home(cargo_home_dir)
         .with_min_publish_age(args.min_publish_age);

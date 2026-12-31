@@ -168,6 +168,24 @@ pub struct Registry {
     pub credential_provider: Option<CredentialProvider>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct Source {
+    #[serde(rename = "replace-with")]
+    pub replace_with: Option<CompactString>,
+    pub registry: Option<CompactString>,
+}
+
+impl Merge for Source {
+    fn merge(&mut self, other: Self) {
+        let Self {
+            replace_with,
+            registry,
+        } = other;
+        overwrite_none(&mut self.replace_with, replace_with);
+        overwrite_none(&mut self.registry, registry);
+    }
+}
+
 impl Merge for Registry {
     fn merge(&mut self, other: Self) {
         let Self {
@@ -307,6 +325,8 @@ pub struct Config {
     pub env: BTreeMap<CompactString, Env>,
     #[serde(default)]
     pub registries: BTreeMap<CompactString, Registry>,
+    #[serde(default)]
+    pub source: BTreeMap<CompactString, Source>,
     pub registry: Option<DefaultRegistry>,
     #[serde(default)]
     pub include: Vec<IncludedConfig>,
@@ -326,6 +346,7 @@ impl Config {
             build,
             env,
             registries,
+            source,
             registry,
             include: _,
             credential_alias,
@@ -336,6 +357,7 @@ impl Config {
         merge_option(&mut self.build, build);
         merge_btreemap(&mut self.env, env);
         merge_btreemap_recursive(&mut self.registries, registries);
+        merge_btreemap_recursive(&mut self.source, source);
         merge_option(&mut self.registry, registry);
         merge_btreemap(&mut self.credential_alias, credential_alias);
     }
@@ -720,6 +742,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                     },
                 ),
             ]),
+            source: BTreeMap::new(),
             registry: Some(DefaultRegistry {
                 default: Some(CompactString::new("1")),
                 credential_provider: None,
@@ -761,6 +784,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                     },
                 ),
             ]),
+            source: BTreeMap::new(),
             registry: Some(DefaultRegistry {
                 default: Some(CompactString::new("www1")),
                 credential_provider: Some(CredentialProvider::String(CompactString::new("ww213"))),
@@ -813,6 +837,81 @@ custom = ["cargo-credential-example", "--account", "test"]
                 .map(CompactString::new)
                 .collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn test_source_deserialization() {
+        let config = Config::load_from_reader(
+            &NativeFs::default(),
+            r#"
+[source.crates-io]
+replace-with = "mirror"
+directory = "ignored"
+
+[source.mirror]
+registry = "sparse+https://mirror.example.com/index/"
+local-registry = "ignored"
+"#
+            .as_bytes(),
+            Path::new(""),
+        )
+        .unwrap();
+
+        let crates_io = config.source.get("crates-io").unwrap();
+        assert_eq!(crates_io.replace_with.as_deref(), Some("mirror"));
+        assert_eq!(crates_io.registry, None);
+
+        let mirror = config.source.get("mirror").unwrap();
+        assert_eq!(mirror.replace_with, None);
+        assert_eq!(
+            mirror.registry.as_deref(),
+            Some("sparse+https://mirror.example.com/index/")
+        );
+    }
+
+    #[test]
+    fn test_merge_source() {
+        let mut config = Config {
+            source: BTreeMap::from([(
+                CompactString::new("mirror"),
+                Source {
+                    replace_with: Some(CompactString::new("private")),
+                    registry: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        config.merge(Config {
+            source: BTreeMap::from([
+                (
+                    CompactString::new("mirror"),
+                    Source {
+                        replace_with: Some(CompactString::new("ignored")),
+                        registry: Some(CompactString::new(
+                            "sparse+https://mirror.example.com/index/",
+                        )),
+                    },
+                ),
+                (
+                    CompactString::new("other"),
+                    Source {
+                        replace_with: None,
+                        registry: Some(CompactString::new(
+                            "sparse+https://other.example.com/index/",
+                        )),
+                    },
+                ),
+            ]),
+            ..Default::default()
+        });
+
+        let mirror = config.source.get("mirror").unwrap();
+        assert_eq!(mirror.replace_with.as_deref(), Some("private"));
+        assert_eq!(
+            mirror.registry.as_deref(),
+            Some("sparse+https://mirror.example.com/index/")
+        );
+        assert!(config.source.contains_key("other"));
     }
 
     #[test]
