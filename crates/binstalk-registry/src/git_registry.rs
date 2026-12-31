@@ -1,34 +1,29 @@
 use std::{
     hash::{Hash, Hasher},
     io,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
 };
 
 use binstalk_types::{
-    crate_info::CrateSource,
-    downloader::{self, BoxFuture, FETCHED_HEAD, Git, GitRepository, parse_url},
-    errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
+    crate_info::SourceType,
+    downloader::{self, BoxFuture, FETCHED_HEAD, Git, GitRepository},
+    errors::{Exn, FrameExt, OptionExt, Result, ResultExt, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
     registry::{FoundCrate, Registry},
 };
-use compact_str::{CompactString, ToCompactString};
-use jiff::Timestamp;
+use compact_str::CompactString;
 use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
 use semver::VersionReq;
-use serde_json::{Deserializer as JsonDeserializer, from_slice as json_from_slice};
+use serde_json::from_slice as json_from_slice;
 use tokio::task::spawn_blocking;
 use tracing::{debug, instrument, warn};
 use url::Url;
 
-use crate::{
-    MatchedCrate, MatchedVersion, RegistryBuilder, RegistryConfig, crate_prefix_components,
-    not_found, publish_age::publish_cutoff, render_dl_template,
-};
+use crate::{RegistryBuilder, RegistryConfig, index_path, not_found};
 
 /// Where the index is read from.
 #[derive(Debug)]
@@ -436,35 +431,6 @@ impl GitRegistry {
         }
     }
 
-    /// WARNING: This is a blocking operation.
-    fn find_crate_matched_ver(
-        repo: &dyn GitRepository,
-        reference: &str,
-        crate_name: &str,
-        (c1, c2): &(CompactString, Option<CompactString>),
-        version_req: &VersionReq,
-        cutoff: Option<Timestamp>,
-    ) -> Result<MatchedVersion> {
-        let mut path = PathBuf::with_capacity(128);
-        path.push(&**c1);
-        if let Some(c2) = c2 {
-            path.push(&**c2);
-        }
-
-        path.push(&*crate_name.to_lowercase());
-        let crate_versions = repo
-            .read(reference, &path)
-            .or_raise_simple_msg("Failed to read git index")?
-            .ok_or_raise_else(|| not_found(crate_name))?;
-
-        MatchedVersion::find(
-            &mut JsonDeserializer::from_slice(&crate_versions).into_iter(),
-            crate_name,
-            version_req,
-            cutoff,
-        )
-    }
-
     #[instrument(
         skip(self, version_req),
         fields(
@@ -476,13 +442,7 @@ impl GitRegistry {
         name: &str,
         version_req: &VersionReq,
     ) -> Result<Box<dyn FoundCrate>> {
-        let cutoff = self
-            .builder
-            .min_publish_age
-            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
-        let crate_prefix = crate_prefix_components(name)?;
-        let crate_name = name.to_compact_string();
-        let version_req = version_req.clone();
+        let path = index_path(name)?;
         let cargo_home = self.builder.cargo_home.clone();
         let git_index = self.git_index.clone();
 
@@ -498,48 +458,22 @@ impl GitRegistry {
             fs: self.fs.clone(),
         };
 
-        let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
+        let (config, index_file) = spawn_blocking(move || {
             let GitIndex { dir, repo, config } =
                 git_index.get_or_try_init(|| GitIndex::new(&remote, cargo_home.as_ref()))?;
             let _lock = dir.lock()?;
 
-            let matched_version = Self::find_crate_matched_ver(
-                &**repo,
-                dir.reference(),
-                &crate_name,
-                &crate_prefix,
-                &version_req,
-                cutoff,
-            )?;
+            let index_file = repo
+                .read(dir.reference(), Path::new(&path))
+                .or_raise_simple_msg("Failed to read git index")?;
 
-            let url = parse_url(&render_dl_template(
-                &config.dl,
-                &crate_name,
-                &crate_prefix,
-                &matched_version,
-            )?)?;
-
-            Ok::<_, Exn>((matched_version, url, config.auth_required))
+            Ok::<_, Exn>((config.clone(), index_file))
         })
         .await??;
+        let index_file = index_file.ok_or_raise_else(|| not_found(name))?;
 
-        let token = if auth_required {
-            let Some(token) = &self.builder.token else {
-                bail!(crate::auth_required(&dl_url));
-            };
-
-            Some(token)
-        } else {
-            None
-        };
-
-        Ok(Box::new(MatchedCrate::new(
-            self.client.clone(),
-            name,
-            dl_url,
-            matched_version,
-            token,
-        )))
+        self.builder
+            .find_version(self.client.clone(), &config, name, version_req, &index_file)
     }
 }
 
@@ -552,12 +486,8 @@ impl Registry for GitRegistry {
         Box::pin(self.find_crate_matched(name, version_req))
     }
 
-    fn crate_source(&self) -> CrateSource {
-        self.builder.crate_source()
-    }
-
-    fn min_publish_age(&self) -> Option<Duration> {
-        self.builder.min_publish_age
+    fn source_type(&self) -> SourceType {
+        self.builder.source_type()
     }
 }
 
@@ -576,7 +506,7 @@ mod tests {
     };
     use binstalk_types::{
         downloader::{BoxFuture, Download, ErrorKind, GitReference, Headers, Remote as _},
-        errors::Error,
+        errors::{Error, bail},
         message,
     };
     use tempfile::TempDir;

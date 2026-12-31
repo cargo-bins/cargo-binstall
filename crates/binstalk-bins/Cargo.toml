@@ -20,5 +20,5 @@ thiserror = "2.0.11"
 tracing = "0.1.43"
 
 [dev-dependencies]
-binstalk = { path = "../binstalk", default-features = false }
+binstalk = { path = "../binstalk" }
 tempfile = "3.5.0"

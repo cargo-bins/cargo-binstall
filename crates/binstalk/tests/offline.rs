@@ -165,7 +165,6 @@ async fn install(
         dry_run: false,
         force: false,
         no_track: true,
-        cargo_toml_fetch_override: None,
         cli_overrides: Default::default(),
         binstall_version: "1.0.0".parse().unwrap(),
         desired_targets: get_desired_targets(Some(targets.iter().map(|&t| t.into()).collect())),

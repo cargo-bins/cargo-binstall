@@ -38,7 +38,7 @@ pkg-fmt = "zip"
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36.{ archive-format }"
 
 [dependencies]
-binstalk = { path = "../binstalk", version = "0.34.0", default-features = false }
+binstalk = { path = "../binstalk", version = "0.34.0" }
 binstalk-bins = { path = "../binstalk-bins", version = "0.11.0" }
 binstalk-downloader = { path = "../binstalk-downloader", version = "0.17.0", default-features = false }
 binstalk-fetchers = { path = "../binstalk-fetchers", version = "0.13.0", default-features = false, features = ["quickinstall"] }
@@ -98,7 +98,7 @@ default = [
     "ssh-signing",
 ]
 
-git = ["binstalk/git", "binstalk-downloader/git", "binstalk-registry/git"]
+git = ["binstalk-downloader/git", "binstalk-registry/git"]
 git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
 
 # Verify GitHub artifact attestations of packages (`algorithm =

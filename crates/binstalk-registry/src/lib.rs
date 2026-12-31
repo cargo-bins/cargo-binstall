@@ -31,6 +31,9 @@ mod git_registry;
 #[cfg(feature = "git")]
 use git_registry::GitRegistry;
 
+mod workspace;
+pub use workspace::{GitWorkspaceRegistry, WorkspaceRegistry};
+
 mod sparse_registry;
 use sparse_registry::SparseRegistry;
 
@@ -167,15 +170,19 @@ impl RegistryBuilder {
         }
     }
 
-    /// The source to record for crates from it.
-    fn crate_source(&self) -> CrateSource {
-        let source_type = if self.sparse {
+    fn source_type(&self) -> SourceType {
+        if self.sparse {
             SourceType::Sparse
         } else {
             // A git index is a registry, recorded by cargo as `registry+<url>`.
             // `SourceType::Git` is for crates installed with `--git`.
             SourceType::Registry
-        };
+        }
+    }
+
+    /// The source to record for crates from it.
+    fn crate_source(&self) -> CrateSource {
+        let source_type = self.source_type();
 
         match (self.url.as_str(), source_type) {
             ("https://index.crates.io/", SourceType::Sparse)

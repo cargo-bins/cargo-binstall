@@ -1,25 +1,18 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use binstalk_types::{
-    SecretString,
-    crate_info::CrateSource,
-    downloader::{BoxFuture, ErrorKind, Remote, parse_url},
+    crate_info::SourceType,
+    downloader::{BoxFuture, ErrorKind, Remote},
     errors::{Result, bail},
     redact_url,
     registry::{FoundCrate, Registry},
 };
-use compact_str::CompactString;
-use jiff::Timestamp;
 use semver::VersionReq;
-use serde_json::Deserializer as JsonDeserializer;
 use tokio::sync::OnceCell;
 use tracing::instrument;
-use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryBuilder, RegistryConfig, auth_required,
-    crate_prefix_components, from_json, get, not_found, publish_age::publish_cutoff,
-    render_dl_template,
+    RegistryBuilder, RegistryConfig, auth_required, from_json, get, index_path, not_found,
 };
 
 #[derive(Debug)]
@@ -63,44 +56,6 @@ impl SparseRegistry {
             .await
     }
 
-    /// `url` must be a valid http(s) url.
-    async fn find_crate_matched_ver(
-        client: &dyn Remote,
-        mut url: Url,
-        token: Option<&SecretString>,
-        crate_name: &str,
-        (c1, c2): &(CompactString, Option<CompactString>),
-        version_req: &VersionReq,
-        cutoff: Option<Timestamp>,
-    ) -> Result<MatchedVersion> {
-        {
-            let mut path = url.path_segments_mut().unwrap();
-
-            path.push(c1);
-            if let Some(c2) = c2 {
-                path.push(c2);
-            }
-
-            path.push(&crate_name.to_lowercase());
-        }
-
-        let download = match get(client, url.clone(), token).await {
-            Ok(download) => download,
-            Err(err) => bail!(match client.error_kind(&err) {
-                Some(ErrorKind::NotFound) => not_found(crate_name),
-                Some(ErrorKind::Unauthorized) => auth_required(&url),
-                _ => return Err(err),
-            }),
-        };
-        let body = download.bytes(None).await?;
-        MatchedVersion::find(
-            &mut JsonDeserializer::from_slice(&body).into_iter(),
-            crate_name,
-            version_req,
-            cutoff,
-        )
-    }
-
     #[instrument(
         skip(self, version_req),
         fields(
@@ -113,45 +68,29 @@ impl SparseRegistry {
         crate_name: &str,
         version_req: &VersionReq,
     ) -> Result<Box<dyn FoundCrate>> {
-        let cutoff = self
-            .builder
-            .min_publish_age
-            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
-        let crate_prefix = crate_prefix_components(crate_name)?;
-        let registry_config = self.get_config().await?;
-        let token = if registry_config.auth_required {
-            let Some(token) = &self.builder.token else {
-                bail!(auth_required(&self.builder.url));
-            };
+        let client = &*self.client;
+        let path = index_path(crate_name)?;
+        let config = self.get_config().await?;
+        let mut url = self.builder.url.clone();
+        url.path_segments_mut().unwrap().extend(path.split('/'));
 
-            Some(token)
-        } else {
-            None
+        let download = match get(client, url.clone(), self.builder.token(config)?).await {
+            Ok(download) => download,
+            Err(err) => bail!(match client.error_kind(&err) {
+                Some(ErrorKind::NotFound) => not_found(crate_name),
+                Some(ErrorKind::Unauthorized) => auth_required(&url),
+                _ => return Err(err),
+            }),
         };
-        let matched_version = Self::find_crate_matched_ver(
-            &*self.client,
-            self.builder.url.clone(),
-            token,
-            crate_name,
-            &crate_prefix,
-            version_req,
-            cutoff,
-        )
-        .await?;
-        let dl_url = parse_url(&render_dl_template(
-            &registry_config.dl,
-            crate_name,
-            &crate_prefix,
-            &matched_version,
-        )?)?;
+        let index_file = download.bytes(None).await?;
 
-        Ok(Box::new(MatchedCrate::new(
+        self.builder.find_version(
             self.client.clone(),
+            config,
             crate_name,
-            dl_url,
-            matched_version,
-            token,
-        )))
+            version_req,
+            &index_file,
+        )
     }
 }
 
@@ -164,18 +103,15 @@ impl Registry for SparseRegistry {
         Box::pin(self.find_crate_matched(name, version_req))
     }
 
-    fn crate_source(&self) -> CrateSource {
-        self.builder.crate_source()
-    }
-
-    fn min_publish_age(&self) -> Option<Duration> {
-        self.builder.min_publish_age
+    fn source_type(&self) -> SourceType {
+        self.builder.source_type()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+    use binstalk_types::SecretString;
 
     use super::*;
 
