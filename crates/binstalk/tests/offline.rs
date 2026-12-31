@@ -155,7 +155,6 @@ async fn install(
     };
     let token = token.map(|token| Box::<str>::from(token).into());
     let fetcher = GhCrateMeta::new(Arc::new(FetchContext::new(
-        client.clone(),
         LazyGhApiClient::new(client.clone(), token),
         SignaturePolicy::IfPresent,
         Arc::new(root),

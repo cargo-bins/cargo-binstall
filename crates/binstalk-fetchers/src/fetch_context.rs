@@ -46,6 +46,7 @@ use crate::{RepoInfo, SignaturePolicy, common::GhReleaseAssets};
 /// that what was asked about a repository for one crate isn't asked again for
 /// another.
 pub struct FetchContext {
+    /// The one of `gh_api_client`.
     pub(crate) client: Arc<dyn PostRemote>,
     pub(crate) gh_api_client: LazyGhApiClient,
     pub(crate) signature_policy: SignaturePolicy,
@@ -94,13 +95,12 @@ impl fmt::Debug for FetchContext {
 impl FetchContext {
     /// Packages are extracted to `temp_dir`, each in a directory of its own.
     pub fn new(
-        client: Arc<dyn PostRemote>,
         gh_api_client: LazyGhApiClient,
         signature_policy: SignaturePolicy,
         temp_dir: Arc<dyn TempDir>,
     ) -> Self {
         Self {
-            client,
+            client: gh_api_client.remote_client().clone(),
             gh_api_client,
             signature_policy,
             temp_dir,
@@ -117,7 +117,6 @@ impl FetchContext {
     #[cfg(test)]
     pub(crate) fn with_client(client: Arc<dyn PostRemote>) -> Self {
         Self::new(
-            client.clone(),
             LazyGhApiClient::new(client, None),
             SignaturePolicy::IfPresent,
             temp_dir(),
