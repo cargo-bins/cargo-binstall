@@ -1,6 +1,6 @@
 //! The interface to find crates in a registry.
 
-use std::fmt;
+use std::{fmt, path::PathBuf};
 
 use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
@@ -57,4 +57,6 @@ pub struct CrateManifest {
     pub meta: PkgMeta,
     /// The bins it declares, or that cargo infers from its files.
     pub bins: Vec<BinInfo>,
+    /// The directory of the crate, if cargo can build it from there.
+    pub dir: Option<PathBuf>,
 }

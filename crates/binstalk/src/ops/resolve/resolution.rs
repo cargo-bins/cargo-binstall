@@ -1,4 +1,11 @@
-use std::{ffi::OsStr, fmt, iter, mem::DropGuard, path::Path, sync::Arc, time::Duration};
+use std::{
+    ffi::OsStr,
+    fmt, iter,
+    mem::DropGuard,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use binstalk_types::{
     bins::Bins,
@@ -44,6 +51,8 @@ pub struct ResolutionSource {
     pub(super) version: CompactString,
     /// Publish time (RFC 3339) from the registry index, if known
     pub(super) pubtime: Option<CompactString>,
+    /// Where to build it, instead of from a registry.
+    pub(super) dir: Option<PathBuf>,
 }
 
 pub enum Resolution {
@@ -162,6 +171,8 @@ impl ResolutionSource {
             // version may differ from the one in the repository, see
             // `PackageInfo::resolve`.
             apply_git_selection(&mut cmd, git_url, reference);
+        } else if let Some(dir) = &self.dir {
+            cmd.arg("--path").arg(dir);
         } else {
             cmd.arg("--version").arg(version);
             apply_registry_selection(

@@ -25,10 +25,24 @@ pub fn load_manifest_from_workspace<Metadata: DeserializeOwned>(
     workspace_path: impl AsRef<Path>,
     crate_name: impl AsRef<str>,
 ) -> Result<Manifest<Metadata>, Error> {
+    find_manifest_in_workspace(workspace_path, crate_name).map(|(manifest, _)| manifest)
+}
+
+/// Like [`load_manifest_from_workspace`], but also gives the path of the
+/// manifest it read.
+///
+/// It is always a file, never a directory, and named `Cargo.toml`, unless it is
+/// the file given as `workspace_path`, which can have any name.
+///
+/// WARNING: This is a blocking operation.
+pub fn find_manifest_in_workspace<Metadata: DeserializeOwned>(
+    workspace_path: impl AsRef<Path>,
+    crate_name: impl AsRef<str>,
+) -> Result<(Manifest<Metadata>, PathBuf), Error> {
     fn inner<Metadata: DeserializeOwned>(
         workspace_path: &Path,
         crate_name: &str,
-    ) -> Result<Manifest<Metadata>, Error> {
+    ) -> Result<(Manifest<Metadata>, PathBuf), Error> {
         load_manifest_from_workspace_inner(workspace_path, crate_name).map_err(|inner| Error {
             workspace_path: workspace_path.into(),
             crate_name: crate_name.into(),
@@ -67,7 +81,7 @@ enum ErrorInner {
 fn load_manifest_from_workspace_inner<Metadata: DeserializeOwned>(
     workspace_path: &Path,
     crate_name: &str,
-) -> Result<Manifest<Metadata>, ErrorInner> {
+) -> Result<(Manifest<Metadata>, PathBuf), ErrorInner> {
     debug!(
         "Loading manifest of crate {crate_name} from workspace: {}",
         workspace_path.display()
@@ -96,7 +110,7 @@ fn load_manifest_from_workspace_inner<Metadata: DeserializeOwned>(
         );
 
         if name == Some(crate_name) {
-            return Ok(manifest);
+            return Ok((manifest, manifest_path));
         }
 
         let Some(ws) = manifest.workspace else {
@@ -297,8 +311,9 @@ mod test {
             .unwrap()
             .join("e2e-tests/manifests/workspace");
 
-        let manifest =
-            load_manifest_from_workspace::<cargo_toml::Value>(&p, "cargo-binstall").unwrap();
+        let (manifest, path) =
+            find_manifest_in_workspace::<cargo_toml::Value>(&p, "cargo-binstall").unwrap();
+        assert_eq!(path, p.join("crates/a/b/c/d/e/cargo-binstall/Cargo.toml"));
         let package = manifest.package.unwrap();
         assert_eq!(package.name, "cargo-binstall");
         assert_eq!(package.version.as_ref().unwrap().to_string(), "0.12.0");
@@ -366,7 +381,8 @@ mod test {
 
     fn find(root: &Path, name: &str) -> bool {
         match load_manifest_from_workspace_inner::<cargo_toml::Value>(root, name) {
-            Ok(manifest) => {
+            Ok((manifest, path)) => {
+                assert!(path.is_file(), "{path:?}");
                 assert_eq!(manifest.package.unwrap().name, name);
                 true
             }
