@@ -92,7 +92,7 @@ impl SparseRegistry {
                 crate_name,
                 version_req,
                 installed,
-                &index_file,
+                index_file,
             )
             .await
     }

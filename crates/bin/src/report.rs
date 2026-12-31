@@ -31,9 +31,10 @@ pub fn report(err: &Error) -> impl fmt::Debug + '_ {
 
 /// A [`Diagnostic`] view of one [`Frame`].
 ///
-/// - An [`Exit`] or [`CloneFailed`] frame provides the diagnostic code, and is merged with its
+/// - An [`Exit`] frame provides the diagnostic code, and is merged with its
 ///   sole child if it is a [`Message`] without children, e.g. one created by
 ///   [`Exit::with`], to avoid printing two lines for one error.
+/// - A [`CloneFailed`] provides the diagnostic code of [`Exit::Git`].
 /// - A [`Message`] provides the help.
 /// - [`leon`] errors provide their own diagnostic, e.g. labels in the
 ///   template.

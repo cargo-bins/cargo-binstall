@@ -480,7 +480,7 @@ impl GitRegistry {
                 name,
                 version_req,
                 installed,
-                &index_file,
+                index_file.into(),
             )
             .await
     }

@@ -128,12 +128,14 @@ impl RegistryBuilder {
         name: &str,
         version_req: &VersionReq,
         installed: Option<&Version>,
-        index_file: &[u8],
+        index_file: Bytes,
     ) -> Result<Option<FoundCrate>> {
         let cutoff = self
             .min_publish_age
             .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
-        let matched_version = MatchedVersion::find(index_file, name, version_req, cutoff)?;
+        let matched_version = MatchedVersion::find(&index_file, name, version_req, cutoff)?;
+        // It can be large, so don't keep it during the download.
+        drop(index_file);
         if installed.is_some_and(|installed| {
             Version::parse(&matched_version.version).is_ok_and(|v| v == *installed)
         }) {
