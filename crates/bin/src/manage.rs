@@ -10,8 +10,7 @@ use binstalk::{
 };
 use binstalk_manifests::{
     crate_info::{CrateInfo, CrateSource},
-    crates_manifests::{InstalledCrates, Manifests},
-    old_bins::{Installed, remove_old_bins},
+    crates_manifests::{Installed, InstalledCrates, Manifests},
 };
 use binstalk_types::fs::WriteDir;
 use compact_str::{CompactString, format_compact};
@@ -50,7 +49,7 @@ pub fn self_install(mut args: Args) -> Result<()> {
     install_dir.move_file(&current_exe, &dest).or_raise_io()?;
 
     if let Some(manifests) = manifests {
-        let mut installed = [Installed {
+        let installed = vec![Installed {
             info: CrateInfo {
                 name: CompactString::const_new("cargo-binstall"),
                 version_req: CompactString::const_new("*"),
@@ -62,8 +61,7 @@ pub fn self_install(mut args: Args) -> Result<()> {
             },
             all_names: vec![CompactString::const_new("cargo-binstall")],
         }];
-        remove_old_bins(fs, &install_dir, &manifests, &mut installed);
-        manifests.update(installed.map(|krate| krate.info).into())?;
+        manifests.update(fs, &install_dir, installed)?;
     }
 
     Ok(())

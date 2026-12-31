@@ -5,22 +5,14 @@ use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{info, warn};
 
-use crate::{crate_info::CrateInfo, crates_manifests::Manifests};
-
-/// A crate that was just installed.
-pub struct Installed {
-    pub info: CrateInfo,
-    /// The names of all its bins and their aliases, without `.exe`, also of those that were
-    /// not installed.
-    pub all_names: Vec<CompactString>,
-}
+use crate::crates_manifests::{Installed, Manifests};
 
 /// Remove the files that `crates` installed before, but don't have any more.
 ///
 /// What stays is added to the record of the crate, so that `cargo uninstall` and the next
 /// update remove it: those in `all_names`, which just weren't installed this time, files that
 /// are linked to one that stays, in either direction, and those that can't be removed.
-pub fn remove_old_bins(
+pub(crate) fn remove_old_bins(
     fs: &dyn Fs,
     install_dir: &dyn WriteDir,
     manifests: &Manifests,
@@ -88,7 +80,7 @@ mod tests {
     use semver::Version;
 
     use super::*;
-    use crate::crate_info::CrateSource;
+    use crate::crate_info::{CrateInfo, CrateSource};
 
     fn installed(name: &str, bins: &[&str], all_names: &[&str]) -> Installed {
         let names = |names: &[&str]| names.iter().copied().map(CompactString::from).collect();
@@ -113,7 +105,7 @@ mod tests {
     fn check(
         records: &[(&str, &[&str])],
         files: &[&str],
-        mut crates: Vec<Installed>,
+        crates: Vec<Installed>,
         recorded: &[&[&str]],
         left: &[&str],
     ) {
@@ -140,9 +132,19 @@ mod tests {
 
         let fs = NativeFs::default();
         let manifests = Manifests::open_exclusive(&fs.write_dir(root)).unwrap();
-        remove_old_bins(&fs, &fs.write_dir(&install_path), &manifests, &mut crates);
+        let names = crates
+            .iter()
+            .map(|krate| krate.info.name.clone())
+            .collect_vec();
+        manifests
+            .update(&fs, &fs.write_dir(&install_path), crates)
+            .unwrap();
 
-        let bins = crates.iter().map(|krate| &krate.info.bins).collect_vec();
+        let manifests = Manifests::open_exclusive(&fs.write_dir(root)).unwrap();
+        let bins = names
+            .iter()
+            .map(|name| manifests.recorded_bins(name).collect_vec())
+            .collect_vec();
         assert_eq!(bins, recorded);
         let names = install_path
             .read_dir()

@@ -20,6 +20,7 @@ use crate::{
     cargo_crates_v1::{CARGO_CRATES_V1, CratesDetailsMap, CratesToml, Source},
     cargo_crates_v2::{CratesV2, CratesV2ParseError},
     crate_info::CrateInfo,
+    old_bins::remove_old_bins,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -131,6 +132,14 @@ impl InstalledCrates {
     }
 }
 
+/// A crate that was just installed.
+pub struct Installed {
+    pub info: CrateInfo,
+    /// The names of all its bins and their aliases, without `.exe`, also of those that were
+    /// not installed.
+    pub all_names: Vec<CompactString>,
+}
+
 /// The manifests, locked to record installed crates in them.
 pub struct Manifests {
     binstall: BinstallCratesV1Records,
@@ -224,8 +233,20 @@ impl Manifests {
             .flat_map(|(_, bins)| bins)
     }
 
+    /// Remove the files in `install_dir` that `crates` had before but don't have any more, and
+    /// record `crates`, in the order in which they were installed.
+    pub fn update(
+        self,
+        fs: &dyn Fs,
+        install_dir: &dyn WriteDir,
+        mut crates: Vec<Installed>,
+    ) -> Result<()> {
+        remove_old_bins(fs, install_dir, &self, &mut crates);
+        self.record(crates.into_iter().map(|krate| krate.info).collect())
+    }
+
     /// Record `metadata_vec`, in the order in which they were installed.
-    pub fn update(mut self, mut metadata_vec: Vec<CrateInfo>) -> Result<()> {
+    fn record(mut self, mut metadata_vec: Vec<CrateInfo>) -> Result<()> {
         // A file that several of them have is only of the last one.
         let mut owners = HashMap::new();
         for CrateInfo { name, bins, .. } in &metadata_vec {
@@ -442,7 +463,7 @@ mod tests {
         ] {
             Manifests::open_exclusive(&NativeFs::default().write_dir(tempdir.path()))
                 .unwrap()
-                .update(crates)
+                .record(crates)
                 .unwrap();
         }
 
@@ -495,7 +516,7 @@ mod tests {
             bins: vec!["new-tool".into()],
             pkg_url_hint: None,
         };
-        manifests.update(vec![new_crate]).unwrap();
+        manifests.record(vec![new_crate]).unwrap();
 
         let records =
             BinstallCratesV1Records::load(&NativeFs::default().write_dir(cargo_roots)).unwrap();
