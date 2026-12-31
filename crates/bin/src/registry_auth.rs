@@ -4,13 +4,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-use binstalk::registry::{Registry, RegistryAuth};
+use binstalk::registry::Registry;
 use binstalk_manifests::{
     cargo_config::{Config as CargoConfig, CredentialProvider},
     cargo_credentials::Credentials,
 };
 use binstalk_types::{SecretString, fs::Fs};
 use compact_str::CompactString;
+use tracing::warn;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SupportedRegistryCredentialProvider {
@@ -241,13 +242,14 @@ fn resolve_cargo_token_from_stdout(
     Ok(buffer)
 }
 
+/// The token of the registry, which is the whole `Authorization` header.
 pub(crate) fn resolve_registry_auth(
     fs: &dyn Fs,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     registry_name: Option<&str>,
     registry: &Registry,
-) -> Option<RegistryAuth> {
+) -> Option<SecretString> {
     let provider = resolve_registry_credential_provider(cargo_config, registry_name)?;
     let token = match provider {
         SupportedRegistryCredentialProvider::CargoToken => {
@@ -259,7 +261,15 @@ pub(crate) fn resolve_registry_auth(
         }
     };
 
-    RegistryAuth::new(registry_name.map(CompactString::from), token)
+    if token.contains(|c: char| c.is_ascii_control() && c != '\t') {
+        // Without the token, which is a secret.
+        warn!(
+            registry = registry_name,
+            "Not using the token of the registry: it isn't a valid header value"
+        );
+        return None;
+    }
+    (!token.is_empty()).then_some(token)
 }
 
 #[cfg(test)]
@@ -561,7 +571,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             .parse()
             .unwrap();
 
-        let auth = resolve_registry_auth(
+        let token = resolve_registry_auth(
             &NativeFs::default(),
             &config,
             tempdir.path(),
@@ -570,8 +580,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
         )
         .unwrap();
 
-        assert!(!auth.token().is_empty());
-        assert_eq!(auth.registry_name(), Some("private-registry"));
+        assert!(!token.is_empty());
     }
 
     #[test]
@@ -602,7 +611,7 @@ token = "secret-token"
             .parse()
             .unwrap();
 
-        let auth = resolve_registry_auth(
+        let token = resolve_registry_auth(
             &NativeFs::default(),
             &config,
             tempdir.path(),
@@ -611,8 +620,7 @@ token = "secret-token"
         )
         .unwrap();
 
-        assert_eq!(auth.token().as_str(), "secret-token");
-        assert_eq!(auth.registry_name(), Some("private-registry"));
+        assert_eq!(token.as_str(), "secret-token");
     }
 
     #[test]
@@ -639,7 +647,7 @@ credential-provider = "cargo:token"
             .parse()
             .unwrap();
 
-        let auth = resolve_registry_auth(
+        let token = resolve_registry_auth(
             &NativeFs::default(),
             &config,
             tempdir.path(),
@@ -648,8 +656,33 @@ credential-provider = "cargo:token"
         )
         .unwrap();
 
-        assert_eq!(auth.token().as_str(), "secret-token");
-        assert_eq!(auth.registry_name(), Some("private-registry"));
+        assert_eq!(token.as_str(), "secret-token");
+
+        // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+        // thread reads or writes the environment concurrently.
+        unsafe { env::remove_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN") };
+    }
+
+    #[test]
+    fn test_resolve_registry_auth_needs_a_valid_header() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tempdir = TempDir::new().unwrap();
+        let resolve = |token| {
+            // SAFETY: tests are run with cargo-nextest (one process per test), so no other
+            // thread reads or writes the environment concurrently.
+            unsafe { env::set_var("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", token) };
+            resolve_registry_auth(
+                &NativeFs::default(),
+                &CargoConfig::default(),
+                tempdir.path(),
+                Some("private-registry"),
+                &Registry::default(),
+            )
+        };
+
+        assert_eq!(resolve("Bearer t").unwrap().as_str(), "Bearer t");
+        assert!(resolve("").is_none());
+        assert!(resolve("a\nb").is_none());
 
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other
         // thread reads or writes the environment concurrently.

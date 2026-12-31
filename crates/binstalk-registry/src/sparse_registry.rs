@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use binstalk_types::{
+    SecretString,
     downloader::{ErrorKind, Remote, parse_url},
     errors::{Result, bail},
     redact_url,
@@ -14,9 +15,8 @@ use tracing::instrument;
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, auth_required,
-    crate_prefix_components, from_json, get, not_found, publish_age::publish_cutoff,
-    render_dl_template,
+    MatchedCrate, MatchedVersion, RegistryConfig, auth_required, crate_prefix_components,
+    from_json, get, not_found, publish_age::publish_cutoff, render_dl_template,
 };
 
 #[derive(Debug)]
@@ -41,7 +41,7 @@ impl SparseRegistry {
     async fn get_config(
         &self,
         client: &dyn Remote,
-        auth: Option<&RegistryAuth>,
+        token: Option<&SecretString>,
     ) -> Result<&RegistryConfig> {
         self.config
             .get_or_try_init(|| {
@@ -51,11 +51,11 @@ impl SparseRegistry {
 
                     let download = match get(client, url.clone(), None).await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
-                            let Some(auth) = auth else {
+                            let Some(token) = token else {
                                 bail!(auth_required(&url));
                             };
 
-                            get(client, url, Some(auth)).await
+                            get(client, url, Some(token)).await
                         }
                         res => res,
                     };
@@ -70,7 +70,7 @@ impl SparseRegistry {
     async fn find_crate_matched_ver(
         client: &dyn Remote,
         mut url: Url,
-        auth: Option<&RegistryAuth>,
+        token: Option<&SecretString>,
         crate_name: &str,
         (c1, c2): &(CompactString, Option<CompactString>),
         version_req: &VersionReq,
@@ -87,7 +87,7 @@ impl SparseRegistry {
             path.push(&crate_name.to_lowercase());
         }
 
-        let download = match get(client, url.clone(), auth).await {
+        let download = match get(client, url.clone(), token).await {
             Ok(download) => download,
             Err(err) => bail!(match client.error_kind(&err) {
                 Some(ErrorKind::NotFound) => not_found(crate_name),
@@ -114,27 +114,27 @@ impl SparseRegistry {
     pub async fn find_crate_matched(
         &self,
         client: Arc<dyn Remote>,
-        auth: Option<&RegistryAuth>,
+        token: Option<&SecretString>,
         crate_name: &str,
         version_req: &VersionReq,
         min_publish_age: Option<Duration>,
     ) -> Result<MatchedCrate> {
         let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(crate_name)?;
-        let registry_config = self.get_config(&*client, auth).await?;
-        let auth = if registry_config.auth_required {
-            let Some(auth) = auth else {
+        let registry_config = self.get_config(&*client, token).await?;
+        let token = if registry_config.auth_required {
+            let Some(token) = token else {
                 bail!(auth_required(&self.url));
             };
 
-            Some(auth)
+            Some(token)
         } else {
             None
         };
         let matched_version = Self::find_crate_matched_ver(
             &*client,
             self.url.clone(),
-            auth,
+            token,
             crate_name,
             &crate_prefix,
             version_req,
@@ -153,7 +153,7 @@ impl SparseRegistry {
             crate_name,
             dl_url,
             matched_version,
-            auth,
+            token,
         ))
     }
 }
@@ -161,14 +161,13 @@ impl SparseRegistry {
 #[cfg(test)]
 mod tests {
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
-    use binstalk_types::SecretString;
 
     use super::*;
 
     /// The token is only sent once the registry asked for it, and then with every request.
     #[tokio::test]
     async fn asks_with_the_token_once_the_config_needs_it() {
-        let auth = RegistryAuth::new(None, SecretString::from_string("token".into())).unwrap();
+        let token = SecretString::from_string("token".into());
         let config = r#"{"dl":"https://example.com/","auth-required":true}"#;
         let config = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{config}",
@@ -185,7 +184,7 @@ mod tests {
         ]);
 
         let err = registry
-            .find_crate_matched(client, Some(&auth), "foo", &VersionReq::STAR, None)
+            .find_crate_matched(client, Some(&token), "foo", &VersionReq::STAR, None)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), not_found("foo").to_string());

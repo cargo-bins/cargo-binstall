@@ -11,9 +11,7 @@ use binstalk_types::{
 use compact_str::CompactString;
 use semver::Version;
 
-use crate::{
-    DesiredTargets, helpers::jobserver_client::LazyJobserverClient, registry::ResolvedRegistry,
-};
+use crate::{DesiredTargets, helpers::jobserver_client::LazyJobserverClient, registry::Registry};
 
 pub mod resolve;
 
@@ -83,7 +81,7 @@ pub struct Options {
     pub pathext_env: Option<String>,
 
     pub client: Arc<dyn Remote>,
-    pub registry: ResolvedRegistry,
+    pub registry: Registry,
 
     pub maximum_resolution_timeout: Duration,
 }

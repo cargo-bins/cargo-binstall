@@ -14,7 +14,7 @@ use binstalk::{
         InstallRoot, Options,
         resolve::{Resolution, resolve},
     },
-    registry::{Registry, ResolvedRegistry},
+    registry::Registry,
 };
 use binstalk_bins::BinFinder;
 use binstalk_downloader::fake_remote::FakeRemote;
@@ -107,7 +107,7 @@ fn registry(index: &str, dl: &str, manifest: &str) -> FakeRemote {
 /// installed and recorded.
 async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>) {
     let client = Arc::new(pages(target, bin));
-    let registry = Registry::crates_io_sparse_registry();
+    let registry = Registry::default();
     let (installed, info) = install(client.clone(), None, registry, &[target], bin, bins)
         .await
         .unwrap();
@@ -175,7 +175,7 @@ async fn install(
         path_env: None,
         pathext_env: None,
         client,
-        registry: ResolvedRegistry::new(registry, None),
+        registry,
         maximum_resolution_timeout: Duration::from_secs(10),
     });
 
@@ -196,7 +196,7 @@ async fn install(
 #[tokio::test(flavor = "multi_thread")]
 async fn no_requests_past_the_assets_without_a_package() {
     let client = Arc::new(pages("x86_64-unknown-linux-gnu", "demo"));
-    let registry = Registry::crates_io_sparse_registry();
+    let registry = Registry::default();
     let targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
     install(client.clone(), None, registry, &targets, "demo", None)
         .await
@@ -231,7 +231,7 @@ async fn requests_for_a_private_repository() {
     .content(ASSET, tgz("demo", BIN));
     let client = Arc::new(client);
 
-    let registry = Registry::crates_io_sparse_registry();
+    let registry = Registry::default();
     install(
         client.clone(),
         Some("token"),

@@ -2,6 +2,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
+    SecretString,
     cargo_toml_binstall::{Meta, PkgFmt},
     downloader::{Bytes, DataVerifier, Download, Remote, Url},
     errors::{Exn, Result, ResultExt, bail},
@@ -17,7 +18,7 @@ use serde_json::Error as JsonError;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, instrument};
 
-use crate::{RegistryAuth, not_found, publish_age::is_too_new, visitor::ManifestVisitor};
+use crate::{not_found, publish_age::is_too_new, visitor::ManifestVisitor};
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct RegistryConfig {
@@ -45,7 +46,7 @@ async fn parse_manifest(
     crate_name: &str,
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
-    auth: Option<&RegistryAuth>,
+    token: Option<&SecretString>,
 ) -> Result<Manifest<Meta>> {
     debug!(
         "Fetching crate from: {} and extracting Cargo.toml from it",
@@ -58,7 +59,7 @@ async fn parse_manifest(
         .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
-    get(&*client, crate_url, auth)
+    get(&*client, crate_url, token)
         .await?
         .visit(PkgFmt::Tgz, &mut manifest_visitor, Some(&mut digest))
         .await
@@ -87,7 +88,7 @@ pub struct MatchedCrate {
     name: CompactString,
     crate_url: Url,
     matched_version: MatchedVersion,
-    auth: Option<RegistryAuth>,
+    token: Option<SecretString>,
 }
 
 impl MatchedCrate {
@@ -96,14 +97,14 @@ impl MatchedCrate {
         name: &str,
         crate_url: Url,
         matched_version: MatchedVersion,
-        auth: Option<&RegistryAuth>,
+        token: Option<&SecretString>,
     ) -> Self {
         Self {
             client,
             name: name.into(),
             crate_url,
             matched_version,
-            auth: auth.cloned(),
+            token: token.cloned(),
         }
     }
 
@@ -125,20 +126,20 @@ impl MatchedCrate {
             &self.name,
             self.crate_url,
             self.matched_version,
-            self.auth.as_ref(),
+            self.token.as_ref(),
         )
         .await
     }
 }
 
-/// Get `url` of a registry, with the token of `auth` if any: as it is, like cargo sends it,
+/// Get `url` of a registry, with `token` if any: as it is, like cargo sends it,
 /// neither as `Bearer` nor as `Basic`.
 pub(super) async fn get(
     client: &dyn Remote,
     url: Url,
-    auth: Option<&RegistryAuth>,
+    token: Option<&SecretString>,
 ) -> Result<Box<dyn Download>> {
-    let authorization = auth.map(|auth| -> (_, &str) { ("Authorization", auth.token()) });
+    let authorization = token.map(|token| -> (_, &str) { ("Authorization", token) });
     client.get(url, authorization.as_slice()).await
 }
 

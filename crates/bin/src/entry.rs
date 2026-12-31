@@ -155,15 +155,11 @@ pub fn install_crates(
         });
 
     let cargo_home_dir = Arc::new(fs.write_dir(cargo_home));
-    let (resolved_registry, cargo_install_registry, cargo_install_index) = {
+    let (registry, cargo_install_registry, cargo_install_index) = {
         if let Some(index) = args.index.clone() {
-            let resolved_registry = binstalk::registry::ResolvedRegistry::new(
-                index.with_cargo_home(cargo_home_dir),
-                None,
-            );
-            let cargo_install_index = resolved_registry.cargo_install_index_arg().into();
+            let cargo_install_index = index.cargo_install_index_arg().into();
 
-            (resolved_registry, None, Some(cargo_install_index))
+            (index, None, Some(cargo_install_index))
         } else {
             let registry = if let Some(registry_name) = registry_name.as_deref() {
                 let index = get_registry_env_var(registry_name, "INDEX");
@@ -190,7 +186,7 @@ pub fn install_crates(
             // Only for a named registry, as before: a global
             // `cargo:token-from-stdout` would otherwise run for crates.io too,
             // whose token is never sent.
-            let registry_auth = registry_name.as_deref().and_then(|registry_name| {
+            let token = registry_name.as_deref().and_then(|registry_name| {
                 resolve_registry_auth(
                     &fs,
                     &cargo_config,
@@ -201,19 +197,15 @@ pub fn install_crates(
             });
 
             (
-                binstalk::registry::ResolvedRegistry::new(
-                    registry.with_cargo_home(cargo_home_dir),
-                    registry_auth,
-                ),
+                registry.with_token(token),
                 registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),
                 None,
             )
         }
     };
-    let resolved_registry = match args.min_publish_age {
-        Some(min_publish_age) => resolved_registry.with_min_publish_age(min_publish_age),
-        None => resolved_registry,
-    };
+    let registry = registry
+        .with_cargo_home(cargo_home_dir)
+        .with_min_publish_age(args.min_publish_age);
 
     // For downloads etc., cleaned up via RAII. Made as late as possible, as Ctrl-C
     // leaves it there before it is handled, which starts once this function returns.
@@ -320,7 +312,7 @@ pub fn install_crates(
         pathext_env: env::var("PATHEXT").ok(),
 
         client,
-        registry: resolved_registry,
+        registry,
 
         maximum_resolution_timeout: Duration::from_secs(
             args.maximum_resolution_timeout.get().into(),
