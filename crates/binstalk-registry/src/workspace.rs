@@ -10,7 +10,7 @@ use binstalk_types::{
     fs::{Fs, TempDir},
     registry::{CrateManifest, FoundCrate, Registry},
 };
-use cargo_toml_workspace::load_manifest_from_workspace;
+use cargo_toml_workspace::find_manifest_in_workspace;
 use compact_str::CompactString;
 use normalize_path::NormalizePath;
 use semver::VersionReq;
@@ -143,7 +143,7 @@ impl FoundCrate for WorkspaceCrate {
         Box::pin(async move {
             spawn_blocking(move || {
                 // Checks the file system for the bins, too.
-                let (manifest, mut path) = load_manifest_from_workspace(&self.path, &self.name)?;
+                let (manifest, mut path) = find_manifest_in_workspace(&self.path, &self.name)?;
                 let mut manifest = to_crate_manifest(manifest)?;
                 // Cargo only accepts this name. Compared in any case, as some file
                 // systems ignore it; on others cargo gives a clear error.
