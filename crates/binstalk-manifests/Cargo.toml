@@ -26,7 +26,7 @@ winnow = "1.0.5"
 zeroize = "1.9.1"
 
 [dev-dependencies]
-binstalk = { path = "../binstalk", default-features = false }
+binstalk = { path = "../binstalk" }
 detect-targets = { version = "0.1.101", path = "../detect-targets" }
 fastrand = "2.5.0"
 tempfile = "3.5.0"

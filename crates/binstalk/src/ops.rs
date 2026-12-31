@@ -32,6 +32,8 @@ pub struct CargoInstall {
     pub registry: Option<CompactString>,
     /// Only used without a `registry`.
     pub index: Option<CompactString>,
+    /// Passed on for a crate from a registry.
+    pub min_publish_age: Option<Duration>,
 
     pub quiet: bool,
     pub locked: bool,

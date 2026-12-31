@@ -125,17 +125,6 @@ pub enum Exit {
     #[strum(props(code = "binstall::cargo_registry"))]
     RegistryParse = 79,
 
-    /// A version is not valid semver.
-    ///
-    /// Note that we use the [`semver`] crate, which parses Cargo version syntax; this may be
-    /// somewhat stricter or very slightly different from other semver implementations.
-    ///
-    /// - Code: `binstall::version::parse`
-    /// - Exit: 80
-    #[error("version string is not semver")]
-    #[strum(props(code = "binstall::version::parse"))]
-    VersionParse = 80,
-
     /// The crate@version syntax was used at the same time as the --version option.
     ///
     /// You can't do that as it's ambiguous which should apply.
@@ -188,14 +177,6 @@ pub enum Exit {
     #[error("failed to find or install binaries")]
     #[strum(props(code = "binstall::bins"))]
     BinFile = 88,
-
-    /// `Cargo.toml` of the crate does not have section "Package".
-    ///
-    /// - Code: `binstall::cargo_manifest`
-    /// - Exit: 89
-    #[error("Cargo.toml does not have section \"Package\"")]
-    #[strum(props(code = "binstall::cargo_manifest"))]
-    CargoTomlMissingPackage = 89,
 
     /// Fallback to `cargo-install` is disabled.
     ///

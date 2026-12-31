@@ -4,7 +4,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
 };
 
 use binstalk_types::{
@@ -555,10 +554,6 @@ impl Registry for GitRegistry {
 
     fn source_type(&self) -> SourceType {
         self.builder.source_type()
-    }
-
-    fn min_publish_age(&self) -> Option<Duration> {
-        self.builder.min_publish_age
     }
 }
 

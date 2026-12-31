@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use binstalk_types::{
     SecretString,
@@ -167,10 +167,6 @@ impl Registry for SparseRegistry {
 
     fn source_type(&self) -> SourceType {
         self.builder.source_type()
-    }
-
-    fn min_publish_age(&self) -> Option<Duration> {
-        self.builder.min_publish_age
     }
 }
 

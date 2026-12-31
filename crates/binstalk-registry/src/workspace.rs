@@ -1,7 +1,6 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use binstalk_types::{
@@ -24,25 +23,12 @@ use crate::common::to_crate_manifest;
 pub struct WorkspaceRegistry {
     path: PathBuf,
     fs: Arc<dyn Fs>,
-    min_publish_age: Option<Duration>,
 }
 
 impl WorkspaceRegistry {
     /// * `path` - of the `Cargo.toml` or its directory.
     pub fn new(path: PathBuf, fs: Arc<dyn Fs>) -> Self {
-        Self {
-            path,
-            fs,
-            min_publish_age: None,
-        }
-    }
-
-    /// Only passed on to `cargo install`, which builds the crate from its registry.
-    pub fn with_min_publish_age(self, min_publish_age: Option<Duration>) -> Self {
-        Self {
-            min_publish_age,
-            ..self
-        }
+        Self { path, fs }
     }
 }
 
@@ -64,10 +50,6 @@ impl Registry for WorkspaceRegistry {
 
     fn source_type(&self) -> SourceType {
         SourceType::Path
-    }
-
-    fn min_publish_age(&self) -> Option<Duration> {
-        self.min_publish_age
     }
 }
 
@@ -132,10 +114,6 @@ impl Registry for GitWorkspaceRegistry {
 
     fn source_type(&self) -> SourceType {
         SourceType::Git
-    }
-
-    fn min_publish_age(&self) -> Option<Duration> {
-        None
     }
 }
 
@@ -243,6 +221,7 @@ mod tests {
             Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
         );
     }
+
     #[test]
     fn git_source_url_matches_cargo() {
         let url: Url = "https://github.com/cargo-bins/cargo-binstall"

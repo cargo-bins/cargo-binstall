@@ -366,15 +366,19 @@ impl PackageInfo {
         version_req: &VersionReq,
     ) -> Result<Option<Self>> {
         let source_type = opts.registry.source_type();
+        let (find_exit, manifest_exit) = match source_type {
+            SourceType::Git => (Exit::Git, Exit::LoadManifestFromWorkspace),
+            SourceType::Path => (
+                Exit::LoadManifestFromWorkspace,
+                Exit::LoadManifestFromWorkspace,
+            ),
+            SourceType::Registry | SourceType::Sparse => (Exit::Registry, Exit::Registry),
+        };
         let found = opts
             .registry
             .find_crate(&name, version_req)
             .await
-            .or_raise_err(match source_type {
-                SourceType::Git => Exit::Git,
-                SourceType::Path => Exit::LoadManifestFromWorkspace,
-                SourceType::Registry | SourceType::Sparse => Exit::Registry,
-            })?;
+            .or_raise_err(find_exit)?;
 
         // The registry index already says which version would be
         // installed, so don't download the crate just to find out
@@ -395,11 +399,7 @@ impl PackageInfo {
         // `--git` and `--manifest-path` give one manifest, so there is
         // no other version to pick.
         let is_workspace = matches!(source_type, SourceType::Git | SourceType::Path);
-        let manifest = found.fetch_manifest().await.or_raise_err(if is_workspace {
-            Exit::LoadManifestFromWorkspace
-        } else {
-            Exit::Registry
-        })?;
+        let manifest = found.fetch_manifest().await.or_raise_err(manifest_exit)?;
 
         let CrateManifest {
             version: manifest_version,

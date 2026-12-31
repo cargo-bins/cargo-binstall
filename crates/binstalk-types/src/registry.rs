@@ -1,6 +1,6 @@
 //! The interface to find crates in a registry.
 
-use std::{fmt, time::Duration};
+use std::fmt;
 
 use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
@@ -16,6 +16,9 @@ use crate::{
 pub trait Registry: fmt::Debug + Send + Sync {
     /// Find the latest version of the crate `name` matching `version_req`,
     /// without downloading the crate.
+    ///
+    /// `--manifest-path` and `--git` have one version, so they ignore
+    /// `version_req`, and [`FoundCrate::fetch_manifest`] checks the `name`.
     fn find_crate<'a>(
         &'a self,
         name: &'a str,
@@ -24,10 +27,6 @@ pub trait Registry: fmt::Debug + Send + Sync {
 
     /// What kind of [`FoundCrate::source`] its crates have.
     fn source_type(&self) -> SourceType;
-
-    /// Versions published less than this ago are skipped, also to be passed on
-    /// to `cargo install`.
-    fn min_publish_age(&self) -> Option<Duration>;
 }
 
 /// A crate version [`Registry::find_crate`] found.

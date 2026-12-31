@@ -168,7 +168,7 @@ impl ResolutionSource {
                 &mut cmd,
                 cargo_install.registry.as_deref(),
                 cargo_install.index.as_deref(),
-                opts.registry.min_publish_age(),
+                cargo_install.min_publish_age,
             );
         }
 

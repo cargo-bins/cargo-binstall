@@ -221,24 +221,21 @@ pub fn install_crates(
         (url, reference)
     });
 
-    let registry_fs = Arc::new(fs.clone());
+    let fs = Arc::new(fs);
     let registry: Arc<dyn Registry> = if let Some(manifest_path) = args.manifest_path {
-        Arc::new(
-            WorkspaceRegistry::new(manifest_path, registry_fs)
-                .with_min_publish_age(args.min_publish_age),
-        )
+        Arc::new(WorkspaceRegistry::new(manifest_path, fs.clone()))
     } else if let Some((url, reference)) = git.clone() {
         Arc::new(GitWorkspaceRegistry::new(
             url,
             reference,
-            registry_fs,
+            fs.clone(),
             client.clone(),
         ))
     } else {
         registry
             .with_cargo_home(cargo_home_dir)
             .with_min_publish_age(args.min_publish_age)
-            .build(registry_fs, client.clone())
+            .build(fs.clone(), client.clone())
     };
 
     // For downloads etc., cleaned up via RAII. Made as late as possible, as Ctrl-C
@@ -311,6 +308,7 @@ pub fn install_crates(
             git,
             registry: cargo_install_registry,
             index: cargo_install_index,
+            min_publish_age: args.min_publish_age,
 
             quiet: args.log_level == Some(LevelFilter::Off),
             locked: args.locked,
