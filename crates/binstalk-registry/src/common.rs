@@ -12,7 +12,7 @@ use binstalk_types::{
     registry::{CrateManifest, FoundCrate},
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
-use compact_str::CompactString;
+use compact_str::{CompactString, format_compact};
 use jiff::Timestamp;
 use leon::{Template, Values};
 use semver::{Version, VersionReq};
@@ -195,27 +195,24 @@ pub(super) fn from_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     serde_json::from_slice(body).or_raise_simple_msg("Failed to parse http response body as Json")
 }
 
-/// The directory of a crate in an index, in lowercase.
-fn crate_prefix(crate_name: &str) -> Result<String> {
+/// The directory of a crate in an index, before it is lowercased.
+fn crate_prefix(crate_name: &str) -> Result<CompactString> {
     let mut chars = crate_name.chars();
 
-    let prefix = match (chars.next(), chars.next(), chars.next(), chars.next()) {
-        (None, ..) => bail!(not_found(crate_name)),
-        (Some(_), None, ..) => "1".to_owned(),
-        (Some(_), Some(_), None, _) => "2".to_owned(),
-        (Some(a), Some(_), Some(_), None) => format!("3/{a}"),
-        (Some(a), Some(b), Some(c), Some(d)) => format!("{a}{b}/{c}{d}"),
-    };
-    Ok(prefix.to_lowercase())
+    Ok(
+        match (chars.next(), chars.next(), chars.next(), chars.next()) {
+            (None, ..) => bail!(not_found(crate_name)),
+            (Some(_), None, ..) => CompactString::const_new("1"),
+            (Some(_), Some(_), None, _) => CompactString::const_new("2"),
+            (Some(a), Some(_), Some(_), None) => format_compact!("3/{a}"),
+            (Some(a), Some(b), Some(c), Some(d)) => format_compact!("{a}{b}/{c}{d}"),
+        },
+    )
 }
 
 /// The path of the file of a crate in an index, separated by `/`.
-pub(super) fn index_path(crate_name: &str) -> Result<String> {
-    Ok(format!(
-        "{}/{}",
-        crate_prefix(crate_name)?,
-        crate_name.to_lowercase()
-    ))
+pub(super) fn index_path(crate_name: &str) -> Result<CompactString> {
+    Ok(format_compact!("{}/{crate_name}", crate_prefix(crate_name)?).to_lowercase())
 }
 
 fn render_dl_template(
@@ -235,7 +232,7 @@ fn render_dl_template(
     if template.keys().next().is_some() {
         struct Context<'a> {
             crate_name: &'a str,
-            crate_prefix: String,
+            crate_prefix: CompactString,
             version: &'a str,
             cksum: &'a str,
         }
@@ -244,7 +241,8 @@ fn render_dl_template(
                 match key {
                     "crate" => Some(Cow::Borrowed(self.crate_name)),
                     "version" => Some(Cow::Borrowed(self.version)),
-                    "prefix" | "lowerprefix" => Some(Cow::Borrowed(&self.crate_prefix)),
+                    "prefix" => Some(Cow::Borrowed(&self.crate_prefix)),
+                    "lowerprefix" => Some(Cow::Owned(self.crate_prefix.to_lowercase().into())),
                     "sha256-checksum" => Some(Cow::Borrowed(self.cksum)),
                     _ => None,
                 }
@@ -377,6 +375,20 @@ mod test {
             assert_eq!(index_path(name).unwrap(), path);
         }
         assert_eq!(index_path("").unwrap_err().to_string(), " is not found");
+    }
+
+    #[test]
+    fn dl_template_prefixes() {
+        let version = MatchedVersion {
+            version: "0.1.0".into(),
+            cksum: "00".into(),
+            pubtime: None,
+        };
+        // As in cargo's docs.
+        assert_eq!(
+            render_dl_template("{prefix}|{lowerprefix}", "MyCrate", &version).unwrap(),
+            "My/Cr|my/cr"
+        );
     }
 
     #[test]
