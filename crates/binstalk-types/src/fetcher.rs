@@ -131,7 +131,7 @@ impl Data {
     }
 }
 
-/// A binary to install, see [`Data::bins`].
+/// A binary of a crate.
 #[derive(Clone, Debug)]
 pub struct BinInfo {
     pub name: CompactString,

@@ -8,11 +8,12 @@ use std::{
 };
 
 use binstalk_types::{
-    SecretString,
-    downloader::{self, FETCHED_HEAD, Git, GitRepository, parse_url},
+    crate_info::CrateSource,
+    downloader::{self, BoxFuture, FETCHED_HEAD, Git, GitRepository, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
+    registry::{FoundCrate, Registry},
 };
 use compact_str::{CompactString, ToCompactString};
 use jiff::Timestamp;
@@ -25,8 +26,8 @@ use tracing::{debug, instrument, warn};
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryConfig, crate_prefix_components, not_found,
-    publish_age::publish_cutoff, render_dl_template,
+    MatchedCrate, MatchedVersion, RegistryBuilder, RegistryConfig, crate_prefix_components,
+    not_found, publish_age::publish_cutoff, render_dl_template,
 };
 
 /// Where the index is read from.
@@ -414,37 +415,25 @@ fn lock_package_cache(cargo_home: &dyn WriteDir) -> io::Result<PackageCacheLock>
 }
 
 #[derive(Debug)]
-struct GitRegistryInner {
-    url: Url,
-    cargo_home: Option<Arc<dyn WriteDir>>,
-    git_index: OnceCell<GitIndex>,
+pub struct GitRegistry {
+    builder: RegistryBuilder,
+    fs: Arc<dyn Fs>,
+    client: Arc<dyn downloader::Remote>,
+    git_index: Arc<OnceCell<GitIndex>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct GitRegistry(Arc<GitRegistryInner>);
-
 impl GitRegistry {
-    /// Clone the index to a temporary directory on first use, or read it in
-    /// place for a `file://` index.
-    pub fn new(url: Url) -> Self {
-        Self::new_inner(url, None)
-    }
-
-    /// See [`crate::Registry::with_cargo_home`].
-    pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
-        Self::new_inner(self.0.url.clone(), Some(cargo_home))
-    }
-
-    fn new_inner(url: Url, cargo_home: Option<Arc<dyn WriteDir>>) -> Self {
-        Self(Arc::new(GitRegistryInner {
-            url,
-            cargo_home,
+    pub fn new(
+        builder: RegistryBuilder,
+        fs: Arc<dyn Fs>,
+        client: Arc<dyn downloader::Remote>,
+    ) -> Self {
+        Self {
+            builder,
+            fs,
+            client,
             git_index: Default::default(),
-        }))
-    }
-
-    pub fn url(&self) -> &Url {
-        &self.0.url
+        }
     }
 
     /// WARNING: This is a blocking operation.
@@ -477,42 +466,41 @@ impl GitRegistry {
     }
 
     #[instrument(
-        skip(self, fs, client, version_req),
+        skip(self, version_req),
         fields(
             version_req = format_args!("{version_req}"),
         ),
     )]
-    pub async fn find_crate_matched(
+    async fn find_crate_matched(
         &self,
-        fs: Arc<dyn Fs>,
-        client: Arc<dyn downloader::Remote>,
-        token: Option<&SecretString>,
         name: &str,
         version_req: &VersionReq,
-        min_publish_age: Option<Duration>,
-    ) -> Result<MatchedCrate> {
-        let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
+    ) -> Result<Box<dyn FoundCrate>> {
+        let cutoff = self
+            .builder
+            .min_publish_age
+            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(name)?;
         let crate_name = name.to_compact_string();
         let version_req = version_req.clone();
-        let this = self.clone();
+        let cargo_home = self.builder.cargo_home.clone();
+        let git_index = self.git_index.clone();
 
-        let git = client
+        let git = self
+            .client
             .git()
             .ok_or_raise_simple_msg("Built without support for git registries")?;
         // Cancel git operation if the future is cancelled (dropped).
         let _cancel = git.clone().cancel_on_drop();
         let remote = Remote {
-            url: this.0.url.clone(),
+            url: self.builder.url.clone(),
             git,
-            fs,
+            fs: self.fs.clone(),
         };
 
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
-            let GitIndex { dir, repo, config } = this
-                .0
-                .git_index
-                .get_or_try_init(|| GitIndex::new(&remote, this.0.cargo_home.as_ref()))?;
+            let GitIndex { dir, repo, config } =
+                git_index.get_or_try_init(|| GitIndex::new(&remote, cargo_home.as_ref()))?;
             let _lock = dir.lock()?;
 
             let matched_version = Self::find_crate_matched_ver(
@@ -536,7 +524,7 @@ impl GitRegistry {
         .await??;
 
         let token = if auth_required {
-            let Some(token) = token else {
+            let Some(token) = &self.builder.token else {
                 bail!(crate::auth_required(&dl_url));
             };
 
@@ -545,13 +533,31 @@ impl GitRegistry {
             None
         };
 
-        Ok(MatchedCrate::new(
-            client,
+        Ok(Box::new(MatchedCrate::new(
+            self.client.clone(),
             name,
             dl_url,
             matched_version,
             token,
-        ))
+        )))
+    }
+}
+
+impl Registry for GitRegistry {
+    fn find_crate<'a>(
+        &'a self,
+        name: &'a str,
+        version_req: &'a VersionReq,
+    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
+        Box::pin(self.find_crate_matched(name, version_req))
+    }
+
+    fn crate_source(&self) -> CrateSource {
+        self.builder.crate_source()
+    }
+
+    fn min_publish_age(&self) -> Option<Duration> {
+        self.builder.min_publish_age
     }
 }
 
@@ -600,15 +606,9 @@ mod tests {
     /// Look a crate up in the index at `url`, which answers with a 404, with the
     /// client `configure` makes.
     async fn fail_to_fetch(url: &str, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) {
-        let err = GitRegistry::new(url.parse().unwrap())
-            .find_crate_matched(
-                Arc::new(NativeFs::default()),
-                Arc::new(client(configure)),
-                None,
-                "foo",
-                &VersionReq::STAR,
-                None,
-            )
+        let fs = Arc::new(NativeFs::default());
+        let err = GitRegistry::new(url.parse().unwrap(), fs, Arc::new(client(configure)))
+            .find_crate_matched("foo", &VersionReq::STAR)
             .await
             .unwrap_err();
         // The error of the client comes back through gix as it was.
@@ -669,17 +669,14 @@ mod tests {
     async fn dropping_the_future_cancels_the_fetch() {
         let remote = SlowRemote::default();
         let _running = remote.running.lock().await;
-        let registry = GitRegistry::new("https://index.invalid/git".parse().unwrap());
-
-        let version_req = VersionReq::STAR;
-        let find = registry.find_crate_matched(
+        let registry = GitRegistry::new(
+            "https://index.invalid/git".parse().unwrap(),
             Arc::new(NativeFs::default()),
             Arc::new(remote.clone()),
-            None,
-            "foo",
-            &version_req,
-            None,
         );
+
+        let version_req = VersionReq::STAR;
+        let find = registry.find_crate_matched("foo", &version_req);
 
         tokio::select! {
             res = find => panic!("{res:?}"),
@@ -958,19 +955,10 @@ mod tests {
         let upstream = upstream();
         let cargo_home = TempDir::new().unwrap();
         let read_foo = || {
-            let registry = GitRegistry::new(upstream.url.clone())
-                .with_cargo_home(write_dir(cargo_home.path()));
+            let remote = local_remote(upstream.url.clone());
+            let cargo_home = write_dir(cargo_home.path());
             spawn_blocking(move || {
-                let index = registry
-                    .0
-                    .git_index
-                    .get_or_try_init(|| {
-                        GitIndex::new(
-                            &local_remote(registry.0.url.clone()),
-                            registry.0.cargo_home.as_ref(),
-                        )
-                    })
-                    .unwrap();
+                let index = GitIndex::new(&remote, Some(&cargo_home)).unwrap();
                 assert!(matches!(index.dir, IndexDir::Local));
                 assert_eq!(index.config.dl, "https://example.com");
                 index

@@ -10,12 +10,10 @@ use std::{
     time::Duration,
 };
 
-use binstalk::{
-    ops::resolve::{CrateName, VersionReqExt},
-    registry::Registry,
-};
+use binstalk::ops::resolve::{CrateName, VersionReqExt};
 use binstalk_downloader::remote;
 use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgFmt, PkgOverride, Strategy};
+use binstalk_registry::RegistryBuilder;
 use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use clap_complete::Shell;
@@ -434,7 +432,7 @@ pub struct Args {
     ///
     /// Cannot be used with `--registry`.
     #[clap(help_heading = "Options", long)]
-    pub(crate) index: Option<Registry>,
+    pub(crate) index: Option<RegistryBuilder>,
 
     /// Name of the registry to use. Registry names are defined in Cargo
     /// configuration files <https://doc.rust-lang.org/cargo/reference/config.html>.
@@ -479,7 +477,7 @@ pub struct Args {
         long,
         env = "BINSTALL_MIN_PUBLISH_AGE",
         value_name = "AGE",
-        value_parser = binstalk::registry::parse_min_publish_age,
+        value_parser = binstalk_registry::parse_min_publish_age,
     )]
     pub(crate) min_publish_age: Option<Duration>,
 

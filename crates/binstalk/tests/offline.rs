@@ -14,12 +14,12 @@ use binstalk::{
         InstallRoot, Options,
         resolve::{Resolution, resolve},
     },
-    registry::Registry,
 };
 use binstalk_bins::BinFinder;
 use binstalk_downloader::fake_remote::FakeRemote;
 use binstalk_fetchers::{FetchContext, GhCrateMeta, SignaturePolicy};
 use binstalk_git_repo_api::gh_api_client::LazyGhApiClient;
+use binstalk_registry::RegistryBuilder;
 use binstalk_types::{
     crate_info::CrateInfo,
     downloader::ErrorKind,
@@ -107,7 +107,7 @@ fn registry(index: &str, dl: &str, manifest: &str) -> FakeRemote {
 /// installed and recorded.
 async fn install_demo(target: &str, bin: &str, bins: Option<Vec<CompactString>>) {
     let client = Arc::new(pages(target, bin));
-    let registry = Registry::default();
+    let registry = RegistryBuilder::default();
     let (installed, info) = install(client.clone(), None, registry, &[target], bin, bins)
         .await
         .unwrap();
@@ -137,7 +137,7 @@ const RELEASE: [&str; 6] = [
 async fn install(
     client: Arc<FakeRemote>,
     token: Option<&str>,
-    registry: Registry,
+    registry: RegistryBuilder,
     targets: &[&str],
     bin: &str,
     bins: Option<Vec<CompactString>>,
@@ -159,8 +159,9 @@ async fn install(
         Arc::new(root),
     )));
 
+    let fs = Arc::new(fs);
     let opts = Arc::new(Options {
-        fs: Arc::new(fs),
+        fs: fs.clone(),
         dry_run: false,
         force: false,
         no_track: true,
@@ -174,8 +175,8 @@ async fn install(
         bins,
         path_env: None,
         pathext_env: None,
-        client,
-        registry,
+        client: client.clone(),
+        registry: registry.build(fs, client),
         maximum_resolution_timeout: Duration::from_secs(10),
     });
 
@@ -196,7 +197,7 @@ async fn install(
 #[tokio::test(flavor = "multi_thread")]
 async fn no_requests_past_the_assets_without_a_package() {
     let client = Arc::new(pages("x86_64-unknown-linux-gnu", "demo"));
-    let registry = Registry::default();
+    let registry = RegistryBuilder::default();
     let targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
     install(client.clone(), None, registry, &targets, "demo", None)
         .await
@@ -231,7 +232,7 @@ async fn requests_for_a_private_repository() {
     .content(ASSET, tgz("demo", BIN));
     let client = Arc::new(client);
 
-    let registry = Registry::default();
+    let registry = RegistryBuilder::default();
     install(
         client.clone(),
         Some("token"),
@@ -294,7 +295,11 @@ async fn no_credentials_in_logs_or_errors() {
         )
         .content(&repo, "")
     };
-    let sparse = || format!("sparse+{index}/").parse::<Registry>().unwrap();
+    let sparse = || {
+        format!("sparse+{index}/")
+            .parse::<RegistryBuilder>()
+            .unwrap()
+    };
 
     // Found.
     let with_pkg_url = manifest(

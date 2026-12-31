@@ -6,10 +6,10 @@ use binstalk_types::{
         BinaryMeta, Meta, PkgMeta, PkgOverrides, Strategy, TargetTriple, host_glibc_has,
     },
     crate_info::{CrateSource, PkgUrlHint, SourceType},
-    downloader::Remote,
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
     fs::Fs,
     redact_url,
+    registry::CrateManifest,
 };
 use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
@@ -78,14 +78,8 @@ async fn resolve_inner(
 
     let version_req_str = version_req.to_compact_string();
 
-    let Some(package_info) = PackageInfo::resolve(
-        &opts,
-        crate_name.name,
-        curr_version,
-        &version_req,
-        opts.client.clone(),
-    )
-    .await?
+    let Some(package_info) =
+        PackageInfo::resolve(&opts, crate_name.name, curr_version, &version_req).await?
     else {
         return Ok(Resolution::AlreadyUpToDate);
     };
@@ -173,18 +167,11 @@ async fn resolve_inner(
 
     // The binaries the user asked for, for a `pkg-url` with one package per
     // binary, or packages named after them.
-    let bin_infos: Vec<BinInfo> = package_info
+    let bin_infos = package_info
         .binaries
         .iter()
         .filter(|bin| is_requested(&opts.bins, bin))
-        .map(|bin| BinInfo {
-            name: bin.name.as_str().into(),
-            required_features: bin
-                .required_features
-                .iter()
-                .map(|feature| feature.as_str().into())
-                .collect(),
-        })
+        .cloned()
         .collect();
 
     let data = Arc::new(Data {
@@ -245,7 +232,7 @@ async fn resolve_inner(
                 let all_names = package_info
                     .binaries
                     .into_iter()
-                    .map(|bin| bin.name.into())
+                    .map(|bin| bin.name)
                     .chain(aliases.cloned())
                     .collect();
 
@@ -363,14 +350,13 @@ async fn download_extract_and_verify(
 }
 
 /// Whether the user asked for `bin`, with `--bin`.
-fn is_requested(bins: &Option<Vec<CompactString>>, bin: &Bin) -> bool {
-    bins.as_ref()
-        .is_none_or(|bins| bins.iter().any(|b| b == bin.name))
+fn is_requested(bins: &Option<Vec<CompactString>>, bin: &BinInfo) -> bool {
+    bins.as_ref().is_none_or(|bins| bins.contains(&bin.name))
 }
 
 struct PackageInfo {
     meta: PkgMeta,
-    binaries: Vec<Bin>,
+    binaries: Vec<BinInfo>,
     name: CompactString,
     version_str: CompactString,
     source: CrateSource,
@@ -381,11 +367,6 @@ struct PackageInfo {
     overrides: PkgOverrides,
 }
 
-struct Bin {
-    name: String,
-    required_features: Vec<String>,
-}
-
 impl PackageInfo {
     /// Return `None` if already up-to-date.
     async fn resolve(
@@ -393,7 +374,6 @@ impl PackageInfo {
         name: CompactString,
         curr_version: Option<Version>,
         version_req: &VersionReq,
-        client: Arc<dyn Remote>,
     ) -> Result<Option<Self>> {
         use CargoTomlFetchOverride::*;
 
@@ -404,7 +384,7 @@ impl PackageInfo {
                     let manifest_path = manifest_path.clone();
                     let name = name.clone();
 
-                    move || load_manifest_path(manifest_path, &name)
+                    move || crate_manifest(load_manifest_path(manifest_path, &name)?, &name)
                 })
                 .await?,
                 CrateSource {
@@ -415,13 +395,14 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                let git = client
+                let git = opts
+                    .client
                     .git()
                     .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?;
                 // Cancel git operation if the future is cancelled (dropped).
                 let _cancel = git.clone().cancel_on_drop();
 
-                let (ret, commit_hash) = spawn_blocking({
+                let (manifest, commit_hash) = spawn_blocking({
                     let git_url = git_url.clone();
                     let reference = reference.clone();
                     let name = name.clone();
@@ -432,17 +413,15 @@ impl PackageInfo {
                             .shallow_clone(&git_url, &reference, dir.path())
                             .or_raise_err(Exit::Git)?;
 
-                        Ok((
-                            load_manifest_from_workspace(dir.path(), &name)
-                                .or_raise_err(Exit::LoadManifestFromWorkspace)?,
-                            commit_hash,
-                        ))
+                        let manifest = load_manifest_from_workspace(dir.path(), &name)
+                            .or_raise_err(Exit::LoadManifestFromWorkspace)?;
+                        Ok((crate_manifest(manifest, &name)?, commit_hash))
                     }
                 })
                 .await?;
 
                 (
-                    ret,
+                    manifest,
                     CrateSource::new(
                         SourceType::Git,
                         git_source_url(git_url.clone(), reference, commit_hash),
@@ -451,20 +430,17 @@ impl PackageInfo {
                 )
             }
             None => {
-                let matched = Box::pin(opts.registry.find_crate_matched(
-                    opts.fs.clone(),
-                    client,
-                    &name,
-                    version_req,
-                ))
-                .await
-                .or_raise_err(Exit::Registry)?;
+                let found = opts
+                    .registry
+                    .find_crate(&name, version_req)
+                    .await
+                    .or_raise_err(Exit::Registry)?;
 
                 // The registry index already says which version would be
                 // installed, so don't download the crate just to find out
                 // it is up to date.
                 if let Some(curr_version) = &curr_version
-                    && Version::parse(matched.version()).is_ok_and(|v| v == *curr_version)
+                    && Version::parse(found.version()).is_ok_and(|v| v == *curr_version)
                 {
                     info!(
                         "{} v{curr_version} is already installed, use --force to override",
@@ -473,39 +449,34 @@ impl PackageInfo {
                     return Ok(None);
                 }
 
-                let pubtime = matched.pubtime().map(CompactString::from);
-                let manifest = Box::pin(matched.fetch_manifest())
-                    .await
-                    .or_raise_err(Exit::Registry)?;
+                let pubtime = found.pubtime().map(CompactString::from);
+                let manifest = found.fetch_manifest().await.or_raise_err(Exit::Registry)?;
 
                 (manifest, opts.registry.crate_source(), pubtime)
             }
         };
 
-        let Some(mut package) = manifest.package else {
-            return Err(Exit::CargoTomlMissingPackage.with(message!(
-                "Cargo.toml of crate {name} does not have section \"Package\""
-            )));
-        };
+        let CrateManifest {
+            version: manifest_version,
+            repository: repo,
+            mut meta,
+            bins: binaries,
+        } = manifest;
 
-        let manifest_version_str = package.version().to_compact_string();
-        let (new_version_str, new_version) = if opts.cargo_toml_fetch_override.is_some() {
-            if let Some(version) = exact_version_req(version_req) {
-                (version.to_compact_string(), version)
-            } else {
-                let (version_str, version) = parse_package_version(manifest_version_str)?;
-                // `--git` and `--manifest-path` give one manifest, so there is
-                // no other version to pick.
-                if !version_req.matches(&version) {
-                    warn!(
-                        "{name}: ignoring version requirement {version_req}, \
-                         the manifest found has version {version}"
-                    );
-                }
-                (version_str, version)
-            }
+        let new_version = if opts.cargo_toml_fetch_override.is_none() {
+            manifest_version
+        } else if let Some(version) = exact_version_req(version_req) {
+            version
         } else {
-            parse_package_version(manifest_version_str)?
+            // `--git` and `--manifest-path` give one manifest, so there is
+            // no other version to pick.
+            if !version_req.matches(&manifest_version) {
+                warn!(
+                    "{name}: ignoring version requirement {version_req}, \
+                     the manifest found has version {manifest_version}"
+                );
+            }
+            manifest_version
         };
 
         if let Some(curr_version) = curr_version
@@ -517,24 +488,6 @@ impl PackageInfo {
             );
             return Ok(None);
         }
-
-        let (mut meta, binaries): (_, Vec<Bin>) = (
-            package
-                .metadata
-                .take()
-                .and_then(|m| m.binstall)
-                .unwrap_or_default(),
-            manifest
-                .bin
-                .into_iter()
-                .filter_map(|p| {
-                    p.name.map(|name| Bin {
-                        name,
-                        required_features: p.required_features,
-                    })
-                })
-                .collect(),
-        );
 
         // Bin names come from the crate publisher and are later joined onto
         // the install path, so reject anything that is not a plain file name
@@ -556,26 +509,40 @@ impl PackageInfo {
                 binaries,
                 name,
                 source,
-                version_str: new_version_str,
+                version_str: new_version.to_compact_string(),
                 version: new_version,
                 pubtime,
-                repo: package.repository().map(ToString::to_string),
+                repo,
             }))
         }
     }
 }
 
-fn parse_package_version(version_str: CompactString) -> Result<(CompactString, Version)> {
-    let version = match Version::parse(&version_str) {
-        Ok(version) => version,
-        Err(err) => {
-            return Err(Exit::VersionParse.with(message!(
-                "version string '{version_str}' is not semver: {err}"
-            )));
-        }
+fn crate_manifest(mut manifest: Manifest<Meta>, name: &str) -> Result<CrateManifest> {
+    let Some(package) = &mut manifest.package else {
+        bail!(Exit::CargoTomlMissingPackage.with(message!(
+            "Cargo.toml of crate {name} does not have section \"Package\""
+        )));
     };
-
-    Ok((version_str, version))
+    Ok(CrateManifest {
+        version: package.version().clone(),
+        repository: package.repository().map(Into::into),
+        meta: package
+            .metadata
+            .take()
+            .and_then(|meta| meta.binstall)
+            .unwrap_or_default(),
+        bins: manifest
+            .bin
+            .into_iter()
+            .filter_map(|bin| {
+                Some(BinInfo {
+                    name: bin.name?.into(),
+                    required_features: bin.required_features.into_iter().map(Into::into).collect(),
+                })
+            })
+            .collect(),
+    })
 }
 
 fn exact_version_req(version_req: &VersionReq) -> Option<Version> {

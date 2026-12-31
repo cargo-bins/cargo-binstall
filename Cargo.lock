@@ -817,6 +817,7 @@ dependencies = [
  "binstalk-fetchers",
  "binstalk-git-repo-api",
  "binstalk-manifests",
+ "binstalk-registry",
  "binstalk-types",
  "clap",
  "clap-cargo",

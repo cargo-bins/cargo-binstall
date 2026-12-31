@@ -2,9 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use binstalk_types::{
     SecretString,
-    downloader::{ErrorKind, Remote, parse_url},
+    crate_info::CrateSource,
+    downloader::{BoxFuture, ErrorKind, Remote, parse_url},
     errors::{Result, bail},
     redact_url,
+    registry::{FoundCrate, Registry},
 };
 use compact_str::CompactString;
 use jiff::Timestamp;
@@ -15,43 +17,38 @@ use tracing::instrument;
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryConfig, auth_required, crate_prefix_components,
-    from_json, get, not_found, publish_age::publish_cutoff, render_dl_template,
+    MatchedCrate, MatchedVersion, RegistryBuilder, RegistryConfig, auth_required,
+    crate_prefix_components, from_json, get, not_found, publish_age::publish_cutoff,
+    render_dl_template,
 };
 
 #[derive(Debug)]
 pub struct SparseRegistry {
-    url: Url,
+    builder: RegistryBuilder,
+    client: Arc<dyn Remote>,
     config: OnceCell<RegistryConfig>,
 }
 
 impl SparseRegistry {
-    /// * `url` - `url.cannot_be_a_base()` must be `false`
-    pub fn new(url: Url) -> Self {
+    pub fn new(builder: RegistryBuilder, client: Arc<dyn Remote>) -> Self {
         Self {
-            url,
+            builder,
+            client,
             config: Default::default(),
         }
     }
 
-    pub fn url(&self) -> &Url {
-        &self.url
-    }
-
-    async fn get_config(
-        &self,
-        client: &dyn Remote,
-        token: Option<&SecretString>,
-    ) -> Result<&RegistryConfig> {
+    async fn get_config(&self) -> Result<&RegistryConfig> {
+        let client = &*self.client;
         self.config
             .get_or_try_init(|| {
                 Box::pin(async {
-                    let mut url = self.url.clone();
+                    let mut url = self.builder.url.clone();
                     url.path_segments_mut().unwrap().push("config.json");
 
                     let download = match get(client, url.clone(), None).await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
-                            let Some(token) = token else {
+                            let Some(token) = &self.builder.token else {
                                 bail!(auth_required(&url));
                             };
 
@@ -105,26 +102,26 @@ impl SparseRegistry {
     }
 
     #[instrument(
-        skip(self, client, version_req),
+        skip(self, version_req),
         fields(
-            registry_url = format_args!("{}", redact_url(self.url.as_str())),
+            registry_url = format_args!("{}", redact_url(self.builder.url.as_str())),
             version_req = format_args!("{version_req}"),
         )
     )]
-    pub async fn find_crate_matched(
+    async fn find_crate_matched(
         &self,
-        client: Arc<dyn Remote>,
-        token: Option<&SecretString>,
         crate_name: &str,
         version_req: &VersionReq,
-        min_publish_age: Option<Duration>,
-    ) -> Result<MatchedCrate> {
-        let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
+    ) -> Result<Box<dyn FoundCrate>> {
+        let cutoff = self
+            .builder
+            .min_publish_age
+            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(crate_name)?;
-        let registry_config = self.get_config(&*client, token).await?;
+        let registry_config = self.get_config().await?;
         let token = if registry_config.auth_required {
-            let Some(token) = token else {
-                bail!(auth_required(&self.url));
+            let Some(token) = &self.builder.token else {
+                bail!(auth_required(&self.builder.url));
             };
 
             Some(token)
@@ -132,8 +129,8 @@ impl SparseRegistry {
             None
         };
         let matched_version = Self::find_crate_matched_ver(
-            &*client,
-            self.url.clone(),
+            &*self.client,
+            self.builder.url.clone(),
             token,
             crate_name,
             &crate_prefix,
@@ -148,13 +145,31 @@ impl SparseRegistry {
             &matched_version,
         )?)?;
 
-        Ok(MatchedCrate::new(
-            client,
+        Ok(Box::new(MatchedCrate::new(
+            self.client.clone(),
             crate_name,
             dl_url,
             matched_version,
             token,
-        ))
+        )))
+    }
+}
+
+impl Registry for SparseRegistry {
+    fn find_crate<'a>(
+        &'a self,
+        name: &'a str,
+        version_req: &'a VersionReq,
+    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
+        Box::pin(self.find_crate_matched(name, version_req))
+    }
+
+    fn crate_source(&self) -> CrateSource {
+        self.builder.crate_source()
+    }
+
+    fn min_publish_age(&self) -> Option<Duration> {
+        self.builder.min_publish_age
     }
 }
 
@@ -167,7 +182,6 @@ mod tests {
     /// The token is only sent once the registry asked for it, and then with every request.
     #[tokio::test]
     async fn asks_with_the_token_once_the_config_needs_it() {
-        let token = SecretString::from_string("token".into());
         let config = r#"{"dl":"https://example.com/","auth-required":true}"#;
         let config = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{config}",
@@ -176,7 +190,11 @@ mod tests {
 
         let server = TestServer::bind().await;
         let client = client_with_mirror(server.addr(), &[]);
-        let registry = SparseRegistry::new(server.url("/"));
+        let registry = format!("sparse+{}", server.url("/"))
+            .parse::<RegistryBuilder>()
+            .unwrap()
+            .with_token(Some(SecretString::from_string("token".into())));
+        let registry = SparseRegistry::new(registry, client);
         let served = server.serve([
             empty_response("401 Unauthorized"),
             config.into_bytes(),
@@ -184,7 +202,7 @@ mod tests {
         ]);
 
         let err = registry
-            .find_crate_matched(client, Some(&token), "foo", &VersionReq::STAR, None)
+            .find_crate_matched("foo", &VersionReq::STAR)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), not_found("foo").to_string());

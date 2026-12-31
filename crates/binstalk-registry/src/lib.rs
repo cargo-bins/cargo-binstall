@@ -10,9 +10,9 @@ use binstalk_types::{
     errors::{Message, Result},
     fs::{Fs, WriteDir},
     message, redact_url,
+    registry::Registry,
 };
 use compact_str::CompactString;
-use semver::VersionReq;
 use thiserror::Error as ThisError;
 use url::{ParseError as UrlParseError, Url};
 
@@ -21,7 +21,6 @@ mod vfs;
 mod visitor;
 
 mod common;
-pub use common::MatchedCrate;
 use common::*;
 
 mod publish_age;
@@ -60,29 +59,23 @@ fn cargo_manifest_error() -> Message {
         .with_help("If you used --manifest-path, check the Cargo.toml syntax.")
 }
 
-#[derive(Clone, Debug)]
-enum Index {
-    Sparse(Arc<SparseRegistry>),
-
-    #[cfg(feature = "git")]
-    Git(GitRegistry),
-}
-
-/// A registry to find crates in, parsed from the url of its index: a sparse one if it
+/// Makes a [`Registry`], parsed from the url of its index: a sparse one if it
 /// starts with `sparse+`, otherwise a git one.
 #[derive(Clone, Debug)]
-pub struct Registry {
-    index: Index,
+pub struct RegistryBuilder {
+    /// Of http(s) if it is `sparse`.
+    url: Url,
+    sparse: bool,
+    #[cfg_attr(not(feature = "git"), expect(dead_code))]
+    cargo_home: Option<Arc<dyn WriteDir>>,
     token: Option<SecretString>,
     min_publish_age: Option<Duration>,
 }
 
 /// The sparse registry of crates.io.
-impl Default for Registry {
+impl Default for RegistryBuilder {
     fn default() -> Self {
-        Self::new(Index::Sparse(Arc::new(SparseRegistry::new(
-            Url::parse("https://index.crates.io/").unwrap(),
-        ))))
+        Self::new(Url::parse("https://index.crates.io/").unwrap(), true)
     }
 }
 
@@ -107,10 +100,12 @@ enum InvalidRegistryErrorInner {
     GitRegistryNotSupported,
 }
 
-impl Registry {
-    fn new(index: Index) -> Self {
+impl RegistryBuilder {
+    fn new(url: Url, sparse: bool) -> Self {
         Self {
-            index,
+            url,
+            sparse,
+            cargo_home: None,
             token: None,
             min_publish_age: None,
         }
@@ -127,15 +122,10 @@ impl Registry {
     ///
     /// Does nothing for a sparse registry, or a `file://` index that can be read
     /// in place.
-    #[cfg_attr(not(feature = "git"), allow(unused_variables))]
     pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
-        match self.index {
-            #[cfg(feature = "git")]
-            Index::Git(registry) => Self {
-                index: Index::Git(registry.with_cargo_home(cargo_home)),
-                ..self
-            },
-            _ => self,
+        Self {
+            cargo_home: Some(cargo_home),
+            ..self
         }
     }
 
@@ -155,12 +145,7 @@ impl Registry {
         }
     }
 
-    /// Return the min-publish-age set by [`Registry::with_min_publish_age`].
-    pub fn min_publish_age(&self) -> Option<Duration> {
-        self.min_publish_age
-    }
-
-    fn parse_index(s: &str) -> Result<Index, InvalidRegistryErrorInner> {
+    fn parse(s: &str) -> Result<Self, InvalidRegistryErrorInner> {
         if let Some(s) = s.strip_prefix("sparse+") {
             let url = Url::parse(s.trim_end_matches('/'))?;
 
@@ -168,7 +153,7 @@ impl Registry {
             if scheme != "http" && scheme != "https" {
                 Err(InvalidRegistryErrorInner::InvalidScheme(Box::new(url)))
             } else {
-                Ok(Index::Sparse(Arc::new(SparseRegistry::new(url))))
+                Ok(Self::new(url, true))
             }
         } else {
             #[cfg(not(feature = "git"))]
@@ -177,91 +162,63 @@ impl Registry {
             }
             #[cfg(feature = "git")]
             {
-                Ok(Index::Git(GitRegistry::new(Url::parse(s)?)))
+                Ok(Self::new(Url::parse(s)?, false))
             }
         }
     }
 
-    /// Find the latest version of `crate_name` matching `version_req`,
-    /// without downloading the crate.
-    #[cfg_attr(not(feature = "git"), expect(unused_variables))]
-    pub async fn find_crate_matched(
-        &self,
-        fs: Arc<dyn Fs>,
-        client: Arc<dyn Remote>,
-        crate_name: &str,
-        version_req: &VersionReq,
-    ) -> Result<MatchedCrate> {
-        let token = self.token.as_ref();
-        let min_publish_age = self.min_publish_age;
-        match &self.index {
-            Index::Sparse(registry) => {
-                registry
-                    .find_crate_matched(client, token, crate_name, version_req, min_publish_age)
-                    .await
-            }
-            #[cfg(feature = "git")]
-            Index::Git(registry) => {
-                registry
-                    .find_crate_matched(fs, client, token, crate_name, version_req, min_publish_age)
-                    .await
-            }
-        }
-    }
-
-    fn url(&self) -> &Url {
-        match &self.index {
-            #[cfg(feature = "git")]
-            Index::Git(registry) => registry.url(),
-            Index::Sparse(registry) => registry.url(),
-        }
-    }
-
-    /// Get crate source of this registry
-    pub fn crate_source(&self) -> CrateSource {
-        let registry = self.url();
-        let source_type = match self.index {
-            #[cfg(feature = "git")]
+    /// The source to record for crates from it.
+    fn crate_source(&self) -> CrateSource {
+        let source_type = if self.sparse {
+            SourceType::Sparse
+        } else {
             // A git index is a registry, recorded by cargo as `registry+<url>`.
             // `SourceType::Git` is for crates installed with `--git`.
-            Index::Git(_) => SourceType::Registry,
-            Index::Sparse(_) => SourceType::Sparse,
+            SourceType::Registry
         };
 
-        match (registry.as_str(), source_type) {
+        match (self.url.as_str(), source_type) {
             ("https://index.crates.io/", SourceType::Sparse)
             | ("https://github.com/rust-lang/crates.io-index", SourceType::Registry) => {
                 CrateSource::cratesio_registry()
             }
-            _ => CrateSource::new(source_type, registry.clone()),
+            _ => CrateSource::new(source_type, self.url.clone()),
         }
     }
 
     pub fn cargo_install_index_arg(&self) -> String {
-        match &self.index {
-            #[cfg(feature = "git")]
-            Index::Git(registry) => registry.url().to_string(),
-            Index::Sparse(registry) => format!("sparse+{}", registry.url()),
+        if self.sparse {
+            format!("sparse+{}", self.url)
+        } else {
+            self.url.to_string()
         }
     }
-}
 
-impl fmt::Display for Registry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&redact_url(self.url()), f)
+    /// Make the registry. `fs` is only used for a git index.
+    #[cfg_attr(not(feature = "git"), expect(unused_variables))]
+    pub fn build(self, fs: Arc<dyn Fs>, client: Arc<dyn Remote>) -> Arc<dyn Registry> {
+        #[cfg(feature = "git")]
+        if !self.sparse {
+            return Arc::new(GitRegistry::new(self, fs, client));
+        }
+        Arc::new(SparseRegistry::new(self, client))
     }
 }
 
-impl FromStr for Registry {
+impl fmt::Display for RegistryBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&redact_url(&self.url), f)
+    }
+}
+
+impl FromStr for RegistryBuilder {
     type Err = InvalidRegistryError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_index(s)
-            .map(Self::new)
-            .map_err(|inner| InvalidRegistryError {
-                src: s.into(),
-                inner,
-            })
+        Self::parse(s).map_err(|inner| InvalidRegistryError {
+            src: s.into(),
+            inner,
+        })
     }
 }
 
@@ -269,6 +226,7 @@ impl FromStr for Registry {
 mod test {
     use binstalk::fs::NativeFs;
     use binstalk_downloader::remote::ClientBuilder;
+    use semver::VersionReq;
 
     use super::*;
 
@@ -285,11 +243,11 @@ mod test {
     #[test]
     fn registry_and_its_error_hide_credentials() {
         let url = "sparse+https://user:fake-secret@example.com/index/";
-        let registry: Registry = url.parse().unwrap();
+        let registry: RegistryBuilder = url.parse().unwrap();
         assert_eq!(registry.to_string(), "https://<redacted>@example.com/index");
 
         let err = "sparse+ftp://user:fake-secret@example.com/"
-            .parse::<Registry>()
+            .parse::<RegistryBuilder>()
             .unwrap_err()
             .to_string();
         assert!(
@@ -311,27 +269,19 @@ mod test {
 
     #[tokio::test]
     async fn test_crates_io_sparse_registry() {
-        let sparse_registry = Registry::default();
-        assert!(
-            matches!(sparse_registry.index, Index::Sparse(_)),
-            "{sparse_registry:?}"
-        );
+        let builder = RegistryBuilder::default();
+        assert!(builder.sparse, "{builder:?}");
 
-        let matched = sparse_registry
-            .find_crate_matched(
-                Arc::new(NativeFs::default()),
-                create_client(),
-                "cargo-binstall",
-                &VersionReq::parse("=1.0.0").unwrap(),
-            )
+        let registry = builder.build(Arc::new(NativeFs::default()), create_client());
+        let matched = registry
+            .find_crate("cargo-binstall", &VersionReq::parse("=1.0.0").unwrap())
             .await
             .unwrap();
         assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
         let manifest = matched.fetch_manifest().await.unwrap();
 
-        let package = manifest.package();
-        assert_eq!(package.name(), "cargo-binstall");
-        assert_eq!(package.version(), &semver::Version::new(1, 0, 0));
+        assert_eq!(manifest.version.to_string(), "1.0.0");
+        assert_eq!(manifest.bins[0].name, "cargo-binstall");
     }
 
     /// Make a git index of the crate `demo` 1.2.3, downloaded from `dl`, with
@@ -390,7 +340,20 @@ mod test {
         for (path, content) in [
             (
                 "demo-1.2.3/Cargo.toml",
-                "[package]\nname = \"demo\"\nversion = \"1.2.3\"\n",
+                r#"
+                [package]
+                name = "demo"
+                version = "1.2.3"
+                repository = "https://example.com/demo"
+                [package.metadata.binstall]
+                pkg-url = "https://example.com/demo.tgz"
+                [features]
+                extra = []
+                [[bin]]
+                name = "extra"
+                path = "src/extra.rs"
+                required-features = ["extra"]
+                "#,
             ),
             ("demo-1.2.3/src/main.rs", "fn main() {}\n"),
         ] {
@@ -414,28 +377,32 @@ mod test {
         let served = server.serve([response]);
 
         let index_url = Url::from_directory_path(index.path()).unwrap();
-        let git_registry: Registry = index_url.as_str().parse().unwrap();
-        assert!(
-            matches!(git_registry.index, Index::Git(_)),
-            "{:?}",
-            git_registry
-        );
+        let builder: RegistryBuilder = index_url.as_str().parse().unwrap();
+        assert!(!builder.sparse, "{builder:?}");
 
-        let matched = git_registry
-            .find_crate_matched(
-                Arc::new(NativeFs::default()),
-                client,
-                "demo",
-                &VersionReq::parse("=1.2.3").unwrap(),
-            )
+        let registry = builder.build(Arc::new(NativeFs::default()), client);
+        let matched = registry
+            .find_crate("demo", &VersionReq::parse("=1.2.3").unwrap())
             .await
             .unwrap();
         assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
         let manifest = matched.fetch_manifest().await.unwrap();
-        assert_eq!(manifest.package().version().to_string(), "1.2.3");
-        // Inferred from the files of the crate.
-        assert_eq!(manifest.bin.len(), 1);
-        assert_eq!(manifest.bin[0].name.as_deref(), Some("demo"));
+        assert_eq!(manifest.version.to_string(), "1.2.3");
+        assert_eq!(
+            manifest.repository.as_deref(),
+            Some("https://example.com/demo")
+        );
+        assert_eq!(
+            manifest.meta.pkg_url.as_deref(),
+            Some("https://example.com/demo.tgz")
+        );
+        let bins: Vec<_> = manifest
+            .bins
+            .iter()
+            .map(|bin| (&*bin.name, &*bin.required_features))
+            .collect();
+        // `demo` is inferred from the files of the crate.
+        assert_eq!(bins, [("demo", &[][..]), ("extra", &["extra".into()])]);
 
         let requests = served.requests().await;
         assert!(
@@ -452,7 +419,7 @@ mod test {
             "https://token@example.com/index.git",
             "https://github.com/rust-lang/crates.io-index",
         ] {
-            let registry: Registry = index.parse().unwrap();
+            let registry: RegistryBuilder = index.parse().unwrap();
             assert_eq!(registry.cargo_install_index_arg(), index);
             assert_eq!(registry.to_string(), redact_url(index).to_string());
         }
@@ -461,7 +428,7 @@ mod test {
     #[cfg(feature = "git")]
     #[test]
     fn test_git_registry_crate_source() {
-        let registry: Registry = "file:///tmp/index".parse().unwrap();
+        let registry: RegistryBuilder = "file:///tmp/index".parse().unwrap();
         let source = registry.crate_source();
         assert!(
             matches!(source.source_type, SourceType::Registry),
@@ -469,7 +436,7 @@ mod test {
         );
         assert_eq!(source.url.as_str(), "file:///tmp/index");
 
-        let registry: Registry = "https://github.com/rust-lang/crates.io-index"
+        let registry: RegistryBuilder = "https://github.com/rust-lang/crates.io-index"
             .parse()
             .unwrap();
         let source = registry.crate_source();
@@ -482,7 +449,7 @@ mod test {
             CrateSource::cratesio_registry().url.as_str()
         );
 
-        let registry: Registry = "https://ghp_token:secret@example.com/index.git"
+        let registry: RegistryBuilder = "https://ghp_token:secret@example.com/index.git"
             .parse()
             .unwrap();
         let source = registry.crate_source();
@@ -491,7 +458,7 @@ mod test {
 
     #[test]
     fn test_sparse_registry_crate_source_has_no_credentials() {
-        let registry: Registry = "sparse+https://user:secret@example.com/index/"
+        let registry: RegistryBuilder = "sparse+https://user:secret@example.com/index/"
             .parse()
             .unwrap();
         let source = registry.crate_source();
