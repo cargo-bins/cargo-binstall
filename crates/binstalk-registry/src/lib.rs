@@ -194,7 +194,7 @@ impl RegistryBuilder {
         }
     }
 
-    /// `fs` is only used for a git index.
+    /// Make the registry. `fs` is only used for a git index.
     #[cfg_attr(not(feature = "git"), expect(unused_variables))]
     pub fn build(self, fs: Arc<dyn Fs>, client: Arc<dyn Remote>) -> Arc<dyn Registry> {
         #[cfg(feature = "git")]
