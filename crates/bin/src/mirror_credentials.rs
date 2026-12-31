@@ -23,7 +23,10 @@ use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
 
-use crate::registry_auth::{get_registry_env_var, normalize_registry_name, resolve_registry_auth};
+use crate::{
+    registry_auth::{normalize_registry_name, resolve_registry_auth},
+    registry_resolution::registry_index,
+};
 
 /// * `default_registry` - The registry `--registry` or `registry.default`
 ///   names, whose token is preferred when several registries share a host.
@@ -124,8 +127,7 @@ fn registry_authorization(
     let origin = to.origin();
 
     registries.iter().find_map(|name| {
-        let index = get_registry_env_var(name, "INDEX")
-            .or_else(|| cargo_config.get_registry_index(name).map(Into::into))?;
+        let index = registry_index(cargo_config, name)?;
         let url = index.strip_prefix("sparse+").unwrap_or(&index);
         if Url::parse(url).ok()?.origin() != origin {
             return None;
