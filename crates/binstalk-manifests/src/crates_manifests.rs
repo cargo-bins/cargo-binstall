@@ -216,7 +216,7 @@ impl Manifests {
 
     /// The files recorded in `.crates.toml` for the crate `name`. Cargo has an entry for each
     /// version that some of them are of.
-    pub fn recorded_bins(&self, name: &str) -> impl Iterator<Item = &CompactString> {
+    pub(crate) fn recorded_bins(&self, name: &str) -> impl Iterator<Item = &CompactString> {
         self.cargo_crates_v1_toml
             .entries()
             .filter(move |(id, _)| id.split_once(' ').is_some_and(|(krate, _)| krate == name))

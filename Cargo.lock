@@ -524,6 +524,7 @@ dependencies = [
  "detect-targets",
  "fastrand",
  "home",
+ "itertools",
  "normalize-path",
  "rustix",
  "semver",

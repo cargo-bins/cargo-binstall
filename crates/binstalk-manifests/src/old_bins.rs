@@ -1,15 +1,17 @@
 //! What to do with the files that a crate installed before it was installed again.
 
-use binstalk_manifests::{crate_info::CrateInfo, crates_manifests::Manifests};
 use binstalk_types::fs::{Fs, WriteDir};
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{info, warn};
 
+use crate::{crate_info::CrateInfo, crates_manifests::Manifests};
+
 /// A crate that was just installed.
 pub struct Installed {
     pub info: CrateInfo,
-    /// See [`ResolutionFetch::all_names`](binstalk::ops::resolve::ResolutionFetch::all_names).
+    /// The names of all its bins and their aliases, without `.exe`, also of those that were
+    /// not installed.
     pub all_names: Vec<CompactString>,
 }
 
@@ -83,10 +85,10 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     use binstalk::fs::NativeFs;
-    use binstalk_manifests::crate_info::CrateSource;
     use semver::Version;
 
     use super::*;
+    use crate::crate_info::CrateSource;
 
     fn installed(name: &str, bins: &[&str], all_names: &[&str]) -> Installed {
         let names = |names: &[&str]| names.iter().copied().map(CompactString::from).collect();
