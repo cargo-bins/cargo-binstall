@@ -1,6 +1,6 @@
 //! The interface to find crates in a registry.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use cargo_toml::Manifest;
 use futures_core::future::BoxFuture;
@@ -20,6 +20,10 @@ pub trait Registry: fmt::Debug + Send + Sync {
 
     /// The source to record for the crates installed from it.
     fn crate_source(&self) -> CrateSource;
+
+    /// Versions published less than this ago are skipped, also to be passed on
+    /// to `cargo install`.
+    fn min_publish_age(&self) -> Option<Duration>;
 }
 
 /// A crate version [`Registry::find_crate`] found.

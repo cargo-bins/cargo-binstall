@@ -1,3 +1,5 @@
+use std::{sync::Arc, time::Duration};
+
 use binstalk_types::{
     SecretString,
     crate_info::CrateSource,
@@ -15,38 +17,38 @@ use tracing::instrument;
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryConfig, RegistryIndex, RegistryOptions, auth_required,
+    MatchedCrate, MatchedVersion, RegistryBuilder, RegistryConfig, auth_required,
     crate_prefix_components, from_json, get, not_found, publish_age::publish_cutoff,
     render_dl_template,
 };
 
 #[derive(Debug)]
 pub struct SparseRegistry {
-    index: RegistryIndex,
-    options: RegistryOptions,
+    builder: RegistryBuilder,
+    client: Arc<dyn Remote>,
     config: OnceCell<RegistryConfig>,
 }
 
 impl SparseRegistry {
-    pub fn new(index: RegistryIndex, options: RegistryOptions) -> Self {
+    pub fn new(builder: RegistryBuilder, client: Arc<dyn Remote>) -> Self {
         Self {
-            index,
-            options,
+            builder,
+            client,
             config: Default::default(),
         }
     }
 
     async fn get_config(&self) -> Result<&RegistryConfig> {
-        let client = &*self.options.client;
+        let client = &*self.client;
         self.config
             .get_or_try_init(|| {
                 Box::pin(async {
-                    let mut url = self.index.url.clone();
+                    let mut url = self.builder.url.clone();
                     url.path_segments_mut().unwrap().push("config.json");
 
                     let download = match get(client, url.clone(), None).await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
-                            let Some(token) = &self.options.token else {
+                            let Some(token) = &self.builder.token else {
                                 bail!(auth_required(&url));
                             };
 
@@ -102,7 +104,7 @@ impl SparseRegistry {
     #[instrument(
         skip(self, version_req),
         fields(
-            registry_url = format_args!("{}", redact_url(self.index.url.as_str())),
+            registry_url = format_args!("{}", redact_url(self.builder.url.as_str())),
             version_req = format_args!("{version_req}"),
         )
     )]
@@ -111,18 +113,15 @@ impl SparseRegistry {
         crate_name: &str,
         version_req: &VersionReq,
     ) -> Result<Box<dyn FoundCrate>> {
-        let RegistryOptions {
-            client,
-            token,
-            min_publish_age,
-            ..
-        } = &self.options;
-        let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
+        let cutoff = self
+            .builder
+            .min_publish_age
+            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(crate_name)?;
         let registry_config = self.get_config().await?;
         let token = if registry_config.auth_required {
-            let Some(token) = token else {
-                bail!(auth_required(&self.index.url));
+            let Some(token) = &self.builder.token else {
+                bail!(auth_required(&self.builder.url));
             };
 
             Some(token)
@@ -130,8 +129,8 @@ impl SparseRegistry {
             None
         };
         let matched_version = Self::find_crate_matched_ver(
-            &**client,
-            self.index.url.clone(),
+            &*self.client,
+            self.builder.url.clone(),
             token,
             crate_name,
             &crate_prefix,
@@ -147,7 +146,7 @@ impl SparseRegistry {
         )?)?;
 
         Ok(Box::new(MatchedCrate::new(
-            client.clone(),
+            self.client.clone(),
             crate_name,
             dl_url,
             matched_version,
@@ -166,7 +165,11 @@ impl Registry for SparseRegistry {
     }
 
     fn crate_source(&self) -> CrateSource {
-        self.index.crate_source()
+        self.builder.crate_source()
+    }
+
+    fn min_publish_age(&self) -> Option<Duration> {
+        self.builder.min_publish_age
     }
 }
 
@@ -175,7 +178,6 @@ mod tests {
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
 
     use super::*;
-    use crate::test::options;
 
     /// The token is only sent once the registry asked for it, and then with every request.
     #[tokio::test]
@@ -188,13 +190,11 @@ mod tests {
 
         let server = TestServer::bind().await;
         let client = client_with_mirror(server.addr(), &[]);
-        let registry = SparseRegistry::new(
-            format!("sparse+{}", server.url("/")).parse().unwrap(),
-            RegistryOptions {
-                token: Some(SecretString::from_string("token".into())),
-                ..options(client)
-            },
-        );
+        let registry = format!("sparse+{}", server.url("/"))
+            .parse::<RegistryBuilder>()
+            .unwrap()
+            .with_token(Some(SecretString::from_string("token".into())));
+        let registry = SparseRegistry::new(registry, client);
         let served = server.serve([
             empty_response("401 Unauthorized"),
             config.into_bytes(),

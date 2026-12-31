@@ -13,7 +13,7 @@ use std::{
 use binstalk::ops::resolve::{CrateName, VersionReqExt};
 use binstalk_downloader::remote;
 use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgFmt, PkgOverride, Strategy};
-use binstalk_registry::RegistryIndex;
+use binstalk_registry::RegistryBuilder;
 use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use clap_complete::Shell;
@@ -432,7 +432,7 @@ pub struct Args {
     ///
     /// Cannot be used with `--registry`.
     #[clap(help_heading = "Options", long)]
-    pub(crate) index: Option<RegistryIndex>,
+    pub(crate) index: Option<RegistryBuilder>,
 
     /// Name of the registry to use. Registry names are defined in Cargo
     /// configuration files <https://doc.rust-lang.org/cargo/reference/config.html>.

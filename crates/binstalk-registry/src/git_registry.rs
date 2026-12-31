@@ -4,11 +4,12 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use binstalk_types::{
     crate_info::CrateSource,
-    downloader::{BoxFuture, FETCHED_HEAD, Git, GitRepository, parse_url},
+    downloader::{self, BoxFuture, FETCHED_HEAD, Git, GitRepository, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
@@ -25,8 +26,8 @@ use tracing::{debug, instrument, warn};
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryConfig, RegistryIndex, RegistryOptions,
-    crate_prefix_components, not_found, publish_age::publish_cutoff, render_dl_template,
+    MatchedCrate, MatchedVersion, RegistryBuilder, RegistryConfig, crate_prefix_components,
+    not_found, publish_age::publish_cutoff, render_dl_template,
 };
 
 /// Where the index is read from.
@@ -415,16 +416,22 @@ fn lock_package_cache(cargo_home: &dyn WriteDir) -> io::Result<PackageCacheLock>
 
 #[derive(Debug)]
 pub struct GitRegistry {
-    index: RegistryIndex,
-    options: RegistryOptions,
+    builder: RegistryBuilder,
+    fs: Arc<dyn Fs>,
+    client: Arc<dyn downloader::Remote>,
     git_index: Arc<OnceCell<GitIndex>>,
 }
 
 impl GitRegistry {
-    pub fn new(index: RegistryIndex, options: RegistryOptions) -> Self {
+    pub fn new(
+        builder: RegistryBuilder,
+        fs: Arc<dyn Fs>,
+        client: Arc<dyn downloader::Remote>,
+    ) -> Self {
         Self {
-            index,
-            options,
+            builder,
+            fs,
+            client,
             git_index: Default::default(),
         }
     }
@@ -469,29 +476,26 @@ impl GitRegistry {
         name: &str,
         version_req: &VersionReq,
     ) -> Result<Box<dyn FoundCrate>> {
-        let RegistryOptions {
-            fs,
-            client,
-            cargo_home,
-            token,
-            min_publish_age,
-        } = &self.options;
-        let cutoff = min_publish_age.and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
+        let cutoff = self
+            .builder
+            .min_publish_age
+            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let crate_prefix = crate_prefix_components(name)?;
         let crate_name = name.to_compact_string();
         let version_req = version_req.clone();
-        let cargo_home = cargo_home.clone();
+        let cargo_home = self.builder.cargo_home.clone();
         let git_index = self.git_index.clone();
 
-        let git = client
+        let git = self
+            .client
             .git()
             .ok_or_raise_simple_msg("Built without support for git registries")?;
         // Cancel git operation if the future is cancelled (dropped).
         let _cancel = git.clone().cancel_on_drop();
         let remote = Remote {
-            url: self.index.url.clone(),
+            url: self.builder.url.clone(),
             git,
-            fs: fs.clone(),
+            fs: self.fs.clone(),
         };
 
         let (matched_version, dl_url, auth_required) = spawn_blocking(move || {
@@ -520,7 +524,7 @@ impl GitRegistry {
         .await??;
 
         let token = if auth_required {
-            let Some(token) = token else {
+            let Some(token) = &self.builder.token else {
                 bail!(crate::auth_required(&dl_url));
             };
 
@@ -530,7 +534,7 @@ impl GitRegistry {
         };
 
         Ok(Box::new(MatchedCrate::new(
-            client.clone(),
+            self.client.clone(),
             name,
             dl_url,
             matched_version,
@@ -549,7 +553,11 @@ impl Registry for GitRegistry {
     }
 
     fn crate_source(&self) -> CrateSource {
-        self.index.crate_source()
+        self.builder.crate_source()
+    }
+
+    fn min_publish_age(&self) -> Option<Duration> {
+        self.builder.min_publish_age
     }
 }
 
@@ -577,7 +585,6 @@ mod tests {
     use binstalk::fs::NativeFs;
 
     use super::*;
-    use crate::test::options;
 
     fn write_dir(dir: &Path) -> Arc<dyn WriteDir> {
         Arc::new(NativeFs::default().write_dir(dir))
@@ -599,8 +606,8 @@ mod tests {
     /// Look a crate up in the index at `url`, which answers with a 404, with the
     /// client `configure` makes.
     async fn fail_to_fetch(url: &str, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) {
-        let options = options(Arc::new(client(configure)));
-        let err = GitRegistry::new(url.parse().unwrap(), options)
+        let fs = Arc::new(NativeFs::default());
+        let err = GitRegistry::new(url.parse().unwrap(), fs, Arc::new(client(configure)))
             .find_crate_matched("foo", &VersionReq::STAR)
             .await
             .unwrap_err();
@@ -616,7 +623,7 @@ mod tests {
         cancelled: Arc<AtomicBool>,
     }
 
-    impl binstalk_types::downloader::Remote for SlowRemote {
+    impl downloader::Remote for SlowRemote {
         fn get(&self, _: Url, _: Headers<'_>) -> BoxFuture<'_, Result<Box<dyn Download>>> {
             unimplemented!()
         }
@@ -664,7 +671,8 @@ mod tests {
         let _running = remote.running.lock().await;
         let registry = GitRegistry::new(
             "https://index.invalid/git".parse().unwrap(),
-            options(Arc::new(remote.clone())),
+            Arc::new(NativeFs::default()),
+            Arc::new(remote.clone()),
         );
 
         let version_req = VersionReq::STAR;

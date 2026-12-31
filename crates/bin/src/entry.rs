@@ -21,7 +21,7 @@ use binstalk_manifests::{
     crate_info::PkgUrlHint,
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_registry::{RegistryIndex, RegistryOptions};
+use binstalk_registry::RegistryBuilder;
 use binstalk_types::{fetcher::Fetcher, fs::WriteDir};
 use compact_str::CompactString;
 use log::LevelFilter;
@@ -156,13 +156,13 @@ pub fn install_crates(
         });
 
     let cargo_home_dir = Arc::new(fs.write_dir(cargo_home));
-    let (index, token, cargo_install_registry, cargo_install_index) = {
+    let (registry, cargo_install_registry, cargo_install_index) = {
         if let Some(index) = args.index.clone() {
             let cargo_install_index = index.cargo_install_index_arg().into();
 
-            (index, None, None, Some(cargo_install_index))
+            (index, None, Some(cargo_install_index))
         } else {
-            let index = if let Some(registry_name) = registry_name.as_deref() {
+            let registry = if let Some(registry_name) = registry_name.as_deref() {
                 let index = get_registry_env_var(registry_name, "INDEX");
 
                 let index = index
@@ -171,7 +171,7 @@ pub fn install_crates(
 
                 if let Some(index) = index {
                     index
-                        .parse::<RegistryIndex>()
+                        .parse::<RegistryBuilder>()
                         .or_raise_err(Exit::RegistryParse)?
                 } else if registry_name.eq_ignore_ascii_case("crates-io") {
                     Default::default()
@@ -188,24 +188,26 @@ pub fn install_crates(
             // `cargo:token-from-stdout` would otherwise run for crates.io too,
             // whose token is never sent.
             let token = registry_name.as_deref().and_then(|registry_name| {
-                resolve_registry_auth(&fs, &cargo_config, cargo_home, Some(registry_name), &index)
+                resolve_registry_auth(
+                    &fs,
+                    &cargo_config,
+                    cargo_home,
+                    Some(registry_name),
+                    &registry,
+                )
             });
 
             (
-                index,
-                token,
+                registry.with_token(token),
                 registry_name.filter(|name| !name.eq_ignore_ascii_case("crates-io")),
                 None,
             )
         }
     };
-    let registry = index.open(RegistryOptions {
-        fs: Arc::new(fs.clone()),
-        client: client.clone(),
-        cargo_home: Some(cargo_home_dir),
-        token,
-        min_publish_age: args.min_publish_age,
-    });
+    let registry = registry
+        .with_cargo_home(cargo_home_dir)
+        .with_min_publish_age(args.min_publish_age)
+        .build(Arc::new(fs.clone()), client.clone());
 
     // For downloads etc., cleaned up via RAII. Made as late as possible, as Ctrl-C
     // leaves it there before it is handled, which starts once this function returns.
@@ -299,7 +301,6 @@ pub fn install_crates(
             has_overriden_install_path: args.install_path.is_some(),
             registry: cargo_install_registry,
             index: cargo_install_index,
-            min_publish_age: args.min_publish_age,
 
             quiet: args.log_level == Some(LevelFilter::Off),
             locked: args.locked,
