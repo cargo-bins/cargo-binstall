@@ -1,11 +1,42 @@
 //! Render an [`Error`] tree with miette.
 
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, process::ExitCode};
 
-use binstalk::errors::{Error, Exit, Frame, Message};
-use binstalk_downloader::remote::CloneFailed;
+use binstalk::errors::{Error, Exit, Frame, FrameExt, Message};
+use binstalk_downloader::remote::{CloneFailed, HttpError, StatusCode};
+use cargo_toml_workspace::Error as WorkspaceError;
 use miette::{Diagnostic, LabeledSpan, Severity, SourceCode};
 use ref_cast::RefCast;
+
+/// The [`Exit`] of errors of other crates, which don't know it, more specific
+/// than the one they are raised to.
+fn specific_exit(frame: &Frame) -> Option<Exit> {
+    let err = frame.error();
+    if err.is::<CloneFailed>() {
+        Some(Exit::Git)
+    } else if err.is::<WorkspaceError>() {
+        Some(Exit::LoadManifestFromWorkspace)
+    } else if let Some(err) = err.downcast_ref::<HttpError>()
+        && err.status() != Some(StatusCode::NOT_FOUND)
+    {
+        Some(Exit::Http)
+    } else {
+        None
+    }
+}
+
+/// The exit code of `err`: the first [`specific_exit`] in the tree, otherwise
+/// the first [`Exit`], or 16 if there is none.
+pub fn exit_code(err: &Error) -> ExitCode {
+    fn find_specific(frame: &Frame) -> Option<Exit> {
+        specific_exit(frame).or_else(|| frame.children().iter().find_map(find_specific))
+    }
+
+    find_specific(err.frame())
+        .or_else(|| err.find::<Exit>().copied())
+        .map_or(16, Exit::code)
+        .into()
+}
 
 /// The [`Diagnostic`] of `err`, every frame of the tree becoming one.
 pub fn diagnostic(err: &Error) -> &(dyn Diagnostic + 'static) {
@@ -34,7 +65,7 @@ pub fn report(err: &Error) -> impl fmt::Debug + '_ {
 /// - An [`Exit`] frame provides the diagnostic code, and is merged with its
 ///   sole child if it is a [`Message`] without children, e.g. one created by
 ///   [`Exit::with`], to avoid printing two lines for one error.
-/// - A [`CloneFailed`] provides the diagnostic code of [`Exit::Git`].
+/// - An error with a [`specific_exit`] provides the diagnostic code too.
 /// - A [`Message`] provides the help.
 /// - [`leon`] errors provide their own diagnostic, e.g. labels in the
 ///   template.
@@ -46,12 +77,8 @@ struct FrameDiagnostic(Frame);
 
 impl FrameDiagnostic {
     fn exit(&self) -> Option<Exit> {
-        let err = self.0.error();
-        if err.is::<CloneFailed>() {
-            Some(Exit::Git)
-        } else {
-            err.downcast_ref::<Exit>().copied()
-        }
+        let exit = self.0.error().downcast_ref::<Exit>().copied();
+        exit.or_else(|| specific_exit(&self.0))
     }
 
     /// The frame whose error describes this frame: the message of an
@@ -206,6 +233,21 @@ mod tests {
             .render_report(&mut out, diagnostic(&err))
             .unwrap();
         out
+    }
+
+    #[test]
+    fn exit_codes() {
+        let failed = || Err::<(), _>(message!("failed"));
+        let clone = failed().or_raise_err(CloneFailed);
+
+        for (res, code) in [
+            (failed().or_raise_simple_msg("no exit"), 16),
+            (failed().or_raise_err(Exit::Registry), 76),
+            (clone.or_raise_err(Exit::Registry), 98),
+        ] {
+            let err = res.unwrap_err();
+            assert_eq!(exit_code(&err), ExitCode::from(code), "{err:?}");
+        }
     }
 
     #[test]

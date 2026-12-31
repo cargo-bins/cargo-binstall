@@ -287,7 +287,7 @@ async fn resolve_inner(
         );
     }
 
-    if matches!(opts.registry.source_type(), SourceType::Path) && package_info.dir.is_none() {
+    if matches!(package_info.source.source_type, SourceType::Path) && package_info.dir.is_none() {
         warn!(
             "{} v{} is built from the registry: `--manifest-path` has no `Cargo.toml` with that version",
             package_info.name, package_info.version_str
@@ -378,24 +378,18 @@ impl PackageInfo {
         curr_version: Option<&Version>,
         version_req: &VersionReq,
     ) -> Result<Option<Self>> {
-        // `--git` and `--manifest-path` give one manifest, so there is
-        // no other version to pick.
-        let is_workspace = matches!(
-            opts.registry.source_type(),
-            SourceType::Git | SourceType::Path
-        );
         let Some(found) = opts
             .registry
             .find_crate(&name, version_req, curr_version)
             .await
-            .or_raise_err(if is_workspace {
-                Exit::LoadManifestFromWorkspace
-            } else {
-                Exit::Registry
-            })?
+            .or_raise_err(Exit::Registry)?
         else {
             return Ok(None);
         };
+
+        // `--git` and `--manifest-path` give one manifest, so there is
+        // no other version to pick.
+        let is_workspace = matches!(found.source.source_type, SourceType::Git | SourceType::Path);
 
         let CrateManifest {
             version: manifest_version,

@@ -80,9 +80,10 @@ fn is_crates_io(name: &str) -> bool {
 mod tests {
     use std::process::ExitCode;
 
-    use binstalk::{errors::exit_code, fs::NativeFs};
+    use binstalk::fs::NativeFs;
 
     use super::*;
+    use crate::report::exit_code;
 
     fn resolve(index: Option<&str>, registry_name: Option<&str>) -> Result<ResolvedRegistry> {
         let fs = NativeFs::default();

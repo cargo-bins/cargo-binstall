@@ -7,10 +7,7 @@ use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
 
 use crate::{
-    cargo_toml_binstall::PkgMeta,
-    crate_info::{CrateSource, SourceType},
-    errors::Result,
-    fetcher::BinInfo,
+    cargo_toml_binstall::PkgMeta, crate_info::CrateSource, errors::Result, fetcher::BinInfo,
 };
 
 /// A registry, shared by all crates resolved together.
@@ -29,9 +26,6 @@ pub trait Registry: fmt::Debug + Send + Sync {
         version_req: &'a VersionReq,
         installed: Option<&'a Version>,
     ) -> BoxFuture<'a, Result<Option<FoundCrate>>>;
-
-    /// What kind of [`FoundCrate::source`] its crates have.
-    fn source_type(&self) -> SourceType;
 }
 
 /// A crate version [`Registry::find_crate`] found.

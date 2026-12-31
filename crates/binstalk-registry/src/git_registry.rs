@@ -7,7 +7,6 @@ use std::{
 };
 
 use binstalk_types::{
-    crate_info::SourceType,
     downloader::{self, BoxFuture, FETCHED_HEAD, Git, GitRepository},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
@@ -495,10 +494,6 @@ impl Registry for GitRegistry {
         installed: Option<&'a Version>,
     ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
         Box::pin(self.find_crate_matched(name, version_req, installed))
-    }
-
-    fn source_type(&self) -> SourceType {
-        self.builder.source_type()
     }
 }
 

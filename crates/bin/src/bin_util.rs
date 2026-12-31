@@ -5,15 +5,18 @@ use std::{
 };
 
 use binstalk::{
-    errors::{Error, Exit, FrameExt, IoResultExt, Result, exit_code},
+    errors::{Error, Exit, IoResultExt, Result},
     fs::NativeFs,
     helpers::tasks::AutoAbortJoinHandle,
 };
-use binstalk_downloader::remote::{CloneFailed, is_hickory_dns_error};
+use binstalk_downloader::remote::is_hickory_dns_error;
 use tokio::{runtime::Runtime, time::timeout};
 use tracing::{error, info, warn};
 
-use crate::{report::report, signal::cancel_on_user_sig_term};
+use crate::{
+    report::{exit_code, report},
+    signal::cancel_on_user_sig_term,
+};
 
 /// How long exiting after Ctrl-C or an error waits before it says why, or leaves temporary
 /// files.
@@ -34,11 +37,7 @@ impl Termination for MainExit {
                 ExitCode::SUCCESS
             }
             Self::Error(err) => {
-                let code = if err.contains::<CloneFailed>() {
-                    Exit::Git.into()
-                } else {
-                    exit_code(&err)
-                };
+                let code = exit_code(&err);
 
                 if err.downcast_ref::<Exit>() == Some(&Exit::UserAbort) {
                     warn!("Installation cancelled");
