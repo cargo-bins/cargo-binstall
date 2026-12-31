@@ -27,12 +27,12 @@ pub struct CargoInstall {
     pub root: PathBuf,
     /// `cargo install` can only install to `root`, so it fails if this is set.
     pub has_overriden_install_path: bool,
-    /// Build the crate from this repository, not from a registry.
+    /// Build the crate from this repository, not from where its manifest is.
     pub git: Option<(Url, GitReference)>,
     pub registry: Option<CompactString>,
     /// Only used without a `registry`.
     pub index: Option<CompactString>,
-    /// Not used with `git`.
+    /// Only used for a crate from a registry.
     pub min_publish_age: Option<Duration>,
 
     pub quiet: bool,

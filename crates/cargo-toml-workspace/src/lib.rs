@@ -15,7 +15,8 @@ use tracing::{debug, instrument, warn};
 
 pub use cargo_toml;
 
-/// Load binstall metadata `Cargo.toml` from workspace at the provided path
+/// Load binstall metadata `Cargo.toml` from workspace at the provided path,
+/// and give the path of that `Cargo.toml` too.
 ///
 /// WARNING: This is a blocking operation.
 ///
@@ -24,11 +25,11 @@ pub use cargo_toml;
 pub fn load_manifest_from_workspace<Metadata: DeserializeOwned>(
     workspace_path: impl AsRef<Path>,
     crate_name: impl AsRef<str>,
-) -> Result<Manifest<Metadata>, Error> {
+) -> Result<(Manifest<Metadata>, PathBuf), Error> {
     fn inner<Metadata: DeserializeOwned>(
         workspace_path: &Path,
         crate_name: &str,
-    ) -> Result<Manifest<Metadata>, Error> {
+    ) -> Result<(Manifest<Metadata>, PathBuf), Error> {
         load_manifest_from_workspace_inner(workspace_path, crate_name).map_err(|inner| Error {
             workspace_path: workspace_path.into(),
             crate_name: crate_name.into(),
@@ -67,7 +68,7 @@ enum ErrorInner {
 fn load_manifest_from_workspace_inner<Metadata: DeserializeOwned>(
     workspace_path: &Path,
     crate_name: &str,
-) -> Result<Manifest<Metadata>, ErrorInner> {
+) -> Result<(Manifest<Metadata>, PathBuf), ErrorInner> {
     debug!(
         "Loading manifest of crate {crate_name} from workspace: {}",
         workspace_path.display()
@@ -96,7 +97,7 @@ fn load_manifest_from_workspace_inner<Metadata: DeserializeOwned>(
         );
 
         if name == Some(crate_name) {
-            return Ok(manifest);
+            return Ok((manifest, manifest_path));
         }
 
         let Some(ws) = manifest.workspace else {
@@ -297,8 +298,9 @@ mod test {
             .unwrap()
             .join("e2e-tests/manifests/workspace");
 
-        let manifest =
+        let (manifest, path) =
             load_manifest_from_workspace::<cargo_toml::Value>(&p, "cargo-binstall").unwrap();
+        assert_eq!(path, p.join("crates/a/b/c/d/e/cargo-binstall/Cargo.toml"));
         let package = manifest.package.unwrap();
         assert_eq!(package.name, "cargo-binstall");
         assert_eq!(package.version.as_ref().unwrap().to_string(), "0.12.0");
@@ -310,7 +312,7 @@ mod test {
             .unwrap_err();
         assert!(matches!(err, ErrorInner::NotFound), "{:#?}", err);
 
-        let manifest =
+        let (manifest, _) =
             load_manifest_from_workspace::<cargo_toml::Value>(&p, "cargo-watch").unwrap();
         let package = manifest.package.unwrap();
         assert_eq!(package.name, "cargo-watch");
@@ -346,7 +348,7 @@ mod test {
         let p = tmp.path().join("ws[1]*?");
         copy_dir(&src, &p);
 
-        let manifest =
+        let (manifest, _) =
             load_manifest_from_workspace::<cargo_toml::Value>(&p, "cargo-watch").unwrap();
         assert_eq!(manifest.package.unwrap().name, "cargo-watch");
 
@@ -366,7 +368,8 @@ mod test {
 
     fn find(root: &Path, name: &str) -> bool {
         match load_manifest_from_workspace_inner::<cargo_toml::Value>(root, name) {
-            Ok(manifest) => {
+            Ok((manifest, path)) => {
+                assert!(path.is_file(), "{path:?}");
                 assert_eq!(manifest.package.unwrap().name, name);
                 true
             }
@@ -474,7 +477,7 @@ exclude = ["excluded"]
         copy_dir(&src, &p);
         assert!(p.to_str().is_none());
 
-        let manifest =
+        let (manifest, _) =
             load_manifest_from_workspace::<cargo_toml::Value>(&p, "cargo-watch").unwrap();
         assert_eq!(manifest.package.unwrap().name, "cargo-watch");
 

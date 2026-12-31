@@ -106,6 +106,7 @@ pub(super) fn to_crate_manifest(mut manifest: Manifest<Meta>) -> Result<CrateMan
                 })
             })
             .collect(),
+        dir: None,
     })
 }
 

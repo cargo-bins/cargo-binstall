@@ -1,4 +1,4 @@
-use std::{iter, mem, str::FromStr, sync::Arc};
+use std::{iter, mem, path::PathBuf, str::FromStr, sync::Arc};
 
 use binstalk_types::{
     bins::{Bins, is_valid_bin_name},
@@ -286,10 +286,18 @@ async fn resolve_inner(
         );
     }
 
+    if matches!(opts.registry.source_type(), SourceType::Path) && package_info.dir.is_none() {
+        warn!(
+            "{} v{} is built from the registry: `--manifest-path` has no `Cargo.toml` with that version",
+            package_info.name, package_info.version_str
+        );
+    }
+
     Ok(Resolution::InstallFromSource(ResolutionSource {
         name: package_info.name,
         version: package_info.version_str,
         pubtime: package_info.pubtime,
+        dir: package_info.dir,
     }))
 }
 
@@ -356,6 +364,8 @@ struct PackageInfo {
     /// Publish time (RFC 3339) from the registry index, if known
     pubtime: Option<CompactString>,
     repo: Option<String>,
+    /// See [`CrateManifest::dir`].
+    dir: Option<PathBuf>,
     overrides: PkgOverrides,
 }
 
@@ -408,11 +418,16 @@ impl PackageInfo {
             repository: repo,
             mut meta,
             bins: binaries,
+            mut dir,
         } = manifest;
 
         let new_version = if !is_workspace {
             manifest_version
         } else if let Some(version) = exact_version_req(version_req) {
+            if !version_req.matches(&manifest_version) {
+                // It has the source of another version.
+                dir = None;
+            }
             version
         } else {
             if !version_req.matches(&manifest_version) {
@@ -458,6 +473,7 @@ impl PackageInfo {
                 version: new_version,
                 pubtime,
                 repo,
+                dir,
             }))
         }
     }

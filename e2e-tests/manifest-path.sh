@@ -52,3 +52,23 @@ echo "$cargo_binstall_version"
 
 [ "$cargo_binstall_version" = "cargo-binstall 0.12.0" ]
 grep -E '^"cargo-binstall 0\.12\.0 \(path\+file:///.+/e2e-tests/manifests\)"' <"$CARGO_HOME/.crates.toml"
+cd ..
+
+# Building from source builds the crate at that path, here a member of a
+# workspace, not the one with the same name in the registry.
+output="$("$exe" binstall --force --dry-run --strategies compile --manifest-path manifests/workspace --no-confirm cargo-watch 2>&1)"
+echo "$output"
+# The command may be another cargo, e.g. `cargo-zigbuild` in CI.
+grep -E ' install cargo-watch --path manifests/workspace.crates' <<<"$output"
+
+# But Cargo only builds from a file named Cargo.toml.
+output="$("$exe" binstall --force --dry-run --strategies compile --manifest-path manifests/github-test-Cargo.toml --no-confirm cargo-binstall 2>&1)"
+echo "$output"
+grep -F ' install cargo-binstall --version 0.12.0' <<<"$output"
+grep -F 'cargo-binstall v0.12.0 is built from the registry' <<<"$output"
+
+# And an exact version wins over the one at that path.
+output="$("$exe" binstall --force --dry-run --strategies compile --manifest-path manifests/workspace --no-confirm cargo-watch@8.3.0 2>&1)"
+echo "$output"
+grep -F ' install cargo-watch --version 8.3.0' <<<"$output"
+grep -F 'cargo-watch v8.3.0 is built from the registry' <<<"$output"

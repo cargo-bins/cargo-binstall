@@ -121,6 +121,10 @@ pub struct Args {
     /// for debugging and when adding Binstall support. This may be either the path to the folder
     /// containing a Cargo.toml file, or the Cargo.toml file itself.
     ///
+    /// Building from source uses that directory too. If the file has another name than Cargo.toml,
+    /// Cargo can't build it, and the crate is built from the registry. So is an exact version
+    /// other than the one in the file.
+    ///
     /// This option cannot be used with `--git`.
     #[clap(help_heading = "Overrides", long, value_name = "PATH")]
     pub(crate) manifest_path: Option<PathBuf>,

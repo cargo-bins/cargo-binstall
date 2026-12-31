@@ -43,7 +43,7 @@ impl Registry for WorkspaceRegistry {
                 name: name.into(),
                 path: self.path.clone(),
                 source: CrateSource::new(SourceType::Path, path_source_url(&*self.fs, &self.path)?),
-                _clone: None,
+                clone: None,
             }) as _)
         })
     }
@@ -107,7 +107,7 @@ impl Registry for GitWorkspaceRegistry {
                 name: name.into(),
                 path: dir.path().into(),
                 source,
-                _clone: Some(dir),
+                clone: Some(dir),
             }) as _)
         })
     }
@@ -123,7 +123,7 @@ struct WorkspaceCrate {
     path: PathBuf,
     source: CrateSource,
     /// Removed on drop.
-    _clone: Option<Arc<dyn TempDir>>,
+    clone: Option<Arc<dyn TempDir>>,
 }
 
 impl FoundCrate for WorkspaceCrate {
@@ -143,7 +143,19 @@ impl FoundCrate for WorkspaceCrate {
         Box::pin(async move {
             spawn_blocking(move || {
                 // Checks the file system for the bins, too.
-                to_crate_manifest(load_manifest_from_workspace(&self.path, &self.name)?)
+                let (manifest, mut path) = load_manifest_from_workspace(&self.path, &self.name)?;
+                let mut manifest = to_crate_manifest(manifest)?;
+                // Cargo only accepts this name. Compared in any case, as some file
+                // systems ignore it; on others cargo gives a clear error.
+                // A clone is removed before cargo would build it.
+                let is_cargo_toml = path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
+                if self.clone.is_none() && is_cargo_toml {
+                    path.pop();
+                    manifest.dir = Some(path);
+                }
+                Ok(manifest)
             })
             .await?
         })
