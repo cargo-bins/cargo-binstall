@@ -110,7 +110,7 @@ pub(super) fn to_crate_manifest(mut manifest: Manifest<Meta>) -> Result<CrateMan
 }
 
 #[derive(Debug)]
-pub(super) struct MatchedCrate {
+struct MatchedCrate {
     client: Arc<dyn Remote>,
     name: CompactString,
     crate_url: Url,
@@ -218,7 +218,7 @@ pub(super) fn index_path(crate_name: &str) -> Result<String> {
     ))
 }
 
-pub(super) fn render_dl_template(
+fn render_dl_template(
     dl_template: &str,
     crate_name: &str,
     MatchedVersion { version, cksum, .. }: &MatchedVersion,
@@ -264,28 +264,28 @@ pub(super) fn render_dl_template(
 }
 
 #[derive(Deserialize)]
-pub(super) struct RegistryIndexEntry {
-    pub(super) name: CompactString,
-    pub(super) vers: CompactString,
-    pub(super) yanked: bool,
-    pub(super) cksum: String,
-    pub(super) pubtime: Option<CompactString>,
+struct RegistryIndexEntry {
+    name: CompactString,
+    vers: CompactString,
+    yanked: bool,
+    cksum: String,
+    pubtime: Option<CompactString>,
 }
 
 #[derive(Debug)]
-pub(super) struct MatchedVersion {
-    pub(super) version: CompactString,
+struct MatchedVersion {
+    version: CompactString,
     /// sha256 checksum encoded in base16
-    pub(super) cksum: String,
+    cksum: String,
     /// Publish time (RFC 3339), if the registry index records it
-    pub(super) pubtime: Option<CompactString>,
+    pubtime: Option<CompactString>,
 }
 
 impl MatchedVersion {
     /// Find the highest version of `crate_name` matching `version_req` that
     /// is not yanked and, if `cutoff` is set, was not published after
     /// `cutoff`.
-    pub(super) fn find(
+    fn find(
         index_file: &[u8],
         crate_name: &str,
         version_req: &VersionReq,
