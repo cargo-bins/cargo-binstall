@@ -4,9 +4,10 @@ use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     SecretString,
     cargo_toml_binstall::{Meta, PkgFmt},
-    downloader::{Bytes, DataVerifier, Download, Remote, Url},
+    downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url},
     errors::{Exn, Result, ResultExt, bail},
     message, redact_url,
+    registry::FoundCrate,
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString, format_compact};
@@ -77,13 +78,8 @@ async fn parse_manifest(
     }
 }
 
-/// A crate version found in the registry index.
-///
-/// Its manifest is only downloaded by [`MatchedCrate::fetch_manifest`], so the
-/// version can be checked first, e.g. to skip a crate that is already
-/// installed without downloading it.
 #[derive(Debug)]
-pub struct MatchedCrate {
+pub(super) struct MatchedCrate {
     client: Arc<dyn Remote>,
     name: CompactString,
     crate_url: Url,
@@ -107,28 +103,28 @@ impl MatchedCrate {
             token: token.cloned(),
         }
     }
+}
 
-    /// The matched version, as written in the registry index.
-    pub fn version(&self) -> &str {
+impl FoundCrate for MatchedCrate {
+    fn version(&self) -> &str {
         &self.matched_version.version
     }
 
-    /// Publish time (RFC 3339) of the matched version, if the registry index
-    /// records it.
-    pub fn pubtime(&self) -> Option<&str> {
+    fn pubtime(&self) -> Option<&str> {
         self.matched_version.pubtime.as_deref()
     }
 
-    /// Download the crate and read its manifest, inferring all its bins.
-    pub async fn fetch_manifest(self) -> Result<Manifest<Meta>> {
-        parse_manifest(
-            self.client,
-            &self.name,
-            self.crate_url,
-            self.matched_version,
-            self.token.as_ref(),
-        )
-        .await
+    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<Manifest<Meta>>> {
+        Box::pin(async move {
+            parse_manifest(
+                self.client,
+                &self.name,
+                self.crate_url,
+                self.matched_version,
+                self.token.as_ref(),
+            )
+            .await
+        })
     }
 }
 

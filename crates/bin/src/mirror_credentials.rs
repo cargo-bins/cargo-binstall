@@ -14,9 +14,10 @@
 
 use std::{cell::LazyCell, env, path::Path};
 
-use binstalk::{errors::FrameExt, registry::Registry};
+use binstalk::errors::FrameExt;
 use binstalk_downloader::remote::{Mirror, Url, header::HeaderValue, sensitive_header_value};
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
+use binstalk_registry::RegistryIndex;
 use binstalk_types::fs::Fs;
 use compact_str::CompactString;
 use itertools::Itertools;
@@ -130,8 +131,8 @@ fn registry_authorization(
             return None;
         }
 
-        let registry: Registry = index.parse().ok()?;
-        let token = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)?;
+        let index: RegistryIndex = index.parse().ok()?;
+        let token = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &index)?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
         sensitive_header_value(token).ok()
     })

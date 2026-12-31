@@ -11,8 +11,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 atomic-file-install = { version = "2.0.0", path = "../atomic-file-install" }
-binstalk-registry = { version = "0.16.0", path = "../binstalk-registry" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader", "fetcher"] }
+binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader", "fetcher", "registry"] }
 cargo-toml-workspace = { version = "7.0.13", path = "../cargo-toml-workspace" }
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
@@ -50,6 +49,7 @@ binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", def
 ] }
 binstalk-fetchers = { path = "../binstalk-fetchers", default-features = false }
 binstalk-git-repo-api = { path = "../binstalk-git-repo-api" }
+binstalk-registry = { path = "../binstalk-registry" }
 flate2 = "1.1.8"
 sha2 = "0.11.0"
 tar = "0.4.45"
@@ -62,7 +62,7 @@ tracing-subscriber = { version = "0.3.23", features = ["fmt"], default-features 
 [features]
 default = ["git"]
 
-git = ["binstalk-registry/git"]
+git = []
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

@@ -44,6 +44,7 @@ binstalk-downloader = { path = "../binstalk-downloader", version = "0.17.0", def
 binstalk-fetchers = { path = "../binstalk-fetchers", version = "0.13.0", default-features = false, features = ["quickinstall"] }
 binstalk-git-repo-api = { path = "../binstalk-git-repo-api", version = "0.7.0" }
 binstalk-manifests = { path = "../binstalk-manifests", version = "0.20.0" }
+binstalk-registry = { path = "../binstalk-registry", version = "0.16.0" }
 binstalk-types = { path = "../binstalk-types", version = "0.14.0", features = ["fetcher"] }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }
 clap-cargo = "0.19.0"
@@ -97,7 +98,7 @@ default = [
     "ssh-signing",
 ]
 
-git = ["binstalk/git", "binstalk-downloader/git"]
+git = ["binstalk/git", "binstalk-downloader/git", "binstalk-registry/git"]
 git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
 
 # Verify GitHub artifact attestations of packages (`algorithm =

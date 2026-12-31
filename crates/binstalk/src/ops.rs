@@ -7,11 +7,12 @@ use binstalk_types::{
     downloader::Remote,
     fetcher::{Fetcher, FindBins},
     fs::{Fs, WriteDir},
+    registry::Registry,
 };
 use compact_str::CompactString;
 use semver::Version;
 
-use crate::{DesiredTargets, helpers::jobserver_client::LazyJobserverClient, registry::Registry};
+use crate::{DesiredTargets, helpers::jobserver_client::LazyJobserverClient};
 
 pub mod resolve;
 
@@ -41,6 +42,8 @@ pub struct CargoInstall {
     pub registry: Option<CompactString>,
     /// Only used without a `registry`.
     pub index: Option<CompactString>,
+    /// Cargo's `min-publish-age`.
+    pub min_publish_age: Option<Duration>,
 
     pub quiet: bool,
     pub locked: bool,
@@ -81,7 +84,7 @@ pub struct Options {
     pub pathext_env: Option<String>,
 
     pub client: Arc<dyn Remote>,
-    pub registry: Registry,
+    pub registry: Arc<dyn Registry>,
 
     pub maximum_resolution_timeout: Duration,
 }

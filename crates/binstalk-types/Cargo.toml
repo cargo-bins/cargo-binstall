@@ -13,6 +13,7 @@ license = "Apache-2.0 OR MIT"
 async-trait = { version = "0.1.88", optional = true }
 bytes = { version = "1.11.1", optional = true }
 cargo-platform = "0.3.2"
+cargo_toml = { version = "1.0.0", optional = true }
 castaway = { version = "0.2.4", optional = true }
 compact_str = { version = "0.10.0", features = ["serde"] }
 exn = { version = "0.4.0", optional = true }
@@ -41,6 +42,8 @@ downloader = [
 ]
 # The interface to find and fetch packages, see `binstalk_types::fetcher`.
 fetcher = ["exn", "dep:futures-core"]
+# The interface to find crates, see `binstalk_types::registry`.
+registry = ["exn", "dep:cargo_toml", "dep:futures-core"]
 
 [dev-dependencies]
 serde_json = "1"

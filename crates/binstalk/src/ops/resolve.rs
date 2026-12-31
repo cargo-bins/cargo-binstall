@@ -6,7 +6,6 @@ use binstalk_types::{
         BinaryMeta, Meta, PkgMeta, PkgOverrides, Strategy, TargetTriple, host_glibc_has,
     },
     crate_info::{CrateSource, PkgUrlHint, SourceType},
-    downloader::Remote,
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
     fs::Fs,
     redact_url,
@@ -78,14 +77,8 @@ async fn resolve_inner(
 
     let version_req_str = version_req.to_compact_string();
 
-    let Some(package_info) = PackageInfo::resolve(
-        &opts,
-        crate_name.name,
-        curr_version,
-        &version_req,
-        opts.client.clone(),
-    )
-    .await?
+    let Some(package_info) =
+        PackageInfo::resolve(&opts, crate_name.name, curr_version, &version_req).await?
     else {
         return Ok(Resolution::AlreadyUpToDate);
     };
@@ -393,7 +386,6 @@ impl PackageInfo {
         name: CompactString,
         curr_version: Option<Version>,
         version_req: &VersionReq,
-        client: Arc<dyn Remote>,
     ) -> Result<Option<Self>> {
         use CargoTomlFetchOverride::*;
 
@@ -415,7 +407,8 @@ impl PackageInfo {
             ),
             #[cfg(feature = "git")]
             Some(Git(git_url, reference)) => {
-                let git = client
+                let git = opts
+                    .client
                     .git()
                     .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?;
                 // Cancel git operation if the future is cancelled (dropped).
@@ -451,20 +444,17 @@ impl PackageInfo {
                 )
             }
             None => {
-                let matched = Box::pin(opts.registry.find_crate_matched(
-                    opts.fs.clone(),
-                    client,
-                    &name,
-                    version_req,
-                ))
-                .await
-                .or_raise_err(Exit::Registry)?;
+                let found = opts
+                    .registry
+                    .find_crate(&name, version_req)
+                    .await
+                    .or_raise_err(Exit::Registry)?;
 
                 // The registry index already says which version would be
                 // installed, so don't download the crate just to find out
                 // it is up to date.
                 if let Some(curr_version) = &curr_version
-                    && Version::parse(matched.version()).is_ok_and(|v| v == *curr_version)
+                    && Version::parse(found.version()).is_ok_and(|v| v == *curr_version)
                 {
                     info!(
                         "{} v{curr_version} is already installed, use --force to override",
@@ -473,10 +463,8 @@ impl PackageInfo {
                     return Ok(None);
                 }
 
-                let pubtime = matched.pubtime().map(CompactString::from);
-                let manifest = Box::pin(matched.fetch_manifest())
-                    .await
-                    .or_raise_err(Exit::Registry)?;
+                let pubtime = found.pubtime().map(CompactString::from);
+                let manifest = found.fetch_manifest().await.or_raise_err(Exit::Registry)?;
 
                 (manifest, opts.registry.crate_source(), pubtime)
             }

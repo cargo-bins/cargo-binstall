@@ -4,11 +4,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-use binstalk::registry::Registry;
 use binstalk_manifests::{
     cargo_config::{Config as CargoConfig, CredentialProvider},
     cargo_credentials::Credentials,
 };
+use binstalk_registry::RegistryIndex;
 use binstalk_types::{SecretString, fs::Fs};
 use compact_str::CompactString;
 use tracing::warn;
@@ -176,7 +176,7 @@ fn resolve_provider_command_arg(arg: &str, index_url: &str) -> String {
 fn resolve_cargo_token_from_stdout(
     provider_args: &[CompactString],
     registry_name: Option<&str>,
-    registry: &Registry,
+    index: &RegistryIndex,
 ) -> io::Result<SecretString> {
     let Some(executable) = provider_args.first() else {
         return Err(io::Error::new(
@@ -184,7 +184,7 @@ fn resolve_cargo_token_from_stdout(
             "The first argument to `cargo:token-from-stdout` must be a command that prints a token on stdout",
         ));
     };
-    let index_url = registry.cargo_install_index_arg();
+    let index_url = index.cargo_install_index_arg();
 
     let mut command = Command::new(executable.as_str());
     command
@@ -248,7 +248,7 @@ pub(crate) fn resolve_registry_auth(
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     registry_name: Option<&str>,
-    registry: &Registry,
+    index: &RegistryIndex,
 ) -> Option<SecretString> {
     let provider = resolve_registry_credential_provider(cargo_config, registry_name)?;
     let token = match provider {
@@ -257,7 +257,7 @@ pub(crate) fn resolve_registry_auth(
             resolve_cargo_token(&cargo_credentials, registry_name)?
         }
         SupportedRegistryCredentialProvider::CargoTokenFromStdout(provider_args) => {
-            resolve_cargo_token_from_stdout(&provider_args, registry_name, registry).ok()?
+            resolve_cargo_token_from_stdout(&provider_args, registry_name, index).ok()?
         }
     };
 
@@ -567,7 +567,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
+        let index: RegistryIndex = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
@@ -576,7 +576,7 @@ credential-provider = "cargo:token-from-stdout rustc --print sysroot"
             &config,
             tempdir.path(),
             Some("private-registry"),
-            &registry,
+            &index,
         )
         .unwrap();
 
@@ -607,7 +607,7 @@ token = "secret-token"
             "#,
         )
         .unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
+        let index: RegistryIndex = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
@@ -616,7 +616,7 @@ token = "secret-token"
             &config,
             tempdir.path(),
             Some("private-registry"),
-            &registry,
+            &index,
         )
         .unwrap();
 
@@ -643,7 +643,7 @@ credential-provider = "cargo:token"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
+        let index: RegistryIndex = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
@@ -652,7 +652,7 @@ credential-provider = "cargo:token"
             &config,
             tempdir.path(),
             Some("private-registry"),
-            &registry,
+            &index,
         )
         .unwrap();
 
@@ -676,7 +676,7 @@ credential-provider = "cargo:token"
                 &CargoConfig::default(),
                 tempdir.path(),
                 Some("private-registry"),
-                &Registry::default(),
+                &RegistryIndex::default(),
             )
         };
 
@@ -710,7 +710,7 @@ token = "secret-token"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
+        let index: RegistryIndex = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
@@ -720,7 +720,7 @@ token = "secret-token"
                 &config,
                 tempdir.path(),
                 Some("private-registry"),
-                &registry,
+                &index,
             )
             .is_none()
         );
@@ -750,7 +750,7 @@ credential-provider = "cargo:libsecret"
         )
         .unwrap();
         let tempdir = TempDir::new().unwrap();
-        let registry: Registry = "sparse+https://registry.example.com/index/"
+        let index: RegistryIndex = "sparse+https://registry.example.com/index/"
             .parse()
             .unwrap();
 
@@ -760,7 +760,7 @@ credential-provider = "cargo:libsecret"
                 &config,
                 tempdir.path(),
                 Some("private-registry"),
-                &registry,
+                &index,
             )
             .is_none()
         );

@@ -10,6 +10,8 @@ pub mod errors;
 pub mod fetcher;
 pub mod fs;
 pub mod package_files;
+#[cfg(feature = "registry")]
+pub mod registry;
 pub mod secrets;
 pub mod tasks;
 
