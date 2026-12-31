@@ -96,7 +96,8 @@ impl ClientBuilder {
     /// Apply `f` to the [`reqwest::ClientBuilder`].
     ///
     /// [`ClientBuilder::build`] sets the minimum TLS version and the DNS resolver
-    /// afterwards, so `f` can't.
+    /// afterwards, so set those with [`ClientBuilder::min_tls_version`] and
+    /// [`ClientBuilder::dns`] instead.
     pub fn map(mut self, f: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
         self.inner = f(self.inner);
         self
