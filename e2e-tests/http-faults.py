@@ -89,7 +89,7 @@ with HttpsServer(serve_dir, routes) as server:
 
     # The CA of the server is trusted with only CARGO_HTTP_CAINFO set to it.
     install("cainfo.tar", env={
-        "BINSTALL_HTTPS_ROOT_CERTS": "../crates/bin/tests/root-certificates/isrg-root-x2.pem",
+        "BINSTALL_HTTPS_ROOT_CERTS": "../crates/binstalk-downloader/tests/root-certificates/isrg-root-x2.pem",
         "CARGO_HTTP_CAINFO": os.environ["BINSTALL_HTTPS_ROOT_CERTS"],
     })
     assert len(requests_for("cainfo.tar")) >= 1
