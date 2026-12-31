@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use binstalk_types::{
     SecretString,
-    crate_info::CrateSource,
+    crate_info::SourceType,
     downloader::{BoxFuture, ErrorKind, Remote, parse_url},
     errors::{Result, bail},
     redact_url,
@@ -150,6 +150,7 @@ impl SparseRegistry {
             crate_name,
             dl_url,
             matched_version,
+            self.builder.crate_source(),
             token,
         )))
     }
@@ -164,8 +165,8 @@ impl Registry for SparseRegistry {
         Box::pin(self.find_crate_matched(name, version_req))
     }
 
-    fn crate_source(&self) -> CrateSource {
-        self.builder.crate_source()
+    fn source_type(&self) -> SourceType {
+        self.builder.source_type()
     }
 
     fn min_publish_age(&self) -> Option<Duration> {

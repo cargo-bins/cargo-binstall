@@ -9,12 +9,11 @@ use binstalk_types::{
     cargo_toml_binstall::Meta,
     downloader::{ArchiveEntry, ArchiveVisitor},
     errors::{Result, ResultExt, bail},
-    fetcher::BinInfo,
     message,
     registry::CrateManifest,
 };
 
-use crate::{cargo_manifest_error, vfs::Vfs};
+use crate::{cargo_manifest_error, common::to_crate_manifest, vfs::Vfs};
 
 /// The most of a crate's `Cargo.toml` that is read into memory.
 ///
@@ -97,32 +96,7 @@ impl ManifestVisitor {
             .complete_from_abstract_filesystem::<Value, _>(&self.vfs, None)
             .or_raise_else(cargo_manifest_error)?;
 
-        let Some(package) = &mut manifest.package else {
-            bail!(message!("Cargo.toml does not have section \"Package\""));
-        };
-        Ok(CrateManifest {
-            version: package.version().clone(),
-            repository: package.repository().map(Into::into),
-            meta: package
-                .metadata
-                .take()
-                .and_then(|meta| meta.binstall)
-                .unwrap_or_default(),
-            bins: manifest
-                .bin
-                .into_iter()
-                .filter_map(|bin| {
-                    Some(BinInfo {
-                        name: bin.name?.into(),
-                        required_features: bin
-                            .required_features
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
-                    })
-                })
-                .collect(),
-        })
+        to_crate_manifest(manifest)
     }
 }
 

@@ -4,7 +4,7 @@ use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use binstalk_types::{
     cargo_toml_binstall::PkgOverride,
-    downloader::Remote,
+    downloader::{GitReference, Remote, Url},
     fetcher::{Fetcher, FindBins},
     fs::{Fs, WriteDir},
     registry::Registry,
@@ -15,18 +15,6 @@ use semver::Version;
 use crate::{DesiredTargets, helpers::jobserver_client::LazyJobserverClient};
 
 pub mod resolve;
-
-#[cfg(feature = "git")]
-pub use binstalk_types::downloader::GitReference;
-
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum CargoTomlFetchOverride {
-    /// Clone the repository at the url and check out the reference.
-    #[cfg(feature = "git")]
-    Git(url::Url, GitReference),
-    Path(PathBuf),
-}
 
 /// How to run `cargo install`, for crates without a package.
 #[derive(Debug)]
@@ -39,6 +27,8 @@ pub struct CargoInstall {
     pub root: PathBuf,
     /// `cargo install` can only install to `root`, so it fails if this is set.
     pub has_overriden_install_path: bool,
+    /// Build the crate from this repository, not from a registry.
+    pub git: Option<(Url, GitReference)>,
     pub registry: Option<CompactString>,
     /// Only used without a `registry`.
     pub index: Option<CompactString>,
@@ -59,7 +49,6 @@ pub struct Options {
     pub force: bool,
     pub no_track: bool,
 
-    pub cargo_toml_fetch_override: Option<CargoTomlFetchOverride>,
     pub cli_overrides: PkgOverride,
     /// Version of cargo-binstall, for overrides using
     /// `cfg(binstall_version_at_least = "MAJOR.MINOR")`.

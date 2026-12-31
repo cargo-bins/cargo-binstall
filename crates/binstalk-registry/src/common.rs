@@ -3,12 +3,15 @@ use std::{borrow::Cow, sync::Arc};
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     SecretString,
-    cargo_toml_binstall::PkgFmt,
+    cargo_toml_binstall::{Meta, PkgFmt},
+    crate_info::CrateSource,
     downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url},
     errors::{Exn, Result, ResultExt, bail},
+    fetcher::BinInfo,
     message, redact_url,
     registry::{CrateManifest, FoundCrate},
 };
+use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::{CompactString, ToCompactString, format_compact};
 use jiff::Timestamp;
 use leon::{Template, Values};
@@ -77,12 +80,38 @@ async fn parse_manifest(
     }
 }
 
+pub(super) fn to_crate_manifest(mut manifest: Manifest<Meta>) -> Result<CrateManifest> {
+    let Some(package) = &mut manifest.package else {
+        bail!(message!("Cargo.toml does not have section \"Package\""));
+    };
+    Ok(CrateManifest {
+        version: package.version().clone(),
+        repository: package.repository().map(Into::into),
+        meta: package
+            .metadata
+            .take()
+            .and_then(|meta| meta.binstall)
+            .unwrap_or_default(),
+        bins: manifest
+            .bin
+            .into_iter()
+            .filter_map(|bin| {
+                Some(BinInfo {
+                    name: bin.name?.into(),
+                    required_features: bin.required_features.into_iter().map(Into::into).collect(),
+                })
+            })
+            .collect(),
+    })
+}
+
 #[derive(Debug)]
 pub(super) struct MatchedCrate {
     client: Arc<dyn Remote>,
     name: CompactString,
     crate_url: Url,
     matched_version: MatchedVersion,
+    source: CrateSource,
     token: Option<SecretString>,
 }
 
@@ -92,6 +121,7 @@ impl MatchedCrate {
         name: &str,
         crate_url: Url,
         matched_version: MatchedVersion,
+        source: CrateSource,
         token: Option<&SecretString>,
     ) -> Self {
         Self {
@@ -99,14 +129,19 @@ impl MatchedCrate {
             name: name.into(),
             crate_url,
             matched_version,
+            source,
             token: token.cloned(),
         }
     }
 }
 
 impl FoundCrate for MatchedCrate {
-    fn version(&self) -> &str {
-        &self.matched_version.version
+    fn version(&self) -> Option<&str> {
+        Some(&self.matched_version.version)
+    }
+
+    fn source(&self) -> CrateSource {
+        self.source.clone()
     }
 
     fn pubtime(&self) -> Option<&str> {

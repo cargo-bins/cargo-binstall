@@ -8,7 +8,7 @@ use binstalk::{
     get_desired_targets,
     helpers::{jobserver_client::LazyJobserverClient, tasks::AutoAbortJoinHandle},
     ops::{
-        self, CargoInstall, CargoTomlFetchOverride, InstallRoot, Options,
+        self, CargoInstall, InstallRoot, Options,
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
@@ -21,8 +21,10 @@ use binstalk_manifests::{
     crate_info::PkgUrlHint,
     crates_manifests::{InstalledCrates, Manifests},
 };
-use binstalk_registry::RegistryBuilder;
-use binstalk_types::{fetcher::Fetcher, fs::WriteDir};
+use binstalk_registry::{GitWorkspaceRegistry, RegistryBuilder, WorkspaceRegistry};
+#[cfg(feature = "git")]
+use binstalk_types::downloader::GitReference;
+use binstalk_types::{fetcher::Fetcher, fs::WriteDir, registry::Registry};
 use compact_str::CompactString;
 use log::LevelFilter;
 use semver::{Version, VersionReq};
@@ -204,11 +206,40 @@ pub fn install_crates(
             )
         }
     };
-    let fs = Arc::new(fs);
-    let registry = registry
-        .with_cargo_home(cargo_home_dir)
-        .with_min_publish_age(args.min_publish_age)
-        .build(fs.clone(), client.clone());
+
+    #[cfg(not(feature = "git"))]
+    let git = None;
+    #[cfg(feature = "git")]
+    let git = args.git.map(|url| {
+        let reference = match (args.branch, args.tag, args.rev) {
+            (Some(branch), None, None) => GitReference::Branch(branch),
+            (None, Some(tag), None) => GitReference::Tag(tag),
+            (None, None, Some(rev)) => GitReference::Rev(rev),
+            (None, None, None) => GitReference::DefaultBranch,
+            _ => unreachable!("--branch, --tag and --rev conflict with each other"),
+        };
+        (url, reference)
+    });
+
+    let registry_fs = Arc::new(fs.clone());
+    let registry: Arc<dyn Registry> = if let Some(manifest_path) = args.manifest_path {
+        Arc::new(
+            WorkspaceRegistry::new(manifest_path, registry_fs)
+                .with_min_publish_age(args.min_publish_age),
+        )
+    } else if let Some((url, reference)) = git.clone() {
+        Arc::new(GitWorkspaceRegistry::new(
+            url,
+            reference,
+            registry_fs,
+            client.clone(),
+        ))
+    } else {
+        registry
+            .with_cargo_home(cargo_home_dir)
+            .with_min_publish_age(args.min_publish_age)
+            .build(registry_fs, client.clone())
+    };
 
     // For downloads etc., cleaned up via RAII. Made as late as possible, as Ctrl-C
     // leaves it there before it is handled, which starts once this function returns.
@@ -265,27 +296,6 @@ pub fn install_crates(
         force: args.force,
         no_track: !settings.track_installs,
 
-        #[cfg(feature = "git")]
-        cargo_toml_fetch_override: match (args.manifest_path, args.git) {
-            (Some(manifest_path), None) => Some(CargoTomlFetchOverride::Path(manifest_path)),
-            (None, Some(git_url)) => {
-                use binstalk::ops::GitReference;
-
-                let reference = match (args.branch, args.tag, args.rev) {
-                    (Some(branch), None, None) => GitReference::Branch(branch),
-                    (None, Some(tag), None) => GitReference::Tag(tag),
-                    (None, None, Some(rev)) => GitReference::Rev(rev),
-                    (None, None, None) => GitReference::DefaultBranch,
-                    _ => unreachable!("--branch, --tag and --rev conflict with each other"),
-                };
-                Some(CargoTomlFetchOverride::Git(git_url, reference))
-            }
-            (None, None) => None,
-            _ => unreachable!("manifest_path and git cannot be specified at the same time"),
-        },
-
-        #[cfg(not(feature = "git"))]
-        cargo_toml_fetch_override: args.manifest_path.map(CargoTomlFetchOverride::Path),
         cli_overrides,
         binstall_version: binstall_version(),
 
@@ -298,6 +308,7 @@ pub fn install_crates(
 
             root: cargo_root,
             has_overriden_install_path: args.install_path.is_some(),
+            git,
             registry: cargo_install_registry,
             index: cargo_install_index,
 

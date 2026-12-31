@@ -3,6 +3,7 @@ use std::{ffi::OsStr, fmt, iter, mem::DropGuard, path::Path, sync::Arc, time::Du
 use binstalk_types::{
     bins::Bins,
     crate_info::{CrateInfo, CrateSource, Installed},
+    downloader::{GitReference, Url},
     fetcher::Found,
     redact_url,
 };
@@ -15,11 +16,7 @@ use jobslot::{CommandExt as _, JobserverConfig};
 use semver::Version;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
-#[cfg(feature = "git")]
-use url::Url;
 
-#[cfg(feature = "git")]
-use crate::ops::{CargoTomlFetchOverride, GitReference};
 use crate::{
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
     ops::{InstallRoot, Options},
@@ -160,23 +157,19 @@ impl ResolutionSource {
             .env_remove("GH_TOKEN")
             .env_remove("BINSTALL_MIRRORS");
 
-        match &opts.cargo_toml_fetch_override {
+        if let Some((git_url, reference)) = &cargo_install.git {
             // No `--version`: the reference decides what is built, and the
             // version may differ from the one in the repository, see
             // `PackageInfo::resolve`.
-            #[cfg(feature = "git")]
-            Some(CargoTomlFetchOverride::Git(git_url, reference)) => {
-                apply_git_selection(&mut cmd, git_url, reference)
-            }
-            _ => {
-                cmd.arg("--version").arg(version);
-                apply_registry_selection(
-                    &mut cmd,
-                    cargo_install.registry.as_deref(),
-                    cargo_install.index.as_deref(),
-                    opts.registry.min_publish_age(),
-                );
-            }
+            apply_git_selection(&mut cmd, git_url, reference);
+        } else {
+            cmd.arg("--version").arg(version);
+            apply_registry_selection(
+                &mut cmd,
+                cargo_install.registry.as_deref(),
+                cargo_install.index.as_deref(),
+                opts.registry.min_publish_age(),
+            );
         }
 
         if let Some(target) = target {
@@ -326,7 +319,6 @@ fn apply_registry_selection(
 ///
 /// The url is passed on with its password, if it has one: `format_cmd` hides
 /// it when the command is printed.
-#[cfg(feature = "git")]
 fn apply_git_selection(cmd: &mut Command, git_url: &Url, reference: &GitReference) {
     cmd.arg("--git").arg(git_url.as_str());
 
@@ -433,7 +425,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "git")]
     #[test]
     fn test_apply_git_selection() {
         let url = "https://github.com/cargo-bins/cargo-binstall";
@@ -456,7 +447,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "git")]
     #[test]
     fn test_apply_git_selection_keeps_password_but_hides_it_in_logs() {
         let mut cmd = Command::new("cargo");

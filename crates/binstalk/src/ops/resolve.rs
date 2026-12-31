@@ -1,13 +1,12 @@
-use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
+use std::{iter, mem, str::FromStr, sync::Arc};
 
 use binstalk_types::{
     bins::{Bins, is_valid_bin_name},
     cargo_toml_binstall::{
-        BinaryMeta, Meta, PkgMeta, PkgOverrides, Strategy, TargetTriple, host_glibc_has,
+        BinaryMeta, PkgMeta, PkgOverrides, Strategy, TargetTriple, host_glibc_has,
     },
     crate_info::{CrateSource, PkgUrlHint, SourceType},
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
-    fs::Fs,
     redact_url,
     registry::CrateManifest,
 };
@@ -15,27 +14,18 @@ use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
 use futures_util::{TryFutureExt, future};
 use itertools::Itertools;
-use maybe_owned::MaybeOwned;
-use normalize_path::NormalizePath;
 use semver::{Comparator, Op as ComparatorOp, Version, VersionReq};
 use tokio::time::timeout;
 use tracing::{Instrument, debug, info, info_span, warn};
-use url::Url;
 
-#[cfg(feature = "git")]
-use crate::ops::GitReference;
 use crate::{
     DesiredTargets,
     errors::{
-        Exit, Exn, FrameExt, IoResultExt, JoinResultExt, Result, ResultExt, bail, crate_context,
-        is_user_abort, message,
+        Exit, Exn, FrameExt, JoinResultExt, Result, ResultExt, bail, crate_context, is_user_abort,
+        message,
     },
-    helpers::{
-        cargo_toml::Manifest,
-        cargo_toml_workspace::load_manifest_from_workspace,
-        tasks::{AutoAbortJoinHandle, spawn_blocking},
-    },
-    ops::{CargoTomlFetchOverride, Options},
+    helpers::tasks::AutoAbortJoinHandle,
+    ops::Options,
 };
 
 mod crate_name;
@@ -375,86 +365,41 @@ impl PackageInfo {
         curr_version: Option<Version>,
         version_req: &VersionReq,
     ) -> Result<Option<Self>> {
-        use CargoTomlFetchOverride::*;
+        let source_type = opts.registry.source_type();
+        let found = opts
+            .registry
+            .find_crate(&name, version_req)
+            .await
+            .or_raise_err(match source_type {
+                SourceType::Git => Exit::Git,
+                SourceType::Path => Exit::LoadManifestFromWorkspace,
+                SourceType::Registry | SourceType::Sparse => Exit::Registry,
+            })?;
 
-        // Fetch crate via crates.io, git, or use a local manifest path
-        let (manifest, source, pubtime) = match opts.cargo_toml_fetch_override.as_ref() {
-            Some(Path(manifest_path)) => (
-                spawn_blocking({
-                    let manifest_path = manifest_path.clone();
-                    let name = name.clone();
+        // The registry index already says which version would be
+        // installed, so don't download the crate just to find out
+        // it is up to date.
+        if let Some(curr_version) = &curr_version
+            && let Some(version) = found.version()
+            && Version::parse(version).is_ok_and(|v| v == *curr_version)
+        {
+            info!(
+                "{} v{curr_version} is already installed, use --force to override",
+                name
+            );
+            return Ok(None);
+        }
 
-                    move || crate_manifest(load_manifest_path(manifest_path, &name)?, &name)
-                })
-                .await?,
-                CrateSource {
-                    source_type: SourceType::Path,
-                    url: MaybeOwned::Owned(path_source_url(&*opts.fs, manifest_path)?),
-                },
-                None,
-            ),
-            #[cfg(feature = "git")]
-            Some(Git(git_url, reference)) => {
-                let git = opts
-                    .client
-                    .git()
-                    .ok_or_else(|| Exit::Git.with(message!("Built without support for git")))?;
-                // Cancel git operation if the future is cancelled (dropped).
-                let _cancel = git.clone().cancel_on_drop();
-
-                let (manifest, commit_hash) = spawn_blocking({
-                    let git_url = git_url.clone();
-                    let reference = reference.clone();
-                    let name = name.clone();
-                    let fs = opts.fs.clone();
-                    move || {
-                        let dir = fs.create_temp_git_dir().or_raise_io()?;
-                        let commit_hash = git
-                            .shallow_clone(&git_url, &reference, dir.path())
-                            .or_raise_err(Exit::Git)?;
-
-                        let manifest = load_manifest_from_workspace(dir.path(), &name)
-                            .or_raise_err(Exit::LoadManifestFromWorkspace)?;
-                        Ok((crate_manifest(manifest, &name)?, commit_hash))
-                    }
-                })
-                .await?;
-
-                (
-                    manifest,
-                    CrateSource::new(
-                        SourceType::Git,
-                        git_source_url(git_url.clone(), reference, commit_hash),
-                    ),
-                    None,
-                )
-            }
-            None => {
-                let found = opts
-                    .registry
-                    .find_crate(&name, version_req)
-                    .await
-                    .or_raise_err(Exit::Registry)?;
-
-                // The registry index already says which version would be
-                // installed, so don't download the crate just to find out
-                // it is up to date.
-                if let Some(curr_version) = &curr_version
-                    && Version::parse(found.version()).is_ok_and(|v| v == *curr_version)
-                {
-                    info!(
-                        "{} v{curr_version} is already installed, use --force to override",
-                        name
-                    );
-                    return Ok(None);
-                }
-
-                let pubtime = found.pubtime().map(CompactString::from);
-                let manifest = found.fetch_manifest().await.or_raise_err(Exit::Registry)?;
-
-                (manifest, opts.registry.crate_source(), pubtime)
-            }
-        };
+        let source = found.source();
+        let pubtime = found.pubtime().map(CompactString::from);
+        // `--git` and `--manifest-path` give one manifest, so there is
+        // no other version to pick.
+        let is_workspace = matches!(source_type, SourceType::Git | SourceType::Path);
+        let manifest = found.fetch_manifest().await.or_raise_err(if is_workspace {
+            Exit::LoadManifestFromWorkspace
+        } else {
+            Exit::Registry
+        })?;
 
         let CrateManifest {
             version: manifest_version,
@@ -463,13 +408,11 @@ impl PackageInfo {
             bins: binaries,
         } = manifest;
 
-        let new_version = if opts.cargo_toml_fetch_override.is_none() {
+        let new_version = if !is_workspace {
             manifest_version
         } else if let Some(version) = exact_version_req(version_req) {
             version
         } else {
-            // `--git` and `--manifest-path` give one manifest, so there is
-            // no other version to pick.
             if !version_req.matches(&manifest_version) {
                 warn!(
                     "{name}: ignoring version requirement {version_req}, \
@@ -518,33 +461,6 @@ impl PackageInfo {
     }
 }
 
-fn crate_manifest(mut manifest: Manifest<Meta>, name: &str) -> Result<CrateManifest> {
-    let Some(package) = &mut manifest.package else {
-        bail!(Exit::CargoTomlMissingPackage.with(message!(
-            "Cargo.toml of crate {name} does not have section \"Package\""
-        )));
-    };
-    Ok(CrateManifest {
-        version: package.version().clone(),
-        repository: package.repository().map(Into::into),
-        meta: package
-            .metadata
-            .take()
-            .and_then(|meta| meta.binstall)
-            .unwrap_or_default(),
-        bins: manifest
-            .bin
-            .into_iter()
-            .filter_map(|bin| {
-                Some(BinInfo {
-                    name: bin.name?.into(),
-                    required_features: bin.required_features.into_iter().map(Into::into).collect(),
-                })
-            })
-            .collect(),
-    })
-}
-
 fn exact_version_req(version_req: &VersionReq) -> Option<Version> {
     match version_req.comparators.as_slice() {
         [
@@ -563,139 +479,5 @@ fn exact_version_req(version_req: &VersionReq) -> Option<Version> {
             build: Default::default(),
         }),
         _ => None,
-    }
-}
-
-/// The source url of a crate installed with `--manifest-path`, like the one
-/// cargo writes to `.crates.toml` for `cargo install --path`: the absolute
-/// path of the directory.
-fn path_source_url(fs: &dyn Fs, manifest_path: &Path) -> Result<Url> {
-    // Like cargo, without resolving symlinks.
-    let mut path = std::path::absolute(manifest_path)
-        .or_raise_io()?
-        .normalize();
-    if fs.is_file(&path) {
-        path.pop();
-    }
-
-    Url::from_file_path(&path).map_err(|()| {
-        Exit::Io.with(message!(
-            "{} cannot be written as a file url",
-            path.display()
-        ))
-    })
-}
-
-/// The source url of a crate installed from git, in the format cargo writes
-/// to `.crates.toml`: `{url}?branch={branch}#{commit}` (or `tag=`/`rev=`,
-/// nothing for the default branch).
-#[cfg(feature = "git")]
-fn git_source_url(
-    mut url: Url,
-    reference: &GitReference,
-    commit_hash: impl std::fmt::Display,
-) -> Url {
-    let query = match reference {
-        GitReference::DefaultBranch => None,
-        GitReference::Branch(branch) => Some(("branch", branch)),
-        GitReference::Tag(tag) => Some(("tag", tag)),
-        GitReference::Rev(rev) => Some(("rev", rev)),
-    };
-    if let Some((key, value)) = query {
-        url.query_pairs_mut().append_pair(key, value);
-    }
-    url.set_fragment(Some(&commit_hash.to_string()));
-    url
-}
-
-/// Load binstall metadata from the crate `Cargo.toml` at the provided path
-///
-/// This is a blocking function.
-pub fn load_manifest_path<P: AsRef<Path>, N: AsRef<str>>(
-    manifest_path: P,
-    name: N,
-) -> Result<Manifest<Meta>> {
-    fn inner(manifest_path: &Path, crate_name: &str) -> Result<Manifest<Meta>> {
-        debug!(
-            "Reading crate {crate_name} manifest at local path: {}",
-            manifest_path.display()
-        );
-
-        // Load and parse manifest (this checks file system for binary output names)
-        let manifest = load_manifest_from_workspace(manifest_path, crate_name)
-            .or_raise_err(Exit::LoadManifestFromWorkspace)?;
-
-        // Return metadata
-        Ok(manifest)
-    }
-
-    inner(manifest_path.as_ref(), name.as_ref())
-}
-
-#[cfg(test)]
-mod path_source_tests {
-    use crate::fs::NativeFs;
-
-    use super::*;
-
-    #[test]
-    fn path_source_url_is_the_absolute_dir() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let manifest = dir.path().join("foo-Cargo.toml");
-        std::fs::write(&manifest, "").unwrap();
-        let expected = Url::from_file_path(dir.path()).unwrap();
-
-        assert_eq!(
-            path_source_url(&NativeFs::default(), dir.path()).unwrap(),
-            expected
-        );
-        assert_eq!(
-            path_source_url(&NativeFs::default(), &manifest).unwrap(),
-            expected
-        );
-        assert_eq!(
-            path_source_url(
-                &NativeFs::default(),
-                &dir.path().join("sub/../foo-Cargo.toml")
-            )
-            .unwrap(),
-            expected
-        );
-
-        // Tests run in the dir of the crate.
-        assert_eq!(
-            path_source_url(&NativeFs::default(), Path::new("Cargo.toml")).unwrap(),
-            Url::from_file_path(std::env::current_dir().unwrap()).unwrap()
-        );
-    }
-}
-
-#[cfg(all(test, feature = "git"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn git_source_url_matches_cargo() {
-        let url: Url = "https://github.com/cargo-bins/cargo-binstall"
-            .parse()
-            .unwrap();
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-
-        for (reference, expected) in [
-            (GitReference::DefaultBranch, ""),
-            (GitReference::Branch("main".into()), "?branch=main"),
-            (GitReference::Tag("v1.0.0".into()), "?tag=v1.0.0"),
-            (GitReference::Rev("abc123".into()), "?rev=abc123"),
-            (
-                GitReference::Branch("a b/c&d".into()),
-                "?branch=a+b%2Fc%26d",
-            ),
-        ] {
-            assert_eq!(
-                git_source_url(url.clone(), &reference, commit).as_str(),
-                format!("https://github.com/cargo-bins/cargo-binstall{expected}#{commit}"),
-                "{reference:?}"
-            );
-        }
     }
 }

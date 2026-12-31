@@ -98,7 +98,7 @@ default = [
     "ssh-signing",
 ]
 
-git = ["binstalk/git", "binstalk-downloader/git", "binstalk-registry/git"]
+git = ["binstalk-downloader/git", "binstalk-registry/git"]
 git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
 
 # Verify GitHub artifact attestations of packages (`algorithm =

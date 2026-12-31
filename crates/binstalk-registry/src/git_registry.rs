@@ -8,7 +8,7 @@ use std::{
 };
 
 use binstalk_types::{
-    crate_info::CrateSource,
+    crate_info::SourceType,
     downloader::{self, BoxFuture, FETCHED_HEAD, Git, GitRepository, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
@@ -538,6 +538,7 @@ impl GitRegistry {
             name,
             dl_url,
             matched_version,
+            self.builder.crate_source(),
             token,
         )))
     }
@@ -552,8 +553,8 @@ impl Registry for GitRegistry {
         Box::pin(self.find_crate_matched(name, version_req))
     }
 
-    fn crate_source(&self) -> CrateSource {
-        self.builder.crate_source()
+    fn source_type(&self) -> SourceType {
+        self.builder.source_type()
     }
 
     fn min_publish_age(&self) -> Option<Duration> {

@@ -6,7 +6,10 @@ use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
 
 use crate::{
-    cargo_toml_binstall::PkgMeta, crate_info::CrateSource, errors::Result, fetcher::BinInfo,
+    cargo_toml_binstall::PkgMeta,
+    crate_info::{CrateSource, SourceType},
+    errors::Result,
+    fetcher::BinInfo,
 };
 
 /// A registry, shared by all crates resolved together.
@@ -19,8 +22,8 @@ pub trait Registry: fmt::Debug + Send + Sync {
         version_req: &'a VersionReq,
     ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>>;
 
-    /// The source to record for the crates installed from it.
-    fn crate_source(&self) -> CrateSource;
+    /// What kind of [`FoundCrate::source`] its crates have.
+    fn source_type(&self) -> SourceType;
 
     /// Versions published less than this ago are skipped, also to be passed on
     /// to `cargo install`.
@@ -33,11 +36,14 @@ pub trait Registry: fmt::Debug + Send + Sync {
 /// version can be checked first, e.g. to skip a crate that is already
 /// installed without downloading it.
 pub trait FoundCrate: fmt::Debug + Send + Sync {
-    /// The version, as written in the registry.
-    fn version(&self) -> &str;
+    /// The version, as written in the registry, if known without the manifest.
+    fn version(&self) -> Option<&str>;
 
     /// When it was published (RFC 3339), if the registry records it.
     fn pubtime(&self) -> Option<&str>;
+
+    /// The source to record for it.
+    fn source(&self) -> CrateSource;
 
     /// Download the crate and read its manifest, inferring all its bins.
     fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>>;

@@ -363,7 +363,6 @@ dependencies = [
  "binstalk-git-repo-api",
  "binstalk-registry",
  "binstalk-types",
- "cargo-toml-workspace",
  "command-group",
  "compact_str",
  "detect-targets",
@@ -373,7 +372,6 @@ dependencies = [
  "futures-util",
  "itertools",
  "jobslot",
- "maybe-owned",
  "normalize-path",
  "once_cell",
  "semver",
@@ -387,7 +385,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "url",
 ]
 
 [[package]]
