@@ -517,17 +517,12 @@ mod tests {
     async fn http_repository() {
         let server = TestServer::bind().await;
         let repository = HttpRepository {
-            client: binstalk_downloader::remote::Client::new(
-                "test",
-                None,
-                true,
-                Default::default(),
-                NonZeroU16::MIN,
-                NonZeroU64::MAX,
-                [],
-            )
-            .map(Arc::new)
-            .unwrap(),
+            client: binstalk_downloader::remote::ClientBuilder::new("test")
+                .allow_insecure_http(true)
+                .rate_limit(NonZeroU16::MIN, NonZeroU64::MAX)
+                .build()
+                .map(Arc::new)
+                .unwrap(),
             url: server.url("/"),
         };
         let found = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();

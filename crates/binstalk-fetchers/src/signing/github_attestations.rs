@@ -308,12 +308,9 @@ impl GithubAttestationsDataVerifier<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        num::{NonZeroU16, NonZeroU64},
-    };
+    use std::collections::HashMap;
 
-    use binstalk_downloader::{fake_remote::FakeRemote, remote::Client};
+    use binstalk_downloader::{fake_remote::FakeRemote, remote::ClientBuilder};
     use binstalk_git_repo_api::gh_api_client::GhRepo;
 
     use serde_json::Value;
@@ -341,16 +338,7 @@ mod tests {
 
     fn verifier(owner: &str, repo: &str, tag: &str) -> GithubAttestationsVerifier {
         // Never used: the tests check bundles without looking them up.
-        let client = Client::new(
-            "binstall-test",
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(1).unwrap(),
-            NonZeroU64::new(1).unwrap(),
-            [],
-        )
-        .unwrap();
+        let client = ClientBuilder::new("binstall-test").build().unwrap();
         GithubAttestationsVerifier::new(
             GhRelease {
                 repo: GhRepo {

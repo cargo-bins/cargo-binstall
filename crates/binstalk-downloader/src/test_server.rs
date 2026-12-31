@@ -117,25 +117,20 @@ pub async fn client_with_404_mirror(froms: &[&str]) -> Arc<crate::remote::Client
 pub fn client_with_mirror(addr: SocketAddr, froms: &[&str]) -> Arc<crate::remote::Client> {
     use std::num::{NonZeroU16, NonZeroU64};
 
-    use crate::remote::Client;
+    use crate::remote::ClientBuilder;
 
-    let builder = Client::default_builder(
-        "cargo-binstall-test",
-        None,
-        true,
-        Default::default(),
-        &mut std::iter::empty(),
-    )
-    .mirrors(
-        froms
-            .iter()
-            .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
-    );
-    Client::from_builder(
-        builder,
-        NonZeroU16::new(1000).unwrap(),
-        NonZeroU64::new(1000).unwrap(),
-    )
-    .map(Arc::new)
-    .unwrap()
+    ClientBuilder::new("cargo-binstall-test")
+        .allow_insecure_http(true)
+        .rate_limit(
+            NonZeroU16::new(1000).unwrap(),
+            NonZeroU64::new(1000).unwrap(),
+        )
+        .mirrors(
+            froms
+                .iter()
+                .map(|from| format!("{from}=http://{addr}/m/").parse().unwrap()),
+        )
+        .build()
+        .map(Arc::new)
+        .unwrap()
 }

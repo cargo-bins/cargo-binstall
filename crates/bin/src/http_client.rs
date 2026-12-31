@@ -7,7 +7,9 @@ use std::{
 };
 
 use binstalk::errors::{Exit, FrameExt, Result, ResultExt, bail, message};
-use binstalk_downloader::remote::{Certificate, Client, Mirror, TLSVersion, UnpackLimit};
+use binstalk_downloader::remote::{
+    Certificate, Client, ClientBuilder, Mirror, TLSVersion, UnpackLimit,
+};
 use binstalk_manifests::cargo_config::Config as CargoConfig;
 use binstalk_types::fs::Fs;
 use compact_str::CompactString;
@@ -35,20 +37,27 @@ pub(crate) fn new(
             .transpose()?,
     };
 
-    let mut client_builder = Client::default_builder(
-        concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-        min_tls_version,
-        args.allow_insecure_http,
-        args.dns.into(),
-        &mut read_root_certs(
-            fs,
-            &args.root_certificates,
-            env::var_os("CARGO_HTTP_CAINFO")
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| http?.cainfo.clone()),
-        ),
-    );
+    let mut client_builder = ClientBuilder::new(concat!(
+        env!("CARGO_PKG_NAME"),
+        "/",
+        env!("CARGO_PKG_VERSION")
+    ))
+    .allow_insecure_http(args.allow_insecure_http)
+    .dns(args.dns.into())
+    .root_certificates(read_root_certs(
+        fs,
+        &args.root_certificates,
+        env::var_os("CARGO_HTTP_CAINFO")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| http?.cainfo.clone()),
+    ))
+    .rate_limit(args.rate_limit.duration, args.rate_limit.request_count)
+    .unpack_limit(UnpackLimit::new(args.max_unpack_size));
+
+    if let Some(min_tls_version) = min_tls_version {
+        client_builder = client_builder.min_tls_version(min_tls_version);
+    }
 
     // As in Cargo, `CARGO_HTTP_PROXY` and then `http.proxy` take precedence
     // over the proxy environment variables reqwest reads otherwise.
@@ -83,20 +92,16 @@ pub(crate) fn new(
         client_builder = client_builder.max_retries(retry);
     }
 
-    Client::from_builder(
-        client_builder
-            .mirrors(mirror_credentials::fill(
-                fs,
-                mirrors,
-                cargo_config,
-                cargo_home,
-                registry_name,
-            ))
-            .unpack_limit(UnpackLimit::new(args.max_unpack_size)),
-        args.rate_limit.duration,
-        args.rate_limit.request_count,
-    )
-    .or_raise_err(Exit::Fetch)
+    client_builder
+        .mirrors(mirror_credentials::fill(
+            fs,
+            mirrors,
+            cargo_config,
+            cargo_home,
+            registry_name,
+        ))
+        .build()
+        .or_raise_err(Exit::Fetch)
 }
 
 /// The minimum TLS version for a value of Cargo's `http.ssl-version`, at least

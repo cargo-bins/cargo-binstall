@@ -185,15 +185,14 @@ mod tests {
     };
 
     use super::*;
-    use crate::remote::Client;
+    use crate::remote::{Client, ClientBuilder};
 
     fn client() -> Client {
-        Client::from_builder(
-            reqwest::ClientBuilder::new(),
-            NonZeroU16::MIN,
-            NonZeroU64::MIN,
-        )
-        .unwrap()
+        ClientBuilder::new("binstall-test")
+            .allow_insecure_http(true)
+            .rate_limit(NonZeroU16::MIN, NonZeroU64::MIN)
+            .build()
+            .unwrap()
     }
 
     #[test]

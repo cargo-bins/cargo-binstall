@@ -1,24 +1,98 @@
-use std::num::NonZeroU32;
+use std::{
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    sync::Arc,
+    time::Duration,
+};
 
 use binstalk_types::errors::{Result, ResultExt};
 
-use super::{Mirror, UnpackLimit, proxy::libcurl_proxy_url};
+use super::{
+    Certificate, Client, DEFAULT_MIN_TLS, DelayRequest, DnsResolver, Inner, Mirror, TLSVersion,
+    UnpackLimit, dns_resolver, proxy::libcurl_proxy_url,
+};
 
-/// A [`reqwest::ClientBuilder`], and what [`Client`](super::Client) adds to
-/// it, see [`Client::default_builder`](super::Client::default_builder).
+/// Makes a [`Client`].
+///
+/// It has secure defaults: only TLS v1.2 and above, and no plaintext HTTP.
 ///
 /// reqwest's own settings take the builder by value, so use
 /// [`ClientBuilder::map`] for those.
 #[derive(Debug)]
 pub struct ClientBuilder {
-    pub(super) inner: reqwest::ClientBuilder,
-    pub(super) mirrors: Vec<Mirror>,
-    pub(super) unpack_limit: UnpackLimit,
+    inner: reqwest::ClientBuilder,
+    min_tls: TLSVersion,
+    dns: DnsResolver,
+    certificates: Vec<Certificate>,
+    per_millis: NonZeroU16,
+    num_request: NonZeroU64,
+    mirrors: Vec<Mirror>,
+    unpack_limit: UnpackLimit,
     /// Including the first one, which is not a retry.
-    pub(super) max_attempts: NonZeroU32,
+    max_attempts: NonZeroU32,
 }
 
 impl ClientBuilder {
+    pub fn new(user_agent: &str) -> Self {
+        let inner = reqwest::ClientBuilder::new()
+            .user_agent(user_agent)
+            .https_only(true)
+            .tcp_nodelay(false);
+
+        #[cfg(all(reqwest_unstable, feature = "http3"))]
+        let inner = inner.http3_congestion_bbr().tls_early_data(true);
+
+        Self {
+            inner,
+            min_tls: DEFAULT_MIN_TLS,
+            dns: DnsResolver::default(),
+            certificates: Vec::new(),
+            per_millis: NonZeroU16::new(10).unwrap(),
+            num_request: NonZeroU64::MIN,
+            mirrors: Vec::new(),
+            unpack_limit: UnpackLimit::DEFAULT,
+            max_attempts: NonZeroU32::new(3).unwrap(),
+        }
+    }
+
+    /// Permit plaintext HTTP requests, which is useful for talking to a registry
+    /// served over HTTP (e.g. in tests).
+    pub fn allow_insecure_http(self, allow: bool) -> Self {
+        self.map(|builder| builder.https_only(!allow))
+    }
+
+    /// The minimum TLS version, [`TLSVersion::TLS_1_2`] unless set.
+    pub fn min_tls_version(mut self, min_tls: TLSVersion) -> Self {
+        self.min_tls = min_tls;
+        self
+    }
+
+    /// The resolver used to look up hostnames, see [`DnsResolver`].
+    pub fn dns(mut self, dns: DnsResolver) -> Self {
+        self.dns = dns;
+        self
+    }
+
+    /// Trust `certificates` in addition to the default ones.
+    pub fn root_certificates(
+        mut self,
+        certificates: impl IntoIterator<Item = Certificate>,
+    ) -> Self {
+        self.certificates.extend(certificates);
+        self
+    }
+
+    /// Send at most `num_request` requests to each host per `per_millis`
+    /// milliseconds, one per 10 ms unless set. Lower it if rate-limit errors
+    /// happen.
+    ///
+    /// The rate limit is kept per host, so a host that rate-limits us only
+    /// slows down requests to itself.
+    pub fn rate_limit(mut self, per_millis: NonZeroU16, num_request: NonZeroU64) -> Self {
+        self.per_millis = per_millis;
+        self.num_request = num_request;
+        self
+    }
+
     /// Apply `f` to the [`reqwest::ClientBuilder`].
     pub fn map(mut self, f: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
         self.inner = f(self.inner);
@@ -64,7 +138,7 @@ impl ClientBuilder {
     /// Cap how much extracting what the client downloads may write to disk,
     /// [`UnpackLimit::DEFAULT`] unless set, for the
     /// [`ExtractDir`](crate::download::ExtractDir)s made with
-    /// [`Client::unpack_limit`](super::Client::unpack_limit).
+    /// [`Client::unpack_limit`](Client::unpack_limit).
     ///
     /// Extraction fails with
     /// [`UnpackLimitExceeded`](crate::download::UnpackLimitExceeded)
@@ -82,16 +156,34 @@ impl ClientBuilder {
         self.max_attempts = NonZeroU32::MIN.saturating_add(max_retries);
         self
     }
-}
 
-impl From<reqwest::ClientBuilder> for ClientBuilder {
-    fn from(inner: reqwest::ClientBuilder) -> Self {
-        Self {
-            inner,
-            mirrors: Vec::new(),
-            unpack_limit: UnpackLimit::DEFAULT,
-            max_attempts: NonZeroU32::new(3).unwrap(),
+    pub fn build(self) -> Result<Client> {
+        let mut builder = self.inner;
+
+        if let Some(resolver) = dns_resolver(self.dns, self.min_tls, &self.certificates) {
+            builder = builder.dns_resolver(resolver);
         }
+
+        #[cfg(feature = "__tls")]
+        {
+            builder = builder
+                .min_tls_version(self.min_tls.into())
+                .tls_certs_merge(self.certificates.into_iter().map(|cert| cert.reqwest));
+        }
+
+        let client = builder.build()?;
+
+        Ok(Client(Arc::new(Inner {
+            client: client.clone(),
+            service: DelayRequest::new(
+                self.num_request,
+                Duration::from_millis(self.per_millis.get().into()),
+                client,
+            ),
+            mirrors: self.mirrors.into(),
+            unpack_limit: self.unpack_limit,
+            max_attempts: self.max_attempts,
+        })))
     }
 }
 
@@ -108,10 +200,9 @@ mod tests {
             "https://proxy.example",
             "socks5://proxy.example:1080",
         ] {
-            ClientBuilder::from(reqwest::ClientBuilder::new())
+            ClientBuilder::new("binstall-test")
                 .cargo_http_proxy(proxy)
                 .unwrap()
-                .inner
                 .build()
                 .unwrap();
         }
@@ -120,7 +211,7 @@ mod tests {
     #[test]
     fn cargo_http_proxy_rejects_invalid_proxy() {
         assert!(
-            ClientBuilder::from(reqwest::ClientBuilder::new())
+            ClientBuilder::new("binstall-test")
                 .cargo_http_proxy("http://[::1")
                 .is_err()
         );

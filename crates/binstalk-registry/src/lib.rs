@@ -224,10 +224,8 @@ impl FromStr for Registry {
 
 #[cfg(test)]
 mod test {
-    use std::num::NonZeroU16;
-
     use binstalk::fs::NativeFs;
-    use binstalk_downloader::remote::Client;
+    use binstalk_downloader::remote::ClientBuilder;
     use binstalk_types::SecretString;
 
     use super::*;
@@ -268,15 +266,12 @@ mod test {
     }
 
     fn create_client() -> Arc<dyn Remote> {
-        let client = Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            1.try_into().unwrap(),
-            [],
-        );
+        let client = ClientBuilder::new(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build();
         Arc::new(client.unwrap())
     }
 

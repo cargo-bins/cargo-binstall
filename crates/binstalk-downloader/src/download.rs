@@ -311,7 +311,7 @@ impl downloader::Download for Download {
 mod test {
     use super::{test_utils::temp_dir, *};
 
-    use std::{collections::HashSet, ffi::OsStr, num::NonZeroU16, path::Path};
+    use std::{collections::HashSet, ffi::OsStr, path::Path};
 
     use binstalk_types::downloader::{Download as _, Remote, Url};
     use futures_util::stream;
@@ -420,15 +420,12 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_and_extract() {
-        let client = crate::remote::Client::new(
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-            None,
-            false,
-            Default::default(),
-            NonZeroU16::new(10).unwrap(),
-            1.try_into().unwrap(),
-            [],
-        )
+        let client = crate::remote::ClientBuilder::new(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
         .unwrap();
 
         // cargo-binstall
