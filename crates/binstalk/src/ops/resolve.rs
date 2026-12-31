@@ -392,10 +392,9 @@ impl PackageInfo {
                     let manifest_path = manifest_path.clone();
                     let name = name.clone();
 
-                    move || load_manifest_path(manifest_path, &name)
+                    move || crate_manifest(load_manifest_path(manifest_path, &name)?, &name)
                 })
-                .await
-                .and_then(|manifest| crate_manifest(manifest, &name))?,
+                .await?,
                 CrateSource {
                     source_type: SourceType::Path,
                     url: MaybeOwned::Owned(path_source_url(&*opts.fs, manifest_path)?),
@@ -422,17 +421,15 @@ impl PackageInfo {
                             .shallow_clone(&git_url, &reference, dir.path())
                             .or_raise_err(Exit::Git)?;
 
-                        Ok((
-                            load_manifest_from_workspace(dir.path(), &name)
-                                .or_raise_err(Exit::LoadManifestFromWorkspace)?,
-                            commit_hash,
-                        ))
+                        let manifest = load_manifest_from_workspace(dir.path(), &name)
+                            .or_raise_err(Exit::LoadManifestFromWorkspace)?;
+                        Ok((crate_manifest(manifest, &name)?, commit_hash))
                     }
                 })
                 .await?;
 
                 (
-                    crate_manifest(manifest, &name)?,
+                    manifest,
                     CrateSource::new(
                         SourceType::Git,
                         git_source_url(git_url.clone(), reference, commit_hash),

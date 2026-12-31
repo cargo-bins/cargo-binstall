@@ -340,7 +340,20 @@ mod test {
         for (path, content) in [
             (
                 "demo-1.2.3/Cargo.toml",
-                "[package]\nname = \"demo\"\nversion = \"1.2.3\"\n",
+                r#"
+                [package]
+                name = "demo"
+                version = "1.2.3"
+                repository = "https://example.com/demo"
+                [package.metadata.binstall]
+                pkg-url = "https://example.com/demo.tgz"
+                [features]
+                extra = []
+                [[bin]]
+                name = "extra"
+                path = "src/extra.rs"
+                required-features = ["extra"]
+                "#,
             ),
             ("demo-1.2.3/src/main.rs", "fn main() {}\n"),
         ] {
@@ -375,9 +388,21 @@ mod test {
         assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
         let manifest = matched.fetch_manifest().await.unwrap();
         assert_eq!(manifest.version.to_string(), "1.2.3");
-        // Inferred from the files of the crate.
-        assert_eq!(manifest.bins.len(), 1);
-        assert_eq!(manifest.bins[0].name, "demo");
+        assert_eq!(
+            manifest.repository.as_deref(),
+            Some("https://example.com/demo")
+        );
+        assert_eq!(
+            manifest.meta.pkg_url.as_deref(),
+            Some("https://example.com/demo.tgz")
+        );
+        let bins: Vec<_> = manifest
+            .bins
+            .iter()
+            .map(|bin| (&*bin.name, &*bin.required_features))
+            .collect();
+        // `demo` is inferred from the files of the crate.
+        assert_eq!(bins, [("demo", &[][..]), ("extra", &["extra".into()])]);
 
         let requests = served.requests().await;
         assert!(

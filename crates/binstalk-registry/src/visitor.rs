@@ -97,7 +97,7 @@ impl ManifestVisitor {
             .or_raise_else(cargo_manifest_error)?;
 
         let Some(package) = &mut manifest.package else {
-            bail!(message!("Cargo.toml has no `package` section"));
+            bail!(message!("Cargo.toml does not have section \"Package\""));
         };
         Ok(CrateManifest {
             version: package.version().clone(),
