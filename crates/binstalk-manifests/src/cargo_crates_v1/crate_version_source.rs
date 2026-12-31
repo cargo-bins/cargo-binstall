@@ -14,10 +14,10 @@ use url::Url;
 use crate::crate_info::{CrateInfo, CrateSource, SourceType};
 
 #[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq)]
-pub struct CrateVersionSource {
-    pub name: CompactString,
-    pub version: Version,
-    pub source: Source<'static>,
+pub(crate) struct CrateVersionSource {
+    pub(crate) name: CompactString,
+    pub(crate) version: Version,
+    pub(crate) source: Source<'static>,
 }
 
 impl From<&CrateInfo> for CrateVersionSource {
@@ -40,7 +40,7 @@ impl From<&CrateInfo> for CrateVersionSource {
 }
 
 #[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq)]
-pub enum Source<'a> {
+pub(crate) enum Source<'a> {
     Git(MaybeOwned<'a, Url>),
     Path(MaybeOwned<'a, Url>),
     Registry(MaybeOwned<'a, Url>),
@@ -101,7 +101,7 @@ impl FromStr for CrateVersionSource {
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum CvsParseError {
+pub(crate) enum CvsParseError {
     #[error("Failed to parse url in cvs: {0}")]
     UrlParse(#[from] url::ParseError),
 

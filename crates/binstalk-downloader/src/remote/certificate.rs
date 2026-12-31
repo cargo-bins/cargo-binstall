@@ -24,8 +24,7 @@ pub struct Certificate {
 #[cfg_attr(not(feature = "__tls"), allow(unused_variables))]
 impl Certificate {
     /// Create a Certificate from a binary DER encoded certificate
-    pub fn from_der(der: impl AsRef<[u8]>) -> Result<Self> {
-        let der = der.as_ref();
+    fn from_der(der: &[u8]) -> Result<Self> {
         Ok(Self {
             #[cfg(feature = "__tls")]
             reqwest: tls::Certificate::from_der(der)?,
@@ -34,27 +33,16 @@ impl Certificate {
         })
     }
 
-    /// Create a Certificate from a PEM encoded certificate
-    pub fn from_pem(pem: impl AsRef<[u8]>) -> Result<Self> {
-        let pem = pem.as_ref();
-        Ok(Self {
-            #[cfg(feature = "__tls")]
-            reqwest: tls::Certificate::from_pem(pem)?,
-            #[cfg(all(feature = "rustls", feature = "hickory-dns"))]
-            der: CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>()?,
-        })
-    }
-
     /// Create a Certificate for each certificate of a PEM encoded bundle,
     /// skipping any text between them. Fails if any certificate's PEM
     /// armor or base64 is malformed.
-    pub fn from_pem_bundle(pem: impl AsRef<[u8]>) -> Result<Vec<Self>> {
+    fn from_pem_bundle(pem: &[u8]) -> Result<Vec<Self>> {
         #[cfg(not(feature = "__tls"))]
         return Ok(Vec::new());
 
         #[cfg(feature = "__tls")]
-        CertificateDer::pem_slice_iter(pem.as_ref())
-            .map(|der| Self::from_der(der.or_raise_simple_msg("invalid certificate encoding")?))
+        CertificateDer::pem_slice_iter(pem)
+            .map(|der| Self::from_der(&der.or_raise_simple_msg("invalid certificate encoding")?))
             .collect()
     }
 
@@ -115,7 +103,7 @@ mod tests {
     #[cfg(all(feature = "rustls", feature = "hickory-dns"))]
     #[test]
     fn pem_bundle_keeps_each_der() {
-        let certs = Certificate::from_pem_bundle([PEM, b"\ncomment\n", PEM].concat()).unwrap();
+        let certs = Certificate::from_pem_bundle(&[PEM, b"\ncomment\n", PEM].concat()).unwrap();
         assert_eq!(certs.len(), 2);
         for cert in certs {
             assert_eq!(cert.der.len(), 1);

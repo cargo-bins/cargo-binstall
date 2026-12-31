@@ -1,6 +1,11 @@
 use std::{ffi::OsStr, fmt, iter, mem::DropGuard, path::Path, sync::Arc, time::Duration};
 
-use binstalk_types::{bins::Bins, fetcher::Found, redact_url};
+use binstalk_types::{
+    bins::Bins,
+    crate_info::{CrateInfo, CrateSource},
+    fetcher::Found,
+    redact_url,
+};
 use command_group::{AsyncCommandGroup, AsyncGroupChild};
 use compact_str::CompactString;
 use either::Either;
@@ -17,7 +22,6 @@ use url::Url;
 use crate::ops::{CargoTomlFetchOverride, GitReference};
 use crate::{
     errors::{Exit, IoResultExt, Result, ResultExt, bail, crate_context, message},
-    manifests::crate_info::{CrateInfo, CrateSource},
     ops::{InstallRoot, Options},
 };
 
@@ -49,20 +53,6 @@ pub enum Resolution {
     Fetch(Box<ResolutionFetch>),
     InstallFromSource(ResolutionSource),
     AlreadyUpToDate,
-}
-
-impl Resolution {
-    pub fn print(&self, opts: &Options) {
-        match self {
-            Resolution::Fetch(fetch) => {
-                fetch.print(opts);
-            }
-            Resolution::InstallFromSource(source) => {
-                source.print();
-            }
-            Resolution::AlreadyUpToDate => (),
-        }
-    }
 }
 
 impl ResolutionFetch {

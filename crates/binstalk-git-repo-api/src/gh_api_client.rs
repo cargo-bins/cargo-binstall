@@ -12,7 +12,7 @@ use binstalk_types::{
     downloader::{Download, MAX_RETRY_DURATION, PostRemote, Remote},
     errors::{Result, ResultExt},
 };
-use compact_str::{CompactString, ToCompactString, format_compact};
+use compact_str::{CompactString, ToCompactString};
 use futures_util::FutureExt;
 use tracing::{Instrument, debug, info_span, instrument};
 use url::Url;
@@ -71,14 +71,6 @@ impl Hash for GhRepo {
 }
 
 impl GhRepo {
-    pub fn repo_url(&self) -> Result<Url, url::ParseError> {
-        Url::parse(&format_compact!(
-            "https://github.com/{}/{}",
-            self.owner,
-            self.repo
-        ))
-    }
-
     pub fn try_extract_from_url(url: &Url) -> Option<Self> {
         if url.domain() != Some("github.com") {
             return None;
@@ -162,8 +154,8 @@ impl GhApiClient {
         }))
     }
 
-    /// If you don't want to use GitHub GraphQL API for whatever reason, call this.
-    pub fn set_only_use_restful_api(&self) {
+    #[cfg(test)]
+    fn set_only_use_restful_api(&self) {
         self.0.only_use_restful_api.store(true, Relaxed);
     }
 
@@ -505,22 +497,13 @@ mod test {
     }
 
     #[test]
-    fn gh_repo_extract_from_and_to_url() {
-        [
-            "https://github.com/cargo-bins/cargo-binstall",
-            "https://github.com/rustsec/rustsec",
-        ]
-        .into_iter()
-        .for_each(|url| {
-            let url = Url::parse(url).unwrap();
-            assert_eq!(
-                GhRepo::try_extract_from_url(&url)
-                    .unwrap()
-                    .repo_url()
-                    .unwrap(),
-                url
-            );
-        })
+    fn gh_repo_extract_from_url() {
+        for (owner, repo) in [("cargo-bins", "cargo-binstall"), ("rustsec", "rustsec")] {
+            let url = Url::parse(&format!("https://github.com/{owner}/{repo}")).unwrap();
+            let extracted = GhRepo::try_extract_from_url(&url).unwrap();
+            assert_eq!(extracted.owner, owner);
+            assert_eq!(extracted.repo, repo);
+        }
     }
 
     fn try_extract_artifact_from_str(s: &str) -> Option<GhReleaseArtifact> {

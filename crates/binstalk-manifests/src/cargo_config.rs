@@ -17,7 +17,6 @@ use binstalk_types::{
     message,
 };
 use compact_str::CompactString;
-use home::cargo_home;
 use normalize_path::NormalizePath;
 use serde::{Deserialize, Deserializer};
 
@@ -250,7 +249,7 @@ impl IncludedConfig {
         }
     }
 
-    pub fn path_mut(&mut self) -> &mut PathBuf {
+    fn path_mut(&mut self) -> &mut PathBuf {
         match self {
             Self::Path(path) => path,
             Self::Extended { path, .. } => path,
@@ -389,14 +388,6 @@ fn iterate_reverse_preorder(
 }
 
 impl Config {
-    pub fn default_path() -> Result<PathBuf> {
-        Ok(cargo_home()?.join("config.toml"))
-    }
-
-    pub fn load(fs: &dyn Fs) -> Result<Self> {
-        Self::load_from_path(fs, Self::default_path()?)
-    }
-
     fn load_from_reader_inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Self> {
         let mut vec = Vec::new();
         reader.read_to_end(&mut vec)?;

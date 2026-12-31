@@ -4,14 +4,12 @@
 use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 
 use binstalk_types::{
-    cargo_toml_binstall::Meta,
     crate_info::{CrateSource, SourceType},
     downloader::Remote,
     errors::{Message, Result},
     fs::{Fs, WriteDir},
     message, redact_url,
 };
-use cargo_toml_workspace::cargo_toml::Manifest;
 use compact_str::CompactString;
 use semver::VersionReq;
 use thiserror::Error as ThisError;
@@ -142,57 +140,6 @@ impl Registry {
                 Ok(Self::Git(GitRegistry::new(Url::parse(s)?)))
             }
         }
-    }
-
-    /// Fetch the latest crate with `crate_name` and with version matching
-    /// `version_req`.
-    ///
-    /// Returns the manifest along with the publish time (RFC 3339) of the
-    /// matched version, if the registry index records it.
-    pub fn fetch_crate_matched(
-        &self,
-        fs: Arc<dyn Fs>,
-        client: Arc<dyn Remote>,
-        crate_name: &str,
-        version_req: &VersionReq,
-    ) -> impl Future<Output = Result<(Manifest<Meta>, Option<CompactString>)>> {
-        self.fetch_crate_matched_with_auth(fs, client, None, crate_name, version_req, None)
-    }
-
-    pub(crate) async fn fetch_crate_matched_with_auth(
-        &self,
-        fs: Arc<dyn Fs>,
-        client: Arc<dyn Remote>,
-        auth: Option<&RegistryAuth>,
-        crate_name: &str,
-        version_req: &VersionReq,
-        min_publish_age: Option<Duration>,
-    ) -> Result<(Manifest<Meta>, Option<CompactString>)> {
-        let matched = self
-            .find_crate_matched_with_auth(
-                fs,
-                client,
-                auth,
-                crate_name,
-                version_req,
-                min_publish_age,
-            )
-            .await?;
-        let pubtime = matched.pubtime().map(CompactString::from);
-
-        Ok((matched.fetch_manifest().await?, pubtime))
-    }
-
-    /// Find the latest version of `crate_name` matching `version_req`,
-    /// without downloading the crate.
-    pub fn find_crate_matched(
-        &self,
-        fs: Arc<dyn Fs>,
-        client: Arc<dyn Remote>,
-        crate_name: &str,
-        version_req: &VersionReq,
-    ) -> impl Future<Output = Result<MatchedCrate>> {
-        self.find_crate_matched_with_auth(fs, client, None, crate_name, version_req, None)
     }
 
     #[cfg_attr(not(feature = "git"), expect(unused_variables))]
@@ -341,16 +288,19 @@ mod test {
             "{sparse_registry:?}"
         );
 
-        let (manifest, pubtime) = sparse_registry
-            .fetch_crate_matched(
+        let matched = sparse_registry
+            .find_crate_matched_with_auth(
                 Arc::new(NativeFs::default()),
                 create_client(),
+                None,
                 "cargo-binstall",
                 &VersionReq::parse("=1.0.0").unwrap(),
+                None,
             )
             .await
             .unwrap();
-        assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
+        assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
+        let manifest = matched.fetch_manifest().await.unwrap();
 
         let package = manifest.package();
         assert_eq!(package.name(), "cargo-binstall");
@@ -444,16 +394,19 @@ mod test {
             git_registry
         );
 
-        let (manifest, pubtime) = git_registry
-            .fetch_crate_matched(
+        let matched = git_registry
+            .find_crate_matched_with_auth(
                 Arc::new(NativeFs::default()),
                 client,
+                None,
                 "demo",
                 &VersionReq::parse("=1.2.3").unwrap(),
+                None,
             )
             .await
             .unwrap();
-        assert_eq!(pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
+        assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
+        let manifest = matched.fetch_manifest().await.unwrap();
         assert_eq!(manifest.package().version().to_string(), "1.2.3");
         // Inferred from the files of the crate.
         assert_eq!(manifest.bin.len(), 1);

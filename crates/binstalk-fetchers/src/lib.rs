@@ -18,7 +18,6 @@ use binstalk_types::{
 use thiserror::Error as ThisError;
 use tokio::{sync::OnceCell, time::sleep};
 use tracing::{Instrument, info_span};
-pub use url::ParseError as UrlParseError;
 
 mod gh_crate_meta;
 pub use gh_crate_meta::*;

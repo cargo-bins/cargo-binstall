@@ -25,7 +25,8 @@ pub struct LazyJobserverClient {
 
 /// The right to run one child, given back on drop.
 #[derive(Debug)]
-pub enum JobToken<'a> {
+#[expect(dead_code, reason = "only kept to be dropped")]
+pub(crate) enum JobToken<'a> {
     Implicit(SemaphorePermit<'a>),
     Acquired(Acquired),
 }
@@ -81,7 +82,7 @@ impl LazyJobserverClient {
     /// # Panics
     ///
     /// On unix, if the tokio runtime doesn't have io enabled.
-    pub async fn acquire(&self) -> Result<(&Client, JobToken<'_>)> {
+    pub(crate) async fn acquire(&self) -> Result<(&Client, JobToken<'_>)> {
         let client = self.get()?;
 
         let token = tokio::select! {

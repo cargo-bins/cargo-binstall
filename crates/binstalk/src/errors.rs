@@ -49,32 +49,6 @@ pub enum Exit {
     #[strum(props(code = "binstall::user_abort"))]
     UserAbort = 32,
 
-    /// Package is signed but failed verification.
-    ///
-    /// - Code: `binstall::signature::invalid`
-    /// - Exit: 40
-    #[error("package failed signature verification")]
-    #[strum(props(code = "binstall::signature::invalid"))]
-    InvalidSignature = 40,
-
-    /// Package is not signed and policy requires it.
-    ///
-    /// - Code: `binstall::signature::missing`
-    /// - Exit: 41
-    #[error("package does not have signing information")]
-    #[strum(props(code = "binstall::signature::missing"))]
-    MissingSignature = 41,
-
-    /// A URL is invalid.
-    ///
-    /// This may be the result of a template in a Cargo manifest.
-    ///
-    /// - Code: `binstall::url_parse`
-    /// - Exit: 65
-    #[error("Failed to parse url")]
-    #[strum(props(code = "binstall::url_parse"))]
-    UrlParse = 65,
-
     /// Failed to parse template.
     ///
     /// - Code: `binstall::template`
@@ -127,14 +101,6 @@ pub enum Exit {
     #[error("Failed to fetch crate from registry")]
     #[strum(props(code = "binstall::cargo_registry"))]
     Registry = 76,
-
-    /// The override path to the cargo manifest is invalid or cannot be resolved.
-    ///
-    /// - Code: `binstall::cargo_manifest_path`
-    /// - Exit: 77
-    #[error("the --manifest-path is invalid or cannot be resolved")]
-    #[strum(props(code = "binstall::cargo_manifest_path"))]
-    CargoManifestPath = 77,
 
     /// A parsing or validation error in a cargo manifest.
     ///
@@ -231,14 +197,6 @@ pub enum Exit {
     #[strum(props(code = "binstall::cargo_manifest"))]
     CargoTomlMissingPackage = 89,
 
-    /// bin-dir configuration provided generates duplicate source path.
-    ///
-    /// - Code: `binstall::cargo_manifest`
-    /// - Exit: 90
-    #[error("bin-dir configuration provided generates duplicate source path")]
-    #[strum(props(code = "binstall::cargo_manifest"))]
-    DuplicateSourceFilePath = 90,
-
     /// Fallback to `cargo-install` is disabled.
     ///
     /// - Code: `binstall::no_fallback_to_cargo_install`
@@ -246,22 +204,6 @@ pub enum Exit {
     #[error("Fallback to cargo-install is disabled")]
     #[strum(props(code = "binstall::no_fallback_to_cargo_install"))]
     NoFallbackToCargoInstall = 94,
-
-    /// The `pkg-url` or `pkg-fmt` is invalid.
-    ///
-    /// - Code: `binstall::invalid_pkg_fmt`
-    /// - Exit: 95
-    #[error("invalid pkg-url or pkg-fmt")]
-    #[strum(props(code = "binstall::invalid_pkg_fmt"))]
-    InvalidPkgFmt = 95,
-
-    /// Request to GitHub API failed
-    ///
-    /// - Code: `binstall::gh_api_failure`
-    /// - Exit: 96
-    #[error("Request to GitHub API failed")]
-    #[strum(props(code = "binstall::gh_api_failure"))]
-    GhApi = 96,
 
     /// Failed to parse target triple
     ///
@@ -303,19 +245,6 @@ pub enum Exit {
     #[error("cargo-install does not support `--aliases`")]
     #[strum(props(code = "binstall::cargo_install_does_not_support_aliases"))]
     CargoInstallDoesNotSupportAliases = 101,
-
-    /// A downloaded binary can't run on this host, e.g. it needs a newer
-    /// glibc than the host's, or is dynamically linked against musl on a
-    /// glibc host.
-    ///
-    /// Binstall then tries the binaries of the next target, so this is only
-    /// reported as a warning.
-    ///
-    /// - Code: `binstall::incompatible_binary`
-    /// - Exit: 102
-    #[error("binary can't run on this system")]
-    #[strum(props(code = "binstall::incompatible_binary"))]
-    IncompatibleBinary = 102,
 }
 
 impl Exit {
@@ -395,18 +324,18 @@ pub fn exit_code(err: &Error) -> process::ExitCode {
 
 /// Returns true if the installation was cancelled by the user, i.e. there is
 /// an [`Exit::UserAbort`] anywhere in `frame`.
-pub fn is_user_abort(frame: &Frame) -> bool {
+pub(crate) fn is_user_abort(frame: &Frame) -> bool {
     frame.any(|exit: &Exit| *exit == Exit::UserAbort)
 }
 
 /// Context of which crate the child error is about.
 #[derive(Debug, ThisError)]
 #[error("For crate {0}")]
-pub struct CrateContext(CompactString);
+pub(crate) struct CrateContext(CompactString);
 
 /// Add crate context to `err`, unless it already has one.
 #[track_caller]
-pub fn crate_context(err: Error, crate_name: impl Into<CompactString>) -> Error {
+pub(crate) fn crate_context(err: Error, crate_name: impl Into<CompactString>) -> Error {
     if err.downcast_ref::<CrateContext>().is_some() {
         err
     } else {

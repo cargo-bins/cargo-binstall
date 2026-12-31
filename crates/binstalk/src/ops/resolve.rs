@@ -2,7 +2,9 @@ use std::{iter, mem, path::Path, str::FromStr, sync::Arc};
 
 use binstalk_types::{
     bins::{Bins, is_valid_bin_name},
-    cargo_toml_binstall::{BinaryMeta, Strategy, TargetTriple, host_glibc_has},
+    cargo_toml_binstall::{
+        BinaryMeta, Meta, PkgMeta, PkgOverrides, Strategy, TargetTriple, host_glibc_has,
+    },
     crate_info::{CrateSource, PkgUrlHint, SourceType},
     downloader::Remote,
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
@@ -33,7 +35,6 @@ use crate::{
         cargo_toml_workspace::load_manifest_from_workspace,
         tasks::{AutoAbortJoinHandle, spawn_blocking},
     },
-    manifests::cargo_toml_binstall::{Meta, PkgMeta, PkgOverrides},
     ops::{CargoTomlFetchOverride, Options},
 };
 
