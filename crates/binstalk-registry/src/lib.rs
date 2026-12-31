@@ -233,7 +233,7 @@ impl FromStr for RegistryBuilder {
 mod test {
     use binstalk::fs::NativeFs;
     use binstalk_downloader::remote::ClientBuilder;
-    use semver::{Version, VersionReq};
+    use semver::VersionReq;
 
     use super::*;
 
@@ -395,7 +395,7 @@ mod test {
         let registry = builder.build(Arc::new(NativeFs::default()), client);
         let version_req = VersionReq::parse("=1.2.3").unwrap();
         // Already installed.
-        let installed = Version::new(1, 2, 3);
+        let installed = semver::Version::new(1, 2, 3);
         let found = registry
             .find_crate("demo", &version_req, Some(&installed))
             .await
