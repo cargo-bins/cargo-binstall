@@ -185,7 +185,6 @@ pub(super) struct Probe {
 /// What checking a candidate needs, shared by the checks running at once.
 struct Shared {
     context: Arc<FetchContext>,
-    client: Arc<dyn PostRemote>,
     gh_api_client: GhApiClient,
     repo: Option<CompactString>,
     subcrate: Option<CompactString>,
@@ -196,7 +195,6 @@ impl Probe {
     ///   treated as any other.
     pub(super) async fn new(
         context: Arc<FetchContext>,
-        client: Arc<dyn PostRemote>,
         gh_api_client: GhApiClient,
         crate_repo: Option<&RepoInfo>,
         candidates: Vec<Candidate>,
@@ -204,7 +202,6 @@ impl Probe {
         let mut probe = Self {
             shared: Shared {
                 context,
-                client,
                 gh_api_client,
                 repo: crate_repo.map(|info| info.repo().into()),
                 subcrate: crate_repo.and_then(|info| info.subcrate.clone()),
@@ -359,7 +356,7 @@ impl Probe {
             async move { shared.check(candidate).await }
         }));
         resolver
-            .resolve(|err| is_refused(&*shared.client, err))
+            .resolve(|err| is_refused(&*shared.context.client, err))
             .await
     }
 
@@ -431,7 +428,7 @@ impl Probe {
                             .list_private_repo_tags(&gh_repo, unasked)
                             .await
                     }
-                    _ => git_refs::list_tags(&*shared.client, repo, unasked).await,
+                    _ => git_refs::list_tags(&*shared.context.client, repo, unasked).await,
                 };
                 known.add(
                     listed
@@ -483,7 +480,7 @@ impl Probe {
         for listing in listings {
             let list = shared.context.asset_list(&listing);
             let list = list
-                .get_or_init(|| AssetList::fetch(&*shared.client, &listing))
+                .get_or_init(|| AssetList::fetch(&*shared.context.client, &listing))
                 .await;
             let is_listed = |candidate: &Candidate| {
                 let listed = candidate
@@ -521,7 +518,7 @@ impl Probe {
         let releases = self
             .candidates
             .iter()
-            .filter(|candidate| !self.shared.client.is_mirrored(&candidate.url))
+            .filter(|candidate| !self.shared.context.client.is_mirrored(&candidate.url))
             .filter_map(|candidate| candidate.gh_artifact.as_ref())
             .map(|artifact| (&artifact.release.repo, &artifact.release.tag))
             .into_grouping_map()
@@ -599,7 +596,7 @@ impl Shared {
     /// some servers answer 400 or 500 for what they don't have, so go on then.
     async fn check_alone(&self, candidate: Candidate) -> Result<Option<Resolved>> {
         match self.check_with_get(candidate).await {
-            Err(err) if self.client.error_kind(&err) == Some(ErrorKind::Other) => {
+            Err(err) if self.context.client.error_kind(&err) == Some(ErrorKind::Other) => {
                 warn!("Failed to check for a package: {}", err.display_chain());
                 Ok(None)
             }
@@ -616,7 +613,7 @@ impl Shared {
         let Some(artifact) = candidate
             .gh_artifact
             .as_ref()
-            .filter(|_| !self.client.is_mirrored(&candidate.url))
+            .filter(|_| !self.context.client.is_mirrored(&candidate.url))
         else {
             return self.check_with_get(candidate).await;
         };
@@ -632,9 +629,9 @@ impl Shared {
             GhAsset::Missing => Ok(None),
             // github.com answers 404 for it.
             GhAsset::Unknown if candidate.is_private => Ok(None),
-            GhAsset::Unknown => match self.client.get(candidate.url.clone(), &[]).await {
+            GhAsset::Unknown => match self.context.client.get(candidate.url.clone(), &[]).await {
                 Ok(download) => Ok(Some(self.resolved(candidate, None, Some(download)))),
-                Err(err) => match self.client.error_kind(&err) {
+                Err(err) => match self.context.client.error_kind(&err) {
                     Some(ErrorKind::NotFound | ErrorKind::Unauthorized) => Ok(None),
                     _ => Err(err),
                 },
@@ -655,7 +652,7 @@ impl Shared {
             redact_url(candidate.url.as_str())
         );
         let url = candidate.url.clone();
-        self.client.get_if_exists(url).map_ok(|download| {
+        self.context.client.get_if_exists(url).map_ok(|download| {
             download.map(|download| self.resolved(candidate, None, Some(download)))
         })
     }
@@ -846,14 +843,14 @@ pub(super) mod test {
         repo: &str,
         candidates: Vec<Candidate>,
     ) -> Probe {
-        let context = Arc::<FetchContext>::default();
+        let context = Arc::new(FetchContext::with_client(client.clone()));
         let data = Data::new("test".into(), "0.0.0".into(), Some(repo.into()));
         let token = token.map(|token| token.to_owned().into_boxed_str().into());
-        let gh_api_client = GhApiClient::new(client.clone(), token);
+        let gh_api_client = GhApiClient::new(client, token);
         let info = RepoInfo::of_crate(&data, &context, &gh_api_client)
             .await
             .unwrap();
-        Probe::new(context, client, gh_api_client, info.as_ref(), candidates).await
+        Probe::new(context, gh_api_client, info.as_ref(), candidates).await
     }
 
     /// The asset of `resolved`, `{tag}/{name}`.
@@ -1166,7 +1163,7 @@ pub(super) mod test {
     async fn test_probe_next_target() {
         let client = remote();
         let gh_api_client = GhApiClient::new(client.clone(), None);
-        let context = Arc::<FetchContext>::default();
+        let context = Arc::new(FetchContext::with_client(client.clone()));
         let repo_info = async |name: &str, repo: String| {
             let data = Data::new(name.into(), "0.0.0".into(), Some(repo));
             RepoInfo::of_crate(&data, &context, &gh_api_client)
@@ -1178,15 +1175,13 @@ pub(super) mod test {
         let probe = |info: &RepoInfo, assets: &[&str]| {
             let info = info.clone();
             let context = context.clone();
-            let client = client.clone();
             let gh_api_client = gh_api_client.clone();
             let candidates = assets
                 .iter()
                 .map(|asset| new_candidate(BINSTALL, asset, OTHER_TEMPLATE))
                 .collect();
             async move {
-                let mut probe =
-                    Probe::new(context, client, gh_api_client, Some(&info), candidates).await;
+                let mut probe = Probe::new(context, gh_api_client, Some(&info), candidates).await;
                 probe.drop_missing_tags().await;
                 probe.check_listed().await.unwrap()
             }
@@ -1265,9 +1260,8 @@ pub(super) mod test {
                 .error(api(PRIVATE), ErrorKind::Forbidden),
         );
         let shared = Shared {
-            context: Default::default(),
+            context: Arc::new(FetchContext::with_client(client.clone())),
             gh_api_client: GhApiClient::new(client.clone(), None),
-            client: client.clone(),
             repo: None,
             subcrate: None,
         };
@@ -1297,9 +1291,8 @@ pub(super) mod test {
         candidate.is_private = true;
         let mut probe = Probe {
             shared: Shared {
-                context: Default::default(),
+                context: Arc::new(FetchContext::with_client(client.clone())),
                 gh_api_client: GhApiClient::new(client.clone(), None),
-                client: client.clone(),
                 repo: None,
                 subcrate: None,
             },
@@ -1326,9 +1319,8 @@ pub(super) mod test {
         );
         let mut probe = Probe {
             shared: Shared {
-                context: Default::default(),
+                context: Arc::new(FetchContext::with_client(client.clone())),
                 gh_api_client: GhApiClient::new(client.clone(), None),
-                client: client.clone(),
                 repo: None,
                 subcrate: None,
             },
@@ -1361,9 +1353,8 @@ pub(super) mod test {
                     .error(&asset, kind),
             );
             let shared = Shared {
-                context: Default::default(),
+                context: Arc::new(FetchContext::with_client(client.clone())),
                 gh_api_client: GhApiClient::new(client.clone(), None),
-                client: client.clone(),
                 repo: None,
                 subcrate: None,
             };
@@ -1372,7 +1363,7 @@ pub(super) mod test {
                 Ok(found) => assert!(!is_error && found.is_none()),
                 Err(err) => {
                     assert!(is_error);
-                    assert_eq!(is_refused(&*shared.client, &err), is_fatal);
+                    assert_eq!(is_refused(&*shared.context.client, &err), is_fatal);
                 }
             }
             assert_eq!(client.requests(), [api, &asset]);
@@ -1602,8 +1593,7 @@ pub(super) mod test {
         // cargo-quickinstall is looked up, and public.
         let client = remote();
         let probe = Probe::new(
-            Default::default(),
-            client.clone(),
+            Arc::new(FetchContext::with_client(client.clone())),
             GhApiClient::new(client, None),
             Some(&info),
             vec![
@@ -1636,8 +1626,7 @@ pub(super) mod test {
         };
         let client = remote();
         let probe = Probe::new(
-            Default::default(),
-            client.clone(),
+            Arc::new(FetchContext::with_client(client.clone())),
             GhApiClient::new(client, None),
             Some(&info),
             vec![

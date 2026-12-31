@@ -154,7 +154,6 @@ pub fn install_crates(
                 })
             }
         });
-    let gh_api_client = Arc::new(gh_api_client);
 
     let cargo_home_dir = Arc::new(fs.write_dir(cargo_home));
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
@@ -231,7 +230,20 @@ pub fn install_crates(
         install_path,
         versioned: args.versioned,
     };
-    let fetch_context = FetchContext::new(Arc::new(temp_dir));
+
+    let signature_policy = if args.only_signed {
+        SignaturePolicy::Require
+    } else if args.skip_signatures {
+        SignaturePolicy::Ignore
+    } else {
+        SignaturePolicy::IfPresent
+    };
+    let fetch_context = FetchContext::new(
+        client.clone(),
+        gh_api_client,
+        signature_policy,
+        Arc::new(temp_dir),
+    );
     #[cfg(feature = "sigstore-signing")]
     let fetch_context = match sigstore_cache_dir() {
         Some(dir) => {
@@ -241,28 +253,15 @@ pub fn install_crates(
     };
     let fetch_context = Arc::new(fetch_context);
 
-    let signature_policy = if args.only_signed {
-        SignaturePolicy::Require
-    } else if args.skip_signatures {
-        SignaturePolicy::Ignore
-    } else {
-        SignaturePolicy::IfPresent
-    };
     let mut fetchers = Vec::<Arc<dyn Fetcher>>::new();
     let mut cargo_install_fallback = false;
     for strategy in settings.strategies {
         match strategy {
-            Strategy::CrateMetaData => fetchers.push(Arc::new(GhCrateMeta::new(
-                client.clone(),
-                gh_api_client.clone(),
-                fetch_context.clone(),
-                signature_policy,
-            ))),
+            Strategy::CrateMetaData => {
+                fetchers.push(Arc::new(GhCrateMeta::new(fetch_context.clone())))
+            }
             Strategy::QuickInstall => fetchers.push(Arc::new(QuickInstall::new(
-                client.clone(),
-                gh_api_client.clone(),
                 fetch_context.clone(),
-                signature_policy,
                 settings.telemetry.enabled,
             ))),
             Strategy::Compile => cargo_install_fallback = true,

@@ -44,10 +44,7 @@ async fn get_quickinstall_supported_targets(client: &dyn Remote) -> Result<Vec<C
 /// Finds the packages cargo-quickinstall built.
 #[derive(Debug)]
 pub struct QuickInstall {
-    client: Arc<dyn PostRemote>,
-    gh_api_client: Arc<LazyGhApiClient>,
     context: Arc<FetchContext>,
-    signature_policy: SignaturePolicy,
     /// [`QUICKINSTALL_SIGN_KEY`], but for the tests.
     sign_key: &'static str,
     /// Send [`Status`] to quickinstall's stats server.
@@ -59,18 +56,9 @@ pub struct QuickInstall {
 impl QuickInstall {
     /// `telemetry`: whether to report to quickinstall how finding and
     /// installing the packages went.
-    pub fn new(
-        client: Arc<dyn PostRemote>,
-        gh_api_client: Arc<LazyGhApiClient>,
-        context: Arc<FetchContext>,
-        signature_policy: SignaturePolicy,
-        telemetry: bool,
-    ) -> Self {
+    pub fn new(context: Arc<FetchContext>, telemetry: bool) -> Self {
         Self {
-            client,
-            gh_api_client,
             context,
-            signature_policy,
             sign_key: QUICKINSTALL_SIGN_KEY,
             telemetry,
             supported_targets: OnceCell::new(),
@@ -114,7 +102,7 @@ impl PkgFetcher {
         let quickinstall = &self.quickinstall;
         Ok(quickinstall
             .supported_targets
-            .get_or_try_init(|| get_quickinstall_supported_targets(&*quickinstall.client))
+            .get_or_try_init(|| get_quickinstall_supported_targets(&*quickinstall.context.client))
             .await?
             .binary_search(&CompactString::new(&self.target_data.target))
             .is_ok())
@@ -124,13 +112,14 @@ impl PkgFetcher {
     /// refused unless signatures are ignored.
     fn download_signature(self: Arc<Self>) -> AutoAbortJoinHandle<Result<SignatureVerifier>> {
         AutoAbortJoinHandle::spawn(async move {
-            if self.quickinstall.signature_policy == SignaturePolicy::Ignore {
+            if self.quickinstall.context.signature_policy == SignaturePolicy::Ignore {
                 return Ok(SignatureVerifier::Noop);
             }
 
             debug!(url=%self.signature_url, "Downloading signature");
             let signature = self
                 .quickinstall
+                .context
                 .client
                 .get(self.signature_url.clone(), &[])
                 .and_then(|download| download.bytes(None))
@@ -165,6 +154,7 @@ impl PkgFetcher {
         debug!("Checking for package at: '{}'", self.package_url);
         let Some(download) = self
             .quickinstall
+            .context
             .client
             .get_if_exists(self.package_url.clone())
             .await?
@@ -175,13 +165,13 @@ impl PkgFetcher {
 
         let quickinstall = &self.quickinstall;
         // A mirror's user may not reach GitHub's API.
-        if quickinstall.signature_policy != SignaturePolicy::Ignore
-            && !quickinstall.client.is_mirrored(&self.package_url)
+        if quickinstall.context.signature_policy != SignaturePolicy::Ignore
+            && !quickinstall.context.client.is_mirrored(&self.package_url)
         {
             let attestations = SignatureVerifier::github_attestations(
                 &self.package_url,
                 false,
-                quickinstall.gh_api_client.get().await?,
+                quickinstall.context.gh_api_client.get().await?,
                 &quickinstall.context,
                 true,
             )
@@ -304,6 +294,7 @@ impl QuickInstallFound {
             None => {
                 fetcher
                     .quickinstall
+                    .context
                     .client
                     .get(fetcher.package_url.clone(), &[])
                     .await?
@@ -400,6 +391,7 @@ impl PkgFetcher {
         debug!("Sending installation report to quickinstall ({url})");
 
         self.quickinstall
+            .context
             .client
             .post(url, &[], Bytes::new())
             .await?;
@@ -468,13 +460,9 @@ mod test {
         sign_key: &'static str,
     ) -> Result<Option<Box<dyn Found>>> {
         let client = Arc::new(client.content(QUICKINSTALL_SUPPORTED_TARGETS_URL, TARGET));
-        let mut fetcher = QuickInstall::new(
-            client.clone(),
-            Arc::new(LazyGhApiClient::new(client, None)),
-            Default::default(),
-            policy,
-            false,
-        );
+        let mut context = FetchContext::with_client(client);
+        context.signature_policy = policy;
+        let mut fetcher = QuickInstall::new(Arc::new(context), false);
         fetcher.sign_key = sign_key;
         Arc::new(fetcher)
             .find(

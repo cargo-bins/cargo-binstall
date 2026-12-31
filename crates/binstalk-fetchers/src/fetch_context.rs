@@ -17,7 +17,7 @@ use std::{
 };
 
 use binstalk_git_repo_api::{
-    gh_api_client::GhRelease,
+    gh_api_client::{GhRelease, LazyGhApiClient},
     git_refs::RepoTags,
     release_assets::{AssetList, AssetListing},
 };
@@ -33,18 +33,22 @@ use binstalk_types::fs::{Fs, WriteDir};
 use binstalk_types::{
     PackageFiles,
     cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgSigning},
+    downloader::PostRemote,
     errors::Result,
     fs::TempDir,
 };
 
 #[cfg(feature = "sigstore-signing")]
 use crate::signing::TrustedRoots;
-use crate::{RepoInfo, common::GhReleaseAssets};
+use crate::{RepoInfo, SignaturePolicy, common::GhReleaseAssets};
 
-/// Kept by the fetchers, which all crates resolved together share, so that
-/// what was asked about a repository for one crate isn't asked again for
+/// What the fetchers have in common, and all crates resolved together share, so
+/// that what was asked about a repository for one crate isn't asked again for
 /// another.
 pub struct FetchContext {
+    pub(crate) client: Arc<dyn PostRemote>,
+    pub(crate) gh_api_client: LazyGhApiClient,
+    pub(crate) signature_policy: SignaturePolicy,
     /// What packages are extracted to, each in a directory of its own.
     temp_dir: Arc<dyn TempDir>,
     /// By the `repository` of the crates' manifests.
@@ -77,7 +81,7 @@ pub(crate) fn temp_dir() -> Arc<dyn TempDir> {
 #[cfg(test)]
 impl Default for FetchContext {
     fn default() -> Self {
-        Self::new(temp_dir())
+        Self::with_client(Arc::<binstalk_downloader::fake_remote::FakeRemote>::default())
     }
 }
 
@@ -88,8 +92,17 @@ impl fmt::Debug for FetchContext {
 }
 
 impl FetchContext {
-    pub fn new(temp_dir: Arc<dyn TempDir>) -> Self {
+    /// Packages are extracted to `temp_dir`, each in a directory of its own.
+    pub fn new(
+        client: Arc<dyn PostRemote>,
+        gh_api_client: LazyGhApiClient,
+        signature_policy: SignaturePolicy,
+        temp_dir: Arc<dyn TempDir>,
+    ) -> Self {
         Self {
+            client,
+            gh_api_client,
+            signature_policy,
             temp_dir,
             repo_infos: Default::default(),
             repo_tags: Default::default(),
@@ -99,6 +112,16 @@ impl FetchContext {
             #[cfg(feature = "sigstore-signing")]
             trusted_roots: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_client(client: Arc<dyn PostRemote>) -> Self {
+        Self::new(
+            client.clone(),
+            LazyGhApiClient::new(client, None),
+            SignaturePolicy::IfPresent,
+            temp_dir(),
+        )
     }
 
     /// Keep the trusted roots of Sigstore, also those of GitHub attestations, in `dir`
