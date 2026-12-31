@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use binstalk_types::{
-    downloader::{CloneFailed, Git, GitReference, GitRepository, parse_url},
+    downloader::{Git, GitReference, GitRepository, parse_url},
     errors::{Error, IntoIo, IteratorExt, Result, ResultExt, downcast_into_exn},
 };
 use compact_str::{CompactString, ToCompactString};
@@ -11,7 +11,7 @@ use simple_git::{
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
 
-use super::{Inner, StatusCode, Url, header::HeaderMap};
+use super::{CloneFailed, Inner, StatusCode, Url, header::HeaderMap};
 use crate::utils::stream_reader;
 
 /// [`Git`], whose requests are sent by a [`Client`](super::Client).

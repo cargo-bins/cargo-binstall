@@ -6,7 +6,6 @@ use binstalk_types::{
         BinaryMeta, PkgMeta, PkgOverrides, Strategy, TargetTriple, host_glibc_has,
     },
     crate_info::{CrateSource, PkgUrlHint, SourceType},
-    downloader::CloneFailed,
     fetcher::{BinInfo, Data, FindBins, Found, TargetData},
     redact_url,
     registry::CrateManifest,
@@ -382,26 +381,24 @@ impl PackageInfo {
         curr_version: Option<&Version>,
         version_req: &VersionReq,
     ) -> Result<Option<Self>> {
-        let source_type = opts.registry.source_type();
+        // `--git` and `--manifest-path` give one manifest, so there is
+        // no other version to pick.
+        let is_workspace = matches!(
+            opts.registry.source_type(),
+            SourceType::Git | SourceType::Path
+        );
         let Some(found) = opts
             .registry
             .find_crate(&name, version_req, curr_version)
             .await
-            .map_err(|err| {
-                let exit = match source_type {
-                    SourceType::Git if err.contains::<CloneFailed>() => Exit::Git,
-                    SourceType::Git | SourceType::Path => Exit::LoadManifestFromWorkspace,
-                    SourceType::Registry | SourceType::Sparse => Exit::Registry,
-                };
-                err.raise(exit)
+            .or_raise_err(if is_workspace {
+                Exit::LoadManifestFromWorkspace
+            } else {
+                Exit::Registry
             })?
         else {
             return Ok(None);
         };
-
-        // `--git` and `--manifest-path` give one manifest, so there is
-        // no other version to pick.
-        let is_workspace = matches!(source_type, SourceType::Git | SourceType::Path);
 
         let CrateManifest {
             version: manifest_version,

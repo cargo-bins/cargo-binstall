@@ -186,6 +186,11 @@ impl HttpError {
     }
 }
 
+/// Failed to clone a git repository, why is in its child frame.
+#[derive(Clone, Copy, Debug, ThisError)]
+#[error("Failed to shallow clone git repository")]
+pub struct CloneFailed;
+
 /// A [`Mirror`] answered 401 Unauthorized.
 #[derive(Debug, ThisError)]
 #[error(
