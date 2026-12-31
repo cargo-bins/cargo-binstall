@@ -204,10 +204,11 @@ pub fn install_crates(
             )
         }
     };
+    let fs = Arc::new(fs);
     let registry = registry
         .with_cargo_home(cargo_home_dir)
         .with_min_publish_age(args.min_publish_age)
-        .build(Arc::new(fs.clone()), client.clone());
+        .build(fs.clone(), client.clone());
 
     // For downloads etc., cleaned up via RAII. Made as late as possible, as Ctrl-C
     // leaves it there before it is handled, which starts once this function returns.
@@ -234,9 +235,7 @@ pub fn install_crates(
     let fetch_context = FetchContext::new(gh_api_client, signature_policy, Arc::new(temp_dir));
     #[cfg(feature = "sigstore-signing")]
     let fetch_context = match sigstore_cache_dir() {
-        Some(dir) => {
-            fetch_context.with_sigstore_cache(Arc::new(fs.clone()), Arc::new(fs.write_dir(dir)))
-        }
+        Some(dir) => fetch_context.with_sigstore_cache(fs.clone(), Arc::new(fs.write_dir(dir))),
         None => fetch_context,
     };
     let fetch_context = Arc::new(fetch_context);
@@ -260,7 +259,7 @@ pub fn install_crates(
 
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
-        fs: Arc::new(fs),
+        fs,
 
         dry_run: args.dry_run,
         force: args.force,
