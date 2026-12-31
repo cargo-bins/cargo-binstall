@@ -2,6 +2,7 @@
 
 use std::{fmt, path::PathBuf};
 
+use compact_str::CompactString;
 use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
 
@@ -18,34 +19,30 @@ pub trait Registry: fmt::Debug + Send + Sync {
     /// without downloading the crate.
     ///
     /// A workspace, a local one or from git, has one version, so it ignores
-    /// `version_req`, and [`FoundCrate::fetch_manifest`] checks the `name`.
+    /// `version_req`, and [`FoundCrate::manifest`] checks the `name`.
     fn find_crate<'a>(
         &'a self,
         name: &'a str,
         version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>>;
+    ) -> BoxFuture<'a, Result<FoundCrate>>;
 
     /// What kind of [`FoundCrate::source`] its crates have.
     fn source_type(&self) -> SourceType;
 }
 
 /// A crate version [`Registry::find_crate`] found.
-///
-/// Its manifest is only downloaded by [`FoundCrate::fetch_manifest`], so the
-/// version can be checked first, e.g. to skip a crate that is already
-/// installed without downloading it.
-pub trait FoundCrate: fmt::Debug + Send + Sync {
-    /// The version, as written in the registry, if known without the manifest.
-    fn version(&self) -> Option<&str>;
-
+pub struct FoundCrate {
+    /// As written in the registry, if known without the manifest.
+    pub version: Option<CompactString>,
     /// When it was published (RFC 3339), if the registry records it.
-    fn pubtime(&self) -> Option<&str>;
-
+    pub pubtime: Option<CompactString>,
     /// The source to record for it.
-    fn source(&self) -> CrateSource;
-
-    /// Download the crate and read its manifest, inferring all its bins.
-    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>>;
+    pub source: CrateSource,
+    /// Downloads the crate and reads its manifest, inferring all its bins.
+    ///
+    /// It does nothing until awaited, so the version can be checked first, e.g.
+    /// to skip a crate that is already installed without downloading it.
+    pub manifest: BoxFuture<'static, Result<CrateManifest>>,
 }
 
 /// What is used of the `Cargo.toml` of a crate.

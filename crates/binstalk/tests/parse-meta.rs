@@ -15,10 +15,7 @@ async fn parse_meta() {
         .find_crate("cargo-binstall-test", &VersionReq::STAR)
         .await
         .unwrap();
-    let manifest = found
-        .fetch_manifest()
-        .await
-        .expect("Error parsing metadata");
+    let manifest = found.manifest.await.expect("Error parsing metadata");
 
     assert_eq!(
         manifest.meta.pkg_url.as_deref().unwrap(),

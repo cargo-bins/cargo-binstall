@@ -4,8 +4,7 @@ use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     SecretString,
     cargo_toml_binstall::{Meta, PkgFmt},
-    crate_info::CrateSource,
-    downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url, parse_url},
+    downloader::{Bytes, DataVerifier, Download, Remote, Url, parse_url},
     errors::{Exn, Result, ResultExt, bail},
     fetcher::BinInfo,
     message, redact_url,
@@ -50,10 +49,10 @@ impl DataVerifier for Sha256Digest {
 )]
 async fn parse_manifest(
     client: Arc<dyn Remote>,
-    crate_name: &str,
+    crate_name: CompactString,
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
-    token: Option<&SecretString>,
+    token: Option<SecretString>,
 ) -> Result<CrateManifest> {
     debug!(
         "Fetching crate from: {} and extracting Cargo.toml from it",
@@ -66,7 +65,7 @@ async fn parse_manifest(
         .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
-    get(&*client, crate_url, token)
+    get(&*client, crate_url, token.as_ref())
         .await?
         .visit(PkgFmt::Tgz, &mut manifest_visitor, Some(&mut digest))
         .await
@@ -110,43 +109,6 @@ pub(super) fn to_crate_manifest(mut manifest: Manifest<Meta>) -> Result<CrateMan
     })
 }
 
-#[derive(Debug)]
-struct MatchedCrate {
-    client: Arc<dyn Remote>,
-    name: CompactString,
-    crate_url: Url,
-    matched_version: MatchedVersion,
-    source: CrateSource,
-    token: Option<SecretString>,
-}
-
-impl FoundCrate for MatchedCrate {
-    fn version(&self) -> Option<&str> {
-        Some(&self.matched_version.version)
-    }
-
-    fn source(&self) -> CrateSource {
-        self.source.clone()
-    }
-
-    fn pubtime(&self) -> Option<&str> {
-        self.matched_version.pubtime.as_deref()
-    }
-
-    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>> {
-        Box::pin(async move {
-            parse_manifest(
-                self.client,
-                &self.name,
-                self.crate_url,
-                self.matched_version,
-                self.token.as_ref(),
-            )
-            .await
-        })
-    }
-}
-
 impl RegistryBuilder {
     /// The token to send, if the registry needs one.
     pub(super) fn token(&self, config: &RegistryConfig) -> Result<Option<&SecretString>> {
@@ -164,20 +126,27 @@ impl RegistryBuilder {
         name: &str,
         version_req: &VersionReq,
         index_file: &[u8],
-    ) -> Result<Box<dyn FoundCrate>> {
+    ) -> Result<FoundCrate> {
         let cutoff = self
             .min_publish_age
             .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
         let matched_version = MatchedVersion::find(index_file, name, version_req, cutoff)?;
 
-        Ok(Box::new(MatchedCrate {
-            client,
-            name: name.into(),
-            crate_url: parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?,
-            matched_version,
+        let crate_url = parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?;
+        let token = self.token(config)?.cloned();
+
+        Ok(FoundCrate {
+            version: Some(matched_version.version.clone()),
+            pubtime: matched_version.pubtime.clone(),
             source: self.crate_source(),
-            token: self.token(config)?.cloned(),
-        }))
+            manifest: Box::pin(parse_manifest(
+                client,
+                name.into(),
+                crate_url,
+                matched_version,
+                token,
+            )),
+        })
     }
 }
 

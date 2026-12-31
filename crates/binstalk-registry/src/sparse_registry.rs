@@ -67,7 +67,7 @@ impl SparseRegistry {
         &self,
         crate_name: &str,
         version_req: &VersionReq,
-    ) -> Result<Box<dyn FoundCrate>> {
+    ) -> Result<FoundCrate> {
         let client = &*self.client;
         let path = index_path(crate_name)?;
         let config = self.get_config().await?;
@@ -99,7 +99,7 @@ impl Registry for SparseRegistry {
         &'a self,
         name: &'a str,
         version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
+    ) -> BoxFuture<'a, Result<FoundCrate>> {
         Box::pin(self.find_crate_matched(name, version_req))
     }
 
@@ -140,7 +140,8 @@ mod tests {
         let err = registry
             .find_crate_matched("foo", &VersionReq::STAR)
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert_eq!(err.to_string(), not_found("foo").to_string());
 
         let requests = served.requests().await;

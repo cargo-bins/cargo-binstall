@@ -396,7 +396,7 @@ impl PackageInfo {
         // installed, so don't download the crate just to find out
         // it is up to date.
         if let Some(curr_version) = &curr_version
-            && let Some(version) = found.version()
+            && let Some(version) = &found.version
             && Version::parse(version).is_ok_and(|v| v == *curr_version)
         {
             info!(
@@ -406,12 +406,10 @@ impl PackageInfo {
             return Ok(None);
         }
 
-        let source = found.source();
-        let pubtime = found.pubtime().map(CompactString::from);
         // `--git` and `--manifest-path` give one manifest, so there is
         // no other version to pick.
         let is_workspace = matches!(source_type, SourceType::Git | SourceType::Path);
-        let manifest = found.fetch_manifest().await.or_raise_err(manifest_exit)?;
+        let manifest = found.manifest.await.or_raise_err(manifest_exit)?;
 
         let CrateManifest {
             version: manifest_version,
@@ -468,10 +466,10 @@ impl PackageInfo {
                 meta,
                 binaries,
                 name,
-                source,
+                source: found.source,
                 version_str: new_version.to_compact_string(),
                 version: new_version,
-                pubtime,
+                pubtime: found.pubtime,
                 repo,
                 dir,
             }))

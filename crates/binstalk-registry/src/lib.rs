@@ -284,8 +284,8 @@ mod test {
             .find_crate("cargo-binstall", &VersionReq::parse("=1.0.0").unwrap())
             .await
             .unwrap();
-        assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
-        let manifest = matched.fetch_manifest().await.unwrap();
+        assert_eq!(matched.pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
+        let manifest = matched.manifest.await.unwrap();
 
         assert_eq!(manifest.version.to_string(), "1.0.0");
         assert_eq!(manifest.bins[0].name, "cargo-binstall");
@@ -392,8 +392,8 @@ mod test {
             .find_crate("demo", &VersionReq::parse("=1.2.3").unwrap())
             .await
             .unwrap();
-        assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
-        let manifest = matched.fetch_manifest().await.unwrap();
+        assert_eq!(matched.pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
+        let manifest = matched.manifest.await.unwrap();
         assert_eq!(manifest.version.to_string(), "1.2.3");
         assert_eq!(
             manifest.repository.as_deref(),

@@ -437,11 +437,7 @@ impl GitRegistry {
             version_req = format_args!("{version_req}"),
         ),
     )]
-    async fn find_crate_matched(
-        &self,
-        name: &str,
-        version_req: &VersionReq,
-    ) -> Result<Box<dyn FoundCrate>> {
+    async fn find_crate_matched(&self, name: &str, version_req: &VersionReq) -> Result<FoundCrate> {
         let path = index_path(name)?;
         let cargo_home = self.builder.cargo_home.clone();
         let git_index = self.git_index.clone();
@@ -482,7 +478,7 @@ impl Registry for GitRegistry {
         &'a self,
         name: &'a str,
         version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
+    ) -> BoxFuture<'a, Result<FoundCrate>> {
         Box::pin(self.find_crate_matched(name, version_req))
     }
 
@@ -540,7 +536,8 @@ mod tests {
         let err = GitRegistry::new(url.parse().unwrap(), fs, Arc::new(client(configure)))
             .find_crate_matched("foo", &VersionReq::STAR)
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         // The error of the client comes back through gix as it was.
         assert_eq!(err.http_status(), Some(StatusCode::NOT_FOUND), "{err:?}");
     }
@@ -609,7 +606,7 @@ mod tests {
         let find = registry.find_crate_matched("foo", &version_req);
 
         tokio::select! {
-            res = find => panic!("{res:?}"),
+            res = find => panic!("{:?}", res.err()),
             () = async {
                 remote.started.notified().await;
                 assert!(!remote.cancelled.load(Ordering::Relaxed));

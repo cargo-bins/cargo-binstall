@@ -37,14 +37,14 @@ impl Registry for WorkspaceRegistry {
         &'a self,
         name: &'a str,
         _version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
+    ) -> BoxFuture<'a, Result<FoundCrate>> {
         Box::pin(async move {
-            Ok(Box::new(WorkspaceCrate {
-                name: name.into(),
-                path: self.path.clone(),
+            Ok(FoundCrate {
+                version: None,
+                pubtime: None,
                 source: CrateSource::new(SourceType::Path, path_source_url(&*self.fs, &self.path)?),
-                clone: None,
-            }) as _)
+                manifest: Box::pin(load_manifest(name.into(), self.path.clone(), None)),
+            })
         })
     }
 
@@ -83,7 +83,7 @@ impl Registry for GitWorkspaceRegistry {
         &'a self,
         name: &'a str,
         _version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
+    ) -> BoxFuture<'a, Result<FoundCrate>> {
         Box::pin(async move {
             let git = self
                 .client
@@ -103,12 +103,12 @@ impl Registry for GitWorkspaceRegistry {
             })
             .await??;
 
-            Ok(Box::new(WorkspaceCrate {
-                name: name.into(),
-                path: dir.path().into(),
+            Ok(FoundCrate {
+                version: None,
+                pubtime: None,
                 source,
-                clone: Some(dir),
-            }) as _)
+                manifest: Box::pin(load_manifest(name.into(), dir.path().into(), Some(dir))),
+            })
         })
     }
 
@@ -117,47 +117,27 @@ impl Registry for GitWorkspaceRegistry {
     }
 }
 
-#[derive(Debug)]
-struct WorkspaceCrate {
+/// * `clone` - `path`, if it is a clone, which is removed once this is dropped.
+async fn load_manifest(
     name: CompactString,
     path: PathBuf,
-    source: CrateSource,
-    /// Removed on drop.
     clone: Option<Arc<dyn TempDir>>,
-}
-
-impl FoundCrate for WorkspaceCrate {
-    fn version(&self) -> Option<&str> {
-        None
-    }
-
-    fn pubtime(&self) -> Option<&str> {
-        None
-    }
-
-    fn source(&self) -> CrateSource {
-        self.source.clone()
-    }
-
-    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>> {
-        Box::pin(async move {
-            spawn_blocking(move || {
-                // Checks the file system for the bins, too.
-                let (manifest, mut path) = find_manifest_in_workspace(&self.path, &self.name)?;
-                let mut manifest = to_crate_manifest(manifest)?;
-                // Cargo only accepts this name. Compared in any case, as some file
-                // systems ignore it; on others cargo gives a clear error.
-                let is_cargo_toml = path
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
-                path.pop();
-                // A clone is removed before cargo would build it.
-                manifest.dir = (self.clone.is_none() && is_cargo_toml).then_some(path);
-                Ok(manifest)
-            })
-            .await?
-        })
-    }
+) -> Result<CrateManifest> {
+    spawn_blocking(move || {
+        // Checks the file system for the bins, too.
+        let (manifest, mut path) = find_manifest_in_workspace(&path, &name)?;
+        let mut manifest = to_crate_manifest(manifest)?;
+        // Cargo only accepts this name. Compared in any case, as some file
+        // systems ignore it; on others cargo gives a clear error.
+        let is_cargo_toml = path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
+        path.pop();
+        // A clone is removed before cargo would build it.
+        manifest.dir = (clone.is_none() && is_cargo_toml).then_some(path);
+        Ok(manifest)
+    })
+    .await?
 }
 
 /// The source url of a crate installed with `--manifest-path`, like the one
