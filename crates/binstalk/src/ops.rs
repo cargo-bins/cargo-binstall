@@ -38,7 +38,7 @@ pub struct CargoInstall {
     pub jobserver_client: LazyJobserverClient,
 
     pub root: PathBuf,
-    /// `cargo install` can't do this, so it fails then.
+    /// `cargo install` can only install to `root`, so it fails if this is set.
     pub has_overriden_install_path: bool,
     pub registry: Option<CompactString>,
     /// Only used without a `registry`.

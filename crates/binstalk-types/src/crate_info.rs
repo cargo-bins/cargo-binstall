@@ -32,6 +32,7 @@ pub struct CrateInfo {
 }
 
 /// A crate that was just installed.
+#[derive(Debug)]
 pub struct Installed {
     pub info: CrateInfo,
     /// The names of all its bins and their aliases, without `.exe`, also of those that were
