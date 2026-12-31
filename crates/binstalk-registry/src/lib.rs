@@ -125,8 +125,8 @@ impl Registry {
     /// so it waits for, and blocks, cargo resolving or downloading meanwhile.
     /// It stops waiting once `cargo_home` is cancelled.
     ///
-    /// Does nothing for a sparse registry, or a `file://` index, which is read in
-    /// place.
+    /// Does nothing for a sparse registry, or a `file://` index that can be read
+    /// in place.
     #[cfg_attr(not(feature = "git"), allow(unused_variables))]
     pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
         match self.index {
@@ -145,7 +145,7 @@ impl Registry {
     }
 
     /// Skip versions published less than `min_publish_age` ago, like Cargo's
-    /// `min-publish-age`. [`Duration::ZERO`] disables it.
+    /// `min-publish-age`. `None` or [`Duration::ZERO`] disables it.
     ///
     /// Versions without a publish time in the registry index are not affected.
     pub fn with_min_publish_age(self, min_publish_age: Option<Duration>) -> Self {
