@@ -5,23 +5,27 @@ use binstalk_types::{
     SecretString,
     cargo_toml_binstall::{Meta, PkgFmt},
     crate_info::CrateSource,
-    downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url},
+    downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url, parse_url},
     errors::{Exn, Result, ResultExt, bail},
     fetcher::BinInfo,
     message, redact_url,
     registry::{CrateManifest, FoundCrate},
 };
 use cargo_toml_workspace::cargo_toml::Manifest;
-use compact_str::{CompactString, ToCompactString, format_compact};
+use compact_str::CompactString;
 use jiff::Timestamp;
 use leon::{Template, Values};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Error as JsonError;
+use serde_json::Deserializer as JsonDeserializer;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, instrument};
 
-use crate::{not_found, publish_age::is_too_new, visitor::ManifestVisitor};
+use crate::{
+    RegistryBuilder, auth_required, not_found,
+    publish_age::{is_too_new, publish_cutoff},
+    visitor::ManifestVisitor,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct RegistryConfig {
@@ -115,26 +119,6 @@ pub(super) struct MatchedCrate {
     token: Option<SecretString>,
 }
 
-impl MatchedCrate {
-    pub(super) fn new(
-        client: Arc<dyn Remote>,
-        name: &str,
-        crate_url: Url,
-        matched_version: MatchedVersion,
-        source: CrateSource,
-        token: Option<&SecretString>,
-    ) -> Self {
-        Self {
-            client,
-            name: name.into(),
-            crate_url,
-            matched_version,
-            source,
-            token: token.cloned(),
-        }
-    }
-}
-
 impl FoundCrate for MatchedCrate {
     fn version(&self) -> Option<&str> {
         Some(&self.matched_version.version)
@@ -162,6 +146,40 @@ impl FoundCrate for MatchedCrate {
     }
 }
 
+impl RegistryBuilder {
+    /// The token to send, if the registry needs one.
+    pub(super) fn token(&self, config: &RegistryConfig) -> Result<Option<&SecretString>> {
+        if config.auth_required && self.token.is_none() {
+            bail!(auth_required(&self.url));
+        }
+        Ok(self.token.as_ref().filter(|_| config.auth_required))
+    }
+
+    /// Find the version of the crate `name` in `index_file`, its file in the index.
+    pub(super) fn find_version(
+        &self,
+        client: Arc<dyn Remote>,
+        config: &RegistryConfig,
+        name: &str,
+        version_req: &VersionReq,
+        index_file: &[u8],
+    ) -> Result<Box<dyn FoundCrate>> {
+        let cutoff = self
+            .min_publish_age
+            .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
+        let matched_version = MatchedVersion::find(index_file, name, version_req, cutoff)?;
+
+        Ok(Box::new(MatchedCrate {
+            client,
+            name: name.into(),
+            crate_url: parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?,
+            matched_version,
+            source: self.crate_source(),
+            token: self.token(config)?.cloned(),
+        }))
+    }
+}
+
 /// Get `url` of a registry, with `token` if any: as it is, like cargo sends it,
 /// neither as `Bearer` nor as `Basic`.
 pub(super) async fn get(
@@ -177,32 +195,32 @@ pub(super) fn from_json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     serde_json::from_slice(body).or_raise_simple_msg("Failed to parse http response body as Json")
 }
 
-/// Return components of crate prefix
-pub(super) fn crate_prefix_components(
-    crate_name: &str,
-) -> Result<(CompactString, Option<CompactString>)> {
+/// The directory of a crate in an index, in lowercase.
+fn crate_prefix(crate_name: &str) -> Result<String> {
     let mut chars = crate_name.chars();
 
-    match (chars.next(), chars.next(), chars.next(), chars.next()) {
-        (None, None, None, None) => bail!(not_found(crate_name)),
-        (Some(_), None, None, None) => Ok((CompactString::const_new("1"), None)),
-        (Some(_), Some(_), None, None) => Ok((CompactString::const_new("2"), None)),
-        (Some(ch), Some(_), Some(_), None) => Ok((
-            CompactString::const_new("3"),
-            Some(ch.to_lowercase().to_compact_string()),
-        )),
-        (Some(a), Some(b), Some(c), Some(d)) => Ok((
-            format_compact!("{}{}", a.to_lowercase(), b.to_lowercase()),
-            Some(format_compact!("{}{}", c.to_lowercase(), d.to_lowercase())),
-        )),
-        _ => unreachable!(),
-    }
+    let prefix = match (chars.next(), chars.next(), chars.next(), chars.next()) {
+        (None, ..) => bail!(not_found(crate_name)),
+        (Some(_), None, ..) => "1".to_owned(),
+        (Some(_), Some(_), None, _) => "2".to_owned(),
+        (Some(a), Some(_), Some(_), None) => format!("3/{a}"),
+        (Some(a), Some(b), Some(c), Some(d)) => format!("{a}{b}/{c}{d}"),
+    };
+    Ok(prefix.to_lowercase())
+}
+
+/// The path of the file of a crate in an index, separated by `/`.
+pub(super) fn index_path(crate_name: &str) -> Result<String> {
+    Ok(format!(
+        "{}/{}",
+        crate_prefix(crate_name)?,
+        crate_name.to_lowercase()
+    ))
 }
 
 pub(super) fn render_dl_template(
     dl_template: &str,
     crate_name: &str,
-    (c1, c2): &(CompactString, Option<CompactString>),
     MatchedVersion { version, cksum, .. }: &MatchedVersion,
 ) -> Result<String> {
     let Ok(template) = Template::parse(dl_template) else {
@@ -215,16 +233,9 @@ pub(super) fn render_dl_template(
         ));
     };
     if template.keys().next().is_some() {
-        let mut crate_prefix = c1.clone();
-        if let Some(c2) = c2 {
-            crate_prefix.push('/');
-            crate_prefix.push_str(c2);
-        }
-
         struct Context<'a> {
             crate_name: &'a str,
-            crate_prefix: CompactString,
-            crate_lowerprefix: CompactString,
+            crate_prefix: String,
             version: &'a str,
             cksum: &'a str,
         }
@@ -233,8 +244,7 @@ pub(super) fn render_dl_template(
                 match key {
                     "crate" => Some(Cow::Borrowed(self.crate_name)),
                     "version" => Some(Cow::Borrowed(self.version)),
-                    "prefix" => Some(Cow::Borrowed(&self.crate_prefix)),
-                    "lowerprefix" => Some(Cow::Borrowed(&self.crate_lowerprefix)),
+                    "prefix" | "lowerprefix" => Some(Cow::Borrowed(&self.crate_prefix)),
                     "sha256-checksum" => Some(Cow::Borrowed(self.cksum)),
                     _ => None,
                 }
@@ -243,8 +253,7 @@ pub(super) fn render_dl_template(
         Ok(template
             .render(&Context {
                 crate_name,
-                crate_lowerprefix: crate_prefix.to_lowercase(),
-                crate_prefix,
+                crate_prefix: crate_prefix(crate_name)?,
                 version,
                 cksum,
             })
@@ -277,7 +286,7 @@ impl MatchedVersion {
     /// is not yanked and, if `cutoff` is set, was not published after
     /// `cutoff`.
     pub(super) fn find(
-        it: &mut dyn Iterator<Item = Result<RegistryIndexEntry, JsonError>>,
+        index_file: &[u8],
         crate_name: &str,
         version_req: &VersionReq,
         cutoff: Option<Timestamp>,
@@ -286,7 +295,7 @@ impl MatchedVersion {
         // Highest matching version skipped for being too new
         let mut too_new = Option::<(Self, Version)>::None;
 
-        for res in it {
+        for res in JsonDeserializer::from_slice(index_file).into_iter::<RegistryIndexEntry>() {
             let entry = res?;
 
             // The index is looked up by the lowercase name, so this can be a
@@ -355,9 +364,20 @@ impl MatchedVersion {
 
 #[cfg(test)]
 mod test {
-    use serde_json::Deserializer as JsonDeserializer;
-
     use super::*;
+
+    #[test]
+    fn index_paths() {
+        for (name, path) in [
+            ("a", "1/a"),
+            ("Ab", "2/ab"),
+            ("Syn", "3/s/syn"),
+            ("Serde", "se/rd/serde"),
+        ] {
+            assert_eq!(index_path(name).unwrap(), path);
+        }
+        assert_eq!(index_path("").unwrap_err().to_string(), " is not found");
+    }
 
     #[test]
     fn invalid_dl_template_error_hides_credentials() {
@@ -369,7 +389,6 @@ mod test {
             let err = render_dl_template(
                 dl,
                 "foo",
-                &crate_prefix_components("foo").unwrap(),
                 &MatchedVersion {
                     version: "0.1.0".into(),
                     cksum: "00".into(),
@@ -392,13 +411,7 @@ mod test {
 {"name":"foo","vers":"0.2.0","deps":[],"cksum":"11","features":{},"yanked":false}
 "#;
         let find = |req| {
-            MatchedVersion::find(
-                &mut JsonDeserializer::from_slice(index).into_iter(),
-                "foo",
-                &VersionReq::parse(req).unwrap(),
-                None,
-            )
-            .unwrap()
+            MatchedVersion::find(index, "foo", &VersionReq::parse(req).unwrap(), None).unwrap()
         };
 
         assert_eq!(
@@ -420,14 +433,8 @@ mod test {
 "#;
         // 7 days before 2026-11-14
         let cutoff = Some("2026-11-07T00:00:00Z".parse().unwrap());
-        let find = |req| {
-            MatchedVersion::find(
-                &mut JsonDeserializer::from_slice(index).into_iter(),
-                "foo",
-                &VersionReq::parse(req).unwrap(),
-                cutoff,
-            )
-        };
+        let find =
+            |req| MatchedVersion::find(index, "foo", &VersionReq::parse(req).unwrap(), cutoff);
 
         // Too new versions are skipped in favour of older matching ones.
         assert_eq!(find("*").unwrap().version, "1.1.0");
@@ -459,14 +466,7 @@ mod test {
     fn test_matched_version_name_differs_in_case() {
         let index = br#"{"name":"ripgrep","vers":"14.1.1","deps":[],"cksum":"00","features":{},"yanked":false}
 "#;
-        let find = |name| {
-            MatchedVersion::find(
-                &mut JsonDeserializer::from_slice(index).into_iter(),
-                name,
-                &VersionReq::STAR,
-                None,
-            )
-        };
+        let find = |name| MatchedVersion::find(index, name, &VersionReq::STAR, None);
 
         assert_eq!(find("ripgrep").unwrap().version, "14.1.1");
         assert_eq!(
