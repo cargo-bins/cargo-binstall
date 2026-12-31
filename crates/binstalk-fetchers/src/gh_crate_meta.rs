@@ -35,32 +35,17 @@ use probe::{Candidate, Probe};
 /// default ones of the host of their repository.
 #[derive(Debug)]
 pub struct GhCrateMeta {
-    client: Arc<dyn PostRemote>,
-    gh_api_client: Arc<LazyGhApiClient>,
     context: Arc<FetchContext>,
-    signature_policy: SignaturePolicy,
 }
 
 impl GhCrateMeta {
-    pub fn new(
-        client: Arc<dyn PostRemote>,
-        gh_api_client: Arc<LazyGhApiClient>,
-        context: Arc<FetchContext>,
-        signature_policy: SignaturePolicy,
-    ) -> Self {
-        Self {
-            client,
-            gh_api_client,
-            context,
-            signature_policy,
-        }
+    pub fn new(context: Arc<FetchContext>) -> Self {
+        Self { context }
     }
 }
 
 /// [`GhCrateMeta`] for one crate and target.
 struct PkgFetcher {
-    client: Arc<dyn PostRemote>,
-    gh_api_client: Arc<LazyGhApiClient>,
     context: Arc<FetchContext>,
     data: Arc<Data>,
     target_data: Arc<TargetData>,
@@ -205,11 +190,11 @@ impl Fetcher for GhCrateMeta {
     ) -> BoxFuture<'static, Result<Option<Box<dyn Found>>>> {
         async move {
             // Refuse what only a newer Binstall can verify before any request.
-            let (signing, github_attestations) =
-                verification(self.signature_policy, target_data.meta.signing.as_ref())?;
+            let (signing, github_attestations) = verification(
+                self.context.signature_policy,
+                target_data.meta.signing.as_ref(),
+            )?;
             Arc::new(PkgFetcher {
-                client: self.client.clone(),
-                gh_api_client: self.gh_api_client.clone(),
                 context: self.context.clone(),
                 data,
                 target_data,
@@ -237,7 +222,12 @@ impl PkgFetcher {
         let pkg_url = meta.pkg_url.as_deref().map(parse_template).transpose()?;
 
         let info = if needs_repo_info(pkg_url.as_ref(), meta)? {
-            RepoInfo::of_crate(&self.data, &self.context, self.gh_api_client.get().await?).await?
+            RepoInfo::of_crate(
+                &self.data,
+                &self.context,
+                self.context.gh_api_client.get().await?,
+            )
+            .await?
         } else {
             None
         };
@@ -441,8 +431,7 @@ impl PkgFetcher {
     ) -> Result<Option<Resolved>> {
         let mut probe = Probe::new(
             self.context.clone(),
-            self.client.clone(),
-            self.gh_api_client.get().await?.clone(),
+            self.context.gh_api_client.get().await?.clone(),
             info,
             candidates,
         )
@@ -586,7 +575,7 @@ fn download_signature(
     let sign_url = render_signature_url(context(fetcher, resolved), &template)?;
 
     debug!(url = %redact_url(sign_url.as_str()), "Downloading signature");
-    let client = fetcher.client.clone();
+    let client = fetcher.context.client.clone();
     Ok(async move {
         let signature = client.get(sign_url, &[]).await?.bytes(None).await?;
         trace!(?signature, "got signature contents");
@@ -746,7 +735,6 @@ impl GhCrateMetaFound {
                             resolved.url.clone(),
                             identity.clone(),
                             issuer.clone(),
-                            fetcher.client.clone(),
                             &fetcher.context,
                         )
                         .await?
@@ -766,7 +754,7 @@ impl GhCrateMetaFound {
         download: Option<Box<dyn Download>>,
     ) -> Result<Arc<dyn PackageFiles>> {
         let Self { fetcher, resolved } = self;
-        let gh_api_client = fetcher.gh_api_client.get().await?;
+        let gh_api_client = fetcher.context.gh_api_client.get().await?;
         let verifier = self.verifier(id, gh_api_client).await?;
 
         debug!(
@@ -782,7 +770,13 @@ impl GhCrateMetaFound {
                     .await?
             }
             (_, Some(download)) => download,
-            (_, None) => fetcher.client.get(resolved.url.clone(), &[]).await?,
+            (_, None) => {
+                fetcher
+                    .context
+                    .client
+                    .get(resolved.url.clone(), &[])
+                    .await?
+            }
         };
         let dir = fetcher
             .context
@@ -1531,7 +1525,7 @@ mod test {
         };
 
         use super::{GhCrateMetaFound, PkgFetcher, Resolved};
-        use crate::common::LazyGhApiClient;
+        use crate::FetchContext;
 
         let client = Arc::new(binstalk_downloader::fake_remote::FakeRemote::default());
         let url = Url::parse("https://github.com/o/r/releases/download/v1.0.0/pkg.tgz").unwrap();
@@ -1549,9 +1543,7 @@ mod test {
                 github_attestations: No,
             };
             let fetcher = Arc::new(PkgFetcher {
-                client: client.clone(),
-                gh_api_client: Arc::new(LazyGhApiClient::new(client.clone(), None)),
-                context: Default::default(),
+                context: Arc::new(FetchContext::with_client(client.clone())),
                 data: Arc::new(Data::new(name.into(), "1.0.0".into(), None)),
                 target_data: Arc::new(TargetData {
                     target: "x86_64-unknown-linux-musl".into(),
@@ -1608,9 +1600,9 @@ mod test {
 
         use binstalk_types::{crate_info::PkgUrlHint, fetcher::BinInfo};
 
-        use crate::{FetchContext, GhCrateMeta, SignaturePolicy, common::LazyGhApiClient};
+        use crate::{FetchContext, GhCrateMeta};
 
-        let client = super::probe::test::remote();
+        let new_context = || Arc::new(FetchContext::with_client(super::probe::test::remote()));
         let target_data = Arc::new(TargetData {
             target: "x86_64-unknown-linux-musl".into(),
             meta: Default::default(),
@@ -1635,16 +1627,11 @@ mod test {
                 pkg_url_hint: hint.map(|hint| (target_data.target.as_str().into(), hint)),
                 ..data
             };
-            let fetcher = GhCrateMeta::new(
-                client.clone(),
-                Arc::new(LazyGhApiClient::new(client.clone(), None)),
-                context.clone(),
-                SignaturePolicy::IfPresent,
-            );
+            let fetcher = GhCrateMeta::new(context.clone());
             Arc::new(fetcher).find(Arc::new(data), target_data.clone())
         };
 
-        let found = find(&Default::default(), &["cargo-binstall"], None)
+        let found = find(&new_context(), &["cargo-binstall"], None)
             .await
             .unwrap()
             .unwrap();
@@ -1657,7 +1644,7 @@ mod test {
 
         // Found that way again, it is looked for under the binary's name
         // first: the asset list of the release isn't needed.
-        let context = Arc::<FetchContext>::default();
+        let context = new_context();
         let found = find(&context, &["cargo-binstall"], Some(hint.clone()))
             .await
             .unwrap()
@@ -1668,7 +1655,7 @@ mod test {
 
         // Not for a crate with more than one binary.
         assert!(
-            find(&Default::default(), &["cargo-binstall", "other"], None)
+            find(&new_context(), &["cargo-binstall", "other"], None)
                 .await
                 .unwrap()
                 .is_none()
@@ -1676,7 +1663,7 @@ mod test {
 
         // Without the binary, nothing is found.
         assert!(
-            find(&Default::default(), &["other"], None)
+            find(&new_context(), &["other"], None)
                 .await
                 .unwrap()
                 .is_none()
@@ -1691,21 +1678,15 @@ mod test {
         use binstalk_downloader::fake_remote::FakeRemote;
         use binstalk_types::{cargo_toml_binstall::PkgMeta, fetcher::BinInfo};
 
-        use crate::{GhCrateMeta, SignaturePolicy, common::LazyGhApiClient};
+        use crate::{FetchContext, GhCrateMeta};
 
         // One is named after an alias, the other after the architecture's own name.
         let mut client = FakeRemote::default();
         for (bin, arch) in [("a", "amd64"), ("b", "x86_64")] {
             client = client.content(format!("https://example.com/{bin}-{arch}"), "bin");
         }
-        let client = Arc::new(client);
 
-        let fetcher = GhCrateMeta::new(
-            client.clone(),
-            Arc::new(LazyGhApiClient::new(client, None)),
-            Default::default(),
-            SignaturePolicy::IfPresent,
-        );
+        let fetcher = GhCrateMeta::new(Arc::new(FetchContext::with_client(Arc::new(client))));
         let mut data = Data::new("demo".into(), "1.2.3".into(), None);
         data.bins = ["a", "b"]
             .map(|name| BinInfo {
@@ -1827,10 +1808,7 @@ mod test {
         };
         use binstalk_types::cargo_toml_binstall::{PkgMeta, PkgSigning, SigningAlgorithm};
 
-        use crate::{
-            GhCrateMeta, SignaturePolicy,
-            common::{FrameExt, LazyGhApiClient},
-        };
+        use crate::{FetchContext, GhCrateMeta, common::FrameExt};
 
         #[derive(Clone, Default)]
         struct Logs(Arc<Mutex<Vec<u8>>>);
@@ -1859,12 +1837,7 @@ mod test {
         // Nothing is mirrored, and plain http is allowed.
         let client = client_with_404_mirror(&[]).await;
         let find = |pkg_url: &str, pkg_fmt| {
-            let fetcher = GhCrateMeta::new(
-                client.clone(),
-                Arc::new(LazyGhApiClient::new(client.clone(), None)),
-                Default::default(),
-                SignaturePolicy::IfPresent,
-            );
+            let fetcher = GhCrateMeta::new(Arc::new(FetchContext::with_client(client.clone())));
             Arc::new(fetcher).find(
                 Arc::new(Data::new("a".into(), "1.0.0".into(), None)),
                 Arc::new(TargetData {

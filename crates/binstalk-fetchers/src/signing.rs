@@ -157,15 +157,13 @@ impl SignatureVerifier {
     }
 
     /// A verifier of the Sigstore `bundle` of the package at `url`, made by
-    /// `identity` as issued by `issuer`, updating its trusted root through
-    /// `client`.
+    /// `identity` as issued by `issuer`.
     #[cfg(feature = "sigstore-signing")]
     pub fn sigstore(
         bundle: &[u8],
         url: Url,
         identity: String,
         issuer: String,
-        client: std::sync::Arc<dyn binstalk_types::downloader::Remote>,
         context: &FetchContext,
     ) -> impl Future<Output = Result<Self>> {
         SigstoreVerifier::new(
@@ -173,7 +171,7 @@ impl SignatureVerifier {
             url,
             identity,
             issuer,
-            client,
+            context.client.clone(),
             context.trusted_roots(),
         )
         .map_ok(|verifier| Self::Sigstore(Box::new(verifier)))

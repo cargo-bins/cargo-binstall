@@ -51,6 +51,11 @@ impl LazyGhApiClient {
         }
     }
 
+    /// The client the requests are sent with.
+    pub fn remote_client(&self) -> &Arc<dyn PostRemote> {
+        &self.client
+    }
+
     pub fn get(&self) -> impl Future<Output = Result<&GhApiClient>> {
         self.inner.get_or_try_init(|| async {
             let token = match &self.token_task {

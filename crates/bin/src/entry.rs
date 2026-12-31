@@ -153,7 +153,6 @@ pub fn install_crates(
                 })
             }
         });
-    let gh_api_client = Arc::new(gh_api_client);
 
     let cargo_home_dir = Arc::new(fs.write_dir(cargo_home));
     let (resolved_registry, cargo_install_registry, cargo_install_index) = {
@@ -230,7 +229,15 @@ pub fn install_crates(
         install_path,
         versioned: args.versioned,
     };
-    let fetch_context = FetchContext::new(Arc::new(temp_dir));
+
+    let signature_policy = if args.only_signed {
+        SignaturePolicy::Require
+    } else if args.skip_signatures {
+        SignaturePolicy::Ignore
+    } else {
+        SignaturePolicy::IfPresent
+    };
+    let fetch_context = FetchContext::new(gh_api_client, signature_policy, Arc::new(temp_dir));
     #[cfg(feature = "sigstore-signing")]
     let fetch_context = match sigstore_cache_dir() {
         Some(dir) => {
@@ -240,33 +247,22 @@ pub fn install_crates(
     };
     let fetch_context = Arc::new(fetch_context);
 
-    let signature_policy = if args.only_signed {
-        SignaturePolicy::Require
-    } else if args.skip_signatures {
-        SignaturePolicy::Ignore
-    } else {
-        SignaturePolicy::IfPresent
-    };
     let mut fetchers = Vec::<Arc<dyn Fetcher>>::new();
     let mut cargo_install_fallback = false;
     for strategy in settings.strategies {
         match strategy {
-            Strategy::CrateMetaData => fetchers.push(Arc::new(GhCrateMeta::new(
-                client.clone(),
-                gh_api_client.clone(),
-                fetch_context.clone(),
-                signature_policy,
-            ))),
+            Strategy::CrateMetaData => {
+                fetchers.push(Arc::new(GhCrateMeta::new(fetch_context.clone())))
+            }
             Strategy::QuickInstall => fetchers.push(Arc::new(QuickInstall::new(
-                client.clone(),
-                gh_api_client.clone(),
                 fetch_context.clone(),
-                signature_policy,
                 settings.telemetry.enabled,
             ))),
             Strategy::Compile => cargo_install_fallback = true,
         }
     }
+    // Without a fetcher it is dropped, which stops looking for a GitHub token.
+    let fetch_context = (!fetchers.is_empty()).then_some(fetch_context);
 
     // Create binstall_opts
     let binstall_opts = Arc::new(Options {
@@ -392,7 +388,9 @@ pub fn install_crates(
         // Not kept while crates are built from source, also if none of the
         // packages is installed. Building may run installed programs, which fails
         // while their files are still open for writing (`ETXTBSY`).
-        block_in_place(|| fetch_context.clear_packages());
+        if let Some(fetch_context) = &fetch_context {
+            block_in_place(|| fetch_context.clear_packages());
+        }
 
         if let Err(err) = do_install_fetches(
             resolution_fetches,
