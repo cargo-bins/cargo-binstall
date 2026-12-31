@@ -20,6 +20,7 @@ use crate::{
     cargo_crates_v1::{CARGO_CRATES_V1, CratesDetailsMap, CratesToml, Source},
     cargo_crates_v2::{CratesV2, CratesV2ParseError},
     crate_info::CrateInfo,
+    old_bins::remove_old_bins,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -131,6 +132,14 @@ impl InstalledCrates {
     }
 }
 
+/// A crate that was just installed.
+pub struct Installed {
+    pub info: CrateInfo,
+    /// The names of all its bins and their aliases, without `.exe`, also of those that were
+    /// not installed.
+    pub all_names: Vec<CompactString>,
+}
+
 /// The manifests, locked to record installed crates in them.
 pub struct Manifests {
     binstall: BinstallCratesV1Records,
@@ -224,29 +233,43 @@ impl Manifests {
             .flat_map(|(_, bins)| bins)
     }
 
-    /// Record `metadata_vec`, in the order in which they were installed.
-    pub fn update(mut self, mut metadata_vec: Vec<CrateInfo>) -> Result<()> {
+    /// Remove the files in `install_dir` that `crates` had before but don't have any more, and
+    /// record `crates`, in the order in which they were installed.
+    pub fn update(
+        self,
+        fs: &dyn Fs,
+        install_dir: &dyn WriteDir,
+        mut crates: Vec<Installed>,
+    ) -> Result<()> {
+        remove_old_bins(fs, install_dir, &self, &mut crates);
+        self.record(crates)
+    }
+
+    /// Record `crates`, in the order in which they were installed.
+    fn record(mut self, mut crates: Vec<Installed>) -> Result<()> {
         // A file that several of them have is only of the last one.
         let mut owners = HashMap::new();
-        for CrateInfo { name, bins, .. } in &metadata_vec {
-            for bin in bins {
+        for Installed { info, .. } in &crates {
+            let name = &info.name;
+            for bin in &info.bins {
                 if let Some(old) = owners.insert(bin.clone(), name.clone()) {
                     warn!("{bin} of {old} was replaced by the one of {name}");
                 }
             }
         }
         // One that has none left stays in here, for its older entries to be removed.
-        for CrateInfo { name, bins, .. } in &mut metadata_vec {
-            bins.retain(|bin| owners[bin] == *name);
+        for Installed { info, .. } in &mut crates {
+            info.bins.retain(|bin| owners[bin] == info.name);
         }
 
         self.rewind_cargo_crates_v1()?;
 
-        let v1 = CratesToml::append_to_file(&mut self.cargo_crates_v1, &metadata_vec)
+        let infos = crates.iter().map(|krate| &krate.info);
+        let v1 = CratesToml::append_to_file(&mut self.cargo_crates_v1, infos.clone())
             .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         if let Some((file, v2)) = &mut self.cargo_crates_v2 {
-            v2.update(&metadata_vec, &v1);
+            v2.update(infos, &v1);
             v2.write_to_file(file)
                 .or_raise_simple_msg("failed to write cargo v2 manifest")?;
         }
@@ -254,8 +277,8 @@ impl Manifests {
         let installed = v1
             .collect_into_crates_versions()
             .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
-        for metadata in metadata_vec {
-            self.binstall.replace(metadata);
+        for krate in crates {
+            self.binstall.replace(krate.info);
         }
 
         // Automatically prune uninstalled and version-drifted records
@@ -279,6 +302,13 @@ mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use tempfile::TempDir;
+
+    fn installed(info: CrateInfo) -> Installed {
+        Installed {
+            info,
+            all_names: Vec::new(),
+        }
+    }
 
     #[test]
     fn test_list_and_prune() {
@@ -421,14 +451,16 @@ mod tests {
     #[test]
     fn a_crate_that_lost_all_its_files_is_in_no_record() {
         let tempdir = TempDir::new().unwrap();
-        let install = |name: &str, bins: &[&str]| CrateInfo {
-            name: name.into(),
-            version_req: "*".into(),
-            current_version: Version::new(1, 0, 0),
-            source: CrateSource::cratesio_registry(),
-            target: "x86_64-unknown-linux-gnu".into(),
-            bins: bins.iter().map(|bin| (*bin).into()).collect(),
-            pkg_url_hint: None,
+        let install = |name: &str, bins: &[&str]| {
+            installed(CrateInfo {
+                name: name.into(),
+                version_req: "*".into(),
+                current_version: Version::new(1, 0, 0),
+                source: CrateSource::cratesio_registry(),
+                target: "x86_64-unknown-linux-gnu".into(),
+                bins: bins.iter().map(|bin| (*bin).into()).collect(),
+                pkg_url_hint: None,
+            })
         };
         for crates in [
             vec![install("foo", &["x"])],
@@ -442,7 +474,7 @@ mod tests {
         ] {
             Manifests::open_exclusive(&NativeFs::default().write_dir(tempdir.path()))
                 .unwrap()
-                .update(crates)
+                .record(crates)
                 .unwrap();
         }
 
@@ -495,7 +527,7 @@ mod tests {
             bins: vec!["new-tool".into()],
             pkg_url_hint: None,
         };
-        manifests.update(vec![new_crate]).unwrap();
+        manifests.record(vec![installed(new_crate)]).unwrap();
 
         let records =
             BinstallCratesV1Records::load(&NativeFs::default().write_dir(cargo_roots)).unwrap();

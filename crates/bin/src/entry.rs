@@ -19,8 +19,7 @@ use binstalk_manifests::{
     cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::PkgUrlHint,
-    crates_manifests::{InstalledCrates, Manifests},
-    old_bins::{Installed, remove_old_bins},
+    crates_manifests::{Installed, InstalledCrates, Manifests},
 };
 use binstalk_types::{fetcher::Fetcher, fs::WriteDir};
 use compact_str::CompactString;
@@ -541,17 +540,17 @@ fn do_install_fetches(
 
         // Also after a failure: the crates before it are installed.
         if let Some(manifests) = manifests {
-            remove_old_bins(fs, uncancellable_dir, &manifests, &mut installed);
-            let crate_infos = installed.into_iter().map(|krate| krate.info).collect();
-            manifests.update(crate_infos).inspect_err(|err| {
-                // After Ctrl-C the error is returned to nobody.
-                if binstall_opts.fs.uncancellable().is_err() {
-                    warn!(
-                        "Failed to record what is installed: {}",
-                        err.display_chain()
-                    );
-                }
-            })?;
+            manifests
+                .update(fs, uncancellable_dir, installed)
+                .inspect_err(|err| {
+                    // After Ctrl-C the error is returned to nobody.
+                    if binstall_opts.fs.uncancellable().is_err() {
+                        warn!(
+                            "Failed to record what is installed: {}",
+                            err.display_chain()
+                        );
+                    }
+                })?;
         }
         Ok(())
     })

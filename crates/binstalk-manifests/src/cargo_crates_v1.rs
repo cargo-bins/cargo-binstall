@@ -77,28 +77,26 @@ impl<'v1> CratesToml<'v1> {
     /// Returns the manifest as written, so that `.crates2.json` can be synchronised with it.
     pub(crate) fn append_to_file<'a>(
         file: &mut File,
-        crates: &'a [CrateInfo],
+        crates: impl Iterator<Item = &'a CrateInfo> + Clone,
     ) -> Result<CratesToml<'a>> {
         let mut c1 = CratesToml::load_from_reader(&mut *file)?;
 
         c1.remove_all(&{
             let mut crate_names: Vec<_> = crates
-                .iter()
+                .clone()
                 .map(|metadata| metadata.name.as_str())
                 .collect();
             crate_names.sort_unstable();
             crate_names
         });
 
-        c1.v1.reserve_exact(crates.len());
-
         // As cargo does: a file is only of the crate that installed it last.
-        let new_bins: HashSet<_> = crates.iter().flat_map(|metadata| &metadata.bins).collect();
+        let new_bins: HashSet<_> = crates.clone().flat_map(|metadata| &metadata.bins).collect();
         c1.v1.retain_mut(|(_, bins)| {
             bins.to_mut().retain(|bin| !new_bins.contains(bin));
             !bins.is_empty()
         });
-        for metadata in crates.iter().filter(|metadata| !metadata.bins.is_empty()) {
+        for metadata in crates.filter(|metadata| !metadata.bins.is_empty()) {
             c1.add_crate(metadata);
         }
 
@@ -163,7 +161,7 @@ mod tests {
 
         CratesToml::append_to_file(
             &mut file,
-            &[CrateInfo {
+            [CrateInfo {
                 name: "cargo-binstall".into(),
                 version_req: "*".into(),
                 current_version: Version::new(0, 11, 1),
@@ -171,7 +169,8 @@ mod tests {
                 target: TARGET.into(),
                 bins: vec!["cargo-binstall".into()],
                 pkg_url_hint: None,
-            }],
+            }]
+            .iter(),
         )
         .unwrap();
 
@@ -192,7 +191,7 @@ mod tests {
         file.rewind().unwrap();
         CratesToml::append_to_file(
             &mut file,
-            &[CrateInfo {
+            [CrateInfo {
                 name: "cargo-binstall".into(),
                 version_req: "*".into(),
                 current_version: Version::new(0, 12, 0),
@@ -200,7 +199,8 @@ mod tests {
                 target: TARGET.into(),
                 bins: vec!["cargo-binstall".into()],
                 pkg_url_hint: None,
-            }],
+            }]
+            .iter(),
         )
         .unwrap();
 
@@ -239,14 +239,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        CratesToml::append_to_file(&mut file, &[install("foo", &["a", "b"])]).unwrap();
+        CratesToml::append_to_file(&mut file, [install("foo", &["a", "b"])].iter()).unwrap();
         file.rewind().unwrap();
-        CratesToml::append_to_file(&mut file, &[install("bar", &["b"]), install("baz", &["c"])])
-            .unwrap();
+        CratesToml::append_to_file(
+            &mut file,
+            [install("bar", &["b"]), install("baz", &["c"])].iter(),
+        )
+        .unwrap();
         assert_eq!(recorded(&mut file), ["foo a", "bar b", "baz c"]);
 
         file.rewind().unwrap();
-        CratesToml::append_to_file(&mut file, &[install("bar", &["a"])]).unwrap();
+        CratesToml::append_to_file(&mut file, [install("bar", &["a"])].iter()).unwrap();
         assert_eq!(recorded(&mut file), ["baz c", "bar a"]);
     }
 

@@ -101,7 +101,11 @@ impl CratesV2 {
     /// This is what cargo would do the next time it opened both files, except
     /// that options recorded by an earlier `cargo install` of the same package
     /// id are dropped: they describe a binary binstall just replaced.
-    pub(crate) fn update(&mut self, crates: &[CrateInfo], v1: &CratesToml<'_>) {
+    pub(crate) fn update<'a>(
+        &mut self,
+        crates: impl Iterator<Item = &'a CrateInfo>,
+        v1: &CratesToml<'_>,
+    ) {
         // Forget what is recorded for these package ids, so `sync_v1` gives
         // them the defaults.
         for metadata in crates {
@@ -251,7 +255,7 @@ mod tests {
             v1_file.add_crate(metadata);
         }
 
-        v2.update(&crates, &v1_file);
+        v2.update(crates.iter(), &v1_file);
 
         assert_eq!(
             serde_json::to_value(&v2).unwrap(),
@@ -292,7 +296,7 @@ mod tests {
         let mut v1_file = CratesToml::default();
         v1_file.add_crate(&crates[0]);
 
-        v2.update(&crates, &v1_file);
+        v2.update(crates.iter(), &v1_file);
 
         assert_eq!(
             serde_json::to_value(&v2).unwrap(),

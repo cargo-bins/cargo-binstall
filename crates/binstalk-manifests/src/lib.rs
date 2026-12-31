@@ -17,7 +17,7 @@ pub mod cargo_credentials;
 /// Cargo's `.crates.toml` and `.crates2.json` and Binstall's `crates-v1.json`.
 pub mod crates_manifests;
 pub mod netrc;
-pub mod old_bins;
+mod old_bins;
 mod overwrite;
 
 pub use binstalk_types::{cargo_toml_binstall, crate_info};
