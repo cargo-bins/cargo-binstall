@@ -249,16 +249,17 @@ impl Manifests {
     fn record(mut self, mut crates: Vec<Installed>) -> Result<()> {
         // A file that several of them have is only of the last one.
         let mut owners = HashMap::new();
-        for CrateInfo { name, bins, .. } in crates.iter().map(|krate| &krate.info) {
-            for bin in bins {
+        for Installed { info, .. } in &crates {
+            let name = &info.name;
+            for bin in &info.bins {
                 if let Some(old) = owners.insert(bin.clone(), name.clone()) {
                     warn!("{bin} of {old} was replaced by the one of {name}");
                 }
             }
         }
         // One that has none left stays in here, for its older entries to be removed.
-        for CrateInfo { name, bins, .. } in crates.iter_mut().map(|krate| &mut krate.info) {
-            bins.retain(|bin| owners[bin] == *name);
+        for Installed { info, .. } in &mut crates {
+            info.bins.retain(|bin| owners[bin] == info.name);
         }
 
         self.rewind_cargo_crates_v1()?;
