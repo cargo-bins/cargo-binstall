@@ -4,6 +4,7 @@
 use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 
 use binstalk_types::{
+    SecretString,
     crate_info::{CrateSource, SourceType},
     downloader::Remote,
     errors::{Message, Result},
@@ -14,9 +15,6 @@ use compact_str::CompactString;
 use semver::VersionReq;
 use thiserror::Error as ThisError;
 use url::{ParseError as UrlParseError, Url};
-
-mod auth;
-pub use auth::{RegistryAuth, ResolvedRegistry};
 
 mod vfs;
 
@@ -32,10 +30,10 @@ pub use publish_age::{InvalidMinPublishAge, parse_min_publish_age};
 #[cfg(feature = "git")]
 mod git_registry;
 #[cfg(feature = "git")]
-pub use git_registry::GitRegistry;
+use git_registry::GitRegistry;
 
 mod sparse_registry;
-pub use sparse_registry::SparseRegistry;
+use sparse_registry::SparseRegistry;
 
 fn not_found(crate_name: &str) -> Message {
     // The url has its own line, or miette would wrap the line inside the url.
@@ -63,17 +61,28 @@ fn cargo_manifest_error() -> Message {
 }
 
 #[derive(Clone, Debug)]
-#[non_exhaustive]
-pub enum Registry {
+enum Index {
     Sparse(Arc<SparseRegistry>),
 
     #[cfg(feature = "git")]
     Git(GitRegistry),
 }
 
+/// A registry to find crates in, parsed from the url of its index: a sparse one if it
+/// starts with `sparse+`, otherwise a git one.
+#[derive(Clone, Debug)]
+pub struct Registry {
+    index: Index,
+    token: Option<SecretString>,
+    min_publish_age: Option<Duration>,
+}
+
+/// The sparse registry of crates.io.
 impl Default for Registry {
     fn default() -> Self {
-        Self::crates_io_sparse_registry()
+        Self::new(Index::Sparse(Arc::new(SparseRegistry::new(
+            Url::parse("https://index.crates.io/").unwrap(),
+        ))))
     }
 }
 
@@ -99,28 +108,59 @@ enum InvalidRegistryErrorInner {
 }
 
 impl Registry {
-    /// Return a crates.io sparse registry
-    pub fn crates_io_sparse_registry() -> Self {
-        Self::Sparse(Arc::new(SparseRegistry::new(
-            Url::parse("https://index.crates.io/").unwrap(),
-        )))
-    }
-
-    /// Share cargo's clones of git indexes in `cargo_home` instead of
-    /// cloning the index again on every run, see
-    /// [`GitRegistry::with_cargo_home`].
-    ///
-    /// Does nothing for a sparse registry.
-    #[cfg_attr(not(feature = "git"), allow(unused_variables))]
-    pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
-        match self {
-            #[cfg(feature = "git")]
-            Self::Git(registry) => Self::Git(registry.with_cargo_home(cargo_home)),
-            registry => registry,
+    fn new(index: Index) -> Self {
+        Self {
+            index,
+            token: None,
+            min_publish_age: None,
         }
     }
 
-    fn from_str_inner(s: &str) -> Result<Self, InvalidRegistryErrorInner> {
+    /// Share cargo's clone of a git index in `cargo_home`
+    /// (`$CARGO_HOME/registry/index/`), only fetching what changed upstream,
+    /// and leave a shallow clone there for later runs if cargo has none.
+    /// Without it, the index is cloned to a temporary directory on first use.
+    ///
+    /// Takes cargo's package cache lock while updating or reading the clone,
+    /// so it waits for, and blocks, cargo resolving or downloading meanwhile.
+    /// It stops waiting once `cargo_home` is cancelled.
+    ///
+    /// Does nothing for a sparse registry, or a `file://` index that can be read
+    /// in place.
+    #[cfg_attr(not(feature = "git"), allow(unused_variables))]
+    pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
+        match self.index {
+            #[cfg(feature = "git")]
+            Index::Git(registry) => Self {
+                index: Index::Git(registry.with_cargo_home(cargo_home)),
+                ..self
+            },
+            _ => self,
+        }
+    }
+
+    /// The whole `Authorization` header, only sent if the registry asks for it.
+    pub fn with_token(self, token: Option<SecretString>) -> Self {
+        Self { token, ..self }
+    }
+
+    /// Skip versions published less than `min_publish_age` ago, like Cargo's
+    /// `min-publish-age`. `None` or [`Duration::ZERO`] disables it.
+    ///
+    /// Versions without a publish time in the registry index are not affected.
+    pub fn with_min_publish_age(self, min_publish_age: Option<Duration>) -> Self {
+        Self {
+            min_publish_age,
+            ..self
+        }
+    }
+
+    /// Return the min-publish-age set by [`Registry::with_min_publish_age`].
+    pub fn min_publish_age(&self) -> Option<Duration> {
+        self.min_publish_age
+    }
+
+    fn parse_index(s: &str) -> Result<Index, InvalidRegistryErrorInner> {
         if let Some(s) = s.strip_prefix("sparse+") {
             let url = Url::parse(s.trim_end_matches('/'))?;
 
@@ -128,7 +168,7 @@ impl Registry {
             if scheme != "http" && scheme != "https" {
                 Err(InvalidRegistryErrorInner::InvalidScheme(Box::new(url)))
             } else {
-                Ok(Self::Sparse(Arc::new(SparseRegistry::new(url))))
+                Ok(Index::Sparse(Arc::new(SparseRegistry::new(url))))
             }
         } else {
             #[cfg(not(feature = "git"))]
@@ -137,54 +177,55 @@ impl Registry {
             }
             #[cfg(feature = "git")]
             {
-                Ok(Self::Git(GitRegistry::new(Url::parse(s)?)))
+                Ok(Index::Git(GitRegistry::new(Url::parse(s)?)))
             }
         }
     }
 
+    /// Find the latest version of `crate_name` matching `version_req`,
+    /// without downloading the crate.
     #[cfg_attr(not(feature = "git"), expect(unused_variables))]
-    pub(crate) async fn find_crate_matched_with_auth(
+    pub async fn find_crate_matched(
         &self,
         fs: Arc<dyn Fs>,
         client: Arc<dyn Remote>,
-        auth: Option<&RegistryAuth>,
         crate_name: &str,
         version_req: &VersionReq,
-        min_publish_age: Option<Duration>,
     ) -> Result<MatchedCrate> {
-        match self {
-            Self::Sparse(sparse_registry) => {
-                sparse_registry
-                    .find_crate_matched(client, auth, crate_name, version_req, min_publish_age)
+        let token = self.token.as_ref();
+        let min_publish_age = self.min_publish_age;
+        match &self.index {
+            Index::Sparse(registry) => {
+                registry
+                    .find_crate_matched(client, token, crate_name, version_req, min_publish_age)
                     .await
             }
             #[cfg(feature = "git")]
-            Self::Git(git_registry) => {
-                git_registry
-                    .find_crate_matched(fs, client, auth, crate_name, version_req, min_publish_age)
+            Index::Git(registry) => {
+                registry
+                    .find_crate_matched(fs, client, token, crate_name, version_req, min_publish_age)
                     .await
             }
         }
     }
 
-    /// Get url of the registry
-    pub fn url(&self) -> &Url {
-        match self {
+    fn url(&self) -> &Url {
+        match &self.index {
             #[cfg(feature = "git")]
-            Registry::Git(registry) => registry.url(),
-            Registry::Sparse(registry) => registry.url(),
+            Index::Git(registry) => registry.url(),
+            Index::Sparse(registry) => registry.url(),
         }
     }
 
     /// Get crate source of this registry
     pub fn crate_source(&self) -> CrateSource {
         let registry = self.url();
-        let source_type = match self {
+        let source_type = match self.index {
             #[cfg(feature = "git")]
             // A git index is a registry, recorded by cargo as `registry+<url>`.
             // `SourceType::Git` is for crates installed with `--git`.
-            Registry::Git(_) => SourceType::Registry,
-            Registry::Sparse(_) => SourceType::Sparse,
+            Index::Git(_) => SourceType::Registry,
+            Index::Sparse(_) => SourceType::Sparse,
         };
 
         match (registry.as_str(), source_type) {
@@ -197,10 +238,10 @@ impl Registry {
     }
 
     pub fn cargo_install_index_arg(&self) -> String {
-        match self {
+        match &self.index {
             #[cfg(feature = "git")]
-            Registry::Git(registry) => registry.url().to_string(),
-            Registry::Sparse(registry) => format!("sparse+{}", registry.url()),
+            Index::Git(registry) => registry.url().to_string(),
+            Index::Sparse(registry) => format!("sparse+{}", registry.url()),
         }
     }
 }
@@ -215,10 +256,12 @@ impl FromStr for Registry {
     type Err = InvalidRegistryError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_str_inner(s).map_err(|inner| InvalidRegistryError {
-            src: s.into(),
-            inner,
-        })
+        Self::parse_index(s)
+            .map(Self::new)
+            .map_err(|inner| InvalidRegistryError {
+                src: s.into(),
+                inner,
+            })
     }
 }
 
@@ -226,17 +269,8 @@ impl FromStr for Registry {
 mod test {
     use binstalk::fs::NativeFs;
     use binstalk_downloader::remote::ClientBuilder;
-    use binstalk_types::SecretString;
 
     use super::*;
-
-    #[test]
-    fn registry_auth_needs_a_valid_header() {
-        let auth = |token: &str| RegistryAuth::new(None, SecretString::from_string(token.into()));
-        assert_eq!(auth("Bearer t").unwrap().token().as_str(), "Bearer t");
-        assert!(auth("").is_none());
-        assert!(auth("a\nb").is_none());
-    }
 
     #[test]
     fn authentication_required_hides_credentials() {
@@ -277,20 +311,18 @@ mod test {
 
     #[tokio::test]
     async fn test_crates_io_sparse_registry() {
-        let sparse_registry = Registry::crates_io_sparse_registry();
+        let sparse_registry = Registry::default();
         assert!(
-            matches!(sparse_registry, Registry::Sparse(_)),
+            matches!(sparse_registry.index, Index::Sparse(_)),
             "{sparse_registry:?}"
         );
 
         let matched = sparse_registry
-            .find_crate_matched_with_auth(
+            .find_crate_matched(
                 Arc::new(NativeFs::default()),
                 create_client(),
-                None,
                 "cargo-binstall",
                 &VersionReq::parse("=1.0.0").unwrap(),
-                None,
             )
             .await
             .unwrap();
@@ -384,19 +416,17 @@ mod test {
         let index_url = Url::from_directory_path(index.path()).unwrap();
         let git_registry: Registry = index_url.as_str().parse().unwrap();
         assert!(
-            matches!(git_registry, Registry::Git(_)),
+            matches!(git_registry.index, Index::Git(_)),
             "{:?}",
             git_registry
         );
 
         let matched = git_registry
-            .find_crate_matched_with_auth(
+            .find_crate_matched(
                 Arc::new(NativeFs::default()),
                 client,
-                None,
                 "demo",
                 &VersionReq::parse("=1.2.3").unwrap(),
-                None,
             )
             .await
             .unwrap();

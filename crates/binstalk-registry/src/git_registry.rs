@@ -8,6 +8,7 @@ use std::{
 };
 
 use binstalk_types::{
+    SecretString,
     downloader::{self, FETCHED_HEAD, Git, GitRepository, parse_url},
     errors::{Exn, FrameExt, OptionExt, Result, ResultExt, bail, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
@@ -24,7 +25,7 @@ use tracing::{debug, instrument, warn};
 use url::Url;
 
 use crate::{
-    MatchedCrate, MatchedVersion, RegistryAuth, RegistryConfig, crate_prefix_components, not_found,
+    MatchedCrate, MatchedVersion, RegistryConfig, crate_prefix_components, not_found,
     publish_age::publish_cutoff, render_dl_template,
 };
 
@@ -429,15 +430,7 @@ impl GitRegistry {
         Self::new_inner(url, None)
     }
 
-    /// Share cargo's clone of the index in `cargo_home`
-    /// (`$CARGO_HOME/registry/index/`), only fetching what changed upstream,
-    /// and leave a shallow clone there for later runs if cargo has none.
-    ///
-    /// Takes cargo's package cache lock while updating or reading the clone,
-    /// so it waits for, and blocks, cargo resolving or downloading meanwhile.
-    /// It stops waiting once `cargo_home` is cancelled.
-    ///
-    /// A `file://` index is not cloned at all, it is read in place.
+    /// See [`crate::Registry::with_cargo_home`].
     pub fn with_cargo_home(self, cargo_home: Arc<dyn WriteDir>) -> Self {
         Self::new_inner(self.0.url.clone(), Some(cargo_home))
     }
@@ -493,7 +486,7 @@ impl GitRegistry {
         &self,
         fs: Arc<dyn Fs>,
         client: Arc<dyn downloader::Remote>,
-        auth: Option<&RegistryAuth>,
+        token: Option<&SecretString>,
         name: &str,
         version_req: &VersionReq,
         min_publish_age: Option<Duration>,
@@ -542,12 +535,12 @@ impl GitRegistry {
         })
         .await??;
 
-        let auth = if auth_required {
-            let Some(auth) = auth else {
+        let token = if auth_required {
+            let Some(token) = token else {
                 bail!(crate::auth_required(&dl_url));
             };
 
-            Some(auth)
+            Some(token)
         } else {
             None
         };
@@ -557,7 +550,7 @@ impl GitRegistry {
             name,
             dl_url,
             matched_version,
-            auth,
+            token,
         ))
     }
 }

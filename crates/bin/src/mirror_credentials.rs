@@ -131,9 +131,9 @@ fn registry_authorization(
         }
 
         let registry: Registry = index.parse().ok()?;
-        let auth = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)?;
+        let token = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
-        sensitive_header_value(auth.into_token()).ok()
+        sensitive_header_value(token).ok()
     })
 }
 
