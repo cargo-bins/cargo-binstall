@@ -343,16 +343,6 @@ fn cfg_matches(expr: &CfgExpr, cfgs: &[Cfg], binstall_version: &Version) -> bool
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct BinMeta {
-    /// Binary name
-    pub name: String,
-
-    /// Binary template (path within package)
-    pub path: String,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PkgSigning {

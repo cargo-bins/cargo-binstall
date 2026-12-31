@@ -74,28 +74,6 @@ impl ResolvedRegistry {
         }
     }
 
-    pub fn fetch_crate_matched(
-        &self,
-        fs: Arc<dyn Fs>,
-        client: Arc<dyn Remote>,
-        crate_name: &str,
-        version_req: &semver::VersionReq,
-    ) -> impl Future<
-        Output = binstalk_types::errors::Result<(
-            cargo_toml_workspace::cargo_toml::Manifest<binstalk_types::cargo_toml_binstall::Meta>,
-            Option<CompactString>,
-        )>,
-    > {
-        self.registry.fetch_crate_matched_with_auth(
-            fs,
-            client,
-            self.auth.as_ref(),
-            crate_name,
-            version_req,
-            self.min_publish_age,
-        )
-    }
-
     /// Find the latest version of `crate_name` matching `version_req`,
     /// without downloading the crate.
     pub fn find_crate_matched(

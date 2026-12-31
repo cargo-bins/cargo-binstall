@@ -12,7 +12,6 @@ license = "Apache-2.0 OR MIT"
 [dependencies]
 binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["exn"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
-home = "0.5.9"
 itertools = "0.16.0"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 semver = { version = "1.0.28", features = ["serde"] }

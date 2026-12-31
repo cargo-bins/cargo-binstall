@@ -10,5 +10,4 @@ pub mod helpers;
 pub mod ops;
 
 pub use binstalk_registry as registry;
-pub use binstalk_types as manifests;
 pub use detect_targets::{DesiredTargets, TARGET, get_desired_targets};

@@ -28,7 +28,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct CratesV2 {
+pub(crate) struct CratesV2 {
     /// Package id to install info.
     ///
     /// The info is kept as raw JSON so that entries binstall does not touch
@@ -75,7 +75,7 @@ impl InstallInfo<'_> {
 }
 
 impl CratesV2 {
-    pub fn load_from_reader<R: io::Read>(mut reader: R) -> Result<Self, CratesV2ParseError> {
+    pub(crate) fn load_from_reader<R: io::Read>(mut reader: R) -> Result<Self, CratesV2ParseError> {
         fn inner(reader: &mut dyn io::Read) -> Result<CratesV2, CratesV2ParseError> {
             let mut vec = Vec::new();
             reader.read_to_end(&mut vec)?;
@@ -90,7 +90,7 @@ impl CratesV2 {
         inner(&mut reader)
     }
 
-    pub fn write_to_file(&self, file: &mut File) -> Result<(), CratesV2ParseError> {
+    pub(crate) fn write_to_file(&self, file: &mut File) -> Result<(), CratesV2ParseError> {
         Ok(overwrite(file, &serde_json::to_vec(self)?)?)
     }
 
@@ -135,7 +135,7 @@ impl CratesV2 {
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum CratesV2ParseError {
+pub(crate) enum CratesV2ParseError {
     #[error("I/O Error: {0}")]
     Io(#[from] io::Error),
 

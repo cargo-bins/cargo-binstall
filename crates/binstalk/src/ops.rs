@@ -3,6 +3,7 @@
 use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use binstalk_types::{
+    cargo_toml_binstall::PkgOverride,
     downloader::Remote,
     fetcher::{Fetcher, FindBins},
     fs::{Fs, WriteDir},
@@ -11,8 +12,7 @@ use compact_str::CompactString;
 use semver::Version;
 
 use crate::{
-    DesiredTargets, helpers::jobserver_client::LazyJobserverClient,
-    manifests::cargo_toml_binstall::PkgOverride, registry::ResolvedRegistry,
+    DesiredTargets, helpers::jobserver_client::LazyJobserverClient, registry::ResolvedRegistry,
 };
 
 pub mod resolve;

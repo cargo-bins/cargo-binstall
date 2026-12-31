@@ -523,7 +523,6 @@ dependencies = [
  "compact_str",
  "detect-targets",
  "fastrand",
- "home",
  "itertools",
  "normalize-path",
  "rustix",

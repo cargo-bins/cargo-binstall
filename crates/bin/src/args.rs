@@ -11,12 +11,11 @@ use std::{
 };
 
 use binstalk::{
-    manifests::cargo_toml_binstall::PkgFmt,
     ops::resolve::{CrateName, VersionReqExt},
     registry::Registry,
 };
 use binstalk_downloader::remote;
-use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgOverride, Strategy};
+use binstalk_manifests::cargo_toml_binstall::{BinaryMeta, PkgFmt, PkgOverride, Strategy};
 use binstalk_types::SecretString;
 use clap::{CommandFactory, Parser, ValueEnum, builder::PossibleValue, error::ErrorKind};
 use clap_complete::Shell;

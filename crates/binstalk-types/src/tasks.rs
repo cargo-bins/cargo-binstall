@@ -11,12 +11,6 @@ use tokio::task::{JoinError, JoinHandle};
 #[derive(Debug)]
 pub struct AutoAbortJoinHandle<T>(JoinHandle<T>);
 
-impl<T> AutoAbortJoinHandle<T> {
-    pub fn new(handle: JoinHandle<T>) -> Self {
-        Self(handle)
-    }
-}
-
 impl<T> AutoAbortJoinHandle<T>
 where
     T: Send + 'static,

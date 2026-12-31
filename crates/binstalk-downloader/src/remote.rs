@@ -152,11 +152,6 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    /// Whether the server answered, with a status that is no success.
-    pub fn is_status(&self) -> bool {
-        self.status.is_some()
-    }
-
     /// The status the server answered with, if it did.
     pub fn status(&self) -> Option<StatusCode> {
         self.status

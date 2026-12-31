@@ -120,11 +120,6 @@ impl Mirror {
         Self::new(parse(from, "FROM")?, parse(to, "TO")?)
     }
 
-    /// The prefix of the urls sent to the mirror.
-    pub fn from(&self) -> &Url {
-        &self.from
-    }
-
     /// The prefix they are sent to instead, without its credentials.
     pub fn to(&self) -> &Url {
         &self.to

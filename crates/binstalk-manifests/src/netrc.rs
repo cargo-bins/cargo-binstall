@@ -259,7 +259,7 @@ impl Netrc {
 
     /// Where curl looks for the netrc file: `$NETRC`, or else `~/.netrc`
     /// (`~/_netrc` on Windows if there is no `~/.netrc`).
-    pub fn default_path(fs: &dyn Fs) -> Option<PathBuf> {
+    fn default_path(fs: &dyn Fs) -> Option<PathBuf> {
         if let Some(path) = env::var_os("NETRC") {
             return Some(path.into());
         }

@@ -63,16 +63,16 @@ fn open(cargo_root: &dyn WriteDir) -> Result<FileLock> {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct Data {
+pub(crate) struct Data {
     #[serde(flatten)]
-    pub crate_info: CrateInfo,
+    pub(crate) crate_info: CrateInfo,
 
     /// Forwards compatibility. Unknown keys from future versions
     /// will be stored here and retained when the file is saved.
     ///
     /// We use an `Vec` here since it is never accessed in Rust.
     #[serde(flatten, with = "tuple_vec_map")]
-    pub other: Vec<(CompactString, serde_json::Value)>,
+    pub(crate) other: Vec<(CompactString, serde_json::Value)>,
 }
 
 impl From<CrateInfo> for Data {
@@ -126,7 +126,7 @@ impl Ord for Data {
 }
 
 #[derive(Debug)]
-pub struct Records {
+pub(crate) struct Records {
     file: FileLock,
     /// Use BTreeSet to dedup the metadata
     data: BTreeSet<Data>,
@@ -145,59 +145,37 @@ pub(crate) fn read_records(file: &mut FileLock) -> Result<BTreeSet<Data>> {
 }
 
 impl Records {
-    pub fn load(cargo_root: &dyn WriteDir) -> Result<Self> {
+    pub(crate) fn load(cargo_root: &dyn WriteDir) -> Result<Self> {
         let mut file = open(cargo_root)?;
         let data = read_records(&mut file)?;
         Ok(Self { file, data })
     }
 
     /// **Warning: This will overwrite all existing records!**
-    pub fn overwrite(mut self) -> Result<()> {
+    pub(crate) fn overwrite(mut self) -> Result<()> {
         let mut data = Vec::new();
         write_to(&mut data, &mut self.data.into_iter())?;
         Ok(overwrite(&mut self.file, &data)?)
     }
 
-    pub fn get(&self, value: impl AsRef<str>) -> Option<&CrateInfo> {
+    #[cfg(test)]
+    pub(crate) fn get(&self, value: impl AsRef<str>) -> Option<&CrateInfo> {
         self.data.get(value.as_ref()).map(|data| &data.crate_info)
     }
 
-    pub fn contains(&self, value: impl AsRef<str>) -> bool {
-        self.data.contains(value.as_ref())
-    }
-
-    /// Adds a value to the set.
-    /// If the set did not have an equal element present, true is returned.
-    /// If the set did have an equal element present, false is returned,
-    /// and the entry is not updated.
-    pub fn insert(&mut self, value: CrateInfo) -> bool {
-        self.data.insert(Data::from(value))
-    }
-
     /// Return the previous `CrateInfo` for the package if there is any.
-    pub fn replace(&mut self, value: CrateInfo) -> Option<CrateInfo> {
+    pub(crate) fn replace(&mut self, value: CrateInfo) -> Option<CrateInfo> {
         self.data.replace(Data::from(value)).map(CrateInfo::from)
     }
 
-    pub fn remove(&mut self, value: impl AsRef<str>) -> bool {
-        self.data.remove(value.as_ref())
-    }
-
     /// Remove crates that `f(&data.crate_info)` returns `false`.
-    pub fn retain(&mut self, mut f: impl FnMut(&CrateInfo) -> bool) {
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&CrateInfo) -> bool) {
         self.data.retain(|data| f(&data.crate_info))
     }
 
-    pub fn take(&mut self, value: impl AsRef<str>) -> Option<CrateInfo> {
-        self.data.take(value.as_ref()).map(CrateInfo::from)
-    }
-
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
     }
 }
 
@@ -278,7 +256,7 @@ mod test {
         let mut records = Records::load(cargo_root).unwrap();
         assert_records_eq!(&records, &metadata_set);
 
-        assert!(records.remove("b"));
+        records.retain(|crate_info| crate_info.name != "b");
         metadata_set.remove("b");
         assert_eq!(records.len(), metadata_set.len());
         records.overwrite().unwrap();

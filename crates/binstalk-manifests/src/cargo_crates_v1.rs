@@ -22,23 +22,24 @@ use serde::{Deserialize, Serialize};
 
 use super::{crate_info::CrateInfo, overwrite::overwrite};
 
-pub mod crate_version_source;
-pub use crate_version_source::*;
+mod crate_version_source;
+pub(crate) use crate_version_source::*;
 
 /// In the cargo root.
 pub(crate) const CARGO_CRATES_V1: &str = ".crates.toml";
 
-pub type CratesVersionsMap = BTreeMap<CompactString, Version>;
-pub type CratesDetailsMap = BTreeMap<CompactString, (Version, Source<'static>, Vec<CompactString>)>;
+pub(crate) type CratesVersionsMap = BTreeMap<CompactString, Version>;
+pub(crate) type CratesDetailsMap =
+    BTreeMap<CompactString, (Version, Source<'static>, Vec<CompactString>)>;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct CratesToml<'a> {
+pub(crate) struct CratesToml<'a> {
     #[serde(with = "tuple_vec_map")]
     v1: Vec<(Box<str>, Cow<'a, [CompactString]>)>,
 }
 
 impl<'v1> CratesToml<'v1> {
-    pub fn load_from_reader<R: io::Read>(mut reader: R) -> Result<Self> {
+    pub(crate) fn load_from_reader<R: io::Read>(mut reader: R) -> Result<Self> {
         fn inner(reader: &mut dyn io::Read) -> Result<CratesToml<'static>> {
             let mut vec = Vec::new();
             reader.read_to_end(&mut vec)?;
@@ -53,12 +54,8 @@ impl<'v1> CratesToml<'v1> {
         inner(&mut reader)
     }
 
-    pub fn remove(&mut self, name: &str) {
-        self.remove_all(&[name]);
-    }
-
     /// * `sorted_names` - must be sorted
-    pub fn remove_all(&mut self, sorted_names: &[&str]) {
+    pub(crate) fn remove_all(&mut self, sorted_names: &[&str]) {
         self.v1.retain(|(s, _bin)| {
             s.split_once(' ')
                 .map(|(crate_name, _rest)| sorted_names.binary_search(&crate_name).is_err())
@@ -66,33 +63,19 @@ impl<'v1> CratesToml<'v1> {
         });
     }
 
-    pub fn write_to_writer<W: io::Write>(&self, mut writer: W) -> Result<()> {
-        fn inner(this: &CratesToml<'_>, writer: &mut dyn io::Write) -> Result<()> {
-            let data = toml::to_string_pretty(&this)?;
-            writer.write_all(data.as_bytes())?;
-            Ok(())
-        }
-
-        inner(self, &mut writer)
-    }
-
-    pub fn write_to_file(&self, file: &mut File) -> Result<()> {
+    pub(crate) fn write_to_file(&self, file: &mut File) -> Result<()> {
         Ok(overwrite(file, toml::to_string_pretty(self)?.as_bytes())?)
     }
 
-    pub fn add_crate(&mut self, metadata: &'v1 CrateInfo) {
+    pub(crate) fn add_crate(&mut self, metadata: &'v1 CrateInfo) {
         self.v1
             .push((package_id(metadata).into(), Cow::Borrowed(&metadata.bins)));
     }
 
     /// No two of `crates` can have the same bin.
-    pub fn append_to_file(file: &mut File, crates: &[CrateInfo]) -> Result<()> {
-        Self::append_to_file_and_get(file, crates).map(drop)
-    }
-
-    /// Same as [`CratesToml::append_to_file`], but returns the manifest as
-    /// written, so that `.crates2.json` can be synchronised with it.
-    pub(crate) fn append_to_file_and_get<'a>(
+    ///
+    /// Returns the manifest as written, so that `.crates2.json` can be synchronised with it.
+    pub(crate) fn append_to_file<'a>(
         file: &mut File,
         crates: &'a [CrateInfo],
     ) -> Result<CratesToml<'a>> {
@@ -131,7 +114,9 @@ impl<'v1> CratesToml<'v1> {
     }
 
     /// Return both crate name -> version and crate name -> (version, source, bins).
-    pub fn collect_into_crates_details(self) -> Result<(CratesVersionsMap, CratesDetailsMap)> {
+    pub(crate) fn collect_into_crates_details(
+        self,
+    ) -> Result<(CratesVersionsMap, CratesDetailsMap)> {
         let mut versions = BTreeMap::new();
         let mut details = BTreeMap::new();
 
@@ -146,7 +131,7 @@ impl<'v1> CratesToml<'v1> {
 
     /// Return BTreeMap with crate name as key and its corresponding version
     /// as value.
-    pub fn collect_into_crates_versions(self) -> Result<BTreeMap<CompactString, Version>> {
+    pub(crate) fn collect_into_crates_versions(self) -> Result<BTreeMap<CompactString, Version>> {
         self.collect_into_crates_details()
             .map(|(versions, _details)| versions)
     }

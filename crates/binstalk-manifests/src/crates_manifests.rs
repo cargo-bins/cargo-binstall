@@ -8,10 +8,11 @@ use binstalk_types::{
     errors::{Exn, Result, ResultExt},
     fs::{FileLock, Fs, WriteDir},
 };
+use compact_str::CompactString;
+use semver::Version;
 use tracing::warn;
 
 use crate::{
-    CompactString, Version,
     binstall_crates_v1::{
         BINSTALL_CRATES_V1, Data as BinstallRecord, Records as BinstallCratesV1Records,
         read_records,
@@ -241,7 +242,7 @@ impl Manifests {
 
         self.rewind_cargo_crates_v1()?;
 
-        let v1 = CratesToml::append_to_file_and_get(&mut self.cargo_crates_v1, &metadata_vec)
+        let v1 = CratesToml::append_to_file(&mut self.cargo_crates_v1, &metadata_vec)
             .or_raise_simple_msg("failed to parse cargo v1 manifest")?;
 
         if let Some((file, v2)) = &mut self.cargo_crates_v2 {

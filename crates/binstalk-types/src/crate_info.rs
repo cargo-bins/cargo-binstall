@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::cargo_toml_binstall::PkgFmt;
 
-pub fn cratesio_url() -> &'static Url {
+fn cratesio_url() -> &'static Url {
     static CRATESIO: LazyLock<Url> =
         LazyLock::new(|| Url::parse("https://github.com/rust-lang/crates.io-index").unwrap());
 
