@@ -29,13 +29,13 @@ pub use publish_age::{InvalidMinPublishAge, parse_min_publish_age};
 #[cfg(feature = "git")]
 mod git_registry;
 #[cfg(feature = "git")]
-use git_registry::GitRegistry;
+use git_registry::LazyGitIndex;
 
 mod workspace;
 pub use workspace::{GitWorkspaceRegistry, WorkspaceRegistry};
 
 mod sparse_registry;
-use sparse_registry::SparseRegistry;
+use sparse_registry::SparseIndex;
 
 fn not_found(crate_name: &str) -> Message {
     // The url has its own line, or miette would wrap the line inside the url.
@@ -204,11 +204,16 @@ impl RegistryBuilder {
     /// Make the registry. `fs` is only used for a git index.
     #[cfg_attr(not(feature = "git"), expect(unused_variables))]
     pub fn build(self, fs: Arc<dyn Fs>, client: Arc<dyn Remote>) -> Arc<dyn Registry> {
-        #[cfg(feature = "git")]
-        if !self.sparse {
-            return Arc::new(GitRegistry::new(self, fs, client));
-        }
-        Arc::new(SparseRegistry::new(self, client))
+        let index = match self.sparse {
+            #[cfg(feature = "git")]
+            false => Index::Git(LazyGitIndex::new(fs)),
+            _ => Index::Sparse(SparseIndex::default()),
+        };
+        Arc::new(IndexRegistry {
+            builder: self,
+            client,
+            index,
+        })
     }
 }
 

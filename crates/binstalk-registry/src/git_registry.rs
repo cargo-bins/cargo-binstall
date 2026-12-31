@@ -7,22 +7,20 @@ use std::{
 };
 
 use binstalk_types::{
-    downloader::{self, BoxFuture, FETCHED_HEAD, Git, GitRepository},
-    errors::{Exn, FrameExt, OptionExt, Result, ResultExt, is_cancelled},
+    downloader::{self, Bytes, FETCHED_HEAD, Git, GitRepository},
+    errors::{FrameExt, OptionExt, Result, ResultExt, is_cancelled},
     fs::{FileLock, Fs, TempDir, WriteDir},
     redact_url,
-    registry::{FoundCrate, Registry},
 };
 use compact_str::CompactString;
 use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
-use semver::{Version, VersionReq};
 use serde_json::from_slice as json_from_slice;
 use tokio::task::spawn_blocking;
-use tracing::{debug, instrument, warn};
+use tracing::{debug, warn};
 use url::Url;
 
-use crate::{RegistryBuilder, RegistryConfig, index_path, not_found};
+use crate::{RegistryBuilder, RegistryConfig};
 
 /// Where the index is read from.
 #[derive(Debug)]
@@ -408,92 +406,53 @@ fn lock_package_cache(cargo_home: &dyn WriteDir) -> io::Result<PackageCacheLock>
     })
 }
 
+/// A git index, only cloned or fetched once.
 #[derive(Debug)]
-pub struct GitRegistry {
-    builder: RegistryBuilder,
+pub(super) struct LazyGitIndex {
     fs: Arc<dyn Fs>,
-    client: Arc<dyn downloader::Remote>,
-    git_index: Arc<OnceCell<GitIndex>>,
+    index: Arc<OnceCell<GitIndex>>,
 }
 
-impl GitRegistry {
-    pub fn new(
-        builder: RegistryBuilder,
-        fs: Arc<dyn Fs>,
-        client: Arc<dyn downloader::Remote>,
-    ) -> Self {
+impl LazyGitIndex {
+    pub(super) fn new(fs: Arc<dyn Fs>) -> Self {
         Self {
-            builder,
             fs,
-            client,
-            git_index: Default::default(),
+            index: Default::default(),
         }
     }
 
-    #[instrument(
-        level = "debug",
-        skip(self, version_req, installed),
-        fields(
-            version_req = format_args!("{version_req}"),
-        ),
-    )]
-    async fn find_crate_matched(
+    /// The config, and the file at `path` if there is one.
+    pub(super) async fn read(
         &self,
-        name: &str,
-        version_req: &VersionReq,
-        installed: Option<&Version>,
-    ) -> Result<Option<FoundCrate>> {
-        let path = index_path(name)?;
-        let cargo_home = self.builder.cargo_home.clone();
-        let git_index = self.git_index.clone();
-
-        let git = self
-            .client
+        builder: &RegistryBuilder,
+        client: &dyn downloader::Remote,
+        path: CompactString,
+    ) -> Result<(RegistryConfig, Option<Bytes>)> {
+        let git = client
             .git()
             .ok_or_raise_simple_msg("Built without support for git registries")?;
         // Cancel git operation if the future is cancelled (dropped).
         let _cancel = git.clone().cancel_on_drop();
         let remote = Remote {
-            url: self.builder.url.clone(),
+            url: builder.url.clone(),
             git,
             fs: self.fs.clone(),
         };
+        let cargo_home = builder.cargo_home.clone();
+        let index = self.index.clone();
 
-        let (config, index_file) = spawn_blocking(move || {
+        spawn_blocking(move || {
             let GitIndex { dir, repo, config } =
-                git_index.get_or_try_init(|| GitIndex::new(&remote, cargo_home.as_ref()))?;
+                index.get_or_try_init(|| GitIndex::new(&remote, cargo_home.as_ref()))?;
             let _lock = dir.lock()?;
 
             let index_file = repo
                 .read(dir.reference(), Path::new(&path))
                 .or_raise_simple_msg("Failed to read git index")?;
 
-            Ok::<_, Exn>((config.clone(), index_file))
+            Ok((config.clone(), index_file.map(Into::into)))
         })
-        .await??;
-        let index_file = index_file.ok_or_raise_else(|| not_found(name))?;
-
-        self.builder
-            .find_version(
-                &*self.client,
-                &config,
-                name,
-                version_req,
-                installed,
-                index_file.into(),
-            )
-            .await
-    }
-}
-
-impl Registry for GitRegistry {
-    fn find_crate<'a>(
-        &'a self,
-        name: &'a str,
-        version_req: &'a VersionReq,
-        installed: Option<&'a Version>,
-    ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
-        Box::pin(self.find_crate_matched(name, version_req, installed))
+        .await?
     }
 }
 
@@ -515,6 +474,7 @@ mod tests {
         errors::{Error, bail},
         message,
     };
+    use semver::VersionReq;
     use tempfile::TempDir;
     use tokio::sync::Notify;
 
@@ -543,8 +503,10 @@ mod tests {
     /// client `configure` makes.
     async fn fail_to_fetch(url: &str, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) {
         let fs = Arc::new(NativeFs::default());
-        let err = GitRegistry::new(url.parse().unwrap(), fs, Arc::new(client(configure)))
-            .find_crate_matched("foo", &VersionReq::STAR, None)
+        let builder: RegistryBuilder = url.parse().unwrap();
+        let err = builder
+            .build(fs, Arc::new(client(configure)))
+            .find_crate("foo", &VersionReq::STAR, None)
             .await
             .err()
             .unwrap();
@@ -606,14 +568,11 @@ mod tests {
     async fn dropping_the_future_cancels_the_fetch() {
         let remote = SlowRemote::default();
         let _running = remote.running.lock().await;
-        let registry = GitRegistry::new(
-            "https://index.invalid/git".parse().unwrap(),
-            Arc::new(NativeFs::default()),
-            Arc::new(remote.clone()),
-        );
+        let builder: RegistryBuilder = "https://index.invalid/git".parse().unwrap();
+        let registry = builder.build(Arc::new(NativeFs::default()), Arc::new(remote.clone()));
 
         let version_req = VersionReq::STAR;
-        let find = registry.find_crate_matched("foo", &version_req, None);
+        let find = registry.find_crate("foo", &version_req, None);
 
         tokio::select! {
             res = find => panic!("{:?}", res.err()),

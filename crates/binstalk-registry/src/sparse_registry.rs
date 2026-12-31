@@ -1,46 +1,30 @@
-use std::sync::Arc;
-
 use binstalk_types::{
-    downloader::{BoxFuture, ErrorKind, Remote},
+    downloader::{Bytes, ErrorKind, Remote},
     errors::{Result, bail},
-    redact_url,
-    registry::{FoundCrate, Registry},
 };
-use semver::{Version, VersionReq};
 use tokio::sync::OnceCell;
-use tracing::instrument;
 
-use crate::{
-    RegistryBuilder, RegistryConfig, auth_required, from_json, get, index_path, not_found,
-};
+use crate::{RegistryBuilder, RegistryConfig, auth_required, from_json, get};
 
-#[derive(Debug)]
-pub struct SparseRegistry {
-    builder: RegistryBuilder,
-    client: Arc<dyn Remote>,
-    config: OnceCell<RegistryConfig>,
-}
+/// A sparse index, its config is only fetched once.
+#[derive(Debug, Default)]
+pub(super) struct SparseIndex(OnceCell<RegistryConfig>);
 
-impl SparseRegistry {
-    pub fn new(builder: RegistryBuilder, client: Arc<dyn Remote>) -> Self {
-        Self {
-            builder,
-            client,
-            config: Default::default(),
-        }
-    }
-
-    async fn get_config(&self) -> Result<&RegistryConfig> {
-        let client = &*self.client;
-        self.config
+impl SparseIndex {
+    async fn get_config(
+        &self,
+        builder: &RegistryBuilder,
+        client: &dyn Remote,
+    ) -> Result<&RegistryConfig> {
+        self.0
             .get_or_try_init(|| {
                 Box::pin(async {
-                    let mut url = self.builder.url.clone();
+                    let mut url = builder.url.clone();
                     url.path_segments_mut().unwrap().push("config.json");
 
                     let download = match get(client, url.clone(), None).await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
-                            let Some(token) = &self.builder.token else {
+                            let Some(token) = &builder.token else {
                                 bail!(auth_required(&url));
                             };
 
@@ -55,66 +39,40 @@ impl SparseRegistry {
             .await
     }
 
-    #[instrument(
-        level = "debug",
-        skip(self, version_req, installed),
-        fields(
-            registry_url = format_args!("{}", redact_url(self.builder.url.as_str())),
-            version_req = format_args!("{version_req}"),
-        )
-    )]
-    async fn find_crate_matched(
+    /// The config, and the file at `path` if there is one.
+    pub(super) async fn read(
         &self,
-        crate_name: &str,
-        version_req: &VersionReq,
-        installed: Option<&Version>,
-    ) -> Result<Option<FoundCrate>> {
-        let client = &*self.client;
-        let path = index_path(crate_name)?;
-        let config = self.get_config().await?;
-        let mut url = self.builder.url.clone();
+        builder: &RegistryBuilder,
+        client: &dyn Remote,
+        path: &str,
+    ) -> Result<(RegistryConfig, Option<Bytes>)> {
+        let config = self.get_config(builder, client).await?;
+        let mut url = builder.url.clone();
         url.path_segments_mut().unwrap().extend(path.split('/'));
 
-        let download = match get(client, url.clone(), self.builder.token(config)?).await {
-            Ok(download) => download,
-            Err(err) => bail!(match client.error_kind(&err) {
-                Some(ErrorKind::NotFound) => not_found(crate_name),
-                Some(ErrorKind::Unauthorized) => auth_required(&url),
+        let index_file = match get(client, url.clone(), builder.token(config)?).await {
+            Ok(download) => Some(download.bytes(None).await?),
+            Err(err) => match client.error_kind(&err) {
+                Some(ErrorKind::NotFound) => None,
+                Some(ErrorKind::Unauthorized) => bail!(auth_required(&url)),
                 _ => return Err(err),
-            }),
+            },
         };
-        let index_file = download.bytes(None).await?;
-
-        self.builder
-            .find_version(
-                client,
-                config,
-                crate_name,
-                version_req,
-                installed,
-                index_file,
-            )
-            .await
-    }
-}
-
-impl Registry for SparseRegistry {
-    fn find_crate<'a>(
-        &'a self,
-        name: &'a str,
-        version_req: &'a VersionReq,
-        installed: Option<&'a Version>,
-    ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
-        Box::pin(self.find_crate_matched(name, version_req, installed))
+        Ok((config.clone(), index_file))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use binstalk::fs::NativeFs;
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
     use binstalk_types::SecretString;
+    use semver::VersionReq;
 
     use super::*;
+    use crate::not_found;
 
     /// The token is only sent once the registry asked for it, and then with every request.
     #[tokio::test]
@@ -131,7 +89,7 @@ mod tests {
             .parse::<RegistryBuilder>()
             .unwrap()
             .with_token(Some(SecretString::from_string("token".into())));
-        let registry = SparseRegistry::new(registry, client);
+        let registry = registry.build(Arc::new(NativeFs::default()), client);
         let served = server.serve([
             empty_response("401 Unauthorized"),
             config.into_bytes(),
@@ -139,7 +97,7 @@ mod tests {
         ]);
 
         let err = registry
-            .find_crate_matched("foo", &VersionReq::STAR, None)
+            .find_crate("foo", &VersionReq::STAR, None)
             .await
             .err()
             .unwrap();
