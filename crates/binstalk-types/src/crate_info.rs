@@ -109,7 +109,7 @@ impl hash::Hash for CrateInfo {
     }
 }
 
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceType {
     Git,
     Path,
@@ -117,7 +117,7 @@ pub enum SourceType {
     Sparse,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrateSource {
     pub source_type: SourceType,
     /// Records written by older versions may have credentials, see

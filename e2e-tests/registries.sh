@@ -114,3 +114,34 @@ test_cargo_binstall_install
 grep -F "cargo-binstall 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)" <"$CARGO_HOME/.crates.toml"
 
 test_cargo_binstall_install
+
+# Resolve crates.io through a Cargo source replacement, while retaining the
+# crates.io identity in the install records.
+cat >"$CARGO_HOME/config.toml" << EOF
+[source.crates-io]
+replace-with = "test-index"
+
+[source.test-index]
+registry = 'file://$INDEX'
+EOF
+
+git -C "$INDEX" rm -q ca/rg/cargo-binstall
+git -C "$INDEX" -c user.email='test@example.com' -c user.name='test' commit -q -m "Remove crate for source replacement test"
+
+set +e
+output="$("$1" binstall --force -y cargo-binstall@0.12.0 2>&1)"
+exit_code="$?"
+set -e
+
+if [ "$exit_code" = 0 ] || ! grep -F "cargo-binstall is not found" <<<"$output"; then
+    echo "Expected the replaced registry to report that cargo-binstall is not found"
+    exit 1
+fi
+
+git -C "$INDEX" -c user.email='test@example.com' -c user.name='test' revert --no-edit HEAD
+"$1" binstall --force -y cargo-binstall@0.12.0
+
+grep -F "cargo-binstall 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)" <"$CARGO_HOME/.crates.toml"
+grep -F 'cargo-binstall 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)' <"$CARGO_HOME/.crates2.json"
+
+test_cargo_binstall_install

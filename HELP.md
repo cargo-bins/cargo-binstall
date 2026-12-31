@@ -184,12 +184,16 @@ Some crate installation strategies may collect anonymized usage statistics by de
    NOTE that `--install-path` takes precedence over this option.
 * `--index <INDEX>` — The URL of the registry index to use.
 
+   Cargo `[source]` `replace-with` configuration is honored.
+
    Cannot be used with `--registry`.
 * `--registry <REGISTRY>` — Name of the registry to use. Registry names are defined in Cargo configuration files <https://doc.rust-lang.org/cargo/reference/config.html>.
 
    If not specified on the command line or via an environment variable, the default registry is used. This is controlled by the `registry.default` key in `.cargo/config.toml`. If that key is not set, the default is `crates.io`.
 
    If a registry name is provided, Cargo first checks the environment variable `CARGO_REGISTRIES_{registry_name}_INDEX` for the index URL. If that is not set, it falls back to the `registries.<name>.index` key in `.cargo/config.toml`.
+
+   Cargo `[source]` `replace-with` configuration is honored.
 
    Cannot be combined with `--index`.
 * `--min-publish-age <AGE>` — Only install a version of the crate published at least this long ago, as a cooldown against freshly published malicious releases.
