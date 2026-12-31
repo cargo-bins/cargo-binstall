@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use binstalk::errors::{Exit, FrameExt, Result, ResultExt, bail, message};
+use binstalk::{
+    errors::{Exit, FrameExt, Result, ResultExt, bail, message},
+    fs::NativeFs,
+};
 use binstalk_downloader::remote::{
     Certificate, Client, ClientBuilder, Mirror, TLSVersion, UnpackLimit,
 };
@@ -19,7 +22,7 @@ use crate::{args::Args, entry::non_empty_env, mirror_credentials};
 
 /// See [`mirror_credentials::fill`] for `registry_name`.
 pub(crate) fn new(
-    fs: &dyn Fs,
+    fs: &NativeFs,
     args: &Args,
     cargo_config: &CargoConfig,
     mirrors: Vec<Mirror>,

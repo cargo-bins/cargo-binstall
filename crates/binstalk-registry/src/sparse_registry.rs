@@ -40,11 +40,12 @@ impl SparseRegistry {
 
                     let download = match get(client, url.clone(), None).await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
-                            let Some(token) = &self.builder.token else {
-                                bail!(auth_required(&url));
-                            };
+                            let token = self
+                                .builder
+                                .ask_token(&url, client.www_authenticate(&err))
+                                .await?;
 
-                            get(client, url, Some(token)).await
+                            get(client, url, Some(&token)).await
                         }
                         res => res,
                     };
@@ -72,10 +73,11 @@ impl SparseRegistry {
         let client = &*self.client;
         let path = index_path(crate_name)?;
         let config = self.get_config().await?;
+        let token = self.builder.token(config).await?;
         let mut url = self.builder.url.clone();
         url.path_segments_mut().unwrap().extend(path.split('/'));
 
-        let download = match get(client, url.clone(), self.builder.token(config)?).await {
+        let download = match get(client, url.clone(), token.as_ref()).await {
             Ok(download) => download,
             Err(err) => bail!(match client.error_kind(&err) {
                 Some(ErrorKind::NotFound) => not_found(crate_name),
@@ -111,10 +113,34 @@ impl Registry for SparseRegistry {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
-    use binstalk_types::SecretString;
+    use binstalk_types::{SecretString, registry::CredentialProvider};
 
     use super::*;
+
+    /// What it was asked with, and the token it gives.
+    #[derive(Debug, Default)]
+    struct Provider {
+        asked: Mutex<Vec<Vec<String>>>,
+        token: Option<SecretString>,
+    }
+
+    impl CredentialProvider for Provider {
+        fn get_token(&self, www_authenticate: &[String]) -> Result<Option<SecretString>> {
+            self.asked.lock().unwrap().push(www_authenticate.into());
+            Ok(self.token.clone())
+        }
+    }
+
+    fn registry(server: &TestServer, provider: Arc<Provider>) -> SparseRegistry {
+        let builder: RegistryBuilder = format!("sparse+{}", server.url("/")).parse().unwrap();
+        SparseRegistry::new(
+            builder.with_credential_provider(provider),
+            client_with_mirror(server.addr(), &[]),
+        )
+    }
 
     /// The token is only sent once the registry asked for it, and then with every request.
     #[tokio::test]
@@ -126,14 +152,13 @@ mod tests {
         );
 
         let server = TestServer::bind().await;
-        let client = client_with_mirror(server.addr(), &[]);
-        let registry = format!("sparse+{}", server.url("/"))
-            .parse::<RegistryBuilder>()
-            .unwrap()
-            .with_token(Some(SecretString::from_string("token".into())));
-        let registry = SparseRegistry::new(registry, client);
+        let provider = Arc::new(Provider {
+            token: Some(SecretString::from_string("token".into())),
+            ..Default::default()
+        });
+        let registry = registry(&server, provider.clone());
         let served = server.serve([
-            empty_response("401 Unauthorized"),
+            empty_response("401 Unauthorized\r\nwww-authenticate: Cargo"),
             config.into_bytes(),
             empty_response("404 Not Found"),
         ]);
@@ -151,5 +176,27 @@ mod tests {
             requests.iter().map(sent_token).collect::<Vec<_>>(),
             [false, true, true]
         );
+
+        // Once for the config, with why it was refused, and once for the crate.
+        assert_eq!(
+            *provider.asked.lock().unwrap(),
+            [vec!["Cargo".to_owned()], vec![]]
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_a_token_the_provider_does_not_have() {
+        let server = TestServer::bind().await;
+        let registry = registry(&server, Default::default());
+        let url = server.url("/config.json");
+        let served = server.serve([empty_response("401 Unauthorized")]);
+
+        let err = registry
+            .find_crate_matched("foo", &VersionReq::STAR, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), auth_required(&url).to_string());
+        served.requests().await;
     }
 }

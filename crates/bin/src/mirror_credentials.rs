@@ -5,8 +5,9 @@
 //! 1. the token of a cargo registry on the same host (scheme, host and
 //!    port), e.g. an Artifactory serving both a cargo registry and a mirror
 //!    of github.com, found as cargo finds it: `CARGO_REGISTRIES_<NAME>_TOKEN`,
-//!    `credentials.toml` or `cargo:token-from-stdout`, the `--registry` or
-//!    default one first if several share the host;
+//!    `credentials.toml`, `cargo:token-from-stdout` or an external
+//!    credential provider, the `--registry` or default one first if several
+//!    share the host;
 //! 2. the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
 //!    (`~/_netrc` on Windows), as basic auth.
 //!
@@ -14,24 +15,23 @@
 
 use std::{cell::LazyCell, env, path::Path};
 
-use binstalk::errors::FrameExt;
+use binstalk::{errors::FrameExt, fs::NativeFs};
 use binstalk_downloader::remote::{Mirror, Url, header::HeaderValue, sensitive_header_value};
 use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
 use binstalk_registry::RegistryBuilder;
-use binstalk_types::fs::Fs;
 use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{debug, warn};
 
 use crate::{
-    registry_auth::{normalize_registry_name, resolve_registry_auth},
+    registry_auth::{get_registry_token, normalize_registry_name},
     registry_resolution::registry_index,
 };
 
 /// * `default_registry` - The registry `--registry` or `registry.default`
 ///   names, whose token is preferred when several registries share a host.
 pub(crate) fn fill(
-    fs: &dyn Fs,
+    fs: &NativeFs,
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
@@ -52,7 +52,7 @@ pub(crate) fn fill(
 }
 
 fn fill_with(
-    fs: &dyn Fs,
+    fs: &NativeFs,
     mirrors: Vec<Mirror>,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
@@ -100,7 +100,9 @@ fn registry_names(
             .to_str()?
             .strip_prefix("CARGO_REGISTRIES_")?
             .strip_suffix("_INDEX")?;
-        // As cargo names it in the environment.
+        // Cargo writes `-` as `_` in the environment, so the name may have
+        // had either: the names from the config come first, and the lookups
+        // in the environment normalize both alike.
         Some(CompactString::from(
             name.to_ascii_lowercase().replace('_', "-"),
         ))
@@ -118,7 +120,7 @@ fn registry_names(
 /// The token of a cargo registry on the host of `to`, if one has one, as
 /// the `Authorization` header.
 fn registry_authorization(
-    fs: &dyn Fs,
+    fs: &NativeFs,
     to: &Url,
     registries: &[CompactString],
     cargo_config: &CargoConfig,
@@ -134,7 +136,7 @@ fn registry_authorization(
         }
 
         let registry: RegistryBuilder = index.parse().ok()?;
-        let token = resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)?;
+        let token = get_registry_token(fs, cargo_config, cargo_home, name, &registry)?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
         sensitive_header_value(token).ok()
     })
@@ -142,7 +144,6 @@ fn registry_authorization(
 
 #[cfg(test)]
 mod test {
-    use binstalk::fs::NativeFs;
     use std::fs;
 
     use super::*;

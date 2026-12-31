@@ -107,6 +107,7 @@ impl ReqwestErrorExt for ReqwestError {
                 url: url.clone(),
                 status: None,
                 retry_after: None,
+                www_authenticate: Vec::new(),
             })
             .into()
     }
@@ -148,6 +149,7 @@ pub struct HttpError {
     status: Option<StatusCode>,
     /// How long to wait before the next request, if `status` is from a rate limit.
     retry_after: Option<Duration>,
+    www_authenticate: Vec<String>,
 }
 
 impl HttpError {
@@ -193,6 +195,12 @@ impl HttpError {
                 url: url.clone(),
                 status: Some(status),
                 retry_after: rate_limit_retry_after(response.headers()),
+                www_authenticate: response
+                    .headers()
+                    .get_all(header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| Some(value.to_str().ok()?.to_owned()))
+                    .collect(),
             })
             .into())
     }

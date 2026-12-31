@@ -156,12 +156,17 @@ class HttpsServer:
     the file's `Last-Modified`.
 
     MAX_TLS, an `ssl.TLSVersion`, is the newest TLS version it accepts.
+
+    AUTH, if given, is a `(PREFIX, TOKEN)` pair: a request for a path that
+    starts with PREFIX gets a 401 with `WWW-Authenticate: Cargo`, like a
+    private cargo registry's, unless its `Authorization` header is TOKEN.
     """
 
-    def __init__(self, directory, routes=None, max_tls=None):
+    def __init__(self, directory, routes=None, max_tls=None, auth=None):
         self.directory = directory
         self.max_tls = max_tls
         self.routes = {path: list(responses) for path, responses in (routes or {}).items()}
+        self.auth = auth
         self._requests = []
         self._sent = []
         # The number of connections being answered, so that the logs are read
@@ -302,6 +307,10 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
         print(f"HTTPS server: {request}")
         with server._cond:
             server._requests.append(request)
+            if server.auth is not None:
+                prefix, token = server.auth
+                if path.startswith(prefix) and self.headers.get("Authorization") != token:
+                    return {"status": 401, "headers": {"WWW-Authenticate": "Cargo"}}
             actions = server.routes.get(path)
             return actions.pop(0) if actions else None
 

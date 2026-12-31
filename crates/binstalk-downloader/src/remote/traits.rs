@@ -106,6 +106,12 @@ impl Remote for Client {
         })
     }
 
+    fn www_authenticate(&self, err: &Error) -> Vec<String> {
+        err.find::<HttpError>()
+            .map(|http| http.www_authenticate.clone())
+            .unwrap_or_default()
+    }
+
     fn is_mirrored(&self, url: &Url) -> bool {
         self.0.mirrors.is_mirrored(url)
     }

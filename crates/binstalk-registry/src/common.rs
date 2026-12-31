@@ -18,6 +18,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Deserializer as JsonDeserializer;
 use sha2::{Digest, Sha256};
+use tokio::task::spawn_blocking;
 use tracing::{debug, info, instrument};
 
 use crate::{
@@ -120,11 +121,27 @@ pub(super) fn is_installed(name: &str, version: &Version, installed: Option<&Ver
 
 impl RegistryBuilder {
     /// The token to send, if the registry needs one.
-    pub(super) fn token(&self, config: &RegistryConfig) -> Result<Option<&SecretString>> {
-        if config.auth_required && self.token.is_none() {
-            bail!(auth_required(&self.url));
-        }
-        Ok(self.token.as_ref().filter(|_| config.auth_required))
+    pub(super) async fn token(&self, config: &RegistryConfig) -> Result<Option<SecretString>> {
+        Ok(if config.auth_required {
+            Some(self.ask_token(&self.url, Vec::new()).await?)
+        } else {
+            None
+        })
+    }
+
+    /// Ask the credential provider for the token that `url` of the registry needs.
+    pub(super) async fn ask_token(
+        &self,
+        url: &Url,
+        www_authenticate: Vec<String>,
+    ) -> Result<SecretString> {
+        let token = match self.credential_provider.clone() {
+            Some(provider) => {
+                spawn_blocking(move || provider.get_token(&www_authenticate)).await??
+            }
+            None => None,
+        };
+        token.ok_or_else(|| auth_required(url).into())
     }
 
     /// See [`Registry::find_crate`](binstalk_types::registry::Registry::find_crate).
@@ -150,12 +167,14 @@ impl RegistryBuilder {
         }
 
         let crate_url = parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?;
-        let token = self.token(config)?;
+        // Only now, since the credential provider may ask the user.
+        let token = self.token(config).await?;
 
         Ok(Some(FoundCrate {
             pubtime: matched_version.pubtime.clone(),
             source: self.crate_source(),
-            manifest: parse_manifest(client, name, crate_url, matched_version, token).await?,
+            manifest: parse_manifest(client, name, crate_url, matched_version, token.as_ref())
+                .await?,
         }))
     }
 }
