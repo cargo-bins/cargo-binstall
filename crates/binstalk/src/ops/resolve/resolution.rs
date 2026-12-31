@@ -2,7 +2,7 @@ use std::{ffi::OsStr, fmt, iter, mem::DropGuard, path::Path, sync::Arc, time::Du
 
 use binstalk_types::{
     bins::Bins,
-    crate_info::{CrateInfo, CrateSource},
+    crate_info::{CrateInfo, CrateSource, Installed},
     fetcher::Found,
     redact_url,
 };
@@ -27,26 +27,26 @@ use crate::{
 
 pub struct ResolutionFetch {
     /// The package found, already downloaded and extracted.
-    pub found: Box<dyn Found>,
+    pub(super) found: Box<dyn Found>,
     /// The target it was found for.
-    pub target: String,
-    pub new_version: Version,
+    pub(super) target: String,
+    pub(super) new_version: Version,
     /// Publish time (RFC 3339) from the registry index, if known
-    pub pubtime: Option<CompactString>,
-    pub name: CompactString,
-    pub version_req: CompactString,
-    pub bins: Box<dyn Bins>,
+    pub(super) pubtime: Option<CompactString>,
+    pub(super) name: CompactString,
+    pub(super) version_req: CompactString,
+    pub(super) bins: Box<dyn Bins>,
     /// The names of all bins of the crate and their aliases, without `.exe`, also of those
     /// that are not in `bins`: not asked for, or optional and not in the package.
-    pub all_names: Vec<CompactString>,
-    pub source: CrateSource,
+    pub(super) all_names: Vec<CompactString>,
+    pub(super) source: CrateSource,
 }
 
 pub struct ResolutionSource {
-    pub name: CompactString,
-    pub version: CompactString,
+    pub(super) name: CompactString,
+    pub(super) version: CompactString,
     /// Publish time (RFC 3339) from the registry index, if known
-    pub pubtime: Option<CompactString>,
+    pub(super) pubtime: Option<CompactString>,
 }
 
 pub enum Resolution {
@@ -57,7 +57,7 @@ pub enum Resolution {
 
 impl ResolutionFetch {
     /// `root` is made from the [`Options`] it was resolved with.
-    pub fn install(self, root: InstallRoot<'_>) -> Result<CrateInfo> {
+    pub fn install(self, root: InstallRoot<'_>) -> Result<Installed> {
         let crate_name = self.name.clone();
         self.install_inner(root)
             .map_err(|err| crate_context(err, crate_name))
@@ -66,7 +66,7 @@ impl ResolutionFetch {
     fn install_inner(
         self,
         InstallRoot { opts, install_dir }: InstallRoot<'_>,
-    ) -> Result<CrateInfo> {
+    ) -> Result<Installed> {
         // Not cancelled halfway through a crate: some of its bins would be new and some
         // old, which no record has.
         let fs = &*opts.fs.uncancellable().or_raise_io()?;
@@ -78,14 +78,17 @@ impl ResolutionFetch {
             .install(fs, install_dir, overwrite)
             .or_raise_err(Exit::BinFile)?;
 
-        Ok(CrateInfo {
-            name: self.name,
-            version_req: self.version_req,
-            current_version: self.new_version,
-            source: self.source,
-            target: self.target.into(),
-            bins: self.bins.names(),
-            pkg_url_hint: self.found.pkg_url_hint(),
+        Ok(Installed {
+            info: CrateInfo {
+                name: self.name,
+                version_req: self.version_req,
+                current_version: self.new_version,
+                source: self.source,
+                target: self.target.into(),
+                bins: self.bins.names(),
+                pkg_url_hint: self.found.pkg_url_hint(),
+            },
+            all_names: self.all_names,
         })
     }
 
@@ -129,20 +132,25 @@ impl ResolutionSource {
     }
 
     async fn install_inner(self, opts: Arc<Options>) -> Result<()> {
+        let cargo_install = opts
+            .cargo_install
+            .as_ref()
+            .ok_or(Exit::NoFallbackToCargoInstall)?;
+
         let target = if let Some(targets) = opts.desired_targets.get_initialized() {
             Some(targets.first().ok_or(Exit::NoViableTargets)?)
         } else {
             None
         };
 
-        if opts.has_overriden_install_path {
+        if cargo_install.has_overriden_install_path {
             bail!(Exit::CargoInstallDoesNotSupportInstallPath);
         }
 
         let name = &self.name;
         let version = &self.version;
 
-        let mut cmd = Command::new(&opts.cargo);
+        let mut cmd = Command::new(&cargo_install.cargo);
 
         cmd.arg("install").arg(name).kill_on_drop(true);
 
@@ -164,8 +172,8 @@ impl ResolutionSource {
                 cmd.arg("--version").arg(version);
                 apply_registry_selection(
                     &mut cmd,
-                    opts.cargo_install_registry.as_deref(),
-                    opts.cargo_install_index.as_deref(),
+                    cargo_install.registry.as_deref(),
+                    cargo_install.index.as_deref(),
                     opts.registry.min_publish_age(),
                 );
             }
@@ -175,7 +183,7 @@ impl ResolutionSource {
             cmd.arg("--target").arg(target);
         }
 
-        if opts.quiet {
+        if cargo_install.quiet {
             cmd.arg("--quiet");
         }
 
@@ -183,13 +191,11 @@ impl ResolutionSource {
             cmd.arg("--force");
         }
 
-        if opts.locked {
+        if cargo_install.locked {
             cmd.arg("--locked");
         }
 
-        if let Some(cargo_root) = &opts.cargo_root {
-            cmd.arg("--root").arg(cargo_root);
-        }
+        cmd.arg("--root").arg(&cargo_install.root);
 
         if opts.no_track {
             cmd.arg("--no-track");
@@ -201,17 +207,17 @@ impl ResolutionSource {
             }
         }
 
-        if let Some(features) = &opts.features {
+        if let Some(features) = &cargo_install.features {
             for feature in features {
                 cmd.arg("--features").arg(feature);
             }
         }
 
-        if opts.no_default_features {
+        if cargo_install.no_default_features {
             cmd.arg("--no-default-features");
         }
 
-        if opts.all_features {
+        if cargo_install.all_features {
             cmd.arg("--all-features");
         }
 
@@ -219,7 +225,7 @@ impl ResolutionSource {
 
         if !opts.dry_run {
             // Held until the child has exited or been killed.
-            let (jobserver, _token) = opts.jobserver_client.acquire().await?;
+            let (jobserver, _token) = cargo_install.jobserver_client.acquire().await?;
             let child = cmd
                 .configure_jobserver(jobserver, &JobserverConfig::new())
                 .group_spawn()

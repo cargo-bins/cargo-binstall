@@ -29,6 +29,28 @@ pub enum CargoTomlFetchOverride {
     Path(PathBuf),
 }
 
+/// How to run `cargo install`, for crates without a package.
+#[derive(Debug)]
+pub struct CargoInstall {
+    /// The cargo to run, looked up in the `PATH` of the process if it is only a name.
+    /// Detecting the targets runs `$CARGO` instead.
+    pub cargo: OsString,
+    pub jobserver_client: LazyJobserverClient,
+
+    pub root: PathBuf,
+    /// `cargo install` can't do this, so it fails then.
+    pub has_overriden_install_path: bool,
+    pub registry: Option<CompactString>,
+    /// Only used without a `registry`.
+    pub index: Option<CompactString>,
+
+    pub quiet: bool,
+    pub locked: bool,
+    pub features: Option<Vec<CompactString>>,
+    pub no_default_features: bool,
+    pub all_features: bool,
+}
+
 #[derive(Debug)]
 pub struct Options {
     /// The file system.
@@ -36,8 +58,6 @@ pub struct Options {
 
     pub dry_run: bool,
     pub force: bool,
-    pub quiet: bool,
-    pub locked: bool,
     pub no_track: bool,
 
     pub cargo_toml_fetch_override: Option<CargoTomlFetchOverride>,
@@ -51,28 +71,11 @@ pub struct Options {
     pub fetchers: Vec<Arc<dyn Fetcher>>,
     /// Finds the bins in what they fetched.
     pub find_bins: Arc<dyn FindBins>,
-    pub cargo_install_fallback: bool,
+    /// `None` to not install from source.
+    pub cargo_install: Option<CargoInstall>,
 
     pub bins: Option<Vec<CompactString>>,
 
-    /// Features to pass to `cargo install` when falling back to installing from source.
-    pub features: Option<Vec<CompactString>>,
-    /// Pass `--no-default-features` to `cargo install` when falling back to
-    /// installing from source.
-    pub no_default_features: bool,
-    /// Pass `--all-features` to `cargo install` when falling back to
-    /// installing from source.
-    pub all_features: bool,
-
-    pub has_overriden_install_path: bool,
-    pub cargo_root: Option<PathBuf>,
-    pub cargo_install_registry: Option<CompactString>,
-    pub cargo_install_index: Option<CompactString>,
-
-    /// The cargo to run when falling back to installing from source, looked
-    /// up in the `PATH` of the process if it is only a name. Detecting the
-    /// targets runs `$CARGO` instead.
-    pub cargo: OsString,
     /// `PATH`, searched for other executables with the name of an installed
     /// one.
     pub path_env: Option<OsString>,
@@ -80,7 +83,6 @@ pub struct Options {
     pub pathext_env: Option<String>,
 
     pub client: Arc<dyn Remote>,
-    pub jobserver_client: LazyJobserverClient,
     pub registry: ResolvedRegistry,
 
     pub maximum_resolution_timeout: Duration,

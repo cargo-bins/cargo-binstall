@@ -5,7 +5,7 @@ use compact_str::CompactString;
 use itertools::Itertools;
 use tracing::{info, warn};
 
-use crate::crates_manifests::{Installed, Manifests};
+use crate::{crate_info::Installed, crates_manifests::Manifests};
 
 /// Remove the files that `crates` installed before, but don't have any more.
 ///

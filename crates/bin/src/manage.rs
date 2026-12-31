@@ -9,8 +9,8 @@ use binstalk::{
     fs::NativeFs,
 };
 use binstalk_manifests::{
-    crate_info::{CrateInfo, CrateSource},
-    crates_manifests::{Installed, InstalledCrates, Manifests},
+    crate_info::{CrateInfo, CrateSource, Installed},
+    crates_manifests::{InstalledCrates, Manifests},
 };
 use binstalk_types::fs::WriteDir;
 use compact_str::{CompactString, format_compact};

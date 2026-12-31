@@ -8,7 +8,7 @@ use binstalk::{
     get_desired_targets,
     helpers::{jobserver_client::LazyJobserverClient, tasks::AutoAbortJoinHandle},
     ops::{
-        self, CargoTomlFetchOverride, InstallRoot, Options,
+        self, CargoInstall, CargoTomlFetchOverride, InstallRoot, Options,
         resolve::{CrateName, Resolution, ResolutionFetch, VersionReqExt},
     },
 };
@@ -19,7 +19,7 @@ use binstalk_manifests::{
     cargo_config::Jobs,
     cargo_toml_binstall::{PkgOverride, Strategy, TargetTriple},
     crate_info::PkgUrlHint,
-    crates_manifests::{Installed, InstalledCrates, Manifests},
+    crates_manifests::{InstalledCrates, Manifests},
 };
 use binstalk_types::{fetcher::Fetcher, fs::WriteDir};
 use compact_str::CompactString;
@@ -248,7 +248,7 @@ pub fn install_crates(
         SignaturePolicy::IfPresent
     };
     let mut fetchers = Vec::<Arc<dyn Fetcher>>::new();
-    let mut cargo_install_fallback = false;
+    let mut compile = false;
     for strategy in settings.strategies {
         match strategy {
             Strategy::CrateMetaData => fetchers.push(Arc::new(GhCrateMeta::new(
@@ -264,7 +264,7 @@ pub fn install_crates(
                 signature_policy,
                 settings.telemetry.enabled,
             ))),
-            Strategy::Compile => cargo_install_fallback = true,
+            Strategy::Compile => compile = true,
         }
     }
 
@@ -274,8 +274,6 @@ pub fn install_crates(
 
         dry_run: args.dry_run,
         force: args.force,
-        quiet: args.log_level == Some(LevelFilter::Off),
-        locked: args.locked,
         no_track: !settings.track_installs,
 
         #[cfg(feature = "git")]
@@ -305,23 +303,27 @@ pub fn install_crates(
         desired_targets,
         fetchers,
         find_bins: Arc::new(bin_finder),
-        cargo_install_fallback,
+        cargo_install: compile.then(|| CargoInstall {
+            cargo: env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+            jobserver_client: jobserver_client.with_jobs(jobs),
+
+            root: cargo_root,
+            has_overriden_install_path: args.install_path.is_some(),
+            registry: cargo_install_registry,
+            index: cargo_install_index,
+
+            quiet: args.log_level == Some(LevelFilter::Off),
+            locked: args.locked,
+            features: args.features,
+            no_default_features: args.no_default_features,
+            all_features: args.all_features,
+        }),
         bins: args.bin,
-        features: args.features,
-        no_default_features: args.no_default_features,
-        all_features: args.all_features,
 
-        has_overriden_install_path: args.install_path.is_some(),
-        cargo_root: Some(cargo_root),
-        cargo_install_registry,
-        cargo_install_index,
-
-        cargo: env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
         path_env: env::var_os("PATH"),
         pathext_env: env::var("PATHEXT").ok(),
 
         client,
-        jobserver_client: jobserver_client.with_jobs(jobs),
         registry: resolved_registry,
 
         maximum_resolution_timeout: Duration::from_secs(
@@ -525,10 +527,9 @@ fn do_install_fetches(
         let uncancellable_dir = &*install_dir.uncancellable().or_raise_io()?;
 
         let mut installed = Vec::with_capacity(resolution_fetches.len());
-        for mut fetch in resolution_fetches {
-            let all_names = mem::take(&mut fetch.all_names);
+        for fetch in resolution_fetches {
             match fetch.install(install_root) {
-                Ok(info) => installed.push(Installed { info, all_names }),
+                Ok(crate_installed) => installed.push(crate_installed),
                 Err(err) => {
                     errors.push(err);
                     if !continue_on_failure {

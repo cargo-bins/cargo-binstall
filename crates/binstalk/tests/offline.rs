@@ -10,7 +10,6 @@ use std::{
 use binstalk::{
     fs::NativeFs,
     get_desired_targets,
-    helpers::jobserver_client::LazyJobserverClient,
     ops::{
         InstallRoot, Options,
         resolve::{Resolution, resolve},
@@ -165,8 +164,6 @@ async fn install(
         fs: Arc::new(fs),
         dry_run: false,
         force: false,
-        quiet: false,
-        locked: false,
         no_track: true,
         cargo_toml_fetch_override: None,
         cli_overrides: Default::default(),
@@ -174,19 +171,10 @@ async fn install(
         desired_targets: get_desired_targets(Some(targets.iter().map(|&t| t.into()).collect())),
         fetchers: vec![Arc::new(fetcher)],
         find_bins: Arc::new(bin_finder),
-        cargo_install_fallback: false,
+        cargo_install: None,
         bins,
-        features: None,
-        no_default_features: false,
-        all_features: false,
-        has_overriden_install_path: true,
-        cargo_root: None,
-        cargo_install_registry: None,
-        cargo_install_index: None,
-        cargo: "cargo".into(),
         path_env: None,
         pathext_env: None,
-        jobserver_client: LazyJobserverClient::new(),
         client,
         registry: ResolvedRegistry::new(registry, None),
         maximum_resolution_timeout: Duration::from_secs(10),
@@ -196,9 +184,12 @@ async fn install(
     let Resolution::Fetch(fetch) = resolution else {
         panic!("no package to fetch");
     };
-    let info = fetch.install(InstallRoot::new(&opts, &install_dir).unwrap())?;
+    let installed = fetch.install(InstallRoot::new(&opts, &install_dir).unwrap())?;
 
-    Ok((opts.fs.read(&install_path.join(bin)).unwrap(), info))
+    Ok((
+        opts.fs.read(&install_path.join(bin)).unwrap(),
+        installed.info,
+    ))
 }
 
 /// For targets without a package in the release, the list of its assets is

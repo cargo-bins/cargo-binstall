@@ -31,6 +31,14 @@ pub struct CrateInfo {
     pub pkg_url_hint: Option<PkgUrlHint>,
 }
 
+/// A crate that was just installed.
+pub struct Installed {
+    pub info: CrateInfo,
+    /// The names of all its bins and their aliases, without `.exe`, also of those that were
+    /// not installed.
+    pub all_names: Vec<CompactString>,
+}
+
 /// The `pkg-url` that a crate's package was found with, a default one or
 /// the crate's own.
 ///
