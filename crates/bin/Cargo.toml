@@ -38,15 +38,15 @@ pkg-fmt = "zip"
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-glibc2.36.{ archive-format }"
 
 [dependencies]
-binstalk = { path = "../binstalk", version = "0.34.0" }
-binstalk-bins = { path = "../binstalk-bins", version = "0.11.0" }
-binstalk-downloader = { path = "../binstalk-downloader", version = "0.17.0", default-features = false }
-binstalk-fetchers = { path = "../binstalk-fetchers", version = "0.13.0", default-features = false, features = ["quickinstall"] }
-binstalk-git-repo-api = { path = "../binstalk-git-repo-api", version = "0.7.0" }
-binstalk-manifests = { path = "../binstalk-manifests", version = "0.20.0" }
-binstalk-registry = { path = "../binstalk-registry", version = "0.16.0" }
-binstalk-types = { path = "../binstalk-types", version = "0.14.0", features = ["fetcher"] }
-cargo-toml-workspace = { path = "../cargo-toml-workspace", version = "7.0.13" }
+binstalk = { path = "../binstalk", version = "0.35.0" }
+binstalk-bins = { path = "../binstalk-bins", version = "0.12.0" }
+binstalk-downloader = { path = "../binstalk-downloader", version = "0.18.0", default-features = false }
+binstalk-fetchers = { path = "../binstalk-fetchers", version = "0.14.0", default-features = false, features = ["quickinstall"] }
+binstalk-git-repo-api = { path = "../binstalk-git-repo-api", version = "0.8.0" }
+binstalk-manifests = { path = "../binstalk-manifests", version = "0.21.0" }
+binstalk-registry = { path = "../binstalk-registry", version = "0.17.0" }
+binstalk-types = { path = "../binstalk-types", version = "0.15.0", features = ["fetcher"] }
+cargo-toml-workspace = { path = "../cargo-toml-workspace", version = "7.0.14" }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }
 clap-cargo = "0.19.0"
 clap_complete = "4.5.54"

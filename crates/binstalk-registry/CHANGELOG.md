@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.16.0...binstalk-registry-v0.17.0) - 2027-01-01
+
+### Added
+
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+- *(bin)* send git's requests with the same HTTP client ([#3018](https://github.com/cargo-bins/cargo-binstall/pull/3018))
+- *(downloader)* read tar with tar-framing, expand pax 1.0 sparse files ([#2999](https://github.com/cargo-bins/cargo-binstall/pull/2999))
+
+### Fixed
+
+- build the crate at `--manifest-path`, not the one in the registry ([#3141](https://github.com/cargo-bins/cargo-binstall/pull/3141))
+- keep the case of the crate name in `{prefix}` of a `dl` url ([#3142](https://github.com/cargo-bins/cargo-binstall/pull/3142))
+- *(binstalk-registry)* [**breaking**] stop waiting for cargo's lock on Ctrl-C ([#3058](https://github.com/cargo-bins/cargo-binstall/pull/3058))
+- redact urls in the logs and errors of pkg-url, repository and registry ([#3045](https://github.com/cargo-bins/cargo-binstall/pull/3045))
+- keep the manifest and repository credentials out of the log ([#3051](https://github.com/cargo-bins/cargo-binstall/pull/3051))
+- clearer errors, logs and --help ([#3050](https://github.com/cargo-bins/cargo-binstall/pull/3050))
+
+### Other
+
+- clone and read the manifest in one blocking task ([#3148](https://github.com/cargo-bins/cargo-binstall/pull/3148))
+- [**breaking**] pick the exit code of a failed registry in the binary, 69 for HTTP ([#3145](https://github.com/cargo-bins/cargo-binstall/pull/3145))
+- [**breaking**] make `FoundCrate` a struct instead of a trait ([#3143](https://github.com/cargo-bins/cargo-binstall/pull/3143))
+- [**breaking**] make `--manifest-path` and `--git` registries too ([#3140](https://github.com/cargo-bins/cargo-binstall/pull/3140))
+- [**breaking**] make the registry a trait ([#3139](https://github.com/cargo-bins/cargo-binstall/pull/3139))
+- *(registry)* [**breaking**] one `Registry` type ([#3137](https://github.com/cargo-bins/cargo-binstall/pull/3137))
+- *(downloader)* [**breaking**] one `ClientBuilder` to make a `Client` ([#3135](https://github.com/cargo-bins/cargo-binstall/pull/3135))
+- [**breaking**] remove public API that nothing uses ([#3132](https://github.com/cargo-bins/cargo-binstall/pull/3132))
+- *(bin)* wait for what is uncancellable on exit ([#3110](https://github.com/cargo-bins/cargo-binstall/pull/3110))
+- *(registry)* [**breaking**] remove `fetch_crate_cratesio_api` ([#3089](https://github.com/cargo-bins/cargo-binstall/pull/3089))
+- answer the network tests from memory with `FakeRemote` ([#3088](https://github.com/cargo-bins/cargo-binstall/pull/3088))
+- *(registry)* [**breaking**] download through `dyn Remote` ([#3078](https://github.com/cargo-bins/cargo-binstall/pull/3078))
+- [**breaking**] git through `Remote::git` ([#3076](https://github.com/cargo-bins/cargo-binstall/pull/3076))
+- [**breaking**] write cargo's clones of git indexes with a `WriteDir` ([#3068](https://github.com/cargo-bins/cargo-binstall/pull/3068))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+- Report a failed git request like any other ([#3029](https://github.com/cargo-bins/cargo-binstall/pull/3029))
+
 ## [0.16.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-registry-v0.15.0...binstalk-registry-v0.16.0) - 2026-12-20
 
 ### Other

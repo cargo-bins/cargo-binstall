@@ -3,18 +3,18 @@ name = "binstalk"
 description = "The binstall toolkit (library interface)"
 repository = "https://github.com/cargo-bins/cargo-binstall"
 documentation = "https://docs.rs/binstalk"
-version = "0.34.0"
+version = "0.35.0"
 rust-version = "1.100.0"
 authors = ["ryan <ryan@kurte.nz>"]
 edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-atomic-file-install = { version = "2.0.0", path = "../atomic-file-install" }
-binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["downloader", "fetcher", "registry"] }
+atomic-file-install = { version = "2.0.1", path = "../atomic-file-install" }
+binstalk-types = { version = "0.15.0", path = "../binstalk-types", features = ["downloader", "fetcher", "registry"] }
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
-detect-targets = { version = "0.1.101", path = "../detect-targets", features = [
+detect-targets = { version = "0.1.102", path = "../detect-targets", features = [
     "tracing",
 ] }
 either = "1.11.0"
@@ -41,7 +41,7 @@ tracing = "0.1.43"
 
 [dev-dependencies]
 binstalk-bins = { path = "../binstalk-bins" }
-binstalk-downloader = { version = "0.17.0", path = "../binstalk-downloader", default-features = false, features = [
+binstalk-downloader = { version = "0.18.0", path = "../binstalk-downloader", default-features = false, features = [
     "__test-server",
 ] }
 binstalk-fetchers = { path = "../binstalk-fetchers", default-features = false }

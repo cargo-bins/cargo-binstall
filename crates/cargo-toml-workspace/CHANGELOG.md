@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.14](https://github.com/cargo-bins/cargo-binstall/compare/cargo-toml-workspace-v7.0.13...cargo-toml-workspace-v7.0.14) - 2027-01-01
+
+### Fixed
+
+- build the crate at `--manifest-path`, not the one in the registry ([#3141](https://github.com/cargo-bins/cargo-binstall/pull/3141))
+
+### Other
+
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+
 ## [7.0.13](https://github.com/cargo-bins/cargo-binstall/compare/cargo-toml-workspace-v7.0.12...cargo-toml-workspace-v7.0.13) - 2026-12-20
 
 ### Other
