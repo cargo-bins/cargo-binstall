@@ -5,7 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, OnceLock},
 };
 
 use binstalk::fs::NativeFs;
@@ -450,8 +450,7 @@ fn run_credential_process(
 
 /// Cargo's credential providers configured for a registry.
 ///
-/// They run at most once: what they give is kept, so that the registry and
-/// a mirror on its host share it.
+/// They run at most once: what they give is kept.
 struct CargoCredentialProviders {
     fs: NativeFs,
     providers: Vec<Provider>,
@@ -568,36 +567,6 @@ impl CargoCredentialProviders {
             result: OnceLock::new(),
         }
     }
-
-    fn same_as(&self, other: &Self) -> bool {
-        self.providers == other.providers
-            && self.registry_name.as_deref().map(normalize_registry_name)
-                == other.registry_name.as_deref().map(normalize_registry_name)
-            && self.index_url == other.index_url
-            && self.cargo_home == other.cargo_home
-    }
-
-    /// The providers of the registry, shared by every user of the registry
-    /// in this process.
-    fn shared(
-        fs: &NativeFs,
-        cargo_config: &CargoConfig,
-        cargo_home: &Path,
-        registry_name: Option<&str>,
-        registry: &RegistryBuilder,
-    ) -> Arc<Self> {
-        static SHARED: Mutex<Vec<Arc<CargoCredentialProviders>>> = Mutex::new(Vec::new());
-
-        let providers = Self::new(fs, cargo_config, cargo_home, registry_name, registry);
-        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(providers) = shared.iter().find(|shared| shared.same_as(&providers)) {
-            return providers.clone();
-        }
-
-        let providers = Arc::new(providers);
-        shared.push(providers.clone());
-        providers
-    }
 }
 
 /// Cargo's credential providers for the registry, or without a `registry_name`
@@ -610,12 +579,20 @@ pub(crate) fn credential_provider(
     registry_name: Option<&str>,
     registry: &RegistryBuilder,
 ) -> Arc<dyn CredentialProvider> {
-    CargoCredentialProviders::shared(fs, cargo_config, cargo_home, registry_name, registry)
+    Arc::new(CargoCredentialProviders::new(
+        fs,
+        cargo_config,
+        cargo_home,
+        registry_name,
+        registry,
+    ))
 }
 
-/// Get the token of the registry now, from its credential providers, for
-/// a use that cannot wait for the registry to ask for it. `None` if no
-/// provider has one, or they fail.
+/// The token of the registry for a mirror on its host. `None` if no provider
+/// has one, or they fail.
+///
+/// External providers are not run: they may ask the user, and a mirror needs
+/// its credentials at startup. Netrc is for that.
 pub(crate) fn get_registry_token(
     fs: &NativeFs,
     cargo_config: &CargoConfig,
@@ -623,7 +600,12 @@ pub(crate) fn get_registry_token(
     registry_name: &str,
     registry: &RegistryBuilder,
 ) -> Option<SecretString> {
-    CargoCredentialProviders::shared(fs, cargo_config, cargo_home, Some(registry_name), registry)
+    let mut providers =
+        CargoCredentialProviders::new(fs, cargo_config, cargo_home, Some(registry_name), registry);
+    providers
+        .providers
+        .retain(|provider| !matches!(provider, Provider::Process(_)));
+    providers
         .get_token(&[])
         .inspect_err(|err| debug!("{}", err.display_chain()))
         .ok()
@@ -1181,7 +1163,7 @@ credential-provider = ["{}", "--account", "test"]
         }
 
         #[test]
-        fn test_providers_run_once_for_registry_and_mirror() {
+        fn test_runs_once_and_not_for_a_mirror() {
             let _guard = ENV_LOCK.lock().unwrap();
             let tempdir = TempDir::new().unwrap();
             let runs = tempdir.path().join("runs");
@@ -1193,39 +1175,24 @@ credential-provider = ["{}", "--account", "test"]
                     runs.display()
                 ),
             );
-
             let config = config(&format!(
-                "[registries.shared-run]\nindex = '{INDEX}'\ncredential-provider = '{}'",
+                "[registries.private]\nindex = '{INDEX}'\ncredential-provider = '{}'",
                 provider.display()
             ));
             let registry: RegistryBuilder = INDEX.parse().unwrap();
+            let fs = NativeFs::default();
 
-            // A mirror on the registry's host gets the token at startup...
+            let token = get_registry_token(&fs, &config, tempdir.path(), "private", &registry);
+            assert!(token.is_none());
+            assert!(!runs.exists());
+
+            let provider =
+                credential_provider(&fs, &config, tempdir.path(), Some("private"), &registry);
             for _ in 0..2 {
-                let token = get_registry_token(
-                    &NativeFs::default(),
-                    &config,
-                    tempdir.path(),
-                    "shared-run",
-                    &registry,
-                )
-                .unwrap();
+                let token = provider.get_token(&[]).unwrap().unwrap();
                 assert_eq!(&token[..], "process-token");
             }
-            // ...and the registry gets the same one later.
-            let token = CargoCredentialProviders::shared(
-                &NativeFs::default(),
-                &config,
-                tempdir.path(),
-                Some("shared-run"),
-                &registry,
-            )
-            .get_token(&[])
-            .unwrap()
-            .unwrap();
-            assert_eq!(&token[..], "process-token");
-
-            assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
+            assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
         }
 
         /// Also when many crates ask at once.

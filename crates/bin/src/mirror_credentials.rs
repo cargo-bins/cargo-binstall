@@ -5,9 +5,8 @@
 //! 1. the token of a cargo registry on the same host (scheme, host and
 //!    port), e.g. an Artifactory serving both a cargo registry and a mirror
 //!    of github.com, found as cargo finds it: `CARGO_REGISTRIES_<NAME>_TOKEN`,
-//!    `credentials.toml`, `cargo:token-from-stdout` or an external
-//!    credential provider, the `--registry` or default one first if several
-//!    share the host;
+//!    `credentials.toml` or `cargo:token-from-stdout`, the `--registry` or
+//!    default one first if several share the host;
 //! 2. the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
 //!    (`~/_netrc` on Windows), as basic auth.
 //!
