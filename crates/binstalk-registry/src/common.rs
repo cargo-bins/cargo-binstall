@@ -1,11 +1,10 @@
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 
 use base16::{decode as decode_base16, encode_lower as encode_base16};
 use binstalk_types::{
     SecretString,
     cargo_toml_binstall::{Meta, PkgFmt},
-    crate_info::CrateSource,
-    downloader::{BoxFuture, Bytes, DataVerifier, Download, Remote, Url, parse_url},
+    downloader::{Bytes, DataVerifier, Download, Remote, Url, parse_url},
     errors::{Exn, Result, ResultExt, bail},
     fetcher::BinInfo,
     message, redact_url,
@@ -49,7 +48,7 @@ impl DataVerifier for Sha256Digest {
     ),
 )]
 async fn parse_manifest(
-    client: Arc<dyn Remote>,
+    client: &dyn Remote,
     crate_name: &str,
     crate_url: Url,
     MatchedVersion { version, cksum, .. }: MatchedVersion,
@@ -66,7 +65,7 @@ async fn parse_manifest(
         .or_raise_simple_msg("Failed to parse checksum encoded in hex")?;
     let mut digest = Sha256Digest(Sha256::new());
 
-    get(&*client, crate_url, token)
+    get(client, crate_url, token)
         .await?
         .visit(PkgFmt::Tgz, &mut manifest_visitor, Some(&mut digest))
         .await
@@ -110,41 +109,13 @@ pub(super) fn to_crate_manifest(mut manifest: Manifest<Meta>) -> Result<CrateMan
     })
 }
 
-#[derive(Debug)]
-struct MatchedCrate {
-    client: Arc<dyn Remote>,
-    name: CompactString,
-    crate_url: Url,
-    matched_version: MatchedVersion,
-    source: CrateSource,
-    token: Option<SecretString>,
-}
-
-impl FoundCrate for MatchedCrate {
-    fn version(&self) -> Option<&str> {
-        Some(&self.matched_version.version)
+/// Whether `version` of the crate `name` is the one `installed`, which is logged.
+pub(super) fn is_installed(name: &str, version: &Version, installed: Option<&Version>) -> bool {
+    let is_installed = installed == Some(version);
+    if is_installed {
+        info!("{name} v{version} is already installed, use --force to override");
     }
-
-    fn source(&self) -> CrateSource {
-        self.source.clone()
-    }
-
-    fn pubtime(&self) -> Option<&str> {
-        self.matched_version.pubtime.as_deref()
-    }
-
-    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>> {
-        Box::pin(async move {
-            parse_manifest(
-                self.client,
-                &self.name,
-                self.crate_url,
-                self.matched_version,
-                self.token.as_ref(),
-            )
-            .await
-        })
-    }
+    is_installed
 }
 
 impl RegistryBuilder {
@@ -156,27 +127,35 @@ impl RegistryBuilder {
         Ok(self.token.as_ref().filter(|_| config.auth_required))
     }
 
-    /// Find the version of the crate `name` in `index_file`, its file in the index.
-    pub(super) fn find_version(
+    /// See [`Registry::find_crate`](binstalk_types::registry::Registry::find_crate).
+    ///
+    /// * `index_file` - the file of the crate `name` in the index.
+    pub(super) async fn find_version(
         &self,
-        client: Arc<dyn Remote>,
+        client: &dyn Remote,
         config: &RegistryConfig,
         name: &str,
         version_req: &VersionReq,
-        index_file: &[u8],
-    ) -> Result<Box<dyn FoundCrate>> {
+        installed: Option<&Version>,
+        index_file: Bytes,
+    ) -> Result<Option<FoundCrate>> {
         let cutoff = self
             .min_publish_age
             .and_then(|min_age| publish_cutoff(Timestamp::now(), min_age));
-        let matched_version = MatchedVersion::find(index_file, name, version_req, cutoff)?;
+        let matched_version = MatchedVersion::find(&index_file, name, version_req, cutoff)?;
+        // It can be large, so don't keep it during the download.
+        drop(index_file);
+        if is_installed(name, &matched_version.version.parse()?, installed) {
+            return Ok(None);
+        }
 
-        Ok(Box::new(MatchedCrate {
-            client,
-            name: name.into(),
-            crate_url: parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?,
-            matched_version,
+        let crate_url = parse_url(&render_dl_template(&config.dl, name, &matched_version)?)?;
+        let token = self.token(config)?;
+
+        Ok(Some(FoundCrate {
+            pubtime: matched_version.pubtime.clone(),
             source: self.crate_source(),
-            token: self.token(config)?.cloned(),
+            manifest: parse_manifest(client, name, crate_url, matched_version, token).await?,
         }))
     }
 }
@@ -339,7 +318,7 @@ impl MatchedVersion {
             (Some((matched, ver)), too_new) => {
                 if let Some((too_new, _)) = too_new.filter(|(_, too_new_ver)| *too_new_ver > ver) {
                     info!(
-                        "Skipping version {} published at {}, it is newer than min-publish-age",
+                        "Skipping version {} of {crate_name} published at {}, it is newer than min-publish-age",
                         too_new.version,
                         too_new.pubtime.as_deref().unwrap_or_default(),
                     );

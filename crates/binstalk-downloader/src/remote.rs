@@ -186,6 +186,11 @@ impl HttpError {
     }
 }
 
+/// Failed to clone a git repository, why is in its child frame.
+#[derive(Clone, Copy, Debug, ThisError)]
+#[error("Failed to shallow clone git repository")]
+pub struct CloneFailed;
+
 /// A [`Mirror`] answered 401 Unauthorized.
 #[derive(Debug, ThisError)]
 #[error(
@@ -377,7 +382,10 @@ impl Inner {
             // to recover. Only this request does, since others to the host
             // may well succeed.
             if count > 2 {
-                info!("Failed {count} times, will wait for {BACKOFF:#?} and retry");
+                info!(
+                    "Failed {count} times to request {}, will wait for {BACKOFF:#?} and retry",
+                    redact_url(request.url().as_str()),
+                );
                 sleep(BACKOFF).await;
             }
         }

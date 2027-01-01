@@ -2,6 +2,7 @@
 
 use std::{fmt, path::PathBuf};
 
+use compact_str::CompactString;
 use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
 
@@ -14,38 +15,33 @@ use crate::{
 
 /// A registry, shared by all crates resolved together.
 pub trait Registry: fmt::Debug + Send + Sync {
-    /// Find the latest version of the crate `name` matching `version_req`,
-    /// without downloading the crate.
+    /// Find the latest version of the crate `name` matching `version_req` and
+    /// read its manifest.
+    ///
+    /// Returns `None` if that version is `installed`, and logs that, without
+    /// downloading the crate if the registry has an index.
     ///
     /// A workspace, a local one or from git, has one version, so it ignores
-    /// `version_req`, and [`FoundCrate::fetch_manifest`] checks the `name`.
+    /// `version_req`.
     fn find_crate<'a>(
         &'a self,
         name: &'a str,
         version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>>;
+        installed: Option<&'a Version>,
+    ) -> BoxFuture<'a, Result<Option<FoundCrate>>>;
 
     /// What kind of [`FoundCrate::source`] its crates have.
     fn source_type(&self) -> SourceType;
 }
 
 /// A crate version [`Registry::find_crate`] found.
-///
-/// Its manifest is only downloaded by [`FoundCrate::fetch_manifest`], so the
-/// version can be checked first, e.g. to skip a crate that is already
-/// installed without downloading it.
-pub trait FoundCrate: fmt::Debug + Send + Sync {
-    /// The version, as written in the registry, if known without the manifest.
-    fn version(&self) -> Option<&str>;
-
+#[derive(Debug)]
+pub struct FoundCrate {
     /// When it was published (RFC 3339), if the registry records it.
-    fn pubtime(&self) -> Option<&str>;
-
+    pub pubtime: Option<CompactString>,
     /// The source to record for it.
-    fn source(&self) -> CrateSource;
-
-    /// Download the crate and read its manifest, inferring all its bins.
-    fn fetch_manifest(self: Box<Self>) -> BoxFuture<'static, Result<CrateManifest>>;
+    pub source: CrateSource,
+    pub manifest: CrateManifest,
 }
 
 /// What is used of the `Cargo.toml` of a crate.

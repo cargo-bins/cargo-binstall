@@ -40,8 +40,9 @@ mod resolution;
 #[doc(inline)]
 pub use resolution::{Resolution, ResolutionFetch, ResolutionSource};
 
-/// * `curr_version` - the installed version, or `None` to install the crate
-///   whatever is installed, as with `--force`.
+/// * `curr_version` - the installed version, if it matches the requirement of
+///   `crate_name`, or `None` to install the crate whatever is installed, as
+///   with `--force`.
 /// * `pkg_url_hint` - the target and [`PkgUrlHint`] the installed version was
 ///   found with, if any, see [`Data::pkg_url_hint`].
 pub fn resolve(
@@ -71,7 +72,7 @@ async fn resolve_inner(
     let version_req_str = version_req.to_compact_string();
 
     let Some(package_info) =
-        PackageInfo::resolve(&opts, crate_name.name, curr_version, &version_req).await?
+        PackageInfo::resolve(&opts, crate_name.name, curr_version.as_ref(), &version_req).await?
     else {
         return Ok(Resolution::AlreadyUpToDate);
     };
@@ -374,44 +375,27 @@ impl PackageInfo {
     async fn resolve(
         opts: &Options,
         name: CompactString,
-        curr_version: Option<Version>,
+        curr_version: Option<&Version>,
         version_req: &VersionReq,
     ) -> Result<Option<Self>> {
-        let source_type = opts.registry.source_type();
-        let (find_exit, manifest_exit) = match source_type {
-            SourceType::Git => (Exit::Git, Exit::LoadManifestFromWorkspace),
-            SourceType::Path => (
-                Exit::LoadManifestFromWorkspace,
-                Exit::LoadManifestFromWorkspace,
-            ),
-            SourceType::Registry | SourceType::Sparse => (Exit::Registry, Exit::Registry),
-        };
-        let found = opts
-            .registry
-            .find_crate(&name, version_req)
-            .await
-            .or_raise_err(find_exit)?;
-
-        // The registry index already says which version would be
-        // installed, so don't download the crate just to find out
-        // it is up to date.
-        if let Some(curr_version) = &curr_version
-            && let Some(version) = found.version()
-            && Version::parse(version).is_ok_and(|v| v == *curr_version)
-        {
-            info!(
-                "{} v{curr_version} is already installed, use --force to override",
-                name
-            );
-            return Ok(None);
-        }
-
-        let source = found.source();
-        let pubtime = found.pubtime().map(CompactString::from);
         // `--git` and `--manifest-path` give one manifest, so there is
         // no other version to pick.
-        let is_workspace = matches!(source_type, SourceType::Git | SourceType::Path);
-        let manifest = found.fetch_manifest().await.or_raise_err(manifest_exit)?;
+        let is_workspace = matches!(
+            opts.registry.source_type(),
+            SourceType::Git | SourceType::Path
+        );
+        let Some(found) = opts
+            .registry
+            .find_crate(&name, version_req, curr_version)
+            .await
+            .or_raise_err(if is_workspace {
+                Exit::LoadManifestFromWorkspace
+            } else {
+                Exit::Registry
+            })?
+        else {
+            return Ok(None);
+        };
 
         let CrateManifest {
             version: manifest_version,
@@ -419,7 +403,7 @@ impl PackageInfo {
             mut meta,
             bins: binaries,
             mut dir,
-        } = manifest;
+        } = found.manifest;
 
         let new_version = if !is_workspace {
             manifest_version
@@ -438,16 +422,6 @@ impl PackageInfo {
             }
             manifest_version
         };
-
-        if let Some(curr_version) = curr_version
-            && new_version == curr_version
-        {
-            info!(
-                "{} v{curr_version} is already installed, use --force to override",
-                name
-            );
-            return Ok(None);
-        }
 
         // Bin names come from the crate publisher and are later joined onto
         // the install path, so reject anything that is not a plain file name
@@ -468,10 +442,10 @@ impl PackageInfo {
                 meta,
                 binaries,
                 name,
-                source,
+                source: found.source,
                 version_str: new_version.to_compact_string(),
                 version: new_version,
-                pubtime,
+                pubtime: found.pubtime,
                 repo,
                 dir,
             }))

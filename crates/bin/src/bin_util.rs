@@ -5,11 +5,11 @@ use std::{
 };
 
 use binstalk::{
-    errors::{Error, Exit, IoResultExt, Result, exit_code},
+    errors::{Error, Exit, FrameExt, IoResultExt, Result, exit_code},
     fs::NativeFs,
     helpers::tasks::AutoAbortJoinHandle,
 };
-use binstalk_downloader::remote::is_hickory_dns_error;
+use binstalk_downloader::remote::{CloneFailed, is_hickory_dns_error};
 use tokio::{runtime::Runtime, time::timeout};
 use tracing::{error, info, warn};
 
@@ -34,7 +34,11 @@ impl Termination for MainExit {
                 ExitCode::SUCCESS
             }
             Self::Error(err) => {
-                let code = exit_code(&err);
+                let code = if err.contains::<CloneFailed>() {
+                    Exit::Git.into()
+                } else {
+                    exit_code(&err)
+                };
 
                 if err.downcast_ref::<Exit>() == Some(&Exit::UserAbort) {
                     warn!("Installation cancelled");

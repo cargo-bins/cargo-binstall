@@ -281,11 +281,16 @@ mod test {
 
         let registry = builder.build(Arc::new(NativeFs::default()), create_client());
         let matched = registry
-            .find_crate("cargo-binstall", &VersionReq::parse("=1.0.0").unwrap())
+            .find_crate(
+                "cargo-binstall",
+                &VersionReq::parse("=1.0.0").unwrap(),
+                None,
+            )
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
-        let manifest = matched.fetch_manifest().await.unwrap();
+        assert_eq!(matched.pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
+        let manifest = matched.manifest;
 
         assert_eq!(manifest.version.to_string(), "1.0.0");
         assert_eq!(manifest.bins[0].name, "cargo-binstall");
@@ -388,12 +393,22 @@ mod test {
         assert!(!builder.sparse, "{builder:?}");
 
         let registry = builder.build(Arc::new(NativeFs::default()), client);
-        let matched = registry
-            .find_crate("demo", &VersionReq::parse("=1.2.3").unwrap())
+        let version_req = VersionReq::parse("=1.2.3").unwrap();
+        // Already installed.
+        let installed = semver::Version::new(1, 2, 3);
+        let found = registry
+            .find_crate("demo", &version_req, Some(&installed))
             .await
             .unwrap();
-        assert_eq!(matched.pubtime(), Some("2023-06-27T04:27:43Z"));
-        let manifest = matched.fetch_manifest().await.unwrap();
+        assert!(found.is_none(), "{found:?}");
+
+        let matched = registry
+            .find_crate("demo", &version_req, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.pubtime.as_deref(), Some("2023-06-27T04:27:43Z"));
+        let manifest = matched.manifest;
         assert_eq!(manifest.version.to_string(), "1.2.3");
         assert_eq!(
             manifest.repository.as_deref(),

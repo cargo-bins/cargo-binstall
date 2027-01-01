@@ -127,7 +127,11 @@ if "$1" binstall --git "file://$GIT" --branch release-0.12 --tag v0.12.0 --no-co
 fi
 
 # A missing branch fails instead of falling back to the default branch.
-if "$1" binstall --force --git "file://$GIT" --branch nope --no-confirm cargo-binstall; then
-  echo "a missing --branch should fail"
-  exit 1
-fi
+exit_code=0
+"$1" binstall --force --git "file://$GIT" --branch nope --no-confirm cargo-binstall || exit_code="$?"
+[ "$exit_code" = 98 ]
+
+# The exit code for a crate that isn't in the repository is another one.
+exit_code=0
+"$1" binstall --force --git "file://$GIT" --no-confirm nope || exit_code="$?"
+[ "$exit_code" = 99 ]

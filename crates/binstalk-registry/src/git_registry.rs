@@ -17,7 +17,7 @@ use binstalk_types::{
 use compact_str::CompactString;
 use once_cell::sync::OnceCell;
 use rustc_stable_hash::StableSipHasher128;
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 use serde_json::from_slice as json_from_slice;
 use tokio::task::spawn_blocking;
 use tracing::{debug, instrument, warn};
@@ -432,7 +432,8 @@ impl GitRegistry {
     }
 
     #[instrument(
-        skip(self, version_req),
+        level = "debug",
+        skip(self, version_req, installed),
         fields(
             version_req = format_args!("{version_req}"),
         ),
@@ -441,7 +442,8 @@ impl GitRegistry {
         &self,
         name: &str,
         version_req: &VersionReq,
-    ) -> Result<Box<dyn FoundCrate>> {
+        installed: Option<&Version>,
+    ) -> Result<Option<FoundCrate>> {
         let path = index_path(name)?;
         let cargo_home = self.builder.cargo_home.clone();
         let git_index = self.git_index.clone();
@@ -473,7 +475,15 @@ impl GitRegistry {
         let index_file = index_file.ok_or_raise_else(|| not_found(name))?;
 
         self.builder
-            .find_version(self.client.clone(), &config, name, version_req, &index_file)
+            .find_version(
+                &*self.client,
+                &config,
+                name,
+                version_req,
+                installed,
+                index_file.into(),
+            )
+            .await
     }
 }
 
@@ -482,8 +492,9 @@ impl Registry for GitRegistry {
         &'a self,
         name: &'a str,
         version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
-        Box::pin(self.find_crate_matched(name, version_req))
+        installed: Option<&'a Version>,
+    ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
+        Box::pin(self.find_crate_matched(name, version_req, installed))
     }
 
     fn source_type(&self) -> SourceType {
@@ -538,9 +549,10 @@ mod tests {
     async fn fail_to_fetch(url: &str, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) {
         let fs = Arc::new(NativeFs::default());
         let err = GitRegistry::new(url.parse().unwrap(), fs, Arc::new(client(configure)))
-            .find_crate_matched("foo", &VersionReq::STAR)
+            .find_crate_matched("foo", &VersionReq::STAR, None)
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         // The error of the client comes back through gix as it was.
         assert_eq!(err.http_status(), Some(StatusCode::NOT_FOUND), "{err:?}");
     }
@@ -606,10 +618,10 @@ mod tests {
         );
 
         let version_req = VersionReq::STAR;
-        let find = registry.find_crate_matched("foo", &version_req);
+        let find = registry.find_crate_matched("foo", &version_req, None);
 
         tokio::select! {
-            res = find => panic!("{res:?}"),
+            res = find => panic!("{:?}", res.err()),
             () = async {
                 remote.started.notified().await;
                 assert!(!remote.cancelled.load(Ordering::Relaxed));

@@ -3,6 +3,7 @@
 use std::{error::Error as StdError, fmt};
 
 use binstalk::errors::{Error, Exit, Frame, Message};
+use binstalk_downloader::remote::CloneFailed;
 use miette::{Diagnostic, LabeledSpan, Severity, SourceCode};
 use ref_cast::RefCast;
 
@@ -33,6 +34,7 @@ pub fn report(err: &Error) -> impl fmt::Debug + '_ {
 /// - An [`Exit`] frame provides the diagnostic code, and is merged with its
 ///   sole child if it is a [`Message`] without children, e.g. one created by
 ///   [`Exit::with`], to avoid printing two lines for one error.
+/// - A [`CloneFailed`] provides the diagnostic code of [`Exit::Git`].
 /// - A [`Message`] provides the help.
 /// - [`leon`] errors provide their own diagnostic, e.g. labels in the
 ///   template.
@@ -44,7 +46,12 @@ struct FrameDiagnostic(Frame);
 
 impl FrameDiagnostic {
     fn exit(&self) -> Option<Exit> {
-        self.0.error().downcast_ref::<Exit>().copied()
+        let err = self.0.error();
+        if err.is::<CloneFailed>() {
+            Some(Exit::Git)
+        } else {
+            err.downcast_ref::<Exit>().copied()
+        }
     }
 
     /// The frame whose error describes this frame: the message of an

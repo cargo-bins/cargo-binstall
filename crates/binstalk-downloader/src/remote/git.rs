@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use binstalk_types::{
     downloader::{Git, GitReference, GitRepository, parse_url},
-    errors::{Error, IntoIo, IteratorExt, Result, downcast_into_exn},
+    errors::{Error, IntoIo, IteratorExt, Result, ResultExt, downcast_into_exn},
 };
 use compact_str::{CompactString, ToCompactString};
 use percent_encoding::percent_decode_str;
@@ -11,7 +11,7 @@ use simple_git::{
     HttpResponseFuture, Repository, RepositoryBuilder,
 };
 
-use super::{Inner, StatusCode, Url, header::HeaderMap};
+use super::{CloneFailed, Inner, StatusCode, Url, header::HeaderMap};
 use crate::utils::stream_reader;
 
 /// [`Git`], whose requests are sent by a [`Client`](super::Client).
@@ -54,7 +54,7 @@ impl Git for ClientGit {
                 .get_head_commit_hash()
                 .map(|hash| hash.to_compact_string())
         };
-        inner().map_err(from_git)
+        inner().map_err(from_git).or_raise_err(CloneFailed)
     }
 
     fn fetch_head(

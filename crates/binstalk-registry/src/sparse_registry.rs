@@ -7,7 +7,7 @@ use binstalk_types::{
     redact_url,
     registry::{FoundCrate, Registry},
 };
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 use tokio::sync::OnceCell;
 use tracing::instrument;
 
@@ -57,7 +57,8 @@ impl SparseRegistry {
     }
 
     #[instrument(
-        skip(self, version_req),
+        level = "debug",
+        skip(self, version_req, installed),
         fields(
             registry_url = format_args!("{}", redact_url(self.builder.url.as_str())),
             version_req = format_args!("{version_req}"),
@@ -67,7 +68,8 @@ impl SparseRegistry {
         &self,
         crate_name: &str,
         version_req: &VersionReq,
-    ) -> Result<Box<dyn FoundCrate>> {
+        installed: Option<&Version>,
+    ) -> Result<Option<FoundCrate>> {
         let client = &*self.client;
         let path = index_path(crate_name)?;
         let config = self.get_config().await?;
@@ -84,13 +86,16 @@ impl SparseRegistry {
         };
         let index_file = download.bytes(None).await?;
 
-        self.builder.find_version(
-            self.client.clone(),
-            config,
-            crate_name,
-            version_req,
-            &index_file,
-        )
+        self.builder
+            .find_version(
+                client,
+                config,
+                crate_name,
+                version_req,
+                installed,
+                index_file,
+            )
+            .await
     }
 }
 
@@ -99,8 +104,9 @@ impl Registry for SparseRegistry {
         &'a self,
         name: &'a str,
         version_req: &'a VersionReq,
-    ) -> BoxFuture<'a, Result<Box<dyn FoundCrate>>> {
-        Box::pin(self.find_crate_matched(name, version_req))
+        installed: Option<&'a Version>,
+    ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
+        Box::pin(self.find_crate_matched(name, version_req, installed))
     }
 
     fn source_type(&self) -> SourceType {
@@ -138,9 +144,10 @@ mod tests {
         ]);
 
         let err = registry
-            .find_crate_matched("foo", &VersionReq::STAR)
+            .find_crate_matched("foo", &VersionReq::STAR, None)
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert_eq!(err.to_string(), not_found("foo").to_string());
 
         let requests = served.requests().await;
