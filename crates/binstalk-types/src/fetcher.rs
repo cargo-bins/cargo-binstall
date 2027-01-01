@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc};
 
 use compact_str::CompactString;
-use futures_core::future::BoxFuture;
+use futures_core::{future::BoxFuture, stream::BoxStream};
 
 use crate::{
     PackageFiles,
@@ -41,8 +41,9 @@ pub trait Fetcher: fmt::Debug + Send + Sync {
 /// A package [`Fetcher::find`] found.
 pub trait Found: Send + Sync {
     /// Fetch and extract the package, once for all crates in it. When `pkg-url`
-    /// contains `{ bin }`, there is one package per binary.
-    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>>;
+    /// contains `{ bin }`, there is one package per binary, fetched one after
+    /// another.
+    fn fetch(&mut self) -> BoxStream<'_, Result<Package>>;
 
     /// A short human-readable name or descriptor for the package source
     fn source_name(&self) -> CompactString;

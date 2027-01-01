@@ -12,7 +12,7 @@ use binstalk_types::{
 };
 use compact_str::{CompactString, ToCompactString};
 use detect_targets::compat::{MAX_GLIBC_VERSIONS, available_glibc_versions};
-use futures_util::{TryFutureExt, future};
+use futures_util::{TryFutureExt, TryStreamExt, future};
 use itertools::Itertools;
 use semver::{Comparator, Op as ComparatorOp, Version, VersionReq};
 use tokio::time::timeout;
@@ -329,11 +329,11 @@ async fn download_extract_and_verify(
     // Download and extract it, unless another crate did already. If that
     // fails, then ignore this fetcher.
     let bins = {
-        let packages = found.fetch().await?;
-        for package in &packages {
+        let packages: Vec<_> = (found.fetch())
             // Without its `meta`, whose `pkg_url` can have credentials.
-            debug!(bin = ?package.bin, "package = {:#?}", package.files);
-        }
+            .inspect_ok(|package| debug!(bin = ?package.bin, "package = {:#?}", package.files))
+            .try_collect()
+            .await?;
         find_bins.find_bins(data, target_data, &packages)?
     };
 

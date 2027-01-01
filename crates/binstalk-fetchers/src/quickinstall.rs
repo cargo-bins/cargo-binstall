@@ -4,7 +4,7 @@ use binstalk_types::{
     cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgSigning, Strategy},
     fetcher::{Data, Fetcher, Found, Package, TargetData},
 };
-use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
+use futures_util::{FutureExt, StreamExt, TryFutureExt, future::BoxFuture, stream::BoxStream};
 use tokio::sync::OnceCell;
 use tracing::trace;
 use url::Url;
@@ -308,7 +308,7 @@ impl QuickInstallFound {
 }
 
 impl Found for QuickInstallFound {
-    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
+    fn fetch(&mut self) -> BoxStream<'_, Result<Package>> {
         let download = self.download.take();
         let this = &*self;
         this.download_and_extract(download)
@@ -323,14 +323,15 @@ impl Found for QuickInstallFound {
                 let mut meta = this.fetcher.target_data.meta.clone();
                 meta.pkg_fmt = Some(PkgFmt::Tgz);
                 meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
-                Ok(vec![Package {
+                Ok(Package {
                     bin: None,
                     meta,
                     // Its URL has no `{ target-arch }`.
                     target_arch: None,
                     files,
-                }])
+                })
             })
+            .into_stream()
             .boxed()
     }
 
@@ -530,7 +531,7 @@ mod test {
             };
             let mut found = find(client, policy, SIGN_KEY).await.unwrap().unwrap();
 
-            let err = found.fetch().await.err();
+            let err = found.fetch().next().await.unwrap().err();
             let err = err.map_or(String::new(), |err| err.display_chain().to_string());
             assert_eq!(err.is_empty(), expected.is_empty(), "{err}");
             assert!(err.contains(expected), "{err}");

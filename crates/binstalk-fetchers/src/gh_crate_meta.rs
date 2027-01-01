@@ -11,7 +11,11 @@ use binstalk_types::{
 use bytes::Bytes;
 use compact_str::{CompactString, ToCompactString};
 use either::Either;
-use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::BoxFuture,
+    stream::{self, BoxStream},
+};
 use itertools::Itertools;
 use leon::{Item, Template};
 use strum::IntoEnumIterator;
@@ -809,8 +813,8 @@ impl GhCrateMetaFound {
 }
 
 impl Found for GhCrateMetaFound {
-    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
-        self.fetch_package().map_ok(|package| vec![package]).boxed()
+    fn fetch(&mut self) -> BoxStream<'_, Result<Package>> {
+        self.fetch_package().into_stream().boxed()
     }
 
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
@@ -882,15 +886,10 @@ impl PerBinFound {
 }
 
 impl Found for PerBinFound {
-    fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
-        async {
-            let mut packages = Vec::with_capacity(self.0.len());
-            for found in &mut self.0 {
-                packages.push(found.fetch_package().await?);
-            }
-            Ok(packages)
-        }
-        .boxed()
+    fn fetch(&mut self) -> BoxStream<'_, Result<Package>> {
+        stream::iter(&mut self.0)
+            .then(GhCrateMetaFound::fetch_package)
+            .boxed()
     }
 
     /// The pkg-url is the same for all binaries, so the hint is too.
@@ -1069,11 +1068,12 @@ impl<'c> Context<'c> {
 #[cfg(test)]
 mod test {
     use super::{
-        Candidate, Context, Data, Fetcher, Found, TargetData, candidate_urls, parse_template,
+        Candidate, Context, Data, Fetcher, TargetData, candidate_urls, parse_template,
         render_signature_url,
     };
     use binstalk_types::cargo_toml_binstall::PkgFmt;
     use compact_str::ToCompactString;
+    use futures_util::StreamExt;
     use leon::Template;
     use url::Url;
 
@@ -1526,7 +1526,7 @@ mod test {
         assert_ne!(a, package_id("a", issuer, IfPresent));
 
         // The bundle isn't there, it's only about where it is looked for.
-        assert!(found("a", issuer, No).fetch().await.is_err());
+        assert!(found("a", issuer, No).fetch_package().await.is_err());
         assert_eq!(client.requests(), [format!("{url}.sigstore.json")]);
     }
 
@@ -1647,9 +1647,10 @@ mod test {
             .await
             .unwrap()
             .unwrap();
-        let packages = found.fetch().await.unwrap();
-        let arches: Vec<_> = packages.iter().map(|p| p.target_arch.as_deref()).collect();
-        assert_eq!(arches, [Some("amd64"), None]);
+        let arches: Vec<_> = (found.fetch().map(|package| package.unwrap().target_arch))
+            .collect()
+            .await;
+        assert_eq!(arches, [Some("amd64".into()), None]);
     }
 
     #[test]
@@ -1805,7 +1806,7 @@ mod test {
             .unwrap();
         let errors = [
             // The signature is missing.
-            found.fetch().await.err().unwrap(),
+            found.fetch().next().await.unwrap().err().unwrap(),
             // An invalid template, and one without a known `pkg-fmt`.
             find("{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
             find("a.tgz?{ name", Some(PkgFmt::Tgz)).await.err().unwrap(),
