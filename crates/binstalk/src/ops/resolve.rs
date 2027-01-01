@@ -40,8 +40,9 @@ mod resolution;
 #[doc(inline)]
 pub use resolution::{Resolution, ResolutionFetch, ResolutionSource};
 
-/// * `curr_version` - the installed version, or `None` to install the crate
-///   whatever is installed, as with `--force`.
+/// * `curr_version` - the installed version, if it matches the requirement of
+///   `crate_name`, or `None` to install the crate whatever is installed, as
+///   with `--force`.
 /// * `pkg_url_hint` - the target and [`PkgUrlHint`] the installed version was
 ///   found with, if any, see [`Data::pkg_url_hint`].
 pub fn resolve(
