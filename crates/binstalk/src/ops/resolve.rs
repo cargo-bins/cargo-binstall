@@ -71,13 +71,9 @@ async fn resolve_inner(
 
     let version_req_str = version_req.to_compact_string();
 
-    let name = crate_name.name;
     let Some(package_info) =
-        PackageInfo::resolve(&opts, name.clone(), curr_version.as_ref(), &version_req).await?
+        PackageInfo::resolve(&opts, crate_name.name, curr_version.as_ref(), &version_req).await?
     else {
-        if let Some(curr_version) = curr_version {
-            info!("{name} v{curr_version} is already installed, use --force to override");
-        }
         return Ok(Resolution::AlreadyUpToDate);
     };
 

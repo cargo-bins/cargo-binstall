@@ -57,6 +57,7 @@ impl SparseRegistry {
     }
 
     #[instrument(
+        level = "debug",
         skip(self, version_req, installed),
         fields(
             registry_url = format_args!("{}", redact_url(self.builder.url.as_str())),

@@ -432,6 +432,7 @@ impl GitRegistry {
     }
 
     #[instrument(
+        level = "debug",
         skip(self, version_req, installed),
         fields(
             version_req = format_args!("{version_req}"),

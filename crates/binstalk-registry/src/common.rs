@@ -109,6 +109,15 @@ pub(super) fn to_crate_manifest(mut manifest: Manifest<Meta>) -> Result<CrateMan
     })
 }
 
+/// Whether `version` of the crate `name` is the one `installed`, which is logged.
+pub(super) fn is_installed(name: &str, version: &Version, installed: Option<&Version>) -> bool {
+    let is_installed = installed == Some(version);
+    if is_installed {
+        info!("{name} v{version} is already installed, use --force to override");
+    }
+    is_installed
+}
+
 impl RegistryBuilder {
     /// The token to send, if the registry needs one.
     pub(super) fn token(&self, config: &RegistryConfig) -> Result<Option<&SecretString>> {
@@ -136,9 +145,7 @@ impl RegistryBuilder {
         let matched_version = MatchedVersion::find(&index_file, name, version_req, cutoff)?;
         // It can be large, so don't keep it during the download.
         drop(index_file);
-        if installed.is_some_and(|installed| {
-            Version::parse(&matched_version.version).is_ok_and(|v| v == *installed)
-        }) {
+        if is_installed(name, &matched_version.version.parse()?, installed) {
             return Ok(None);
         }
 
@@ -311,7 +318,7 @@ impl MatchedVersion {
             (Some((matched, ver)), too_new) => {
                 if let Some((too_new, _)) = too_new.filter(|(_, too_new_ver)| *too_new_ver > ver) {
                     info!(
-                        "Skipping version {} published at {}, it is newer than min-publish-age",
+                        "Skipping version {} of {crate_name} published at {}, it is newer than min-publish-age",
                         too_new.version,
                         too_new.pubtime.as_deref().unwrap_or_default(),
                     );

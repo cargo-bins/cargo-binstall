@@ -16,7 +16,7 @@ use normalize_path::NormalizePath;
 use semver::{Version, VersionReq};
 use tokio::task::{JoinHandle, spawn_blocking};
 
-use crate::common::to_crate_manifest;
+use crate::common::{is_installed, to_crate_manifest};
 
 /// A crate, or a workspace with crates, on this machine.
 #[derive(Debug)]
@@ -44,7 +44,7 @@ impl Registry for WorkspaceRegistry {
                 CrateSource::new(SourceType::Path, path_source_url(&*self.fs, &self.path)?);
             let manifest = load_manifest(name.into(), self.path.clone(), None).await??;
 
-            Ok(found_crate(source, manifest, installed))
+            Ok(found_crate(name, source, manifest, installed))
         })
     }
 
@@ -106,7 +106,7 @@ impl Registry for GitWorkspaceRegistry {
 
             let manifest = load_manifest(name.into(), dir.path().into(), Some(dir)).await??;
 
-            Ok(found_crate(source, manifest, installed))
+            Ok(found_crate(name, source, manifest, installed))
         })
     }
 
@@ -139,11 +139,12 @@ fn load_manifest(
 
 /// `None` if that version is `installed`.
 fn found_crate(
+    name: &str,
     source: CrateSource,
     manifest: CrateManifest,
     installed: Option<&Version>,
 ) -> Option<FoundCrate> {
-    (installed != Some(&manifest.version)).then_some(FoundCrate {
+    (!is_installed(name, &manifest.version, installed)).then_some(FoundCrate {
         pubtime: None,
         source,
         manifest,
