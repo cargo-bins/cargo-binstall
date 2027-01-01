@@ -25,4 +25,15 @@ async fn parse_meta() {
 
     let bins: Vec<_> = manifest.bins.iter().map(|bin| &*bin.name).collect();
     assert_eq!(bins, ["cargo-binstall"]);
+
+    // Already installed.
+    let found = registry
+        .find_crate(
+            "cargo-binstall-test",
+            &VersionReq::STAR,
+            Some(&manifest.version),
+        )
+        .await
+        .unwrap();
+    assert!(found.is_none(), "{found:?}");
 }

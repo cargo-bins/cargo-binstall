@@ -426,10 +426,6 @@ impl PackageInfo {
             manifest_version
         };
 
-        if curr_version == Some(&new_version) {
-            return Ok(None);
-        }
-
         // Bin names come from the crate publisher and are later joined onto
         // the install path, so reject anything that is not a plain file name
         // before downloading anything.

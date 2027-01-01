@@ -18,11 +18,11 @@ pub trait Registry: fmt::Debug + Send + Sync {
     /// Find the latest version of the crate `name` matching `version_req` and
     /// read its manifest.
     ///
-    /// Returns `None`, without downloading the crate, if that version is
-    /// `installed`.
+    /// Returns `None` if that version is `installed`, without downloading the
+    /// crate if the registry has an index.
     ///
     /// A workspace, a local one or from git, has one version, so it ignores
-    /// `version_req` and `installed`.
+    /// `version_req`.
     fn find_crate<'a>(
         &'a self,
         name: &'a str,

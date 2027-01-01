@@ -14,7 +14,7 @@ use cargo_toml_workspace::find_manifest_in_workspace;
 use compact_str::CompactString;
 use normalize_path::NormalizePath;
 use semver::{Version, VersionReq};
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::common::to_crate_manifest;
 
@@ -37,14 +37,14 @@ impl Registry for WorkspaceRegistry {
         &'a self,
         name: &'a str,
         _version_req: &'a VersionReq,
-        _installed: Option<&'a Version>,
+        installed: Option<&'a Version>,
     ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
         Box::pin(async move {
-            Ok(Some(FoundCrate {
-                pubtime: None,
-                source: CrateSource::new(SourceType::Path, path_source_url(&*self.fs, &self.path)?),
-                manifest: load_manifest(name.into(), self.path.clone(), None).await?,
-            }))
+            let source =
+                CrateSource::new(SourceType::Path, path_source_url(&*self.fs, &self.path)?);
+            let manifest = load_manifest(name.into(), self.path.clone(), None).await??;
+
+            Ok(found_crate(source, manifest, installed))
         })
     }
 
@@ -83,7 +83,7 @@ impl Registry for GitWorkspaceRegistry {
         &'a self,
         name: &'a str,
         _version_req: &'a VersionReq,
-        _installed: Option<&'a Version>,
+        installed: Option<&'a Version>,
     ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
         Box::pin(async move {
             let git = self
@@ -104,11 +104,9 @@ impl Registry for GitWorkspaceRegistry {
             })
             .await??;
 
-            Ok(Some(FoundCrate {
-                pubtime: None,
-                source,
-                manifest: load_manifest(name.into(), dir.path().into(), Some(dir)).await?,
-            }))
+            let manifest = load_manifest(name.into(), dir.path().into(), Some(dir)).await??;
+
+            Ok(found_crate(source, manifest, installed))
         })
     }
 
@@ -118,11 +116,11 @@ impl Registry for GitWorkspaceRegistry {
 }
 
 /// * `clone` - `path`, if it is a clone, which is removed once this is dropped.
-async fn load_manifest(
+fn load_manifest(
     name: CompactString,
     path: PathBuf,
     clone: Option<Arc<dyn TempDir>>,
-) -> Result<CrateManifest> {
+) -> JoinHandle<Result<CrateManifest>> {
     spawn_blocking(move || {
         // Checks the file system for the bins, too.
         let (manifest, mut path) = find_manifest_in_workspace(&path, &name)?;
@@ -137,7 +135,19 @@ async fn load_manifest(
         manifest.dir = (clone.is_none() && is_cargo_toml).then_some(path);
         Ok(manifest)
     })
-    .await?
+}
+
+/// `None` if that version is `installed`.
+fn found_crate(
+    source: CrateSource,
+    manifest: CrateManifest,
+    installed: Option<&Version>,
+) -> Option<FoundCrate> {
+    (installed != Some(&manifest.version)).then_some(FoundCrate {
+        pubtime: None,
+        source,
+        manifest,
+    })
 }
 
 /// The source url of a crate installed with `--manifest-path`, like the one
