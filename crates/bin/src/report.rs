@@ -29,15 +29,11 @@ fn specific_exit(frame: &Frame) -> Option<Exit> {
 /// outermost [`specific_exit`], else the [`Exit`], or 16 if there is neither.
 pub fn exit_code(err: &Error) -> ExitCode {
     fn find(frame: &Frame) -> Option<Exit> {
-        let in_children = || frame.children().iter().find_map(find);
-
-        match frame.error().downcast_ref::<Exit>() {
-            // It only tells which step failed, an error below it may tell why.
-            Some(exit) => in_children().or(Some(*exit)),
-            // Before what is below it: if a clone fails because of a request, it is
-            // a failed clone.
-            None => specific_exit(frame).or_else(in_children),
-        }
+        // The `Exit` comes last: it only tells which step failed, and an error below
+        // it may tell why.
+        specific_exit(frame)
+            .or_else(|| frame.children().iter().find_map(find))
+            .or_else(|| frame.error().downcast_ref().copied())
     }
 
     find(err.frame()).map_or(16, Exit::code).into()
