@@ -19,9 +19,8 @@ pub use binstalk_types::{errors::*, message};
 
 /// Exit codes of cargo-binstall.
 ///
-/// The first [`Exit`] found in the error tree (depth-first) decides the exit
-/// code, unless there is an error below it for which cargo-binstall knows a
-/// more specific one, e.g. [`Exit::Http`].
+/// The first one in the error tree decides the exit code, or an error below it
+/// for which cargo-binstall knows a more specific one, e.g. [`Exit::Http`].
 ///
 /// This will never be:
 /// - 0 (success)

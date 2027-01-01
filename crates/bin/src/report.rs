@@ -8,11 +8,13 @@ use cargo_toml_workspace::Error as WorkspaceError;
 use miette::{Diagnostic, LabeledSpan, Severity, SourceCode};
 use ref_cast::RefCast;
 
-/// The [`Exit`] of errors of other crates, which don't know it, more specific
-/// than the one they are raised to.
-fn specific_exit(frame: &Frame) -> Option<Exit> {
+/// The [`Exit`] of a frame: its error, or what an error of another crate, which
+/// doesn't know [`Exit`], stands for.
+fn exit(frame: &Frame) -> Option<Exit> {
     let err = frame.error();
-    if err.is::<CloneFailed>() {
+    if let Some(exit) = err.downcast_ref::<Exit>() {
+        Some(*exit)
+    } else if err.is::<CloneFailed>() {
         Some(Exit::Git)
     } else if err.is::<WorkspaceError>() {
         Some(Exit::LoadManifestFromWorkspace)
@@ -25,19 +27,12 @@ fn specific_exit(frame: &Frame) -> Option<Exit> {
     }
 }
 
-/// The exit code of `err`: the first [`Exit`] in the tree, i.e. the first crate
-/// that failed when multiple crates failed, or the [`specific_exit`] below it if
-/// there is one, or 16 if there is no [`Exit`].
+/// The exit code of `err`: the innermost [`exit`] of the first crate that
+/// failed, or 16 if there is none.
 pub fn exit_code(err: &Error) -> ExitCode {
-    fn find_specific(frame: &Frame) -> Option<Exit> {
-        specific_exit(frame).or_else(|| frame.children().iter().find_map(find_specific))
-    }
-
     fn find(frame: &Frame) -> Option<Exit> {
-        match frame.error().downcast_ref::<Exit>() {
-            Some(exit) => find_specific(frame).or(Some(*exit)),
-            None => frame.children().iter().find_map(find),
-        }
+        let inner = frame.children().iter().find_map(find);
+        inner.or_else(|| exit(frame))
     }
 
     find(err.frame()).map_or(16, Exit::code).into()
@@ -67,10 +62,9 @@ pub fn report(err: &Error) -> impl fmt::Debug + '_ {
 
 /// A [`Diagnostic`] view of one [`Frame`].
 ///
-/// - An [`Exit`] frame provides the diagnostic code, and is merged with its
-///   sole child if it is a [`Message`] without children, e.g. one created by
+/// - A frame with an [`exit`] provides the diagnostic code. An [`Exit`] is merged
+///   with its sole child if it is a [`Message`] without children, e.g. one created by
 ///   [`Exit::with`], to avoid printing two lines for one error.
-/// - An error with a [`specific_exit`] provides the diagnostic code too.
 /// - A [`Message`] provides the help.
 /// - [`leon`] errors provide their own diagnostic, e.g. labels in the
 ///   template.
@@ -81,11 +75,6 @@ pub fn report(err: &Error) -> impl fmt::Debug + '_ {
 struct FrameDiagnostic(Frame);
 
 impl FrameDiagnostic {
-    fn exit(&self) -> Option<Exit> {
-        let exit = self.0.error().downcast_ref::<Exit>().copied();
-        exit.or_else(|| specific_exit(&self.0))
-    }
-
     /// The frame whose error describes this frame: the message of an
     /// [`Exit::with`] error, else this frame itself.
     fn describing(&self) -> &Frame {
@@ -171,7 +160,7 @@ impl StdError for FrameDiagnostic {
 
 impl Diagnostic for FrameDiagnostic {
     fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        match self.exit() {
+        match exit(&self.0) {
             Some(exit) => Some(Box::new(exit.diagnostic_code())),
             None => self.own()?.code(),
         }
@@ -184,7 +173,7 @@ impl Diagnostic for FrameDiagnostic {
     fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
         if let Some(help) = self.message().and_then(Message::help) {
             Some(Box::new(help))
-        } else if let Some(help) = self.exit().and_then(Exit::help) {
+        } else if let Some(help) = exit(&self.0).and_then(Exit::help) {
             Some(Box::new(help))
         } else {
             self.own()?.help()
@@ -249,6 +238,7 @@ mod tests {
             (failed().or_raise_simple_msg("no exit"), 16),
             (failed().or_raise_err(Exit::Registry), 76),
             (clone().or_raise_err(Exit::Registry), 98),
+            (clone(), 98),
             // The first crate that failed decides.
             (
                 Err(crate_errors(vec![
