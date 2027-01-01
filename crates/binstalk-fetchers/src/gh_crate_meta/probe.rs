@@ -54,10 +54,10 @@ pub(super) struct Candidate {
     listed: Option<ListedAsset>,
     /// Whether it is in a private GitHub repository, see
     /// [`Probe::find_repos`].
-    is_private: bool,
+    pub(super) is_private: bool,
     /// What `{ name }` was rendered as, if not the crate's name, see
     /// [`PkgUrlHint::name`].
-    name: Option<CompactString>,
+    pub(super) name: Option<CompactString>,
 }
 
 impl Candidate {
@@ -666,18 +666,12 @@ impl Shared {
         download: Option<Box<dyn Download>>,
     ) -> Resolved {
         Resolved {
-            url: candidate.url,
-            pkg_fmt: candidate.pkg_fmt,
-            archive_suffix: candidate.archive_suffix.map(ToString::to_string),
+            candidate,
             repo: self.repo.clone(),
             subcrate: self.subcrate.clone(),
             gh_release_artifact_url,
-            is_repo_private: candidate.is_private,
-            target_arch: candidate.target_arch,
-            pkg_url: candidate.pkg_url,
             download,
             bin: None,
-            name: candidate.name,
         }
     }
 
@@ -855,7 +849,7 @@ pub(super) mod test {
 
     /// The asset of `resolved`, `{tag}/{name}`.
     fn asset(resolved: Option<Resolved>) -> Option<String> {
-        let path = resolved?.url.path().to_owned();
+        let path = resolved?.candidate.url.path().to_owned();
         Some(path.split_once("/releases/download/").unwrap().1.to_owned())
     }
 
@@ -1119,7 +1113,7 @@ pub(super) mod test {
         let found = probe.check_listed().await.unwrap();
         let after_web = found.is_none().then_some(probe.candidates.len());
         let found = found.map(|found| {
-            let path = found.url.path().to_owned();
+            let path = found.candidate.url.path().to_owned();
             let (_, rest) = path.split_once("/-/releases/").unwrap();
             rest.replacen("/downloads/", "/", 1)
         });
@@ -1436,7 +1430,10 @@ pub(super) mod test {
             let mut probe = new_probe(Arc::new(client), None, GLAB, candidates.into()).await;
             let found = probe.check_listed().await;
             assert_eq!(
-                found.ok().flatten().map(|found| found.url.to_string()),
+                found
+                    .ok()
+                    .flatten()
+                    .map(|found| found.candidate.url.to_string()),
                 is_found.then(|| other.clone())
             );
         }
@@ -1982,7 +1979,7 @@ pub(super) mod test {
         assert_eq!(probe.candidates.len(), 2);
         let found = probe.resolve().await.unwrap().unwrap();
         assert!(found.gh_release_artifact_url.is_some());
-        assert!(found.is_repo_private);
+        assert!(found.candidate.is_private);
         assert_eq!(asset(Some(found)).as_deref(), Some(assets[2]));
     }
 }

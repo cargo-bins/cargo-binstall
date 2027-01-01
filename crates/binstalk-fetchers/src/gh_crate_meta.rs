@@ -15,7 +15,7 @@ use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use itertools::Itertools;
 use leon::{Item, Template};
 use strum::IntoEnumIterator;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, trace, warn};
 use url::Url;
 
 use crate::{
@@ -55,28 +55,18 @@ struct PkgFetcher {
     github_attestations: GithubAttestations,
 }
 
+/// A [`Candidate`] that exists.
 struct Resolved {
-    url: Url,
-    pkg_fmt: PkgFmt,
-    archive_suffix: Option<String>,
+    candidate: Candidate,
     repo: Option<CompactString>,
     subcrate: Option<CompactString>,
     gh_release_artifact_url: Option<GhReleaseArtifactUrl>,
-    is_repo_private: bool,
-    /// The alias from [`target_arch_aliases`] that `{ target-arch }` was
-    /// rendered as in `url`, if not the architecture's own name.
-    target_arch: Option<&'static str>,
-    /// The `pkg-url` that `url` was rendered from, see
-    /// [`PkgUrlHint::pkg_url`].
-    pkg_url: Arc<str>,
-    /// The package from the GET that found `url`, not read yet, which
-    /// `fetch` takes and downloads instead of asking again.
+    /// The package from the GET that found it, not read yet, which `fetch`
+    /// takes and downloads instead of asking again.
     download: Option<Box<dyn Download>>,
     /// The binary it is the package of, if each binary is in its own
     /// package, see [`Package::bin`].
     bin: Option<CompactString>,
-    /// What `{ name }` was rendered as in `url`, if not the crate's name.
-    name: Option<CompactString>,
 }
 
 /// Write `template` back to `s`, in the syntax [`Template::parse`] reads.
@@ -448,7 +438,7 @@ impl PkgFetcher {
         {
             if let Some(resolved) = probe.resolve_hint(hint, &self.data.name).await? {
                 debug!(
-                    url = %redact_url(resolved.url.as_str()),
+                    url = %redact_url(resolved.candidate.url.as_str()),
                     "Found package with the pkg-url of the last install"
                 );
                 return Ok(Some(resolved));
@@ -462,7 +452,7 @@ impl PkgFetcher {
 
         let resolved = probe.resolve().await?;
         if let Some(resolved) = &resolved {
-            debug!(url = %redact_url(resolved.url.as_str()), "Winning URL found!");
+            debug!(url = %redact_url(resolved.candidate.url.as_str()), "Winning URL found!");
         }
         Ok(resolved)
     }
@@ -547,13 +537,13 @@ fn context<'c>(fetcher: &'c PkgFetcher, resolved: &'c Resolved) -> Context<'c> {
         &fetcher.data,
         &fetcher.target_data.target,
         &fetcher.target_data.triple,
-        resolved.archive_suffix.as_deref(),
+        resolved.candidate.archive_suffix,
         resolved.repo.as_deref(),
         resolved.subcrate.as_deref(),
     );
-    ctx.target_arch = resolved.target_arch;
+    ctx.target_arch = resolved.candidate.target_arch;
     ctx.bin = resolved.bin.as_deref();
-    ctx.with_url(&resolved.url);
+    ctx.with_url(&resolved.candidate.url);
     ctx
 }
 
@@ -675,8 +665,8 @@ impl GhCrateMetaFound {
                 .or_raise_simple_msg("Failed to render template")?;
         }
         Ok(PackageId {
-            url: resolved.url.clone(),
-            pkg_fmt: resolved.pkg_fmt,
+            url: resolved.candidate.url.clone(),
+            pkg_fmt: resolved.candidate.pkg_fmt,
             signing,
             github_attestations: fetcher.github_attestations,
         })
@@ -696,8 +686,8 @@ impl GhCrateMetaFound {
         } else {
             let required = id.github_attestations != GithubAttestations::IfPresent;
             match SignatureVerifier::github_attestations(
-                &resolved.url,
-                resolved.is_repo_private,
+                &resolved.candidate.url,
+                resolved.candidate.is_private,
                 gh_api_client,
                 &fetcher.context,
                 required,
@@ -706,7 +696,7 @@ impl GhCrateMetaFound {
                 Err(reason) if required => return Err(crate::missing_github_attestations(reason)),
                 Err(reason) => {
                     debug!(
-                        url = %redact_url(resolved.url.as_str()),
+                        url = %redact_url(resolved.candidate.url.as_str()),
                         "Not checking GitHub attestations: {reason}"
                     );
                     SignatureVerifier::Noop
@@ -732,14 +722,14 @@ impl GhCrateMetaFound {
                     (SigningAlgorithm::Sigstore, Some(identity), Some(issuer)) => {
                         SignatureVerifier::sigstore(
                             &signature,
-                            resolved.url.clone(),
+                            resolved.candidate.url.clone(),
                             identity.clone(),
                             issuer.clone(),
                             &fetcher.context,
                         )
                         .await?
                     }
-                    _ => SignatureVerifier::new(signing, &signature, &resolved.url)?
+                    _ => SignatureVerifier::new(signing, &signature, &resolved.candidate.url)?
                         .with_pubtime(fetcher.data.pubtime.as_deref()),
                 }
             }
@@ -758,13 +748,12 @@ impl GhCrateMetaFound {
         let verifier = self.verifier(id, gh_api_client).await?;
 
         debug!(
-            url = %redact_url(resolved.url.as_str()),
-            fmt=?resolved.pkg_fmt,
+            url = %redact_url(resolved.candidate.url.as_str()),
+            fmt=?resolved.candidate.pkg_fmt,
             "Downloading package",
         );
-        let mut data_verifier = verifier.data_verifier();
         let download = match (&resolved.gh_release_artifact_url, download) {
-            (Some(artifact_url), _) if resolved.is_repo_private => {
+            (Some(artifact_url), _) if resolved.candidate.is_private => {
                 gh_api_client
                     .download_artifact(artifact_url.clone())
                     .await?
@@ -774,102 +763,66 @@ impl GhCrateMetaFound {
                 fetcher
                     .context
                     .client
-                    .get(resolved.url.clone(), &[])
+                    .get(resolved.candidate.url.clone(), &[])
                     .await?
             }
         };
-        let dir = fetcher
+        let name = &fetcher.data.name;
+        let target = &fetcher.target_data.target;
+        let package = match &resolved.bin {
+            Some(bin) => format!("of '{name}' bin '{bin}'"),
+            None => format!("'{name}'"),
+        };
+        fetcher
             .context
-            .extract_dir(
-                FETCHER_GH_CRATE_META,
-                &fetcher.data.name,
-                &fetcher.target_data.target,
+            .extract(
+                download,
+                resolved.candidate.pkg_fmt,
+                &verifier,
+                &format!("{name}-{target}-{FETCHER_GH_CRATE_META}-"),
+                &package,
             )
-            .await?;
-        let files = download
-            .extract(resolved.pkg_fmt, dir, Some(&mut data_verifier))
-            .await?;
-        trace!("validating signature (if any)");
-        let verified = data_verifier.finish().await?;
-
-        let (info, weak_key) = verified.map(|v| (v.info, v.weak_key)).unzip();
-        if let Some(info) = info {
-            match &resolved.bin {
-                Some(bin) => info!(
-                    "Verified signature for package of '{}' bin '{bin}': {info}",
-                    fetcher.data.name
-                ),
-                None => info!(
-                    "Verified signature for package '{}': {info}",
-                    fetcher.data.name
-                ),
-            }
-        }
-        if let Some(weak) = weak_key.flatten() {
-            match &resolved.bin {
-                Some(bin) => warn!(
-                    "Package of '{}' bin '{bin}' is signed with {weak}",
-                    fetcher.data.name
-                ),
-                None => warn!("Package '{}' is signed with {weak}", fetcher.data.name),
-            }
-        }
-        Ok(files)
+            .await
     }
-}
 
-impl GhCrateMetaFound {
-    /// Fetch and extract it, unless it was for another crate, with `download`
-    /// if any.
-    async fn extract(&self, download: Option<Box<dyn Download>>) -> Result<Arc<dyn PackageFiles>> {
+    /// Fetch and extract it, unless it was for another crate.
+    async fn fetch_package(&mut self) -> Result<Package> {
+        let download = self.resolved.download.take();
         let id = self.package_id()?;
-        self.fetcher
+        let Self { fetcher, resolved } = &*self;
+        let files = fetcher
             .context
             .package(&id)
             .get_or_try_init(|| self.download_and_extract(&id, download))
             .await
-            .cloned()
-    }
-}
+            .cloned()?;
 
-impl GhCrateMetaFound {
-    fn fetch_and_extract(
-        &self,
-        download: Option<Box<dyn Download>>,
-    ) -> impl Future<Output = Result<Vec<Package>>> {
-        let bin = self.resolved.bin.clone();
-        let mut meta = self.fetcher.target_data.meta.clone();
-        meta.pkg_fmt = Some(self.resolved.pkg_fmt);
-        let target_arch = self.resolved.target_arch.map(CompactString::from);
-        self.extract(download).map_ok(|files| {
-            vec![Package {
-                bin,
-                meta,
-                target_arch,
-                files,
-            }]
+        let mut meta = fetcher.target_data.meta.clone();
+        meta.pkg_fmt = Some(resolved.candidate.pkg_fmt);
+        Ok(Package {
+            bin: resolved.bin.clone(),
+            meta,
+            target_arch: resolved.candidate.target_arch.map(CompactString::from),
+            files,
         })
     }
 }
 
 impl Found for GhCrateMetaFound {
     fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
-        let download = self.resolved.download.take();
-        self.fetch_and_extract(download).boxed()
+        self.fetch_package().map_ok(|package| vec![package]).boxed()
     }
 
     fn pkg_url_hint(&self) -> Option<PkgUrlHint> {
-        let resolved = &self.resolved;
+        let candidate = &self.resolved.candidate;
+        let name = candidate.name.as_ref();
         Some(PkgUrlHint {
-            name: resolved
-                .name
-                .clone()
-                .unwrap_or_else(|| self.fetcher.data.name.clone()),
-            pkg_url: resolved.pkg_url.as_ref().into(),
-            pkg_fmt: resolved.pkg_fmt,
+            name: name.unwrap_or(&self.fetcher.data.name).clone(),
+            pkg_url: candidate.pkg_url.as_ref().into(),
+            pkg_fmt: candidate.pkg_fmt,
             rendered_with: Some(RenderedWith {
-                archive_suffix: resolved.archive_suffix.as_deref().map(CompactString::from),
-                target_arch: resolved.target_arch.map(CompactString::from),
+                archive_suffix: candidate.archive_suffix.map(CompactString::from),
+                target_arch: candidate.target_arch.map(CompactString::from),
             }),
         })
     }
@@ -879,7 +832,7 @@ impl Found for GhCrateMetaFound {
     }
 
     fn source_name(&self) -> CompactString {
-        let url = &self.resolved.url;
+        let url = &self.resolved.candidate.url;
         if let Some(domain) = url.domain() {
             domain.to_compact_string()
         } else if let Some(host) = url.host_str() {
@@ -928,26 +881,16 @@ impl PerBinFound {
     }
 }
 
-impl PerBinFound {
-    /// Fetch and extract each package, with its download in `downloads`.
-    async fn fetch_and_extract(
-        &self,
-        downloads: Vec<Option<Box<dyn Download>>>,
-    ) -> Result<Vec<Package>> {
-        let mut packages = Vec::with_capacity(self.0.len());
-        for (found, download) in self.0.iter().zip(downloads) {
-            packages.extend(found.fetch_and_extract(download).await?);
-        }
-        Ok(packages)
-    }
-}
-
 impl Found for PerBinFound {
     fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
-        let downloads = (self.0.iter_mut())
-            .map(|found| found.resolved.download.take())
-            .collect();
-        self.fetch_and_extract(downloads).boxed()
+        async {
+            let mut packages = Vec::with_capacity(self.0.len());
+            for found in &mut self.0 {
+                packages.push(found.fetch_package().await?);
+            }
+            Ok(packages)
+        }
+        .boxed()
     }
 
     /// The pkg-url is the same for all binaries, so the hint is too.
@@ -1126,7 +1069,8 @@ impl<'c> Context<'c> {
 #[cfg(test)]
 mod test {
     use super::{
-        Context, Data, Fetcher, TargetData, candidate_urls, parse_template, render_signature_url,
+        Candidate, Context, Data, Fetcher, Found, TargetData, candidate_urls, parse_template,
+        render_signature_url,
     };
     use binstalk_types::cargo_toml_binstall::PkgFmt;
     use compact_str::ToCompactString;
@@ -1554,18 +1498,12 @@ mod test {
                 github_attestations,
             });
             let resolved = Resolved {
-                url: url.clone(),
-                pkg_fmt: PkgFmt::Tgz,
-                archive_suffix: None,
+                candidate: Candidate::new(url.clone(), PkgFmt::Tgz, None, None, "".into()),
                 repo: None,
                 subcrate: None,
                 gh_release_artifact_url: None,
-                is_repo_private: false,
-                target_arch: None,
-                pkg_url: "".into(),
                 download: None,
                 bin: None,
-                name: None,
             };
             GhCrateMetaFound { fetcher, resolved }
         };
@@ -1588,7 +1526,7 @@ mod test {
         assert_ne!(a, package_id("a", issuer, IfPresent));
 
         // The bundle isn't there, it's only about where it is looked for.
-        assert!(found("a", issuer, No).extract(None).await.is_err());
+        assert!(found("a", issuer, No).fetch().await.is_err());
         assert_eq!(client.requests(), [format!("{url}.sigstore.json")]);
     }
 
