@@ -7,14 +7,14 @@ use binstalk_types::{
     crate_info::{CrateSource, SourceType},
     downloader::{BoxFuture, GitReference, Remote, Url},
     errors::{Exn, OptionExt, Result},
-    fs::{Fs, TempDir},
+    fs::Fs,
     registry::{CrateManifest, FoundCrate, Registry},
 };
 use cargo_toml_workspace::find_manifest_in_workspace;
 use compact_str::CompactString;
 use normalize_path::NormalizePath;
 use semver::{Version, VersionReq};
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::task::spawn_blocking;
 
 use crate::common::{is_installed, to_crate_manifest};
 
@@ -40,9 +40,15 @@ impl Registry for WorkspaceRegistry {
         installed: Option<&'a Version>,
     ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
         Box::pin(async move {
-            let source =
-                CrateSource::new(SourceType::Path, path_source_url(&*self.fs, &self.path)?);
-            let manifest = load_manifest(name.into(), self.path.clone(), None).await??;
+            let crate_name = CompactString::from(name);
+            let path = self.path.clone();
+            let fs = self.fs.clone();
+            let (source, manifest) = spawn_blocking(move || {
+                let url = path_source_url(&*fs, &path)?;
+                let manifest = load_manifest(&crate_name, &path)?;
+                Ok::<_, Exn>((CrateSource::new(SourceType::Path, url), manifest))
+            })
+            .await??;
 
             Ok(found_crate(name, source, manifest, installed))
         })
@@ -89,44 +95,40 @@ impl Registry for GitWorkspaceRegistry {
             // Cancel git operation if the future is cancelled (dropped).
             let _cancel = git.clone().cancel_on_drop();
 
+            let crate_name = CompactString::from(name);
             let url = self.url.clone();
             let reference = self.reference.clone();
             let fs = self.fs.clone();
-            let (dir, source) = spawn_blocking(move || {
+            let (source, manifest) = spawn_blocking(move || {
                 let dir = fs.create_temp_git_dir()?;
                 let commit_hash = git.shallow_clone(&url, &reference, dir.path())?;
                 let url = git_source_url(url, &reference, &commit_hash);
-                Ok::<_, Exn>((dir, CrateSource::new(SourceType::Git, url)))
+                let mut manifest = load_manifest(&crate_name, dir.path())?;
+                // The clone is removed before cargo would build it.
+                manifest.dir = None;
+                Ok::<_, Exn>((CrateSource::new(SourceType::Git, url), manifest))
             })
             .await??;
-
-            let manifest = load_manifest(name.into(), dir.path().into(), Some(dir)).await??;
 
             Ok(found_crate(name, source, manifest, installed))
         })
     }
 }
 
-/// * `clone` - `path`, if it is a clone, which is removed once this is dropped.
-fn load_manifest(
-    name: CompactString,
-    path: PathBuf,
-    clone: Option<Arc<dyn TempDir>>,
-) -> JoinHandle<Result<CrateManifest>> {
-    spawn_blocking(move || {
-        // Checks the file system for the bins, too.
-        let (manifest, mut path) = find_manifest_in_workspace(&path, &name)?;
-        let mut manifest = to_crate_manifest(manifest)?;
-        // Cargo only accepts this name. Compared in any case, as some file
-        // systems ignore it; on others cargo gives a clear error.
-        let is_cargo_toml = path
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
-        path.pop();
-        // A clone is removed before cargo would build it.
-        manifest.dir = (clone.is_none() && is_cargo_toml).then_some(path);
-        Ok(manifest)
-    })
+/// Checks the file system for the bins, too.
+///
+/// WARNING: This is a blocking operation.
+fn load_manifest(name: &str, path: &Path) -> Result<CrateManifest> {
+    let (manifest, mut path) = find_manifest_in_workspace(path, name)?;
+    let mut manifest = to_crate_manifest(manifest)?;
+    // Cargo only accepts this name. Compared in any case, as some file
+    // systems ignore it; on others cargo gives a clear error.
+    let is_cargo_toml = path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"));
+    path.pop();
+    manifest.dir = is_cargo_toml.then_some(path);
+    Ok(manifest)
 }
 
 /// `None` if that version is `installed`.
