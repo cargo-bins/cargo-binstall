@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.14.0...binstalk-types-v0.15.0) - 2027-01-01
+
+### Added
+
+- add --versioned, deprecate --no-symlinks for --no-versioned ([#3111](https://github.com/cargo-bins/cargo-binstall/pull/3111))
+- [**breaking**] `Remote` and `Download` traits, implemented by `Client` ([#3075](https://github.com/cargo-bins/cargo-binstall/pull/3075))
+- [**breaking**] install only to what a `WriteDir` writes to ([#3063](https://github.com/cargo-bins/cargo-binstall/pull/3063))
+- [**breaking**] add the `Fs` trait, and use it to lock the manifests ([#3055](https://github.com/cargo-bins/cargo-binstall/pull/3055))
+- pick packages by the host glibc with cfg(binstall_host_glibc_has) ([#3003](https://github.com/cargo-bins/cargo-binstall/pull/3003))
+
+### Fixed
+
+- build the crate at `--manifest-path`, not the one in the registry ([#3141](https://github.com/cargo-bins/cargo-binstall/pull/3141))
+- redact a password with a raw `/`, `?` or `#` in urls ([#3138](https://github.com/cargo-bins/cargo-binstall/pull/3138))
+- guess pkg-fmt from the path of pkg-url, not its query ([#3126](https://github.com/cargo-bins/cargo-binstall/pull/3126))
+- [**breaking**] warn if a failing server can't tell whether a package exists ([#3115](https://github.com/cargo-bins/cargo-binstall/pull/3115))
+- *(binstalk-registry)* [**breaking**] stop waiting for cargo's lock on Ctrl-C ([#3058](https://github.com/cargo-bins/cargo-binstall/pull/3058))
+- redact urls in the logs and errors of pkg-url, repository and registry ([#3045](https://github.com/cargo-bins/cargo-binstall/pull/3045))
+- *(binstalk-types)* handle `{{` and `}}` in `message!` literals ([#3019](https://github.com/cargo-bins/cargo-binstall/pull/3019))
+
+### Other
+
+- [**breaking**] pick the exit code of a failed registry in the binary, 69 for HTTP ([#3145](https://github.com/cargo-bins/cargo-binstall/pull/3145))
+- [**breaking**] make `FoundCrate` a struct instead of a trait ([#3143](https://github.com/cargo-bins/cargo-binstall/pull/3143))
+- [**breaking**] make `--manifest-path` and `--git` registries too ([#3140](https://github.com/cargo-bins/cargo-binstall/pull/3140))
+- [**breaking**] make the registry a trait ([#3139](https://github.com/cargo-bins/cargo-binstall/pull/3139))
+- [**breaking**] put what only `cargo install` needs in `CargoInstall` ([#3136](https://github.com/cargo-bins/cargo-binstall/pull/3136))
+- [**breaking**] remove public API that nothing uses ([#3132](https://github.com/cargo-bins/cargo-binstall/pull/3132))
+- *(fetchers)* decide what verifies a package in one place ([#3097](https://github.com/cargo-bins/cargo-binstall/pull/3097))
+- *(bin)* wait for what is uncancellable on exit ([#3110](https://github.com/cargo-bins/cargo-binstall/pull/3110))
+- *(types)* [**breaking**] drop `TempPath::persist` and `persist_noclobber` ([#3105](https://github.com/cargo-bins/cargo-binstall/pull/3105))
+- *(fetchers)* [**breaking**] don't depend on binstalk-bins ([#3101](https://github.com/cargo-bins/cargo-binstall/pull/3101))
+- *(bins)* [**breaking**] find, check and install all bins at once with `BinFiles` ([#3100](https://github.com/cargo-bins/cargo-binstall/pull/3100))
+- [**breaking**] move the `Fetcher` trait to binstalk-types ([#3096](https://github.com/cargo-bins/cargo-binstall/pull/3096))
+- *(fetchers)* [**breaking**] a `Bins` trait for the bins found in a package ([#3095](https://github.com/cargo-bins/cargo-binstall/pull/3095))
+- don't reopen extracted files to only read them ([#3091](https://github.com/cargo-bins/cargo-binstall/pull/3091))
+- [**breaking**] git through `Remote::git` ([#3076](https://github.com/cargo-bins/cargo-binstall/pull/3076))
+- [**breaking**] write cargo's clones of git indexes with a `WriteDir` ([#3068](https://github.com/cargo-bins/cargo-binstall/pull/3068))
+- [**breaking**] write the settings file with a `WriteDir` ([#3065](https://github.com/cargo-bins/cargo-binstall/pull/3065))
+- [**breaking**] record installed crates with a `WriteDir` ([#3064](https://github.com/cargo-bins/cargo-binstall/pull/3064))
+- [**breaking**] extract each package to a `TempDir`, which can only create what is in it ([#3062](https://github.com/cargo-bins/cargo-binstall/pull/3062))
+- forbid file system I/O outside of `Fs` with clippy ([#3061](https://github.com/cargo-bins/cargo-binstall/pull/3061))
+- Report a failed git request like any other ([#3029](https://github.com/cargo-bins/cargo-binstall/pull/3029))
+- *(types)* hold an io::Error in an Arc instead of a Mutex ([#3028](https://github.com/cargo-bins/cargo-binstall/pull/3028))
+
 ## [0.14.0](https://github.com/cargo-bins/cargo-binstall/compare/binstalk-types-v0.13.0...binstalk-types-v0.14.0) - 2026-12-20
 
 ### Added
