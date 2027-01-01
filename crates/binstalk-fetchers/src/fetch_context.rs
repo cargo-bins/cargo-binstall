@@ -26,6 +26,7 @@ use tokio::{
     sync::{Mutex, OnceCell},
     task::{block_in_place, yield_now},
 };
+use tracing::{info, trace, warn};
 use url::Url;
 
 #[cfg(feature = "sigstore-signing")]
@@ -33,14 +34,14 @@ use binstalk_types::fs::{Fs, WriteDir};
 use binstalk_types::{
     PackageFiles,
     cargo_toml_binstall::{GithubAttestations, PkgFmt, PkgSigning},
-    downloader::PostRemote,
+    downloader::{Download, PostRemote},
     errors::Result,
     fs::TempDir,
 };
 
 #[cfg(feature = "sigstore-signing")]
 use crate::signing::TrustedRoots;
-use crate::{RepoInfo, SignaturePolicy, common::GhReleaseAssets};
+use crate::{RepoInfo, SignaturePolicy, SignatureVerifier, Verified, common::GhReleaseAssets};
 
 /// What the fetchers have in common, and all crates resolved together share, so
 /// that what was asked about a repository for one crate isn't asked again for
@@ -136,20 +137,37 @@ impl FetchContext {
         &self.trusted_roots
     }
 
-    /// Where to extract the package that the fetcher `fetcher_name` found of the crate
-    /// `name`: which one it is of can be told from the name of the directory, for
-    /// `--no-cleanup`. A package of several crates is extracted once, for the first of them.
-    pub(crate) async fn extract_dir(
+    /// Extract `download` and check it with `verifier`.
+    ///
+    /// * `dir_prefix` - of the directory it is extracted to, tells which package it is of,
+    ///   for `--no-cleanup`. A package of several crates is extracted once, for the first of
+    ///   them.
+    /// * `package` - how the log calls it, with quotes: `'ripgrep'` or
+    ///   `of 'ripgrep' bin 'rg'`.
+    pub(crate) async fn extract(
         &self,
-        fetcher_name: &str,
-        name: &str,
-        target: &str,
-    ) -> Result<Arc<dyn TempDir>> {
-        let prefix = format!("{name}-{target}-{fetcher_name}-");
-        let dir = block_in_place(|| self.temp_dir.create_temp_dir(&prefix));
+        download: Box<dyn Download>,
+        pkg_fmt: PkgFmt,
+        verifier: &SignatureVerifier,
+        dir_prefix: &str,
+        package: &str,
+    ) -> Result<Arc<dyn PackageFiles>> {
+        let dir = block_in_place(|| self.temp_dir.create_temp_dir(dir_prefix));
         // Ends the task if it was cancelled in the meantime.
         yield_now().await;
-        Ok(dir?)
+
+        let mut data_verifier = verifier.data_verifier();
+        let files = download
+            .extract(pkg_fmt, dir?, Some(&mut data_verifier))
+            .await?;
+        trace!("validating signature (if any)");
+        if let Some(Verified { info, weak_key }) = data_verifier.finish().await? {
+            info!("Verified signature for package {package}: {info}");
+            if let Some(weak) = weak_key {
+                warn!("Package {package} is signed with {weak}");
+            }
+        }
+        Ok(files)
     }
 
     /// Where what is known about the repository `repo` is kept, `None` if

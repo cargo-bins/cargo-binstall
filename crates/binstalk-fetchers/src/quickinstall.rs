@@ -6,12 +6,12 @@ use binstalk_types::{
 };
 use futures_util::{FutureExt, TryFutureExt, future::BoxFuture};
 use tokio::sync::OnceCell;
-use tracing::{info, trace};
+use tracing::trace;
 use url::Url;
 
 use crate::{
     FetchContext, InvalidSignature, MinisignVerifier, SignaturePolicy, SignatureVerifier,
-    SigningAlgorithm, Verified, common::*,
+    SigningAlgorithm, common::*,
 };
 
 const FETCHER_QUICKINSTALL: &str = "QuickInstall";
@@ -257,7 +257,7 @@ impl PkgFetcher {
         let ret = self.clone().find_package().await;
 
         let status = match &ret {
-            // Reported by `QuickInstallFound::fetch_and_extract`.
+            // Reported by `QuickInstallFound::fetch`.
             Ok(Some(_)) => None,
             Ok(None) => Some(Status::NotFound),
             Err(err) if err.contains::<InvalidSignature>() => Some(Status::InvalidSignature),
@@ -281,80 +281,57 @@ struct QuickInstallFound {
 }
 
 impl QuickInstallFound {
+    /// Its URLs are per crate, so it is not kept in [`FetchContext`].
     async fn download_and_extract(
         &self,
         download: Option<Box<dyn Download>>,
     ) -> Result<Arc<dyn PackageFiles>> {
-        let fetcher = &self.fetcher;
+        let fetcher = &*self.fetcher;
+        let context = &fetcher.quickinstall.context;
 
         debug!(url=%fetcher.package_url, "Downloading package");
-        let mut data_verifier = self.verifier.data_verifier();
         let download = match download {
             Some(download) => download,
-            None => {
-                fetcher
-                    .quickinstall
-                    .context
-                    .client
-                    .get(fetcher.package_url.clone(), &[])
-                    .await?
-            }
+            None => context.client.get(fetcher.package_url.clone(), &[]).await?,
         };
-        let dir = fetcher
-            .quickinstall
-            .context
-            .extract_dir(
-                FETCHER_QUICKINSTALL,
-                &fetcher.data.name,
-                &fetcher.target_data.target,
+        let (name, target) = (&fetcher.data.name, &fetcher.target_data.target);
+        context
+            .extract(
+                download,
+                PkgFmt::Tgz,
+                &self.verifier,
+                &format!("{name}-{target}-{FETCHER_QUICKINSTALL}-"),
+                &format!("'{}'", fetcher.package),
             )
-            .await?;
-        let files = download
-            .extract(PkgFmt::Tgz, dir, Some(&mut data_verifier))
-            .await?;
-        trace!("validating signature (if any)");
-        if let Some(Verified { info, .. }) = data_verifier.finish().await? {
-            info!(
-                "Verified signature for package '{}': {info}",
-                fetcher.package
-            );
-        }
-        Ok(files)
-    }
-}
-
-impl QuickInstallFound {
-    fn fetch_and_extract(
-        &self,
-        download: Option<Box<dyn Download>>,
-    ) -> impl Future<Output = Result<Vec<Package>>> {
-        // Its URLs are per crate, so it is not kept in `FetchContext`.
-        self.download_and_extract(download).map(|ret| {
-            self.fetcher.clone().send_report(match &ret {
-                Ok(_) => Status::InstalledFromTarball,
-                Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
-                Err(_) => Status::AttemptingInstall,
-            });
-            ret.map(|files| {
-                let mut meta = self.fetcher.target_data.meta.clone();
-                meta.pkg_fmt = Some(PkgFmt::Tgz);
-                meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
-                vec![Package {
-                    bin: None,
-                    meta,
-                    // Its URL has no `{ target-arch }`.
-                    target_arch: None,
-                    files,
-                }]
-            })
-        })
+            .await
     }
 }
 
 impl Found for QuickInstallFound {
     fn fetch(&mut self) -> BoxFuture<'_, Result<Vec<Package>>> {
         let download = self.download.take();
-        self.fetch_and_extract(download).boxed()
+        let this = &*self;
+        this.download_and_extract(download)
+            .map(|ret| {
+                this.fetcher.clone().send_report(match &ret {
+                    Ok(_) => Status::InstalledFromTarball,
+                    Err(err) if err.contains::<InvalidSignature>() => Status::InvalidSignature,
+                    Err(_) => Status::AttemptingInstall,
+                });
+                let files = ret?;
+
+                let mut meta = this.fetcher.target_data.meta.clone();
+                meta.pkg_fmt = Some(PkgFmt::Tgz);
+                meta.bin_dir = Some("{ bin }{ binary-ext }".to_string());
+                Ok(vec![Package {
+                    bin: None,
+                    meta,
+                    // Its URL has no `{ target-arch }`.
+                    target_arch: None,
+                    files,
+                }])
+            })
+            .boxed()
     }
 
     fn is_third_party(&self) -> bool {
