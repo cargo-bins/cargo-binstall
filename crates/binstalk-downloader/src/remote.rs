@@ -382,7 +382,10 @@ impl Inner {
             // to recover. Only this request does, since others to the host
             // may well succeed.
             if count > 2 {
-                info!("Failed {count} times, will wait for {BACKOFF:#?} and retry");
+                info!(
+                    "Failed {count} times to request {}, will wait for {BACKOFF:#?} and retry",
+                    redact_url(request.url().as_str()),
+                );
                 sleep(BACKOFF).await;
             }
         }
