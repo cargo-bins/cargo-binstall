@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use binstalk_types::{
-    crate_info::SourceType,
     downloader::{BoxFuture, ErrorKind, Remote},
     errors::{Result, bail},
     redact_url,
@@ -107,10 +106,6 @@ impl Registry for SparseRegistry {
         installed: Option<&'a Version>,
     ) -> BoxFuture<'a, Result<Option<FoundCrate>>> {
         Box::pin(self.find_crate_matched(name, version_req, installed))
-    }
-
-    fn source_type(&self) -> SourceType {
-        self.builder.source_type()
     }
 }
 

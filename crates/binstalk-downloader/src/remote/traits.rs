@@ -81,6 +81,9 @@ impl Remote for Client {
             return Some(ErrorKind::MirrorUnauthorized);
         }
         let http = err.find::<HttpError>()?;
+        if http.is_not_found() {
+            return Some(ErrorKind::NotFound);
+        }
         let Some(status) = http.status else {
             let err = err.find::<ReqwestError>()?;
             return if err.is_connect() {
@@ -92,12 +95,6 @@ impl Remote for Client {
             };
         };
         Some(match (status, http.retry_after) {
-            (
-                StatusCode::NOT_FOUND
-                | StatusCode::GONE
-                | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                _,
-            ) => ErrorKind::NotFound,
             (StatusCode::UNAUTHORIZED, _) => ErrorKind::Unauthorized,
             // GitHub answers an exceeded primary or secondary rate limit with
             // 403 or 429 and rate-limit headers.

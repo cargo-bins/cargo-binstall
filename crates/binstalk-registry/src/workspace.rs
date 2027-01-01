@@ -47,10 +47,6 @@ impl Registry for WorkspaceRegistry {
             Ok(found_crate(name, source, manifest, installed))
         })
     }
-
-    fn source_type(&self) -> SourceType {
-        SourceType::Path
-    }
 }
 
 /// A git repository with a crate or a workspace, cloned for each crate.
@@ -108,10 +104,6 @@ impl Registry for GitWorkspaceRegistry {
 
             Ok(found_crate(name, source, manifest, installed))
         })
-    }
-
-    fn source_type(&self) -> SourceType {
-        SourceType::Git
     }
 }
 

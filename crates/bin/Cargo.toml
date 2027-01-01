@@ -46,6 +46,7 @@ binstalk-git-repo-api = { path = "../binstalk-git-repo-api", version = "0.7.0" }
 binstalk-manifests = { path = "../binstalk-manifests", version = "0.20.0" }
 binstalk-registry = { path = "../binstalk-registry", version = "0.16.0" }
 binstalk-types = { path = "../binstalk-types", version = "0.14.0", features = ["fetcher"] }
+cargo-toml-workspace = { path = "../cargo-toml-workspace", version = "7.0.13" }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }
 clap-cargo = "0.19.0"
 clap_complete = "4.5.54"

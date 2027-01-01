@@ -816,6 +816,7 @@ dependencies = [
  "binstalk-manifests",
  "binstalk-registry",
  "binstalk-types",
+ "cargo-toml-workspace",
  "clap",
  "clap-cargo",
  "clap-markdown",

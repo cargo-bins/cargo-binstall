@@ -131,6 +131,11 @@ exit_code=0
 "$1" binstall --force --git "file://$GIT" --branch nope --no-confirm cargo-binstall || exit_code="$?"
 [ "$exit_code" = 98 ]
 
+# Also if it is a request that fails
+exit_code=0
+"$1" binstall --force --git 'https://127.0.0.1:1/' --no-confirm cargo-binstall || exit_code="$?"
+[ "$exit_code" = 98 ]
+
 # The exit code for a crate that isn't in the repository is another one.
 exit_code=0
 "$1" binstall --force --git "file://$GIT" --no-confirm nope || exit_code="$?"

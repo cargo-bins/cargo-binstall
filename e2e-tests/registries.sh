@@ -114,3 +114,8 @@ test_cargo_binstall_install
 grep -F "cargo-binstall 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)" <"$CARGO_HOME/.crates.toml"
 
 test_cargo_binstall_install
+
+# A server that can't be reached has another exit code than an unknown crate.
+exit_code=0
+"$1" binstall --force --index 'sparse+https://127.0.0.1:1/' -y cargo-binstall || exit_code="$?"
+[ "$exit_code" = 69 ]

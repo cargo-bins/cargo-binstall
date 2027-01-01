@@ -20,7 +20,8 @@ pub use binstalk_types::{errors::*, message};
 /// Exit codes of cargo-binstall.
 ///
 /// The first [`Exit`] found in the error tree (depth-first) decides the exit
-/// code, see [`exit_code`].
+/// code, unless there is an error below it for which cargo-binstall knows a
+/// more specific one, e.g. [`Exit::Http`].
 ///
 /// This will never be:
 /// - 0 (success)
@@ -66,6 +67,15 @@ pub enum Exit {
     #[strum(props(code = "binstall::fetch"))]
     Fetch = 68,
 
+    /// An HTTP request failed: the server can't be reached, or it answered
+    /// with an error other than "not found".
+    ///
+    /// - Code: `binstall::http`
+    /// - Exit: 69
+    #[error("HTTP request failed")]
+    #[strum(props(code = "binstall::http"))]
+    Http = 69,
+
     /// A subprocess failed.
     ///
     /// This is often about cargo-install calls.
@@ -92,13 +102,16 @@ pub enum Exit {
     #[strum(props(code = "binstall::cargo_registry"))]
     UnknownRegistryName = 75,
 
-    /// An error interacting with the crates.io API.
+    /// The crate, or a version of it that matches, can't be found in its
+    /// registry or read from it.
     ///
-    /// This could either be a "not found" or a server/transport error.
+    /// It is mostly [`Exit::Http`] instead if that is because of a request, and
+    /// [`Exit::Git`] or [`Exit::LoadManifestFromWorkspace`] with `--git` and
+    /// `--manifest-path`.
     ///
     /// - Code: `binstall::cargo_registry`
     /// - Exit: 76
-    #[error("Failed to fetch crate from registry")]
+    #[error("Failed to get the crate")]
     #[strum(props(code = "binstall::cargo_registry"))]
     Registry = 76,
 
@@ -295,12 +308,6 @@ impl From<Exit> for process::ExitCode {
     fn from(exit: Exit) -> Self {
         exit.code().into()
     }
-}
-
-/// The exit code of `err`: the first [`Exit`] in the tree, i.e. the first
-/// crate that failed when multiple crates failed, or 16 if there is none.
-pub fn exit_code(err: &Error) -> process::ExitCode {
-    err.find::<Exit>().map_or(16, |exit| exit.code()).into()
 }
 
 /// Returns true if the installation was cancelled by the user, i.e. there is
