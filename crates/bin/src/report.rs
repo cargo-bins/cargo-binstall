@@ -8,13 +8,11 @@ use cargo_toml_workspace::Error as WorkspaceError;
 use miette::{Diagnostic, LabeledSpan, Severity, SourceCode};
 use ref_cast::RefCast;
 
-/// The [`Exit`] of a frame: its error, or what an error of another crate, which
-/// doesn't know [`Exit`], stands for.
-fn exit(frame: &Frame) -> Option<Exit> {
+/// The [`Exit`] of errors of other crates, which don't know it, more specific
+/// than the one they are raised to.
+fn specific_exit(frame: &Frame) -> Option<Exit> {
     let err = frame.error();
-    if let Some(exit) = err.downcast_ref::<Exit>() {
-        Some(*exit)
-    } else if err.is::<CloneFailed>() {
+    if err.is::<CloneFailed>() {
         Some(Exit::Git)
     } else if err.is::<WorkspaceError>() {
         Some(Exit::LoadManifestFromWorkspace)
@@ -27,12 +25,19 @@ fn exit(frame: &Frame) -> Option<Exit> {
     }
 }
 
-/// The exit code of `err`: the innermost [`exit`] of the first crate that
-/// failed, or 16 if there is none.
+/// The exit code of `err`, by the first crate that failed if multiple did: the
+/// outermost [`specific_exit`], else the [`Exit`], or 16 if there is neither.
 pub fn exit_code(err: &Error) -> ExitCode {
     fn find(frame: &Frame) -> Option<Exit> {
-        let inner = frame.children().iter().find_map(find);
-        inner.or_else(|| exit(frame))
+        let in_children = || frame.children().iter().find_map(find);
+
+        match frame.error().downcast_ref::<Exit>() {
+            // It only tells which step failed, an error below it may tell why.
+            Some(exit) => in_children().or(Some(*exit)),
+            // Before what is below it: if a clone fails because of a request, it is
+            // a failed clone.
+            None => specific_exit(frame).or_else(in_children),
+        }
     }
 
     find(err.frame()).map_or(16, Exit::code).into()
@@ -62,9 +67,10 @@ pub fn report(err: &Error) -> impl fmt::Debug + '_ {
 
 /// A [`Diagnostic`] view of one [`Frame`].
 ///
-/// - A frame with an [`exit`] provides the diagnostic code. An [`Exit`] is merged
-///   with its sole child if it is a [`Message`] without children, e.g. one created by
+/// - An [`Exit`] frame provides the diagnostic code, and is merged with its
+///   sole child if it is a [`Message`] without children, e.g. one created by
 ///   [`Exit::with`], to avoid printing two lines for one error.
+/// - An error with a [`specific_exit`] provides the diagnostic code too.
 /// - A [`Message`] provides the help.
 /// - [`leon`] errors provide their own diagnostic, e.g. labels in the
 ///   template.
@@ -75,6 +81,11 @@ pub fn report(err: &Error) -> impl fmt::Debug + '_ {
 struct FrameDiagnostic(Frame);
 
 impl FrameDiagnostic {
+    fn exit(&self) -> Option<Exit> {
+        let exit = self.0.error().downcast_ref::<Exit>().copied();
+        exit.or_else(|| specific_exit(&self.0))
+    }
+
     /// The frame whose error describes this frame: the message of an
     /// [`Exit::with`] error, else this frame itself.
     fn describing(&self) -> &Frame {
@@ -160,7 +171,7 @@ impl StdError for FrameDiagnostic {
 
 impl Diagnostic for FrameDiagnostic {
     fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        match exit(&self.0) {
+        match self.exit() {
             Some(exit) => Some(Box::new(exit.diagnostic_code())),
             None => self.own()?.code(),
         }
@@ -173,7 +184,7 @@ impl Diagnostic for FrameDiagnostic {
     fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
         if let Some(help) = self.message().and_then(Message::help) {
             Some(Box::new(help))
-        } else if let Some(help) = exit(&self.0).and_then(Exit::help) {
+        } else if let Some(help) = self.exit().and_then(Exit::help) {
             Some(Box::new(help))
         } else {
             self.own()?.help()
