@@ -90,6 +90,14 @@ impl From<SecretString> for Token {
 /// What the providers gave: a token, none, or an error.
 type Answer = Result<Option<Token>, Arc<dyn StdError + Send + Sync>>;
 
+#[derive(Default)]
+struct State {
+    /// The `WWW-Authenticate` headers of the last request the registry refused.
+    www_authenticate: Vec<String>,
+    /// `None` if the providers weren't asked yet, or their token has expired.
+    answer: Option<Answer>,
+}
+
 /// Cargo's credential providers configured for a registry.
 ///
 /// What they give is kept for all crates, so they run once, unless the token expires.
@@ -100,8 +108,7 @@ struct CargoCredentialProviders {
     registry_name: Option<CompactString>,
     index_url: String,
     cargo_home: PathBuf,
-    /// `None` if they weren't asked yet.
-    answer: Mutex<Option<Answer>>,
+    state: Mutex<State>,
 }
 
 /// Without the args of the providers, which may have a token.
@@ -118,19 +125,17 @@ impl CredentialProvider for CargoCredentialProviders {
         unauthorized: Option<&'a Error>,
     ) -> BoxFuture<'a, Result<Option<SecretString>>> {
         Box::pin(async move {
-            let www_authenticate = unauthorized
-                .and_then(|err| err.find::<HttpError>())
-                .map(HttpError::www_authenticate)
-                .unwrap_or_default();
-
             // Another caller may be running them: this then waits for its answer.
-            let mut answer = self.answer.lock().await;
-            if let Some(Ok(Some(token))) = &*answer
-                && token.is_expired()
-            {
-                *answer = None;
+            let State {
+                www_authenticate,
+                answer,
+            } = &mut *self.state.lock().await;
+            if let Some(err) = unauthorized.and_then(|err| err.find::<HttpError>()) {
+                *www_authenticate = err.www_authenticate().to_vec();
             }
-            let answer = match &*answer {
+
+            answer.take_if(|answer| matches!(answer, Ok(Some(token)) if token.is_expired()));
+            let answer = match answer {
                 Some(answer) => answer,
                 None => answer.insert(
                     self.run(www_authenticate)
@@ -227,7 +232,7 @@ impl CargoCredentialProviders {
             index_url: registry.cargo_install_index_arg(),
             fs: fs.clone(),
             cargo_home: cargo_home.to_owned(),
-            answer: Mutex::default(),
+            state: Mutex::default(),
         }
     }
 }
@@ -309,7 +314,7 @@ mod tests {
             registry_name: Some("private-registry".into()),
             index_url: INDEX.into(),
             cargo_home: cargo_home.to_owned(),
-            answer: Default::default(),
+            state: Default::default(),
         };
         block_on(providers.get_token(None)).map_err(|err| err.display_chain().to_string())
     }
@@ -681,7 +686,7 @@ credential-provider = ["{}", "--account", "test"]
                     registry_name: None,
                     index_url: INDEX.into(),
                     cargo_home: tempdir.path().to_owned(),
-                    answer: Default::default(),
+                    state: Default::default(),
                 };
                 for _ in 0..2 {
                     let token = block_on(providers.get_token(None)).unwrap().unwrap();
@@ -709,7 +714,7 @@ credential-provider = ["{}", "--account", "test"]
                 registry_name: Some("private-registry".into()),
                 index_url: INDEX.into(),
                 cargo_home: tempdir.path().to_owned(),
-                answer: Default::default(),
+                state: Default::default(),
             };
 
             let providers = Arc::new(providers);
@@ -787,7 +792,7 @@ credential-provider = ["{}", "--account", "test"]
                 registry_name: None,
                 index_url: INDEX.into(),
                 cargo_home: tempdir.path().to_owned(),
-                answer: Default::default(),
+                state: Default::default(),
             };
 
             let token = block_on(async {

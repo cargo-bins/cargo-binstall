@@ -167,10 +167,13 @@ e2e-provider = [{json.dumps(provider)}, "--some-arg"]""")
 
     provider_requests()
 
-    # A token not to be cached is asked for before every request.
+    # A token not to be cached is asked for before every request, always with
+    # the headers of the 401 response.
     install("private", env={"E2E_PROVIDER": "never"})
     assert authorized("/private/dl/signing-test-0.1.0.crate")
-    assert len(provider_requests()) == 3
+    requests = provider_requests()
+    assert len(requests) == 3, requests
+    assert all("headers" in request["registry"] for request in requests), requests
 
     # A provider without the token: the next one, `cargo:token`, is tried.
     install("private", env={"E2E_PROVIDER": "not-found", "CARGO_REGISTRIES_PRIVATE_TOKEN": TOKEN})
