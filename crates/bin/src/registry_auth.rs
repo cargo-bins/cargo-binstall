@@ -28,6 +28,9 @@ use tracing::{debug, warn};
 mod cargo_token;
 use cargo_token::{cargo_token, token_from_stdout};
 
+mod keychain;
+use keychain::{KEYCHAIN, keychain_token};
+
 mod process;
 use process::{RegistryInfo, run_credential_process};
 
@@ -189,6 +192,9 @@ impl CargoCredentialProviders {
                 Provider::CargoTokenFromStdout(args) => Some(Token::from(
                     token_from_stdout(args, registry_name, &self.index_url).await?,
                 )),
+                Provider::Keychain => keychain_token(self.index_url.clone())
+                    .await?
+                    .map(Token::from),
                 Provider::Process(provider) => {
                     let registry = RegistryInfo {
                         index_url: &self.index_url,
@@ -212,7 +218,7 @@ impl CargoCredentialProviders {
         } else {
             // "requires authentication" alone would not say why.
             Err(format!(
-                "no token found, and cargo-binstall does not support credential provider {}",
+                "no token found, and this cargo-binstall does not support credential provider {}",
                 unsupported.join(", ")
             )
             .into())
@@ -259,8 +265,8 @@ pub(crate) fn credential_provider(
 /// The token of the registry for a mirror on its host. `None` if no provider
 /// has one, or they fail.
 ///
-/// External providers are not run: they may ask the user, and a mirror needs
-/// its credentials at startup. Netrc is for that.
+/// Only from `cargo:token` and `cargo:token-from-stdout`: the others may ask the
+/// user, and a mirror needs its credentials at startup. Netrc is for that.
 pub(crate) async fn get_registry_token(
     fs: &NativeFs,
     cargo_config: &CargoConfig,
@@ -272,7 +278,7 @@ pub(crate) async fn get_registry_token(
         CargoCredentialProviders::new(fs, cargo_config, cargo_home, Some(registry_name), registry);
     providers
         .providers
-        .retain(|provider| !matches!(provider, Provider::Process(_)));
+        .retain(|provider| !matches!(provider, Provider::Keychain | Provider::Process(_)));
     providers
         .get_token(None)
         .await
@@ -464,13 +470,13 @@ token = "secret-token"
             r#"
 [registries.private-registry]
 index = "sparse+https://registry.example.com/index/"
-credential-provider = "cargo:libsecret"
+credential-provider = "cargo:unknown"
             "#,
             tempdir.path(),
         )
         .unwrap_err();
 
-        assert!(err.to_string().contains("`cargo:libsecret`"), "{err}");
+        assert!(err.to_string().contains("`cargo:unknown`"), "{err}");
     }
 
     #[test]
@@ -503,7 +509,7 @@ credential-provider = "cargo:libsecret"
         let token = get_token(
             r#"
 [registry]
-global-credential-providers = ["cargo:token", "cargo:libsecret"]
+global-credential-providers = ["cargo:token", "cargo:unknown"]
             "#,
             tempdir.path(),
         )

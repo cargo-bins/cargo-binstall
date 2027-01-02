@@ -46,6 +46,7 @@ binstalk-git-repo-api = { path = "../binstalk-git-repo-api", version = "0.7.0" }
 binstalk-manifests = { path = "../binstalk-manifests", version = "0.20.0" }
 binstalk-registry = { path = "../binstalk-registry", version = "0.16.0" }
 binstalk-types = { path = "../binstalk-types", version = "0.14.0", features = ["fetcher"] }
+cargo-credential = "0.4.11"
 cargo-toml-workspace = { path = "../cargo-toml-workspace", version = "7.0.13" }
 clap = { version = "4.5.54", features = ["derive", "env", "wrap_help"] }
 clap-cargo = "0.19.0"
@@ -76,6 +77,15 @@ zeroize = "1.9.1"
 
 [target.'cfg(unix)'.dependencies]
 rlimit = "0.12.0"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+cargo-credential-libsecret = "0.5.13"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cargo-credential-macos-keychain = "0.4.27"
+
+[target.'cfg(windows)'.dependencies]
+cargo-credential-wincred = "0.4.27"
 
 [build-dependencies]
 embed-resource = "3.0.9"
