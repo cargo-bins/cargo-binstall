@@ -33,13 +33,9 @@ compact_str = "0.10.0"
 flate2 = { version = "1.1.8", default-features = false }
 futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
-hyper-util = { version = "0.1.23", default-features = false, features = ["client-proxy"] }
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 percent-encoding = "2.3.2"
-# The fork of reqwest that gix uses, so that only one HTTP client is linked, with
-# its fixes, e.g. to authenticate to a proxy after a redirect. Bump it together
-# with the one of gix-transport, or there are two.
-reqwest = { package = "gix-reqwest", version = "0.1.0", features = [
+reqwest = { version = "0.13.1", features = [
     "http2",
     "charset",
     "system-proxy",
@@ -49,7 +45,7 @@ reqwest = { package = "gix-reqwest", version = "0.1.0", features = [
     "deflate",
     "socks",
 ], default-features = false }
-simple-git = { version = "0.3.6", optional = true, default-features = false }
+simple-git = { version = "0.3.7", optional = true, default-features = false }
 tar-framing = "0.0.21"
 thiserror = "2.0.11"
 tokio = { version = "1.52.3", features = [

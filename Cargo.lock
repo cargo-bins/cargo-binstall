@@ -418,16 +418,15 @@ dependencies = [
  "compact_str",
  "flate2",
  "futures-util",
- "gix-reqwest",
  "hickory-resolver",
  "httpdate",
- "hyper-util",
  "liblzma",
  "native-tls",
  "netdev",
  "normalize-path",
  "once_cell",
  "percent-encoding",
+ "reqwest",
  "resolv-conf",
  "rustls",
  "rustls-pki-types",
@@ -2480,9 +2479,9 @@ dependencies = [
 
 [[package]]
 name = "gix-bitmap"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9543567ee22142c81fdf75b2811160bec749a5b9f48665e4763f88b1789b8612"
+checksum = "aaa40f9d780198d167ede36e6f357c7924cf36f24f3dce7188257ab5dc844c17"
 dependencies = [
  "gix-error",
 ]
@@ -3085,42 +3084,28 @@ checksum = "f8f202d6a97077d2e1d0964855f84e61a58a690e69ebb886a015f2d8007df0cd"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "encoding_rs",
  "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
- "h3 0.0.9",
- "h3-quinn 0.0.12",
  "http",
  "http-body",
  "http-body-util",
  "hyper",
  "hyper-rustls",
- "hyper-tls",
  "hyper-util",
  "js-sys",
  "log",
- "mime",
- "native-tls",
  "percent-encoding",
  "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "rustls-platform-verifier",
  "sync_wrapper",
  "tokio",
- "tokio-native-tls",
- "tokio-rustls",
- "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams",
  "web-sys",
 ]
 
@@ -5724,27 +5709,44 @@ checksum = "0e0653e9e1f72c9407e6ce9b60f1b71b1a8a1d73ad6ba82a8060205ac785ebe6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "encoding_rs",
  "futures-core",
+ "futures-util",
+ "h2",
+ "h3 0.0.9",
+ "h3-quinn 0.0.12",
  "http",
  "http-body",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
+ "hyper-tls",
  "hyper-util",
  "js-sys",
  "log",
+ "mime",
+ "native-tls",
  "percent-encoding",
  "pin-project-lite",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
+ "tokio-native-tls",
+ "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -6493,8 +6495,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple-git"
-version = "0.3.6"
-source = "git+https://github.com/cargo-bins/simple-git?branch=claude%2Fproject-thread-oy1f94#53155ad25a33113310c777afca60e522c3e3eb8f"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "334c3ec1560ac33eaecc3900eb85b6d559860f9c7ffde1a5fcd2b749c839c754"
 dependencies = [
  "compact_str",
  "gix",
@@ -7559,9 +7562,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-streams"
-version = "0.7.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "434504846030952e6c0d1e0abf6cb4be16f56e129a9af54a4452d5a2a40f84b1"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
 dependencies = [
  "futures-util",
  "js-sys",

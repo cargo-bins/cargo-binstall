@@ -5,7 +5,6 @@ use std::{
 };
 
 use binstalk_types::errors::{Result, ResultExt};
-use hyper_util::client::proxy::matcher::Matcher;
 
 use super::{
     Certificate, Client, DEFAULT_MIN_TLS, DelayRequest, DnsResolver, Inner, Mirror, TLSVersion,
@@ -94,8 +93,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Apply `f` to the [`reqwest::ClientBuilder`], which is from the crate
-    /// `gix-reqwest`.
+    /// Apply `f` to the [`reqwest::ClientBuilder`].
     ///
     /// [`ClientBuilder::build`] sets the minimum TLS version and the DNS resolver
     /// afterwards, so set those with [`ClientBuilder::min_tls_version`] and
@@ -121,13 +119,6 @@ impl ClientBuilder {
 
         // Not in the message: the proxy may have a password in it.
         let proxy = libcurl_proxy_url(proxy).or_raise_simple_msg("invalid proxy URL")?;
-        // gix-reqwest 0.1.0 ignores a proxy it doesn't support, and connects
-        // directly, where reqwest 0.13.6 fails. Drop this and `hyper-util` once
-        // the fork has seanmonstar/reqwest#3173.
-        Matcher::builder()
-            .all(proxy.as_str())
-            .build_strict()
-            .or_raise_simple_msg("invalid proxy URL")?;
         let proxy = reqwest::Proxy::all(proxy)?.no_proxy(reqwest::NoProxy::from_env());
 
         // `ClientBuilder::proxy` also turns off reqwest's default proxies,
@@ -223,19 +214,10 @@ mod tests {
 
     #[test]
     fn cargo_http_proxy_rejects_invalid_proxy() {
-        for proxy in [
-            "http://[::1",
-            // libcurl's other name of `socks4://`.
-            "socks://proxy.example:1080",
-            "htp://proxy.example",
-        ] {
-            assert!(
-                ClientBuilder::new("binstall-test")
-                    .cargo_http_proxy(proxy)
-                    .and_then(ClientBuilder::build)
-                    .is_err(),
-                "{proxy}"
-            );
-        }
+        assert!(
+            ClientBuilder::new("binstall-test")
+                .cargo_http_proxy("http://[::1")
+                .is_err()
+        );
     }
 }

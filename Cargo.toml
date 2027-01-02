@@ -79,7 +79,3 @@ inherits = "check-only"
 extend-ignore-words-re = [
     '^[a-zA-Z]{1,2}$' # ignore words up to length 2
 ]
-
-# Until it is released
-[patch.crates-io]
-simple-git = { git = "https://github.com/cargo-bins/simple-git", branch = "claude/project-thread-oy1f94" }
