@@ -40,10 +40,7 @@ impl SparseRegistry {
 
                     let download = match get(client, url.clone(), None).await {
                         Err(err) if client.error_kind(&err) == Some(ErrorKind::Unauthorized) => {
-                            let token = self
-                                .builder
-                                .ask_token(&url, client.www_authenticate(&err))
-                                .await?;
+                            let token = self.builder.ask_token(&url, Some(&err)).await?;
 
                             get(client, url, Some(&token)).await
                         }
@@ -113,24 +110,37 @@ impl Registry for SparseRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{future::ready, sync::Mutex};
 
-    use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
-    use binstalk_types::{SecretString, registry::CredentialProvider};
+    use binstalk_downloader::{
+        remote::HttpError,
+        test_server::{TestServer, client_with_mirror, empty_response},
+    };
+    use binstalk_types::{
+        SecretString,
+        errors::{Error, FrameExt},
+        registry::CredentialProvider,
+    };
 
     use super::*;
 
-    /// What it was asked with, and the token it gives.
+    /// The `WWW-Authenticate` headers it was asked with, and the token it gives.
     #[derive(Debug, Default)]
     struct Provider {
-        asked: Mutex<Vec<Vec<String>>>,
+        asked: Mutex<Vec<Option<Vec<String>>>>,
         token: Option<SecretString>,
     }
 
     impl CredentialProvider for Provider {
-        fn get_token(&self, www_authenticate: &[String]) -> Result<Option<SecretString>> {
-            self.asked.lock().unwrap().push(www_authenticate.into());
-            Ok(self.token.clone())
+        fn get_token<'a>(
+            &'a self,
+            unauthorized: Option<&'a Error>,
+        ) -> BoxFuture<'a, Result<Option<SecretString>>> {
+            self.asked.lock().unwrap().push(
+                unauthorized
+                    .map(|err| err.find::<HttpError>().unwrap().www_authenticate().to_vec()),
+            );
+            Box::pin(ready(Ok(self.token.clone())))
         }
     }
 
@@ -180,7 +190,7 @@ mod tests {
         // Once for the config, with why it was refused, and once for the crate.
         assert_eq!(
             *provider.asked.lock().unwrap(),
-            [vec!["Cargo".to_owned()], vec![]]
+            [Some(vec!["Cargo".to_owned()]), None]
         );
     }
 

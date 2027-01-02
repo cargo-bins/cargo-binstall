@@ -44,12 +44,6 @@ pub trait Remote: fmt::Debug + Send + Sync {
     /// Why a request failed with `err`, if it is one of these reasons.
     fn error_kind(&self, err: &Error) -> Option<ErrorKind>;
 
-    /// The `WWW-Authenticate` headers the server answered with, which say what
-    /// credentials it wants, if `err` is [`ErrorKind::Unauthorized`].
-    fn www_authenticate(&self, _err: &Error) -> Vec<String> {
-        Vec::new()
-    }
-
     /// Whether requests for `url` are sent to a mirror.
     ///
     /// What a mirror answers for a host's own pages and APIs can't be relied on, e.g.

@@ -689,9 +689,12 @@ mod tests {
     struct NoToken(std::sync::atomic::AtomicUsize);
 
     impl binstalk_types::registry::CredentialProvider for NoToken {
-        fn get_token(&self, _: &[String]) -> Result<Option<binstalk_types::SecretString>> {
+        fn get_token<'a>(
+            &'a self,
+            _: Option<&'a Error>,
+        ) -> BoxFuture<'a, Result<Option<binstalk_types::SecretString>>> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+            Box::pin(std::future::ready(Ok(None)))
         }
     }
 

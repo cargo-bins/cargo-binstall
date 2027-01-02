@@ -5,7 +5,7 @@ use binstalk_types::{
     SecretString,
     cargo_toml_binstall::{Meta, PkgFmt},
     downloader::{Bytes, DataVerifier, Download, Remote, Url, parse_url},
-    errors::{Exn, Result, ResultExt, bail},
+    errors::{Error, Exn, Result, ResultExt, bail},
     fetcher::BinInfo,
     message, redact_url,
     registry::{CrateManifest, FoundCrate},
@@ -18,7 +18,6 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Deserializer as JsonDeserializer;
 use sha2::{Digest, Sha256};
-use tokio::task::spawn_blocking;
 use tracing::{debug, info, instrument};
 
 use crate::{
@@ -123,22 +122,22 @@ impl RegistryBuilder {
     /// The token to send, if the registry needs one.
     pub(super) async fn token(&self, config: &RegistryConfig) -> Result<Option<SecretString>> {
         Ok(if config.auth_required {
-            Some(self.ask_token(&self.url, Vec::new()).await?)
+            Some(self.ask_token(&self.url, None).await?)
         } else {
             None
         })
     }
 
     /// Ask the credential provider for the token that `url` of the registry needs.
+    ///
+    /// * `unauthorized` - see [`CredentialProvider::get_token`](binstalk_types::registry::CredentialProvider::get_token).
     pub(super) async fn ask_token(
         &self,
         url: &Url,
-        www_authenticate: Vec<String>,
+        unauthorized: Option<&Error>,
     ) -> Result<SecretString> {
-        let token = match self.credential_provider.clone() {
-            Some(provider) => {
-                spawn_blocking(move || provider.get_token(&www_authenticate)).await??
-            }
+        let token = match &self.credential_provider {
+            Some(provider) => provider.get_token(unauthorized).await?,
             None => None,
         };
         token.ok_or_else(|| auth_required(url).into())

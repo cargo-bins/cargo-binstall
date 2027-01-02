@@ -170,6 +170,12 @@ impl HttpError {
         )
     }
 
+    /// The `WWW-Authenticate` headers the server answered with, which say what
+    /// credentials it wants.
+    pub fn www_authenticate(&self) -> &[String] {
+        &self.www_authenticate
+    }
+
     /// `Err` unless `response` is a success.
     ///
     /// Unlike [`reqwest::Response::error_for_status`], a status that is

@@ -20,6 +20,7 @@ use binstalk_manifests::{cargo_config::Config as CargoConfig, netrc::Netrc};
 use binstalk_registry::RegistryBuilder;
 use compact_str::CompactString;
 use itertools::Itertools;
+use tokio::runtime::Handle;
 use tracing::{debug, warn};
 
 use crate::{
@@ -135,7 +136,14 @@ fn registry_authorization(
         }
 
         let registry: RegistryBuilder = index.parse().ok()?;
-        let token = get_registry_token(fs, cargo_config, cargo_home, name, &registry)?;
+        // The client needs it, and nothing async runs before there is one.
+        let token = Handle::current().block_on(get_registry_token(
+            fs,
+            cargo_config,
+            cargo_home,
+            name,
+            &registry,
+        ))?;
         debug!(registry = %name, "Using the token of the registry for the mirror on its host");
         sensitive_header_value(token).ok()
     })
@@ -145,6 +153,8 @@ fn registry_authorization(
 mod test {
     use std::fs;
 
+    use tokio::runtime::Runtime;
+
     use super::*;
 
     fn mirror(to: &str) -> Mirror {
@@ -153,6 +163,8 @@ mod test {
 
     #[test]
     fn registry_token_on_the_same_host() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
         let cargo_home = tempfile::TempDir::new().unwrap();
         fs::write(
             cargo_home.path().join("credentials.toml"),
@@ -193,6 +205,8 @@ mod test {
 
     #[test]
     fn registries_from_env_and_default_first() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
         // SAFETY: tests are run with cargo-nextest (one process per test), so no other
         // thread reads or writes the environment concurrently.
         unsafe {

@@ -7,7 +7,10 @@ use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
 
 use crate::{
-    SecretString, cargo_toml_binstall::PkgMeta, crate_info::CrateSource, errors::Result,
+    SecretString,
+    cargo_toml_binstall::PkgMeta,
+    crate_info::CrateSource,
+    errors::{Error, Result},
     fetcher::BinInfo,
 };
 
@@ -58,9 +61,11 @@ pub trait CredentialProvider: fmt::Debug + Send + Sync {
     /// registry.
     ///
     /// Called before every request that needs it, so keep what it gave, also a failure.
-    /// It runs on a blocking thread, so it may run a program or ask the user.
     ///
-    /// * `www_authenticate` - The `WWW-Authenticate` headers of the 401 the
-    ///   registry answered with, empty if it asked for a token in its config.
-    fn get_token(&self, www_authenticate: &[String]) -> Result<Option<SecretString>>;
+    /// * `unauthorized` - The error of the request the registry refused, `None`
+    ///   if it asked for a token in its config.
+    fn get_token<'a>(
+        &'a self,
+        unauthorized: Option<&'a Error>,
+    ) -> BoxFuture<'a, Result<Option<SecretString>>>;
 }
