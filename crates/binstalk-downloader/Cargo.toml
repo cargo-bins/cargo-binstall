@@ -30,9 +30,7 @@ binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["
 bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"
-# flate2 prefers other backends, so sirocco is only used once pgp doesn't enable
-# zlib-rs, and async-compression doesn't enable miniz_oxide.
-flate2 = { version = "1.2.0", default-features = false, features = ["sirocco"] }
+flate2 = { version = "1.1.8", default-features = false }
 futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
