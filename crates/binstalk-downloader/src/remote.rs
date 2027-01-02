@@ -1279,6 +1279,45 @@ mod tests {
         assert_eq!(server.requests().await.len(), 2);
     }
 
+    /// The proxy still gets its password after a redirect to another host, which
+    /// doesn't get the `Authorization` for the first one.
+    #[tokio::test]
+    async fn authenticates_to_the_proxy_after_a_redirect() {
+        let proxy = TestServer::bind().await;
+        let client = ClientBuilder::new("cargo-binstall-test")
+            .allow_insecure_http(true)
+            .cargo_http_proxy(&format!("http://user:pass@{}", proxy.addr()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let proxy = proxy.serve([
+            "HTTP/1.1 302 Found\r\nLocation: http://b.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            empty_response("200 OK"),
+        ]);
+
+        client
+            .get(Url::parse("http://a.invalid/").unwrap())
+            .header("Authorization", "Bearer token")
+            .send()
+            .await
+            .unwrap();
+        let requests = proxy.requests().await;
+        let has = |request: &str, header| request.to_lowercase().contains(header);
+        for (request, url) in requests
+            .iter()
+            .zip(["http://a.invalid/", "http://b.invalid/"])
+        {
+            assert!(request.starts_with(&format!("GET {url} ")), "{request}");
+            assert!(
+                has(request, "\nproxy-authorization: basic dxnlcjpwyxnz"),
+                "{request}"
+            );
+        }
+        assert_eq!(requests.len(), 2);
+        assert!(has(&requests[0], "\nauthorization: "));
+        assert!(!has(&requests[1], "\nauthorization: "));
+    }
+
     #[tokio::test]
     async fn retries_short_rate_limits() {
         let server = TestServer::bind().await;

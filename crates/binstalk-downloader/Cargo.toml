@@ -30,12 +30,16 @@ binstalk-types = { version = "0.14.0", path = "../binstalk-types", features = ["
 bytes = "1.11.1"
 bzip2 = "0.6.0"
 compact_str = "0.10.0"
-flate2 = { version = "1.1.8", default-features = false }
+# flate2 prefers other backends, so sirocco is only used once pgp doesn't enable
+# zlib-rs, and async-compression doesn't enable miniz_oxide.
+flate2 = { version = "1.2.0", default-features = false, features = ["sirocco"] }
 futures-util = { version = "0.3.30", features = ["io"] }
 httpdate = "1.0.2"
 normalize-path = { version = "0.2.3", path = "../normalize-path" }
 percent-encoding = "2.3.2"
-reqwest = { version = "0.13.1", features = [
+# The fork of reqwest that gix uses, so that there is one HTTP client, with its
+# fixes, e.g. to authenticate to a proxy after a redirect.
+reqwest = { package = "gix-reqwest", version = "0.1.0", features = [
     "http2",
     "charset",
     "system-proxy",
@@ -133,9 +137,7 @@ cross-lang-fat-lto = ["zstd/fat-lto"]
 
 # `Remote::git` of `remote::Client`
 git = ["dep:simple-git"]
-# Inflates git objects with sirocco, about 1.5x faster than zlib-rs, for
-# about 96 KB more binary (`simple-git/git-max-perf-safe` adds nothing yet).
-git-max-perf = ["git", "simple-git/git-max-perf-safe", "simple-git/zlib-sirocco", "zlib-rs"]
+git-max-perf = ["git", "zlib-rs"]
 
 # A local HTTP server for the tests of this crate and the ones using it, in
 # `binstalk_downloader::test_server`, and a `Remote` in memory in

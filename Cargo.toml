@@ -38,8 +38,8 @@ opt-level = 3
 [profile.release.package."miniz_oxide"]
 opt-level = 3
 
-# Git inflate with feature `git-max-perf`, faster than zlib-rs only when
-# built for speed.
+# Inflates git objects, about 1.5x faster than zlib-rs, but only when built for
+# speed.
 [profile.release.package."sirocco"]
 opt-level = 3
 
@@ -79,3 +79,7 @@ inherits = "check-only"
 extend-ignore-words-re = [
     '^[a-zA-Z]{1,2}$' # ignore words up to length 2
 ]
+
+# Until it is released
+[patch.crates-io]
+simple-git = { git = "https://github.com/cargo-bins/simple-git", branch = "claude/project-thread-oy1f94" }
