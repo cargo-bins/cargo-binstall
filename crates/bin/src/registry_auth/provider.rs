@@ -7,7 +7,7 @@ use binstalk_manifests::cargo_config::{
 };
 use compact_str::CompactString;
 
-use super::get_registry_env_var;
+use super::{KEYCHAIN, get_registry_env_var};
 
 /// Built-in providers of cargo, see
 /// <https://doc.rust-lang.org/cargo/reference/registry-authentication.html>.
@@ -26,8 +26,10 @@ const BUILT_IN_PROVIDERS: &[&str] = &[
 pub(super) enum Provider {
     CargoToken,
     CargoTokenFromStdout(Vec<CompactString>),
-    /// A built-in provider of cargo that cargo-binstall does not implement,
-    /// e.g. `cargo:libsecret`.
+    /// [`KEYCHAIN`].
+    Keychain,
+    /// A built-in provider of cargo that this build does not have, e.g.
+    /// `cargo:wincred` on Linux.
     Unsupported(CompactString),
     /// An external provider speaking cargo's credential provider protocol:
     /// the program followed by its args.
@@ -63,6 +65,7 @@ fn resolve_provider(cargo_config: &CargoConfig, provider: Vec<CompactString>) ->
     match provider.first().map(CompactString::as_str) {
         Some("cargo:token") => Provider::CargoToken,
         Some("cargo:token-from-stdout") => Provider::CargoTokenFromStdout(provider[1..].to_vec()),
+        Some(name) if KEYCHAIN == Some(name) => Provider::Keychain,
         Some(name) if name.starts_with("cargo:") => Provider::Unsupported(name.into()),
         // An empty provider fails when spawned, like in cargo.
         _ => Provider::Process(provider),
@@ -144,7 +147,7 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap();
         let _env = EnvVar::set(
             "CARGO_REGISTRIES_PRIVATE_REGISTRY_CREDENTIAL_PROVIDER",
-            "cargo:libsecret",
+            "cargo:unknown",
         );
 
         assert_eq!(
@@ -155,7 +158,7 @@ index = "sparse+https://registry.example.com/index/"
 credential-provider = "cargo:token"
                 "#
             ),
-            [Provider::Unsupported("cargo:libsecret".into())]
+            [Provider::Unsupported("cargo:unknown".into())]
         );
     }
 
@@ -191,7 +194,7 @@ custom = "cargo:token"
                 r#"
 [registries.private-registry]
 index = "sparse+https://registry.example.com/index/"
-credential-provider = "cargo:libsecret"
+credential-provider = "cargo:unknown"
 
 [credential-alias]
 custom = "cargo:token"
@@ -332,7 +335,7 @@ custom = ["cargo:token-from-stdout", "rustc", "--print", "sysroot"]
 [registry]
 global-credential-providers = [
     "cargo:token",
-    "cargo:libsecret",
+    "cargo:unknown",
     "cargo-credential-example --account test",
     "custom",
 ]
@@ -350,7 +353,7 @@ custom = ["cargo:token-from-stdout", "rustc", "--print", "sysroot"]
                     "sysroot".into()
                 ]),
                 process(&["cargo-credential-example", "--account", "test"]),
-                Provider::Unsupported("cargo:libsecret".into()),
+                Provider::Unsupported("cargo:unknown".into()),
                 Provider::CargoToken,
             ]
         );

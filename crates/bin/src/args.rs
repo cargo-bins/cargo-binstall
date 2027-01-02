@@ -457,9 +457,8 @@ pub struct Args {
     /// If the registry requires authentication, the token comes from the
     /// credential providers configured for Cargo
     /// <https://doc.rust-lang.org/cargo/reference/registry-authentication.html>:
-    /// `cargo:token`, `cargo:token-from-stdout` and external providers are
-    /// supported, while `cargo:wincred`, `cargo:macos-keychain` and
-    /// `cargo:libsecret` are not yet.
+    /// all are supported, except for `cargo:libsecret` in the Linux builds with
+    /// musl.
     ///
     /// Cannot be combined with `--index`.
     #[clap(

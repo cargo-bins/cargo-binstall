@@ -816,6 +816,10 @@ dependencies = [
  "binstalk-manifests",
  "binstalk-registry",
  "binstalk-types",
+ "cargo-credential",
+ "cargo-credential-libsecret",
+ "cargo-credential-macos-keychain",
+ "cargo-credential-wincred",
  "cargo-toml-workspace",
  "clap",
  "clap-cargo",
@@ -847,6 +851,52 @@ dependencies = [
  "tracing-subscriber",
  "vergen-gitcl",
  "zeroize",
+]
+
+[[package]]
+name = "cargo-credential"
+version = "0.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5de74202293b2bc090da20d0b475aa74821caf0e901f29ba97003353886a5b42"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "time",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cargo-credential-libsecret"
+version = "0.5.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a00ea873f6a5b5708ac61e4fb1af83a099ccb378e815cc2bd7c15b7f6ded8d3"
+dependencies = [
+ "anyhow",
+ "cargo-credential",
+ "libloading",
+]
+
+[[package]]
+name = "cargo-credential-macos-keychain"
+version = "0.4.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f591e5f770157f33edd86ae635f984ab3e36bc4364535907bf05021bfa3ae6cf"
+dependencies = [
+ "cargo-credential",
+ "security-framework",
+]
+
+[[package]]
+name = "cargo-credential-wincred"
+version = "0.4.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec19f09cc3e794e060ad94772342ffc92f224400f0e8be7c55956c9b6dd94142"
+dependencies = [
+ "cargo-credential",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1646,6 +1696,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive_builder"
@@ -4246,6 +4299,16 @@ name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "liblzma"

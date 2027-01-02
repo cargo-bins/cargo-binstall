@@ -62,7 +62,8 @@ framework CoreFoundation 150 \
 
 framework Security 1 \
     SecCertificateCopySubjectSummary SecCertificateCreateWithData \
-    SecCopyErrorMessageString SecPolicyCreateSSL \
+    SecCopyErrorMessageString SecKeychainCopyDefault \
+    SecKeychainFindGenericPassword SecKeychainItemFreeContent SecPolicyCreateSSL \
     SecTrustCreateWithCertificates SecTrustEvaluateWithError \
     SecTrustSetAnchorCertificates SecTrustSetAnchorCertificatesOnly \
     SecTrustSetOCSPResponse SecTrustSetVerifyDate

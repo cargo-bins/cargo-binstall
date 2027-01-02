@@ -1,7 +1,7 @@
 """A private sparse registry with `auth-required`, whose index and crate
 downloads need `Authorization: secret-token`, and the ways to give
-cargo-binstall that token: `cargo:token` and an external credential provider
-speaking cargo's credential provider protocol
+cargo-binstall that token: `cargo:token`, an external credential provider
+speaking cargo's credential provider protocol, and the keychain of Windows
 (https://doc.rust-lang.org/cargo/reference/credential-provider-protocol.html).
 """
 
@@ -15,7 +15,7 @@ import sys
 import tarfile
 import tempfile
 
-from lib.e2e import CARGO_HOME, HttpsServer, binstall
+from lib.e2e import CARGO_HOME, HttpsServer, binstall, run
 
 TOKEN = "secret-token"
 
@@ -199,3 +199,20 @@ e2e-provider = [{json.dumps(provider)}, "--some-arg"]""")
     assert authorized("/private/dl/signing-test-0.1.0.crate")
     (request,) = provider_requests()
     assert "name" not in request["registry"], request
+
+    # The keychain of the system, with a token stored by `cargo login`. Only on
+    # Windows: macOS asks the user, and libsecret needs a desktop session.
+    if os.name == "nt":
+        write_config("""[registry]
+global-credential-providers = ["cargo:wincred"]""")
+        # The CA of the test server says nothing about revoked certificates.
+        env = {
+            "CARGO_HTTP_CAINFO": os.environ["BINSTALL_HTTPS_ROOT_CERTS"],
+            "CARGO_HTTP_CHECK_REVOKE": "false",
+        }
+        run("cargo", "login", "--registry", "private", input=TOKEN, text=True, env=env)
+        try:
+            install("private")
+        finally:
+            run("cargo", "logout", "--registry", "private", env=env)
+        assert authorized("/private/dl/signing-test-0.1.0.crate")
