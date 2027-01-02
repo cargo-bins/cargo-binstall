@@ -12,6 +12,7 @@ use std::{
 };
 
 use binstalk_types::{
+    SecretString,
     errors::{Result, ResultExt, bail},
     fs::Fs,
     message,
@@ -19,6 +20,9 @@ use binstalk_types::{
 use compact_str::CompactString;
 use normalize_path::NormalizePath;
 use serde::{Deserialize, Deserializer};
+use zeroize::Zeroizing;
+
+use crate::cargo_credentials::deserialize_secret_string;
 
 /// Merge a lower-precedence config into `self`.
 ///
@@ -166,6 +170,9 @@ pub struct Registry {
     pub replace_with: Option<CompactString>,
     #[serde(rename = "credential-provider")]
     pub credential_provider: Option<CredentialProvider>,
+    /// The one in [`Credentials`](crate::cargo_credentials::Credentials) comes first.
+    #[serde(default, deserialize_with = "deserialize_secret_string")]
+    pub token: Option<SecretString>,
 }
 
 impl Merge for Registry {
@@ -174,10 +181,12 @@ impl Merge for Registry {
             index,
             replace_with,
             credential_provider,
+            token,
         } = other;
         overwrite_none(&mut self.index, index);
         overwrite_none(&mut self.replace_with, replace_with);
         overwrite_none(&mut self.credential_provider, credential_provider);
+        overwrite_none(&mut self.token, token);
     }
 }
 
@@ -383,7 +392,9 @@ fn iterate_reverse_preorder(
             ));
         }
 
-        stack.extend(load_config(&mut file, &parent)?);
+        let includes = load_config(&mut file, &parent)
+            .or_raise_msg(format_args!("Failed to load `{}`", path.display()))?;
+        stack.extend(includes);
     }
 
     Ok(())
@@ -391,13 +402,25 @@ fn iterate_reverse_preorder(
 
 impl Config {
     fn load_from_reader_inner(reader: &mut dyn io::Read, dir: &Path) -> Result<Self> {
-        let mut vec = Vec::new();
+        let mut vec = Zeroizing::new(Vec::new());
         reader.read_to_end(&mut vec)?;
 
         if vec.is_empty() {
             Ok(Default::default())
         } else {
-            let mut config: Config = toml::from_slice(&vec)?;
+            let mut config: Config = toml::from_slice(&vec).map_err(|err| {
+                // Only where it is: the rest quotes the line, which may hold a token.
+                let err = err.to_string();
+                let position = err
+                    .lines()
+                    .next()
+                    .filter(|line| line.starts_with("TOML parse error at "));
+                message!(
+                    "invalid cargo config in `{}`: {}",
+                    dir.display(),
+                    position.unwrap_or("TOML parse error")
+                )
+            })?;
 
             // As in Cargo, paths are relative to the parent of the dir the
             // config file is in, i.e. of `.cargo`. Only `include` is relative
@@ -469,26 +492,6 @@ impl Config {
         }
 
         inner(fs, path.as_ref())
-    }
-
-    pub fn get_registry_index(&self, name: &str) -> Option<&str> {
-        let registry = self.registries.get(name)?;
-
-        if let Some(name) = registry.replace_with.as_deref() {
-            self.get_registry_index(name)
-        } else {
-            registry.index.as_deref()
-        }
-    }
-
-    pub fn get_registry(&self, name: &str) -> Option<&Registry> {
-        let registry = self.registries.get(name)?;
-
-        if let Some(name) = registry.replace_with.as_deref() {
-            self.get_registry(name)
-        } else {
-            Some(registry)
-        }
     }
 }
 
@@ -581,6 +584,21 @@ custom = ["cargo-credential-example", "--account", "test"]
     }
 
     #[test]
+    fn test_parse_error_hides_token() {
+        for (config, position) in [
+            ("[registries.a]\ntoken = \"secret", "line 2, column 16"),
+            ("[registries]\ntoken = \"secret\"", "line 2, column 9"),
+        ] {
+            let err =
+                Config::load_from_reader(&NativeFs::default(), config.as_bytes(), Path::new("dir"))
+                    .unwrap_err();
+            let err = format!("{err:?} {}", err.display_chain());
+            assert!(!err.contains("secret"), "{err}");
+            assert!(err.contains("`dir`") && err.contains(position), "{err}");
+        }
+    }
+
+    #[test]
     fn test_missing_include() {
         let dir = tempfile::TempDir::new().unwrap();
         let load = |include| {
@@ -593,6 +611,10 @@ custom = ["cargo-credential-example", "--account", "test"]
 
         let config = load("{ path = 'missing.toml', optional = true }").unwrap();
         assert_eq!(config.net.unwrap().retry, Some(5));
+
+        std::fs::write(dir.path().join("invalid.toml"), "invalid").unwrap();
+        let err = load("'invalid.toml'").unwrap_err();
+        assert!(err.display_chain().to_string().contains("invalid.toml"));
 
         let err = load("'missing.toml'").unwrap_err();
         assert!(err.display_chain().to_string().contains("missing.toml"));
@@ -711,6 +733,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                         index: None,
                         replace_with: None,
                         credential_provider: None,
+                        token: None,
                     },
                 ),
                 (
@@ -719,6 +742,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                         index: Some(CompactString::new("!")),
                         replace_with: None,
                         credential_provider: None,
+                        token: None,
                     },
                 ),
             ]),
@@ -750,6 +774,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                         index: Some(CompactString::new("indexex")),
                         replace_with: Some(CompactString::new("ere")),
                         credential_provider: None,
+                        token: None,
                     },
                 ),
                 (
@@ -760,6 +785,7 @@ custom = ["cargo-credential-example", "--account", "test"]
                         credential_provider: Some(CredentialProvider::String(CompactString::new(
                             "213",
                         ))),
+                        token: None,
                     },
                 ),
             ]),

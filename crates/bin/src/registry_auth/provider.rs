@@ -83,7 +83,8 @@ pub(super) fn select_providers(
         }
 
         if let Some(provider) = cargo_config
-            .get_registry(registry_name)
+            .registries
+            .get(registry_name)
             .and_then(|registry| registry.credential_provider.as_ref())
         {
             return vec![resolve_provider(

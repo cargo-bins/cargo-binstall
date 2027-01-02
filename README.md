@@ -284,9 +284,10 @@ to it instead. A mirror whose url has none gets them from where they already
 are, so they need not be written into binstall.toml:
 
 - the token of a cargo registry on the same host (scheme, host and port), found
-  as cargo finds it (`CARGO_REGISTRIES_<NAME>_TOKEN`, `credentials.toml` or
-  `cargo:token-from-stdout`), e.g. when Artifactory serves both the registry
-  and the mirror; the `--registry` or default one first, if several share it;
+  as cargo finds it (`CARGO_REGISTRIES_<NAME>_TOKEN`, `credentials.toml`,
+  `config.toml` or `cargo:token-from-stdout`), e.g. when Artifactory serves both
+  the registry and the mirror; the `--registry` or default one first, if several
+  share it;
 - otherwise the `machine` of the mirror's host in `$NETRC`, or else `~/.netrc`
   (`~/_netrc` on Windows), as basic auth.
 
