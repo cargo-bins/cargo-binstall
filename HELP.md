@@ -186,7 +186,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
    NOTE that `--install-path` takes precedence over this option.
 * `--index <INDEX>` — The URL of the registry index to use.
 
-   If the registry requires authentication, the token comes from `registry.global-credential-providers`: only use an index you trust with that token. `cargo:token` has none for an index: use `--registry` for a token of `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN`.
+   If the registry requires authentication, the token is that of the registry configured with this index, as with `--registry`, or else comes from `registry.global-credential-providers`: only use an index you trust with that token.
 
    Cannot be used with `--registry`.
 * `--registry <REGISTRY>` — Name of the registry to use. Registry names are defined in Cargo configuration files <https://doc.rust-lang.org/cargo/reference/config.html>.

@@ -238,8 +238,8 @@ impl CargoCredentialProviders {
 }
 
 /// Cargo's credential providers for the registry, or without a `registry_name`
-/// for crates.io and `--index`. They only run once the registry asks for a token,
-/// like in cargo.
+/// for crates.io and an `--index` that isn't configured. They only run once the
+/// registry asks for a token, like in cargo.
 pub(crate) fn credential_provider(
     fs: &NativeFs,
     cargo_config: &CargoConfig,
