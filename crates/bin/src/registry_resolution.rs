@@ -10,7 +10,7 @@ use binstalk_manifests::cargo_config::Config as CargoConfig;
 use binstalk_registry::RegistryBuilder;
 use compact_str::CompactString;
 
-use crate::registry_auth::{credential_provider, get_registry_env_var};
+use crate::registry_auth::{credential_provider, get_registry_env_var, replacement_of};
 
 #[derive(Debug)]
 pub(crate) struct ResolvedRegistry {
@@ -66,10 +66,12 @@ fn registry_by_name(cargo_config: &CargoConfig, name: &str) -> Result<RegistryBu
     }
 }
 
-/// The index of the registry `name`, from `CARGO_REGISTRIES_<NAME>_INDEX` or cargo's config.
+/// The index of the registry `name` or of its replacement, from
+/// `CARGO_REGISTRIES_<NAME>_INDEX` or cargo's config.
 pub(crate) fn registry_index(cargo_config: &CargoConfig, name: &str) -> Option<String> {
+    let name = replacement_of(cargo_config, name);
     get_registry_env_var(name, "INDEX")
-        .or_else(|| cargo_config.get_registry_index(name).map(Into::into))
+        .or_else(|| Some(cargo_config.registries.get(name)?.index.as_deref()?.into()))
 }
 
 fn is_crates_io(name: &str) -> bool {

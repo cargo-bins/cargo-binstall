@@ -493,26 +493,6 @@ impl Config {
 
         inner(fs, path.as_ref())
     }
-
-    pub fn get_registry_index(&self, name: &str) -> Option<&str> {
-        self.get_registry(name)?.index.as_deref()
-    }
-
-    pub fn get_registry(&self, name: &str) -> Option<&Registry> {
-        self.registries.get(self.replacement_of(name))
-    }
-
-    /// The registry that `replace-with` of `name` leads to, or `name` itself.
-    pub fn replacement_of<'a>(&'a self, name: &'a str) -> &'a str {
-        match self
-            .registries
-            .get(name)
-            .map(|registry| &registry.replace_with)
-        {
-            Some(Some(replacement)) => self.replacement_of(replacement),
-            _ => name,
-        }
-    }
 }
 
 #[cfg(test)]

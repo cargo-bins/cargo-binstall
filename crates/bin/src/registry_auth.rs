@@ -61,6 +61,23 @@ pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
     })
 }
 
+/// The registry to use for `name`, both its index and its credentials, so that
+/// no other index gets them: the one `replace-with` leads to, unless there is an
+/// index for `name` in the environment.
+pub(crate) fn replacement_of<'a>(cargo_config: &'a CargoConfig, mut name: &'a str) -> &'a str {
+    // At most once for each, since they may be a cycle.
+    for _ in 0..cargo_config.registries.len() {
+        let registry = cargo_config.registries.get(name);
+        match registry.and_then(|registry| registry.replace_with.as_deref()) {
+            Some(replacement) if get_registry_env_var(name, "INDEX").is_none() => {
+                name = replacement;
+            }
+            _ => break,
+        }
+    }
+    name
+}
+
 /// A token a provider gave.
 #[derive(Clone)]
 struct Token {
@@ -229,22 +246,14 @@ impl CargoCredentialProviders {
         registry_name: Option<&str>,
         registry: &RegistryBuilder,
     ) -> Self {
-        // With `replace-with`, `registry` is the other one, which must not get the
-        // credentials of this one. An index in the environment comes before it.
-        let registry_name = registry_name.map(|name| {
-            if get_registry_env_var(name, "INDEX").is_some() {
-                name
-            } else {
-                cargo_config.replacement_of(name)
-            }
-        });
+        let registry_name = registry_name.map(|name| replacement_of(cargo_config, name));
 
         Self {
             providers: select_providers(cargo_config, registry_name),
             registry_name: registry_name.map(CompactString::from),
             index_url: registry.cargo_install_index_arg(),
             config_token: registry_name
-                .and_then(|name| cargo_config.get_registry(name))
+                .and_then(|name| cargo_config.registries.get(name))
                 .and_then(|registry| registry.token.clone()),
             fs: fs.clone(),
             cargo_home: cargo_home.to_owned(),
@@ -305,6 +314,7 @@ mod tests {
     use tokio::runtime::Runtime;
 
     use super::*;
+    use crate::registry_resolution::registry_index;
 
     pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -471,7 +481,6 @@ token = "config-token"
     #[test]
     fn test_get_token_of_replacement() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
         let tempdir = TempDir::new().unwrap();
         std::fs::write(
             tempdir.path().join("credentials.toml"),
@@ -479,25 +488,65 @@ token = "config-token"
         )
         .unwrap();
 
-        let token = || {
+        let token = |cargo_home| {
             get_token(
                 r#"
 [registries.private-registry]
 replace-with = "other"
-token = "secret-token"
 [registries.other]
 token = "other-token"
                 "#,
-                tempdir.path(),
+                cargo_home,
             )
             .unwrap()
-            .unwrap()
         };
-        assert_eq!(&token()[..], "other-token");
+        let other_token = token(tempdir.path()).unwrap();
+        assert_eq!(&other_token[..], "other-token");
 
-        // The registry isn't replaced then.
+        // The registry isn't replaced then, and doesn't get the token of the other one.
         let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_INDEX", INDEX);
-        assert_eq!(&token()[..], "secret-token");
+        assert_eq!(&token(tempdir.path()).unwrap()[..], "secret-token");
+        assert!(token(&tempdir.path().join("empty")).is_none());
+    }
+
+    #[test]
+    fn test_index_of_replacement() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let config = config(
+            r#"
+[registries.a]
+replace-with = "other"
+[registries.b]
+replace-with = "b"
+index = "index-of-b"
+            "#,
+        );
+        assert_eq!(registry_index(&config, "a"), None);
+        assert_eq!(registry_index(&config, "b").as_deref(), Some("index-of-b"));
+
+        let _env = EnvVar::set("CARGO_REGISTRIES_OTHER_INDEX", "index-of-other");
+        assert_eq!(replacement_of(&config, "a"), "other");
+        assert_eq!(
+            registry_index(&config, "a").as_deref(),
+            Some("index-of-other")
+        );
+    }
+
+    #[test]
+    fn test_provider_of_replacement() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tempdir = TempDir::new().unwrap();
+        let toml = r#"
+[registries.private-registry]
+replace-with = "other"
+[registries.other]
+credential-provider = "cargo:unknown"
+        "#;
+
+        assert!(get_token(toml, tempdir.path()).is_err());
+
+        let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_INDEX", INDEX);
+        assert!(get_token(toml, tempdir.path()).unwrap().is_none());
     }
 
     #[test]
