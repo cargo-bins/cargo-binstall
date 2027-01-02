@@ -187,15 +187,15 @@ e2e-provider = [{json.dumps(provider)}, "--some-arg"]""")
     assert "vault is locked" in result.stdout, result.stdout
     provider_requests()
 
-    # `--index` with the private registry's index: the global providers are
-    # asked, without a registry name.
+    # `--index` with the private registry's index finds its token, like cargo.
     server.clear()
     binstall(
         "--force", "--no-confirm", "--index", f"sparse+{server.url}/private/index/",
         "--strategies", "crate-meta-data",
         "--pkg-url", f"{server.url}/signing-test.tar",
         "signing-test@0.1.0",
+        env={"E2E_PROVIDER": "not-found", "CARGO_REGISTRIES_PRIVATE_TOKEN": TOKEN},
     )
     assert authorized("/private/dl/signing-test-0.1.0.crate")
     (request,) = provider_requests()
-    assert "name" not in request["registry"], request
+    assert request["registry"]["name"] == "private", request
