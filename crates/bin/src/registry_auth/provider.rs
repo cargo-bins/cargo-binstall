@@ -64,6 +64,8 @@ fn resolve_provider(cargo_config: &CargoConfig, provider: Vec<CompactString>) ->
                         .get(name.as_str())
                         .map(provider_config_to_vec)
                 })
+                // Cargo ignores an empty alias.
+                .filter(|alias| !alias.is_empty())
                 .unwrap_or(provider)
         }
         _ => provider,
@@ -213,20 +215,25 @@ custom = "cargo:token"
     #[test]
     fn test_alias_in_env_comes_before_config() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let _env = EnvVar::set("CARGO_CREDENTIAL_ALIAS_MY_ALIAS", "from-env --arg");
 
-        assert_eq!(
-            providers(
-                r#"
+        for (alias, provider) in [
+            ("from-env --arg", process(&["from-env", "--arg"])),
+            (" ", process(&["my-alias"])),
+        ] {
+            let _env = EnvVar::set("CARGO_CREDENTIAL_ALIAS_MY_ALIAS", alias);
+            assert_eq!(
+                providers(
+                    r#"
 [registries.private-registry]
 credential-provider = "my-alias"
 
 [credential-alias]
 my-alias = "from-config"
-                "#
-            ),
-            [process(&["from-env", "--arg"])]
-        );
+                    "#
+                ),
+                [provider]
+            );
+        }
     }
 
     #[test]
