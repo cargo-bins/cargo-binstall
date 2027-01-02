@@ -136,7 +136,7 @@ fn registry_authorization(
         }
 
         let registry: RegistryBuilder = index.parse().ok()?;
-        // The client needs it, and nothing async runs before there is one.
+        // `install_crates` is not async: it runs on the main thread, outside of any task.
         let token = Handle::current().block_on(get_registry_token(
             fs,
             cargo_config,

@@ -21,7 +21,7 @@ use binstalk_types::{
     registry::CredentialProvider,
 };
 use compact_str::{CompactString, ToCompactString};
-use tokio::{sync::OnceCell, task::spawn_blocking};
+use tokio::{sync::OnceCell, task::block_in_place};
 use tracing::{debug, warn};
 
 mod cargo_token;
@@ -137,11 +137,7 @@ impl CargoCredentialProviders {
         for provider in &self.providers {
             let token = match provider {
                 Provider::CargoToken => {
-                    let fs = self.fs.clone();
-                    let cargo_home = self.cargo_home.clone();
-                    let registry_name = self.registry_name.clone();
-                    spawn_blocking(move || cargo_token(&fs, &cargo_home, registry_name.as_deref()))
-                        .await??
+                    block_in_place(|| cargo_token(&self.fs, &self.cargo_home, registry_name))?
                 }
                 Provider::CargoTokenFromStdout(args) => {
                     Some(token_from_stdout(args, registry_name, &self.index_url).await?)
@@ -476,6 +472,8 @@ global-credential-providers = ["cargo:token", "cargo:libsecret"]
     mod fake_provider {
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        use binstalk_downloader::test_server::{TestServer, client_with_mirror, empty_response};
+        use binstalk_types::downloader::Remote;
         use tokio::task::JoinSet;
 
         use super::*;
@@ -695,14 +693,25 @@ credential-provider = ["{}", "--account", "test"]
             let tempdir = TempDir::new().unwrap();
             let provider = fake_provider(tempdir.path(), "provider", TOKEN_RESPONSE);
 
-            let token = block_on(run_credential_process(
-                &[provider.to_str().unwrap().into()],
-                RegistryInfo {
-                    index_url: INDEX,
-                    name: None,
-                    www_authenticate: &["Cargo login_url=\"https://example.com\"".into()],
-                },
-            ))
+            let providers = CargoCredentialProviders {
+                fs: NativeFs::default(),
+                providers: vec![Provider::Process(vec![provider.to_str().unwrap().into()])],
+                registry_name: None,
+                index_url: INDEX.into(),
+                cargo_home: tempdir.path().to_owned(),
+                result: OnceCell::new(),
+            };
+
+            let token = block_on(async {
+                let server = TestServer::bind().await;
+                let client = client_with_mirror(server.addr(), &[]);
+                let url = server.url("/config.json");
+                let _served = server.serve([empty_response(
+                    "401 Unauthorized\r\nwww-authenticate: Cargo login_url=\"https://example.com\"",
+                )]);
+                let err = Remote::get(&*client, url, &[]).await.err().unwrap();
+                providers.get_token(Some(&err)).await
+            })
             .unwrap()
             .unwrap();
 
