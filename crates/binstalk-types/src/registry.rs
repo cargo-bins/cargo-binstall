@@ -60,7 +60,8 @@ pub trait CredentialProvider: fmt::Debug + Send + Sync {
     /// The whole `Authorization` header, or `None` if there is none for the
     /// registry.
     ///
-    /// Called before every request that needs it, so keep what it gave, also a failure.
+    /// Called before every request that needs it, for all crates, so keep what it
+    /// gave while it is valid, also a failure.
     ///
     /// * `unauthorized` - The error of the request the registry refused, `None`
     ///   if it asked for a token in its config.

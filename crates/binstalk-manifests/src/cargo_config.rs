@@ -181,6 +181,8 @@ impl Merge for Registry {
     }
 }
 
+/// In the order of cargo's config, with those of an included file first: later
+/// ones take precedence.
 type GlobalCredentialProviders = Option<VecDeque<CompactString>>;
 fn merge_global_credential_providers(
     left: &mut GlobalCredentialProviders,

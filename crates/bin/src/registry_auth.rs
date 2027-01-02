@@ -7,6 +7,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use binstalk::fs::NativeFs;
@@ -21,7 +22,7 @@ use binstalk_types::{
     registry::CredentialProvider,
 };
 use compact_str::{CompactString, ToCompactString};
-use tokio::{sync::OnceCell, task::block_in_place};
+use tokio::{sync::Mutex, task::block_in_place};
 use tracing::{debug, warn};
 
 mod cargo_token;
@@ -60,9 +61,38 @@ pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
     })
 }
 
+/// A token a provider gave.
+#[derive(Clone)]
+struct Token {
+    token: SecretString,
+    /// When to ask for another one, `None` to keep this one for the whole run.
+    expires_at: Option<SystemTime>,
+}
+
+impl Token {
+    fn is_expired(&self) -> bool {
+        // Like cargo, don't use a token in its last minute.
+        let in_a_minute = SystemTime::now() + Duration::from_secs(60);
+        self.expires_at
+            .is_some_and(|expires_at| expires_at <= in_a_minute)
+    }
+}
+
+impl From<SecretString> for Token {
+    fn from(token: SecretString) -> Self {
+        Self {
+            token,
+            expires_at: None,
+        }
+    }
+}
+
+/// What the providers gave: a token, none, or an error.
+type Answer = Result<Option<Token>, Arc<dyn StdError + Send + Sync>>;
+
 /// Cargo's credential providers configured for a registry.
 ///
-/// They run at most once: what they give is kept.
+/// What they give is kept for all crates, so they run once, unless the token expires.
 struct CargoCredentialProviders {
     fs: NativeFs,
     providers: Vec<Provider>,
@@ -70,7 +100,8 @@ struct CargoCredentialProviders {
     registry_name: Option<CompactString>,
     index_url: String,
     cargo_home: PathBuf,
-    result: OnceCell<Result<Option<SecretString>, Arc<dyn StdError + Send + Sync>>>,
+    /// `None` if they weren't asked yet.
+    answer: Mutex<Option<Answer>>,
 }
 
 /// Without the args of the providers, which may have a token.
@@ -92,21 +123,31 @@ impl CredentialProvider for CargoCredentialProviders {
                 .map(HttpError::www_authenticate)
                 .unwrap_or_default();
 
-            // Another caller may be running them: this then waits for its result.
-            self.result
-                .get_or_init(|| async {
-                    let token = self.run(www_authenticate).await.map_err(Arc::from)?;
-                    Ok(token.filter(|token| self.is_valid(token)))
-                })
-                .await
-                .clone()
-                .or_raise_msg(format_args!(
-                    "Failed to get a token for registry {}",
-                    match &self.registry_name {
-                        Some(name) => name.clone(),
-                        None => redact_url(&self.index_url).to_compact_string(),
-                    }
-                ))
+            // Another caller may be running them: this then waits for its answer.
+            let mut answer = self.answer.lock().await;
+            if let Some(Ok(Some(token))) = &*answer
+                && token.is_expired()
+            {
+                *answer = None;
+            }
+            let answer = match &*answer {
+                Some(answer) => answer,
+                None => answer.insert(
+                    self.run(www_authenticate)
+                        .await
+                        .map(|token| token.filter(|token| self.is_valid(&token.token)))
+                        .map_err(Arc::from),
+                ),
+            };
+
+            let token = answer.clone().or_raise_msg(format_args!(
+                "Failed to get a token for registry {}",
+                match &self.registry_name {
+                    Some(name) => name.clone(),
+                    None => redact_url(&self.index_url).to_compact_string(),
+                }
+            ))?;
+            Ok(token.map(|token| token.token))
         })
     }
 }
@@ -128,7 +169,7 @@ impl CargoCredentialProviders {
     async fn run(
         &self,
         www_authenticate: &[String],
-    ) -> Result<Option<SecretString>, Box<dyn StdError + Send + Sync>> {
+    ) -> Result<Option<Token>, Box<dyn StdError + Send + Sync>> {
         let registry_name = self.registry_name.as_deref();
         let mut unsupported = Vec::new();
 
@@ -138,10 +179,11 @@ impl CargoCredentialProviders {
             let token = match provider {
                 Provider::CargoToken => {
                     block_in_place(|| cargo_token(&self.fs, &self.cargo_home, registry_name))?
+                        .map(Token::from)
                 }
-                Provider::CargoTokenFromStdout(args) => {
-                    Some(token_from_stdout(args, registry_name, &self.index_url).await?)
-                }
+                Provider::CargoTokenFromStdout(args) => Some(Token::from(
+                    token_from_stdout(args, registry_name, &self.index_url).await?,
+                )),
                 Provider::Process(provider) => {
                     let registry = RegistryInfo {
                         index_url: &self.index_url,
@@ -185,7 +227,7 @@ impl CargoCredentialProviders {
             index_url: registry.cargo_install_index_arg(),
             fs: fs.clone(),
             cargo_home: cargo_home.to_owned(),
-            result: OnceCell::new(),
+            answer: Mutex::default(),
         }
     }
 }
@@ -267,7 +309,7 @@ mod tests {
             registry_name: Some("private-registry".into()),
             index_url: INDEX.into(),
             cargo_home: cargo_home.to_owned(),
-            result: OnceCell::new(),
+            answer: Default::default(),
         };
         block_on(providers.get_token(None)).map_err(|err| err.display_chain().to_string())
     }
@@ -604,6 +646,52 @@ credential-provider = ["{}", "--account", "test"]
             assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
         }
 
+        #[test]
+        fn test_token_is_kept_while_valid() {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+
+            for (cache, runs) in [
+                (r#""cache":"session""#.into(), 1),
+                (r#""cache":"never""#.into(), 2),
+                (r#""cache":"expires""#.into(), 2),
+                (format!(r#""cache":"expires","expiration":{}"#, now + 30), 2),
+                (
+                    format!(r#""cache":"expires","expiration":{}"#, now + 600),
+                    1,
+                ),
+                (format!(r#""cache":"expires","expiration":{}"#, u64::MAX), 1),
+            ] {
+                let tempdir = TempDir::new().unwrap();
+                let log = tempdir.path().join("runs");
+                let provider = write_provider(
+                    tempdir.path(),
+                    "provider",
+                    &format!(
+                        "echo run >> '{}'\necho '{{\"v\":[1]}}'\nread -r _\necho '{{\"Ok\":{{\"kind\":\"get\",\"token\":\"process-token\",{cache}}}}}'\n",
+                        log.display()
+                    ),
+                );
+                let providers = CargoCredentialProviders {
+                    fs: NativeFs::default(),
+                    providers: vec![Provider::Process(vec![provider.to_str().unwrap().into()])],
+                    registry_name: None,
+                    index_url: INDEX.into(),
+                    cargo_home: tempdir.path().to_owned(),
+                    answer: Default::default(),
+                };
+                for _ in 0..2 {
+                    let token = block_on(providers.get_token(None)).unwrap().unwrap();
+                    assert_eq!(&token[..], "process-token");
+                }
+                let log = fs::read_to_string(&log).unwrap();
+                assert_eq!(log.lines().count(), runs, "{cache}");
+            }
+        }
+
         /// Also when many crates ask at once.
         #[test]
         fn test_failure_is_kept() {
@@ -621,7 +709,7 @@ credential-provider = ["{}", "--account", "test"]
                 registry_name: Some("private-registry".into()),
                 index_url: INDEX.into(),
                 cargo_home: tempdir.path().to_owned(),
-                result: OnceCell::new(),
+                answer: Default::default(),
             };
 
             let providers = Arc::new(providers);
@@ -699,7 +787,7 @@ credential-provider = ["{}", "--account", "test"]
                 registry_name: None,
                 index_url: INDEX.into(),
                 cargo_home: tempdir.path().to_owned(),
-                result: OnceCell::new(),
+                answer: Default::default(),
             };
 
             let token = block_on(async {

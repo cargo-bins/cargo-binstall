@@ -3,7 +3,11 @@
 //!
 //! [credential provider protocol]: https://doc.rust-lang.org/cargo/reference/credential-provider-protocol.html
 
-use std::{fmt, io, process::Stdio};
+use std::{
+    fmt, io,
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use binstalk_types::{SecretString, redact_url};
 use compact_str::CompactString;
@@ -14,6 +18,8 @@ use tokio::{
 };
 use tracing::debug;
 use zeroize::Zeroizing;
+
+use super::Token;
 
 /// Version of cargo's credential provider protocol.
 const PROTOCOL_VERSION_1: u64 = 1;
@@ -60,12 +66,24 @@ fn credential_request(registry: &RegistryInfo<'_>, args: &[&str]) -> String {
     request.to_string()
 }
 
+/// When the token of the response `ok` expires, by its `cache`.
+fn expires_at(ok: &Value) -> Option<SystemTime> {
+    match ok["cache"].as_str() {
+        None | Some("session") => None,
+        Some("expires") => {
+            let expiration = ok["expiration"].as_u64().unwrap_or_default();
+            UNIX_EPOCH.checked_add(Duration::from_secs(expiration))
+        }
+        // `never`, or one that cargo doesn't know either: not kept at all.
+        Some(_) => Some(UNIX_EPOCH),
+    }
+}
+
 /// Parse the response to a `get` request: `None` if the provider has no
 /// token for the registry or does not support it.
 ///
-/// `cache` and `operation_independent` are ignored: the token is only used
-/// for reading and is kept for the rest of the session.
-fn parse_credential_response(line: &str) -> io::Result<Option<SecretString>> {
+/// `operation_independent` is ignored: the token is only used for reading.
+fn parse_credential_response(line: &str) -> io::Result<Option<Token>> {
     // Do not print the error of serde_json, as it might include the token.
     let mut response: Value =
         serde_json::from_str(line).map_err(|_| protocol_error("failed to parse its response"))?;
@@ -80,7 +98,10 @@ fn parse_credential_response(line: &str) -> io::Result<Option<SecretString>> {
 
     if let Some(ok) = response.get("Ok") {
         return match (ok.get("kind").and_then(Value::as_str), token) {
-            (Some("get"), Some(token)) => Ok(Some(token)),
+            (Some("get"), Some(token)) => Ok(Some(Token {
+                token,
+                expires_at: expires_at(ok),
+            })),
             _ => Err(protocol_error("its response has no token")),
         };
     }
@@ -138,7 +159,7 @@ async fn talk_to_credential_process(
     program: &str,
     registry: RegistryInfo<'_>,
     args: &[&str],
-) -> io::Result<Option<SecretString>> {
+) -> io::Result<Option<Token>> {
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let mut line = Zeroizing::new(String::new());
@@ -184,7 +205,7 @@ async fn talk_to_credential_process(
 pub(super) async fn run_credential_process(
     provider: &[CompactString],
     registry: RegistryInfo<'_>,
-) -> io::Result<Option<SecretString>> {
+) -> io::Result<Option<Token>> {
     let Some((program, args)) = provider.split_first() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

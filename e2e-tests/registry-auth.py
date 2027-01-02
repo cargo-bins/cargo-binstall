@@ -102,8 +102,8 @@ index = "sparse+{server.url}/public/index/"
     requests_log = os.path.join(provider_dir, "requests")
     script = os.path.join(provider_dir, "provider.py")
     with open(script, "w") as f:
-        # E2E_PROVIDER picks the response: the token (default), not-found, or
-        # an error.
+        # E2E_PROVIDER picks the response: the token (default), one not to cache
+        # (never), not-found, or an error.
         f.write(f"""import json, os, sys
 assert sys.argv[1:] == ["--cargo-plugin"], sys.argv
 print(json.dumps({{"v": [1]}}), flush=True)
@@ -116,7 +116,7 @@ if mode == "not-found":
 elif mode == "error":
     response = {{"Err": {{"kind": "other", "message": "vault is locked"}}}}
 else:
-    response = {{"Ok": {{"kind": "get", "token": {TOKEN!r}, "cache": "session",
+    response = {{"Ok": {{"kind": "get", "token": {TOKEN!r}, "cache": "never" if mode == "never" else "session",
                         "operation_independent": True}}}}
 print(json.dumps(response), flush=True)
 """)
@@ -166,6 +166,11 @@ e2e-provider = [{json.dumps(provider)}, "--some-arg"]""")
         return requests
 
     provider_requests()
+
+    # A token not to be cached is asked for before every request.
+    install("private", env={"E2E_PROVIDER": "never"})
+    assert authorized("/private/dl/signing-test-0.1.0.crate")
+    assert len(provider_requests()) == 3
 
     # A provider without the token: the next one, `cargo:token`, is tried.
     install("private", env={"E2E_PROVIDER": "not-found", "CARGO_REGISTRIES_PRIVATE_TOKEN": TOKEN})
