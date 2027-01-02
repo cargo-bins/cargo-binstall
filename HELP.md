@@ -186,12 +186,16 @@ Some crate installation strategies may collect anonymized usage statistics by de
    NOTE that `--install-path` takes precedence over this option.
 * `--index <INDEX>` — The URL of the registry index to use.
 
+   If the registry requires authentication, the token comes from `registry.global-credential-providers`: only use an index you trust with that token. `cargo:token` has none for an index: use `--registry` for a token of `cargo login` or `CARGO_REGISTRIES_<NAME>_TOKEN`.
+
    Cannot be used with `--registry`.
 * `--registry <REGISTRY>` — Name of the registry to use. Registry names are defined in Cargo configuration files <https://doc.rust-lang.org/cargo/reference/config.html>.
 
    If not specified on the command line or via an environment variable, the default registry is used. This is controlled by the `registry.default` key in `.cargo/config.toml`. If that key is not set, the default is `crates.io`.
 
    If a registry name is provided, Cargo first checks the environment variable `CARGO_REGISTRIES_{registry_name}_INDEX` for the index URL. If that is not set, it falls back to the `registries.<name>.index` key in `.cargo/config.toml`.
+
+   If the registry requires authentication, the token comes from the credential providers configured for Cargo <https://doc.rust-lang.org/cargo/reference/registry-authentication.html>: `cargo:token`, `cargo:token-from-stdout` and external providers are supported, while `cargo:wincred`, `cargo:macos-keychain` and `cargo:libsecret` are not yet.
 
    Cannot be combined with `--index`.
 * `--min-publish-age <AGE>` — Only install a version of the crate published at least this long ago, as a cooldown against freshly published malicious releases.
@@ -257,7 +261,7 @@ Some crate installation strategies may collect anonymized usage statistics by de
 
    `FROM` matches whole path segments, and the mirror with the longest `FROM` wins. The mirror must follow the redirects of the host it mirrors, e.g. of a renamed repository, and serve the content itself rather than redirect to that host.
 
-   Tokens for `FROM`, such as the GitHub token, are not sent to the mirror, and the GitHub API is not used for packages behind one; credentials in `TO` (`https://user:password@host/`) are sent to it as basic auth instead. Without them, the token of a cargo registry on the same host is sent, as cargo would, or else the login and password of the host in netrc (`$NETRC` or `~/.netrc`) as basic auth. A 401 from the mirror is an error, rather than a missing package.
+   Tokens for `FROM`, such as the GitHub token, are not sent to the mirror, and the GitHub API is not used for packages behind one; credentials in `TO` (`https://user:password@host/`) are sent to it as basic auth instead. Without them, the token of a cargo registry on the same host is sent, though external credential providers are not asked for it, or else the login and password of the host in netrc (`$NETRC` or `~/.netrc`) as basic auth. A 401 from the mirror is an error, rather than a missing package.
 
    Only requests binstall makes itself are mirrored, not those of `git` for a git registry nor those of `cargo install` when falling back to it.
 

@@ -7,7 +7,11 @@ use futures_core::future::BoxFuture;
 use semver::{Version, VersionReq};
 
 use crate::{
-    cargo_toml_binstall::PkgMeta, crate_info::CrateSource, errors::Result, fetcher::BinInfo,
+    SecretString,
+    cargo_toml_binstall::PkgMeta,
+    crate_info::CrateSource,
+    errors::{Error, Result},
+    fetcher::BinInfo,
 };
 
 /// A registry, shared by all crates resolved together.
@@ -49,4 +53,20 @@ pub struct CrateManifest {
     pub bins: Vec<BinInfo>,
     /// The directory of the crate, if cargo can build it from there.
     pub dir: Option<PathBuf>,
+}
+
+/// Gets the token of a registry, once the registry asks for one.
+pub trait CredentialProvider: fmt::Debug + Send + Sync {
+    /// The whole `Authorization` header, or `None` if there is none for the
+    /// registry.
+    ///
+    /// Called before every request that needs it, for all crates, so keep what it
+    /// gave while it is valid, also a failure.
+    ///
+    /// * `unauthorized` - The error of the request the registry refused, `None`
+    ///   if it asked for a token in its config.
+    fn get_token<'a>(
+        &'a self,
+        unauthorized: Option<&'a Error>,
+    ) -> BoxFuture<'a, Result<Option<SecretString>>>;
 }

@@ -684,6 +684,70 @@ mod tests {
         git(dir, &["commit", "-q", "-m", "update"]);
     }
 
+    /// Counts how often it is asked.
+    #[derive(Debug, Default)]
+    struct NoToken(std::sync::atomic::AtomicUsize);
+
+    impl binstalk_types::registry::CredentialProvider for NoToken {
+        fn get_token<'a>(
+            &'a self,
+            _: Option<&'a Error>,
+        ) -> BoxFuture<'a, Result<Option<binstalk_types::SecretString>>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::ready(Ok(None)))
+        }
+    }
+
+    /// Only a version that is found needs the token, to download it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asks_for_the_token_once_the_version_is_found() {
+        let upstream = upstream();
+        let dir = upstream.dir.path();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"dl": "https://example.com", "auth-required": true}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("3/f")).unwrap();
+        fs::write(
+            dir.join("3/f/foo"),
+            r#"{"name":"foo","vers":"1.0.0","cksum":"00","yanked":false}"#,
+        )
+        .unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "update"]);
+
+        let provider = Arc::new(NoToken::default());
+        let builder: RegistryBuilder = upstream.url.as_str().parse().unwrap();
+        let registry = GitRegistry::new(
+            builder.with_credential_provider(provider.clone()),
+            Arc::new(NativeFs::default()),
+            Arc::new(client(|builder| builder)),
+        );
+
+        let installed = Version::new(1, 0, 0);
+        let found = registry
+            .find_crate_matched("foo", &VersionReq::STAR, Some(&installed))
+            .await
+            .unwrap();
+        assert!(found.is_none());
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+
+        for (version_req, expected, asked) in [
+            ("2", "no version matching requirement '^2'", 0),
+            ("1", "registry requires authentication", 1),
+        ] {
+            let err = registry
+                .find_crate_matched("foo", &version_req.parse().unwrap(), None)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(provider.0.load(Ordering::Relaxed), asked);
+        }
+    }
+
     struct Upstream {
         dir: TempDir,
         url: Url,

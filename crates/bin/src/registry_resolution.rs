@@ -2,17 +2,19 @@
 
 use std::path::Path;
 
-use binstalk::errors::{Exit, Result, ResultExt, message};
+use binstalk::{
+    errors::{Exit, Result, ResultExt, message},
+    fs::NativeFs,
+};
 use binstalk_manifests::cargo_config::Config as CargoConfig;
 use binstalk_registry::RegistryBuilder;
-use binstalk_types::fs::Fs;
 use compact_str::CompactString;
 
-use crate::registry_auth::{get_registry_env_var, resolve_registry_auth};
+use crate::registry_auth::{credential_provider, get_registry_env_var};
 
 #[derive(Debug)]
 pub(crate) struct ResolvedRegistry {
-    /// With its token, if there is one.
+    /// With its credential provider.
     pub(crate) registry: RegistryBuilder,
     /// The `--registry` of `cargo install`.
     pub(crate) cargo_install_registry: Option<CompactString>,
@@ -23,7 +25,7 @@ pub(crate) struct ResolvedRegistry {
 /// * `index` - `--index`, wins over `registry_name`.
 /// * `registry_name` - `--registry`, or the default one of cargo's config.
 pub(crate) fn resolve_registry(
-    fs: &dyn Fs,
+    fs: &NativeFs,
     cargo_config: &CargoConfig,
     cargo_home: &Path,
     index: Option<RegistryBuilder>,
@@ -41,14 +43,12 @@ pub(crate) fn resolve_registry(
         (None, None) => RegistryBuilder::default(),
     };
 
-    // No token without a name: a global `cargo:token-from-stdout` would
-    // otherwise run for crates.io too, whose token is never sent.
-    let token = name.as_deref().and_then(|name| {
-        resolve_registry_auth(fs, cargo_config, cargo_home, Some(name), &registry)
-    });
+    // The global credential providers for `--index`: unlike cargo, not those of
+    // a registry configured with this index.
+    let provider = credential_provider(fs, cargo_config, cargo_home, name.as_deref(), &registry);
 
     Ok(ResolvedRegistry {
-        registry: registry.with_token(token),
+        registry: registry.with_credential_provider(provider),
         cargo_install_registry: name.filter(|name| !is_crates_io(name)),
         cargo_install_index,
     })

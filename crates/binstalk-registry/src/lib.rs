@@ -4,13 +4,12 @@
 use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 
 use binstalk_types::{
-    SecretString,
     crate_info::{CrateSource, SourceType},
     downloader::Remote,
     errors::{Message, Result},
     fs::{Fs, WriteDir},
     message, redact_url,
-    registry::Registry,
+    registry::{CredentialProvider, Registry},
 };
 use compact_str::CompactString;
 use thiserror::Error as ThisError;
@@ -71,7 +70,7 @@ pub struct RegistryBuilder {
     sparse: bool,
     #[cfg_attr(not(feature = "git"), expect(dead_code))]
     cargo_home: Option<Arc<dyn WriteDir>>,
-    token: Option<SecretString>,
+    credential_provider: Option<Arc<dyn CredentialProvider>>,
     min_publish_age: Option<Duration>,
 }
 
@@ -109,7 +108,7 @@ impl RegistryBuilder {
             url,
             sparse,
             cargo_home: None,
-            token: None,
+            credential_provider: None,
             min_publish_age: None,
         }
     }
@@ -132,9 +131,12 @@ impl RegistryBuilder {
         }
     }
 
-    /// The whole `Authorization` header, only sent if the registry asks for it.
-    pub fn with_token(self, token: Option<SecretString>) -> Self {
-        Self { token, ..self }
+    /// Only asked for a token if the registry needs one.
+    pub fn with_credential_provider(self, provider: Arc<dyn CredentialProvider>) -> Self {
+        Self {
+            credential_provider: Some(provider),
+            ..self
+        }
     }
 
     /// Skip versions published less than `min_publish_age` ago, like Cargo's
@@ -195,7 +197,11 @@ impl RegistryBuilder {
 
     pub fn cargo_install_index_arg(&self) -> String {
         if self.sparse {
-            format!("sparse+{}", self.url)
+            // Cargo requires that it ends with `/`, and passes it so to
+            // credential providers.
+            let url = self.url.as_str();
+            let slash = if url.ends_with('/') { "" } else { "/" };
+            format!("sparse+{url}{slash}")
         } else {
             self.url.to_string()
         }
