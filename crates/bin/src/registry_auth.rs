@@ -229,6 +229,16 @@ impl CargoCredentialProviders {
         registry_name: Option<&str>,
         registry: &RegistryBuilder,
     ) -> Self {
+        // With `replace-with`, `registry` is the other one, which must not get the
+        // credentials of this one. An index in the environment comes before it.
+        let registry_name = registry_name.map(|name| {
+            if get_registry_env_var(name, "INDEX").is_some() {
+                name
+            } else {
+                cargo_config.replacement_of(name)
+            }
+        });
+
         Self {
             providers: select_providers(cargo_config, registry_name),
             registry_name: registry_name.map(CompactString::from),
@@ -459,24 +469,35 @@ token = "config-token"
 
     /// Not that of the registry it replaces, which another host must not get.
     #[test]
-    fn test_get_token_uses_config_token_of_replacement() {
+    fn test_get_token_of_replacement() {
         let _guard = ENV_LOCK.lock().unwrap();
+        let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_TOKEN", "secret-token");
         let tempdir = TempDir::new().unwrap();
+        std::fs::write(
+            tempdir.path().join("credentials.toml"),
+            "[registries.private-registry]\ntoken = \"secret-token\"\n",
+        )
+        .unwrap();
 
-        let token = get_token(
-            r#"
+        let token = || {
+            get_token(
+                r#"
 [registries.private-registry]
 replace-with = "other"
 token = "secret-token"
 [registries.other]
 token = "other-token"
-            "#,
-            tempdir.path(),
-        )
-        .unwrap()
-        .unwrap();
+                "#,
+                tempdir.path(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(&token()[..], "other-token");
 
-        assert_eq!(&token[..], "other-token");
+        // The registry isn't replaced then.
+        let _env = EnvVar::set("CARGO_REGISTRIES_PRIVATE_REGISTRY_INDEX", INDEX);
+        assert_eq!(&token()[..], "secret-token");
     }
 
     #[test]

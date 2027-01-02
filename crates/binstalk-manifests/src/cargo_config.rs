@@ -392,7 +392,9 @@ fn iterate_reverse_preorder(
             ));
         }
 
-        stack.extend(load_config(&mut file, &parent)?);
+        let includes = load_config(&mut file, &parent)
+            .or_raise_msg(format_args!("Failed to load `{}`", path.display()))?;
+        stack.extend(includes);
     }
 
     Ok(())
@@ -493,22 +495,22 @@ impl Config {
     }
 
     pub fn get_registry_index(&self, name: &str) -> Option<&str> {
-        let registry = self.registries.get(name)?;
-
-        if let Some(name) = registry.replace_with.as_deref() {
-            self.get_registry_index(name)
-        } else {
-            registry.index.as_deref()
-        }
+        self.get_registry(name)?.index.as_deref()
     }
 
     pub fn get_registry(&self, name: &str) -> Option<&Registry> {
-        let registry = self.registries.get(name)?;
+        self.registries.get(self.replacement_of(name))
+    }
 
-        if let Some(name) = registry.replace_with.as_deref() {
-            self.get_registry(name)
-        } else {
-            Some(registry)
+    /// The registry that `replace-with` of `name` leads to, or `name` itself.
+    pub fn replacement_of<'a>(&'a self, name: &'a str) -> &'a str {
+        match self
+            .registries
+            .get(name)
+            .map(|registry| &registry.replace_with)
+        {
+            Some(Some(replacement)) => self.replacement_of(replacement),
+            _ => name,
         }
     }
 }
@@ -629,6 +631,10 @@ custom = ["cargo-credential-example", "--account", "test"]
 
         let config = load("{ path = 'missing.toml', optional = true }").unwrap();
         assert_eq!(config.net.unwrap().retry, Some(5));
+
+        std::fs::write(dir.path().join("invalid.toml"), "invalid").unwrap();
+        let err = load("'invalid.toml'").unwrap_err();
+        assert!(err.display_chain().to_string().contains("invalid.toml"));
 
         let err = load("'missing.toml'").unwrap_err();
         assert!(err.display_chain().to_string().contains("missing.toml"));
