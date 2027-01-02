@@ -55,6 +55,8 @@ pub(crate) fn resolve_registry(
 }
 
 fn registry_by_name(cargo_config: &CargoConfig, name: &str) -> Result<RegistryBuilder> {
+    // Else crates.io would get the credentials of its replacement without an index.
+    let name = replacement_of(cargo_config, name);
     if let Some(index) = registry_index(cargo_config, name) {
         index.parse().or_raise_err(Exit::RegistryParse)
     } else if is_crates_io(name) {
@@ -136,6 +138,27 @@ mod tests {
                 cargo_install_registry
             );
             assert_eq!(resolved.cargo_install_index.as_deref(), cargo_install_index);
+        }
+    }
+
+    #[test]
+    fn crates_io_and_replacement() {
+        let fs = NativeFs::default();
+        for (toml, name, known) in [
+            (
+                "[registries.crates-io]\nreplace-with = \"b\"\n[registries.b]\ntoken = \"t\"\n",
+                "crates-io",
+                false,
+            ),
+            ("[registries.a]\nreplace-with = \"crates-io\"\n", "a", true),
+        ] {
+            let cargo_config =
+                CargoConfig::load_from_reader(&fs, toml.as_bytes(), Path::new(".")).unwrap();
+            assert_eq!(
+                registry_by_name(&cargo_config, name).is_ok(),
+                known,
+                "{name}"
+            );
         }
     }
 

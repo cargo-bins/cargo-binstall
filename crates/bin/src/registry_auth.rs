@@ -63,16 +63,17 @@ pub(crate) fn get_registry_env_var(name: &str, suffix: &str) -> Option<String> {
 
 /// The registry to use for `name`, both its index and its credentials, so that
 /// no other index gets them: the one `replace-with` leads to, unless there is an
-/// index for `name` in the environment.
-pub(crate) fn replacement_of<'a>(cargo_config: &'a CargoConfig, mut name: &'a str) -> &'a str {
-    // At most once for each, since they may be a cycle.
-    for _ in 0..cargo_config.registries.len() {
-        let registry = cargo_config.registries.get(name);
+/// index for `name` in the environment. A cycle isn't followed.
+pub(crate) fn replacement_of<'a>(cargo_config: &'a CargoConfig, name: &'a str) -> &'a str {
+    let mut replacement = name;
+    // More steps than registries are a cycle.
+    for _ in 0..=cargo_config.registries.len() {
+        let registry = cargo_config.registries.get(replacement);
         match registry.and_then(|registry| registry.replace_with.as_deref()) {
-            Some(replacement) if get_registry_env_var(name, "INDEX").is_none() => {
-                name = replacement;
+            Some(next) if get_registry_env_var(replacement, "INDEX").is_none() => {
+                replacement = next;
             }
-            _ => break,
+            _ => return replacement,
         }
     }
     name
@@ -517,12 +518,15 @@ token = "other-token"
 [registries.a]
 replace-with = "other"
 [registries.b]
+replace-with = "c"
+[registries.c]
 replace-with = "b"
-index = "index-of-b"
             "#,
         );
         assert_eq!(registry_index(&config, "a"), None);
-        assert_eq!(registry_index(&config, "b").as_deref(), Some("index-of-b"));
+        for name in ["b", "c"] {
+            assert_eq!(replacement_of(&config, name), name);
+        }
 
         let _env = EnvVar::set("CARGO_REGISTRIES_OTHER_INDEX", "index-of-other");
         assert_eq!(replacement_of(&config, "a"), "other");
