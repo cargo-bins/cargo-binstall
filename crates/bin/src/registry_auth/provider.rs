@@ -48,15 +48,26 @@ fn provider_config_to_vec(provider: &ProviderConfig) -> Vec<CompactString> {
     }
 }
 
-/// Like cargo, a provider without args is looked up in `[credential-alias]`,
-/// unless it is a built-in provider. The alias is not resolved recursively.
+/// Like cargo, a provider without args is looked up in
+/// `CARGO_CREDENTIAL_ALIAS_<NAME>`, then in `[credential-alias]`, unless it is a
+/// built-in provider. The alias is not resolved recursively.
 fn resolve_provider(cargo_config: &CargoConfig, provider: Vec<CompactString>) -> Provider {
     let provider = match &provider[..] {
-        [name] if !BUILT_IN_PROVIDERS.contains(&name.as_str()) => cargo_config
-            .credential_alias
-            .get(name.as_str())
-            .map(provider_config_to_vec)
-            .unwrap_or(provider),
+        [name] if !BUILT_IN_PROVIDERS.contains(&name.as_str()) => {
+            let key = name.replace(['-', '.'], "_").to_uppercase();
+            env::var(format!("CARGO_CREDENTIAL_ALIAS_{key}"))
+                .ok()
+                .map(|alias| split_provider_string(&alias))
+                .or_else(|| {
+                    cargo_config
+                        .credential_alias
+                        .get(name.as_str())
+                        .map(provider_config_to_vec)
+                })
+                // Cargo ignores an empty alias.
+                .filter(|alias| !alias.is_empty())
+                .unwrap_or(provider)
+        }
         _ => provider,
     };
 
@@ -199,6 +210,30 @@ custom = "cargo:token"
             ),
             [Provider::CargoToken]
         );
+    }
+
+    #[test]
+    fn test_alias_in_env_comes_before_config() {
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        for (alias, provider) in [
+            ("from-env --arg", process(&["from-env", "--arg"])),
+            (" ", process(&["my-alias"])),
+        ] {
+            let _env = EnvVar::set("CARGO_CREDENTIAL_ALIAS_MY_ALIAS", alias);
+            assert_eq!(
+                providers(
+                    r#"
+[registries.private-registry]
+credential-provider = "my-alias"
+
+[credential-alias]
+my-alias = "from-config"
+                    "#
+                ),
+                [provider]
+            );
+        }
     }
 
     #[test]
