@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry as BTreeMapEntry},
     fs::File,
     io, mem,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
 };
 
 use binstalk_types::{
@@ -183,7 +183,7 @@ impl Merge for Registry {
 
 /// In the order of cargo's config, with those of an included file first: later
 /// ones take precedence.
-type GlobalCredentialProviders = Option<VecDeque<CompactString>>;
+type GlobalCredentialProviders = Option<VecDeque<CredentialProvider>>;
 fn merge_global_credential_providers(
     left: &mut GlobalCredentialProviders,
     right: GlobalCredentialProviders,
@@ -225,11 +225,46 @@ impl Merge for DefaultRegistry {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// A credential provider followed by its args, written as an array or as a
+/// string, which is split at whitespace.
+///
+/// Its args may have a token, so don't print it.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(from = "RawCredentialProvider")]
+pub struct CredentialProvider(pub Vec<CompactString>);
+
+#[derive(Deserialize)]
 #[serde(untagged)]
-pub enum CredentialProvider {
+enum RawCredentialProvider {
     String(CompactString),
     Array(Vec<CompactString>),
+}
+
+impl From<RawCredentialProvider> for CredentialProvider {
+    fn from(provider: RawCredentialProvider) -> Self {
+        match provider {
+            RawCredentialProvider::String(provider) => (&*provider).into(),
+            RawCredentialProvider::Array(provider) => Self(provider),
+        }
+    }
+}
+
+impl From<&str> for CredentialProvider {
+    fn from(provider: &str) -> Self {
+        Self(provider.split_whitespace().map(Into::into).collect())
+    }
+}
+
+impl CredentialProvider {
+    /// As in Cargo, a program with a separator is a path relative to `base`,
+    /// otherwise it is searched for in `PATH`.
+    fn resolve_program(&mut self, base: &Path) {
+        if let Some(program) = self.0.first_mut()
+            && program.contains(path::is_separator)
+        {
+            *program = base.join(&*program).to_string_lossy().into();
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -431,6 +466,23 @@ impl Config {
                 }
             }
 
+            let registry_providers = config
+                .registries
+                .values_mut()
+                .filter_map(|registry| registry.credential_provider.as_mut());
+            let default_registry_providers = config.registry.iter_mut().flat_map(|registry| {
+                registry
+                    .credential_provider
+                    .iter_mut()
+                    .chain(registry.global_credential_providers.iter_mut().flatten())
+            });
+            for provider in registry_providers
+                .chain(default_registry_providers)
+                .chain(config.credential_alias.values_mut())
+            {
+                provider.resolve_program(base);
+            }
+
             for included_config in &mut config.include {
                 join_if_relative(Some(included_config.path_mut()), dir);
             }
@@ -498,7 +550,7 @@ mod tests {
     use binstalk::fs::NativeFs;
     use binstalk_types::errors::FrameExt;
 
-    use std::{io::Cursor, path::MAIN_SEPARATOR};
+    use std::{io::Cursor, iter, path::MAIN_SEPARATOR};
 
     use compact_str::{ToCompactString, format_compact};
 
@@ -581,6 +633,56 @@ custom = ["cargo-credential-example", "--account", "test"]
     }
 
     #[test]
+    fn test_relative_credential_provider() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = Config::load_from_reader(
+            &NativeFs::default(),
+            Cursor::new(
+                r#"
+[registries.string]
+credential-provider = "tools/provider tools/arg"
+[registries.searched]
+credential-provider = ["provider", "tools/arg"]
+[registry]
+credential-provider = "tools/crates-io"
+global-credential-providers = ["cargo:token", "./provider"]
+[credential-alias]
+array = ["tools/the provider", "arg"]
+                "#,
+            ),
+            &home.path().join(".cargo"),
+        )
+        .unwrap();
+        let provider = |program: &str, args: &[&str]| {
+            let program = home.path().join(program).to_string_lossy().into();
+            let args = args.iter().copied().map(CompactString::from);
+            CredentialProvider(iter::once(program).chain(args).collect())
+        };
+
+        assert_eq!(
+            config.registries["string"].credential_provider,
+            Some(provider("tools/provider", &["tools/arg"]))
+        );
+        assert_eq!(
+            config.registries["searched"].credential_provider,
+            Some("provider tools/arg".into())
+        );
+        let registry = config.registry.unwrap();
+        assert_eq!(
+            registry.credential_provider,
+            Some(provider("tools/crates-io", &[]))
+        );
+        assert_eq!(
+            registry.global_credential_providers.unwrap(),
+            ["cargo:token".into(), provider("./provider", &[])]
+        );
+        assert_eq!(
+            config.credential_alias["array"],
+            provider("tools/the provider", &["arg"])
+        );
+    }
+
+    #[test]
     fn test_missing_include() {
         let dir = tempfile::TempDir::new().unwrap();
         let load = |include| {
@@ -650,42 +752,24 @@ custom = ["cargo-credential-example", "--account", "test"]
             private_registry.index.as_deref(),
             Some("sparse+https://registry.example.com/index/")
         );
-        assert!(matches!(
-            private_registry.credential_provider.as_ref(),
-            Some(CredentialProvider::String(provider)) if provider == "cargo:token"
-        ));
-
-        let mut registry = config.registry.unwrap();
-        assert_eq!(registry.default.as_deref(), Some("private-registry"));
-        assert!(matches!(
-            registry.credential_provider.as_ref(),
-            Some(CredentialProvider::String(provider)) if provider == "cargo:token"
-        ));
         assert_eq!(
-            registry
-                .global_credential_providers
-                .as_mut()
-                .map(VecDeque::make_contiguous)
-                .as_deref(),
-            Some(
-                &[
-                    CompactString::const_new("cargo:token"),
-                    CompactString::const_new("cargo:libsecret"),
-                ][..]
-            )
+            private_registry.credential_provider,
+            Some("cargo:token".into())
+        );
+
+        let registry = config.registry.unwrap();
+        assert_eq!(registry.default.as_deref(), Some("private-registry"));
+        assert_eq!(registry.credential_provider, Some("cargo:token".into()));
+        assert_eq!(
+            registry.global_credential_providers.unwrap(),
+            ["cargo:token", "cargo:libsecret"].map(CredentialProvider::from)
         );
 
         let aliases = config.credential_alias;
-        assert!(matches!(
-            aliases.get("custom"),
-            Some(CredentialProvider::Array(provider))
-                if provider
-                    == &[
-                        CompactString::const_new("cargo-credential-example"),
-                        CompactString::const_new("--account"),
-                        CompactString::const_new("test"),
-                    ]
-        ));
+        assert_eq!(
+            aliases["custom"],
+            "cargo-credential-example --account test".into()
+        );
     }
 
     #[test]
@@ -725,7 +809,7 @@ custom = ["cargo-credential-example", "--account", "test"]
             registry: Some(DefaultRegistry {
                 default: Some(CompactString::new("1")),
                 credential_provider: None,
-                global_credential_providers: Some(VecDeque::from([CompactString::new("left")])),
+                global_credential_providers: Some(VecDeque::from(["left".into()])),
             }),
         };
         config.merge(Config {
@@ -757,15 +841,13 @@ custom = ["cargo-credential-example", "--account", "test"]
                     Registry {
                         index: None,
                         replace_with: Some(CompactString::new("re")),
-                        credential_provider: Some(CredentialProvider::String(CompactString::new(
-                            "213",
-                        ))),
+                        credential_provider: Some("213".into()),
                     },
                 ),
             ]),
             registry: Some(DefaultRegistry {
                 default: Some(CompactString::new("www1")),
-                credential_provider: Some(CredentialProvider::String(CompactString::new("ww213"))),
+                credential_provider: Some("ww213".into()),
                 global_credential_providers: Some(
                     ["right", "2"].into_iter().map(Into::into).collect(),
                 ),
@@ -799,21 +881,14 @@ custom = ["cargo-credential-example", "--account", "test"]
         let registry_3 = config.registries.remove("3").unwrap();
         assert_eq!(registry_3.index, None);
         assert_eq!(registry_3.replace_with, Some(CompactString::new("re")));
-        assert!(
-            matches!(registry_3.credential_provider.unwrap(), CredentialProvider::String(v) if v == "213")
-        );
+        assert_eq!(registry_3.credential_provider, Some("213".into()));
 
         let default_registry = config.registry.unwrap();
         assert_eq!(default_registry.default, Some(CompactString::new("1")));
-        assert!(
-            matches!(default_registry.credential_provider.unwrap(), CredentialProvider::String(v) if v == "ww213")
-        );
+        assert_eq!(default_registry.credential_provider, Some("ww213".into()));
         assert_eq!(
             default_registry.global_credential_providers.unwrap(),
-            ["right", "2", "left"]
-                .into_iter()
-                .map(CompactString::new)
-                .collect::<Vec<_>>(),
+            ["right", "2", "left"].map(CredentialProvider::from),
         );
     }
 
