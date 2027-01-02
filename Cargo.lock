@@ -421,6 +421,7 @@ dependencies = [
  "gix-reqwest",
  "hickory-resolver",
  "httpdate",
+ "hyper-util",
  "liblzma",
  "native-tls",
  "netdev",
@@ -6493,7 +6494,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "simple-git"
 version = "0.3.6"
-source = "git+https://github.com/cargo-bins/simple-git?branch=claude%2Fproject-thread-oy1f94#bb40990e035da629355702963dd8ccfb9491a7b6"
+source = "git+https://github.com/cargo-bins/simple-git?branch=claude%2Fproject-thread-oy1f94#53155ad25a33113310c777afca60e522c3e3eb8f"
 dependencies = [
  "compact_str",
  "gix",
