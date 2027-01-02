@@ -100,6 +100,7 @@ default = [
 ]
 
 git = ["binstalk-downloader/git", "binstalk-registry/git"]
+# Deprecated, gix always inflates with sirocco.
 git-max-perf = ["git", "binstalk-downloader/git-max-perf"]
 
 # Verify GitHub artifact attestations of packages (`algorithm =
