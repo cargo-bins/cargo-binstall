@@ -1,5 +1,7 @@
 //! Which credential providers cargo's config selects for a registry.
 
+use std::env;
+
 use binstalk_manifests::cargo_config::{
     Config as CargoConfig, CredentialProvider as ProviderConfig,
 };
@@ -91,20 +93,24 @@ pub(super) fn select_providers(
         }
     }
 
-    // Later providers take precedence, so they are tried first.
-    match cargo_config
+    // Later providers take precedence, so they are tried first. Cargo adds those in
+    // the environment to those in its config.
+    let from_env = env::var("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS").unwrap_or_default();
+    let from_config = cargo_config
         .registry
-        .as_ref()
-        .and_then(|registry| registry.global_credential_providers.as_ref())
-        .filter(|providers| !providers.is_empty())
-    {
-        Some(providers) => providers
-            .iter()
-            .rev()
-            .map(|provider| resolve_provider(cargo_config, split_provider_string(provider)))
-            .collect(),
-        None => vec![Provider::CargoToken],
+        .iter()
+        .flat_map(|registry| &registry.global_credential_providers)
+        .flatten();
+    let mut providers: Vec<_> = from_config
+        .map(CompactString::as_str)
+        .chain(from_env.split_whitespace())
+        .map(|provider| resolve_provider(cargo_config, split_provider_string(provider)))
+        .rev()
+        .collect();
+    if providers.is_empty() {
+        providers.push(Provider::CargoToken);
     }
+    providers
 }
 
 #[cfg(test)]
@@ -317,6 +323,8 @@ custom = ["cargo:token-from-stdout", "rustc", "--print", "sysroot"]
     #[test]
     fn test_global_providers_are_tried_last_first() {
         let _guard = ENV_LOCK.lock().unwrap();
+        // Each word is a provider, and they come after those in the config.
+        let _env = EnvVar::set("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS", "env-1 env-2");
 
         assert_eq!(
             providers(
@@ -334,6 +342,8 @@ custom = ["cargo:token-from-stdout", "rustc", "--print", "sysroot"]
                 "#
             ),
             [
+                process(&["env-2"]),
+                process(&["env-1"]),
                 Provider::CargoTokenFromStdout(vec![
                     "rustc".into(),
                     "--print".into(),
