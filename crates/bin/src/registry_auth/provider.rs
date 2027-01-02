@@ -34,28 +34,13 @@ pub(super) enum Provider {
     Process(Vec<CompactString>),
 }
 
-fn split_provider_string(provider: &str) -> Vec<CompactString> {
-    provider
-        .split_whitespace()
-        .map(CompactString::from)
-        .collect()
-}
-
-fn provider_config_to_vec(provider: &ProviderConfig) -> Vec<CompactString> {
-    match provider {
-        ProviderConfig::String(provider) => split_provider_string(provider),
-        ProviderConfig::Array(provider) => provider.clone(),
-    }
-}
-
 /// Like cargo, a provider without args is looked up in `[credential-alias]`,
 /// unless it is a built-in provider. The alias is not resolved recursively.
-fn resolve_provider(cargo_config: &CargoConfig, provider: Vec<CompactString>) -> Provider {
-    let provider = match &provider[..] {
+fn resolve_provider(cargo_config: &CargoConfig, provider: &ProviderConfig) -> Provider {
+    let ProviderConfig(provider) = match &provider.0[..] {
         [name] if !BUILT_IN_PROVIDERS.contains(&name.as_str()) => cargo_config
             .credential_alias
             .get(name.as_str())
-            .map(provider_config_to_vec)
             .unwrap_or(provider),
         _ => provider,
     };
@@ -65,7 +50,7 @@ fn resolve_provider(cargo_config: &CargoConfig, provider: Vec<CompactString>) ->
         Some("cargo:token-from-stdout") => Provider::CargoTokenFromStdout(provider[1..].to_vec()),
         Some(name) if name.starts_with("cargo:") => Provider::Unsupported(name.into()),
         // An empty provider fails when spawned, like in cargo.
-        _ => Provider::Process(provider),
+        _ => Provider::Process(provider.clone()),
     }
 }
 
@@ -76,20 +61,14 @@ pub(super) fn select_providers(
 ) -> Vec<Provider> {
     if let Some(registry_name) = registry_name {
         if let Some(provider) = get_registry_env_var(registry_name, "CREDENTIAL_PROVIDER") {
-            return vec![resolve_provider(
-                cargo_config,
-                split_provider_string(&provider),
-            )];
+            return vec![resolve_provider(cargo_config, &(&*provider).into())];
         }
 
         if let Some(provider) = cargo_config
             .get_registry(registry_name)
             .and_then(|registry| registry.credential_provider.as_ref())
         {
-            return vec![resolve_provider(
-                cargo_config,
-                provider_config_to_vec(provider),
-            )];
+            return vec![resolve_provider(cargo_config, provider)];
         }
     }
 
@@ -102,9 +81,9 @@ pub(super) fn select_providers(
         .flat_map(|registry| &registry.global_credential_providers)
         .flatten();
     let mut providers: Vec<_> = from_config
-        .map(CompactString::as_str)
-        .chain(from_env.split_whitespace())
-        .map(|provider| resolve_provider(cargo_config, split_provider_string(provider)))
+        .cloned()
+        .chain(from_env.split_whitespace().map(ProviderConfig::from))
+        .map(|provider| resolve_provider(cargo_config, &provider))
         .rev()
         .collect();
     if providers.is_empty() {
