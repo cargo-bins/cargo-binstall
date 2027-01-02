@@ -107,6 +107,8 @@ struct CargoCredentialProviders {
     /// The name of the registry in cargo's config.
     registry_name: Option<CompactString>,
     index_url: String,
+    /// Its token in cargo's `config.toml`.
+    config_token: Option<SecretString>,
     cargo_home: PathBuf,
     state: Mutex<State>,
 }
@@ -184,6 +186,7 @@ impl CargoCredentialProviders {
             let token = match provider {
                 Provider::CargoToken => {
                     block_in_place(|| cargo_token(&self.fs, &self.cargo_home, registry_name))?
+                        .or_else(|| self.config_token.clone())
                         .map(Token::from)
                 }
                 Provider::CargoTokenFromStdout(args) => Some(Token::from(
@@ -230,6 +233,9 @@ impl CargoCredentialProviders {
             providers: select_providers(cargo_config, registry_name),
             registry_name: registry_name.map(CompactString::from),
             index_url: registry.cargo_install_index_arg(),
+            config_token: registry_name
+                .and_then(|name| cargo_config.get_registry(name))
+                .and_then(|registry| registry.token.clone()),
             fs: fs.clone(),
             cargo_home: cargo_home.to_owned(),
             state: Mutex::default(),
@@ -299,23 +305,18 @@ mod tests {
             .unwrap()
     }
 
-    fn providers(toml: &str) -> Vec<Provider> {
-        select_providers(&config(toml), Some("private-registry"))
-    }
-
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         Runtime::new().unwrap().block_on(future)
     }
 
     fn get_token(toml: &str, cargo_home: &Path) -> Result<Option<SecretString>, String> {
-        let providers = CargoCredentialProviders {
-            fs: NativeFs::default(),
-            providers: providers(toml),
-            registry_name: Some("private-registry".into()),
-            index_url: INDEX.into(),
-            cargo_home: cargo_home.to_owned(),
-            state: Default::default(),
-        };
+        let providers = CargoCredentialProviders::new(
+            &NativeFs::default(),
+            &config(toml),
+            cargo_home,
+            Some("private-registry"),
+            &INDEX.parse().unwrap(),
+        );
         block_on(providers.get_token(None)).map_err(|err| err.display_chain().to_string())
     }
 
@@ -436,22 +437,46 @@ credential-provider = "cargo:token"
     }
 
     #[test]
-    fn test_get_token_ignores_config_token() {
+    fn test_get_token_uses_config_token_last() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tempdir = TempDir::new().unwrap();
+        let config = r#"
+[registries.private-registry]
+token = "config-token"
+        "#;
+
+        let token = get_token(config, tempdir.path()).unwrap().unwrap();
+        assert_eq!(&token[..], "config-token");
+
+        std::fs::write(
+            tempdir.path().join("credentials.toml"),
+            "[registries.private-registry]\ntoken = 'credentials-token'",
+        )
+        .unwrap();
+        let token = get_token(config, tempdir.path()).unwrap().unwrap();
+        assert_eq!(&token[..], "credentials-token");
+    }
+
+    /// Not that of the registry it replaces, which another host must not get.
+    #[test]
+    fn test_get_token_uses_config_token_of_replacement() {
         let _guard = ENV_LOCK.lock().unwrap();
         let tempdir = TempDir::new().unwrap();
 
         let token = get_token(
             r#"
 [registries.private-registry]
-index = "sparse+https://registry.example.com/index/"
-credential-provider = "cargo:token"
+replace-with = "other"
 token = "secret-token"
+[registries.other]
+token = "other-token"
             "#,
             tempdir.path(),
         )
+        .unwrap()
         .unwrap();
 
-        assert!(token.is_none());
+        assert_eq!(&token[..], "other-token");
     }
 
     #[test]
@@ -685,6 +710,7 @@ credential-provider = ["{}", "--account", "test"]
                     providers: vec![Provider::Process(vec![provider.to_str().unwrap().into()])],
                     registry_name: None,
                     index_url: INDEX.into(),
+                    config_token: None,
                     cargo_home: tempdir.path().to_owned(),
                     state: Default::default(),
                 };
@@ -713,6 +739,7 @@ credential-provider = ["{}", "--account", "test"]
                 providers: vec![Provider::Process(vec![provider.to_str().unwrap().into()])],
                 registry_name: Some("private-registry".into()),
                 index_url: INDEX.into(),
+                config_token: None,
                 cargo_home: tempdir.path().to_owned(),
                 state: Default::default(),
             };
@@ -791,6 +818,7 @@ credential-provider = ["{}", "--account", "test"]
                 providers: vec![Provider::Process(vec![provider.to_str().unwrap().into()])],
                 registry_name: None,
                 index_url: INDEX.into(),
+                config_token: None,
                 cargo_home: tempdir.path().to_owned(),
                 state: Default::default(),
             };

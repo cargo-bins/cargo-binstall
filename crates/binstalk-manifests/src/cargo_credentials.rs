@@ -40,7 +40,9 @@ impl Credentials {
     }
 }
 
-fn deserialize_secret_string<'de, D>(deserializer: D) -> Result<Option<SecretString>, D::Error>
+pub(crate) fn deserialize_secret_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<SecretString>, D::Error>
 where
     D: Deserializer<'de>,
 {

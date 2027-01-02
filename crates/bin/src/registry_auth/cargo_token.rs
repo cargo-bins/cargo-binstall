@@ -10,7 +10,8 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 use super::get_registry_env_var;
 
-/// `cargo:token`: the token in the environment or in cargo's credentials file.
+/// The token of `cargo:token` in the environment or in cargo's credentials file.
+/// Without either, cargo uses the one in its `config.toml`.
 pub(super) fn cargo_token(
     fs: &NativeFs,
     cargo_home: &Path,
